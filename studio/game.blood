@@ -1,0 +1,231 @@
+/// Portable offline exports. No device or host callbacks are involved.
+namespace studio
+
+@derive(Copy, Eq)
+pub enum GameFault { Invalid, Source, Write, Exists }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GameAsset {
+    pub file: str
+    pub bytes: u64
+    pub blake3: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GameEvent {
+    pub id: str
+    pub sound: str
+    pub file: str
+    pub contact: i64
+    pub offset: u64
+    pub frames: u64
+    pub source_frames: u64
+    pub mono: str
+    pub skipped: u64
+    pub start: GamePoint
+    pub end: GamePoint
+    pub lfe: f64
+    pub trim: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GameManifest {
+    pub schema: u64 = 1
+    pub rate: u64 = 48000
+    pub start: i64
+    pub frames: u64
+    pub events: Vec<GameEvent> = []
+    pub assets: Vec<GameAsset> = []
+    pub stereo_trim: f64 = 1.0
+    pub spatial_trim: f64 = 1.0
+    pub surround: str = "FL FR FC LFE SL SR"
+    pub ambisonics: str = "ACN SN3D W Y Z X"
+}
+
+priv fn game_put(folder: str, file: str, bytes: [u8]) -> GameAsset
+    needs { std.sys.Fs } fails { GameFault }
+{
+    let path = std.path.join(folder, file)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) ?? fail .Write
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    let closed = try std.sys.Fs.close(move fd)
+    if written.is_err() || synced.is_err() || closed.is_err() { fail .Write }
+    GameAsset { file: file.clone(), bytes: bytes.len, blake3: std.enc.hex_32(std.hash.blake3(bytes)) }
+}
+
+priv fn game_print(folder: str, file: str, samples: [f32], n: u64, trim: f64)
+    -> GameAsset needs { std.sys.Fs } fails { GameFault }
+{
+    let wav = game_wave(samples, n, trim)?
+    game_put(folder, file, wav.view_of())?
+}
+
+priv fn game_clip(cue: SpotSound, root: str, path: GamePath, mut m: GameManifest, mut mix: SpatialMix,
+    mut stereo: Vec<f32>, folder: str) needs { std.sys.Fs } fails { GameFault }
+{
+    let rel = (spot_first(cue) ?? fail .Invalid) - m.start
+    let first = std.num.max(0i64, rel).to_u64()
+    let skip = std.num.max(0i64, -rel).to_u64()
+    let count = std.num.min(cue.length - skip, m.frames - first)
+    let center = cue.clone()
+    center.pan = 0.0
+    let kind = spot_type(cue.sound) ?? fail .Invalid
+    let audio_in = spot_render(root, center, kind) ?? fail .Source
+    if audio_in.frames() != cue.length || !audio_in.all_finite() { fail .Source }
+    let gain = audio.db_to_lin(cue.gain_db.to_f32())
+    let mono = Vec.with_capacity<f32>(count)
+    // Strongly anti-correlated stereo can disappear entirely on summation.
+    // Choose a single, stable side for the whole clip when its mid cancels.
+    let power_l = 0.0
+    let power_r = 0.0
+    let mid = 0.0
+    for j in 0..count {
+        let a = audio_in.samples[2 * (skip + j)].to_f64()
+        let b = audio_in.samples[2 * (skip + j) + 1].to_f64()
+        power_l += a * a
+        power_r += b * b
+        mid += (a + b) * (a + b) * 0.25
+    }
+    let average = mid >= std.num.max(power_l, power_r) * 0.01
+    let mode = if average { "mid" } else if power_l >= power_r { "left" } else { "right" }
+    let left = std.f64.sqrt(1.0 - std.num.max(cue.pan, 0.0)).to_f32()
+    let right = std.f64.sqrt(1.0 + std.num.min(cue.pan, 0.0)).to_f32()
+    for j in 0..count {
+        let l = audio_in.samples[2 * (skip + j)]
+        let r = audio_in.samples[2 * (skip + j) + 1]
+        stereo[2 * (first + j)] += l * left * gain
+        stereo[2 * (first + j) + 1] += r * right * gain
+        let dry = if average { (l.to_f64() + r.to_f64()) * 0.5 }
+            else if power_l >= power_r { l.to_f64() } else { r.to_f64() }
+        let v = dry * gain.to_f64()
+        mono.push(v.to_f32())
+        spatial_frame(mut mix, first + j, spatial_at(path, skip + j, cue.length), v, path.lfe)
+    }
+    let trim = game_trim(game_peak(mono.view_of())?)
+    let file = "Emitter-${m.events.len() + 1}.wav"
+    m.assets.push(game_print(folder, file, mono.view_of(), 1, trim)?)
+    m.events.push(GameEvent { id: cue.id.clone(), sound: cue.sound.clone(), file,
+        contact: cue.at.samples() ?? fail .Invalid, source_frames: cue.length, mono: mode, offset: first, skipped: skip, frames: count,
+        start: spatial_at(path, skip, cue.length), end: spatial_at(path, skip + count - 1, cue.length),
+        lfe: path.lfe, trim })
+}
+
+priv fn game_stage(sheet: FoleySheet, root: str, folder: str, layout: GameLayout)
+    needs { std.sys.Fs } fails { GameFault }
+{
+    let m = GameManifest { start: sheet.start, frames: sheet.frames }
+    let mix = spatial_mix(sheet.frames)
+    let stereo = Vec.filled<f32>(sheet.frames * 2, 0.0)
+    for i in 0..sheet.cues.len() {
+        game_clip(sheet.cues[i], root, layout.paths[i], mut m, mut mix, mut stereo, folder)?
+    }
+    spatial_filter(mut mix)
+    m.stereo_trim = game_trim(game_peak(stereo.view_of())?)
+    m.spatial_trim = game_trim(std.num.max(game_peak(mix.sides.view_of())?, game_peak(mix.sphere.view_of())?))
+    m.assets.push(game_print(folder, "Stereo.wav", stereo.view_of(), 2, m.stereo_trim)?)
+    m.assets.push(game_print(folder, "Surround.wav", mix.sides.view_of(), 6, m.spatial_trim)?)
+    m.assets.push(game_print(folder, "AmbiX.wav", mix.sphere.view_of(), 4, m.spatial_trim)?)
+    let markers = game_markers(m)
+    m.assets.push(game_put(folder, "Contacts.mid", markers.view_of())?)
+    m.assets.push(game_put(folder, "Layout.json", std.json.encode_pretty(layout))?)
+    m.assets.push(game_put(folder, "Bloodsynth.tscn", game_scene(m))?)
+    let _ = game_put(folder, "Manifest.json", std.json.encode_pretty(m))?
+}
+
+priv fn game_expected(i: u64, count: u64) -> str {
+    if i < count { return "Emitter-${i + 1}.wav" }
+    match i - count {
+        0 => "Stereo.wav"
+        1 => "Surround.wav"
+        2 => "AmbiX.wav"
+        3 => "Contacts.mid"
+        4 => "Layout.json"
+        _ => "Bloodsynth.tscn"
+    }
+}
+
+pub fn game_verify(folder: str) -> GameManifest needs { std.sys.Fs } fails { GameFault } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, "Manifest.json"), 4194304) ?? fail .Source
+    let m = std.json.decode<GameManifest>(raw.to_str() ?? fail .Invalid) ?? fail .Invalid
+    if m.schema != 1 || m.rate != 48000 || m.frames < 128 || m.frames > 5760000 ||
+        m.start < -1000000000000 || m.start > 1000000000000 || m.events.is_empty() ||
+        m.events.len() > 512 || m.assets.len() != m.events.len() + 6 ||
+        !(m.stereo_trim > 0.0 && m.stereo_trim <= 1.0 && m.spatial_trim > 0.0 && m.spatial_trim <= 1.0) ||
+        m.surround != "FL FR FC LFE SL SR" || m.ambisonics != "ACN SN3D W Y Z X" { fail .Invalid }
+    let count = m.events.len()
+    let ids = Set.new<str>()
+    let cost = 0u64
+    for i in 0..count {
+        let e = m.events[i]
+        if e.id.is_empty() || e.id.len() > 200 || !ids.insert(e.id.clone()) || !spatial_point_ok(e.start) ||
+            !spatial_point_ok(e.end) || e.file != game_expected(i, count) || e.frames == 0 ||
+            e.offset >= m.frames || e.frames > m.frames - e.offset || e.skipped >= 1440000 ||
+            e.source_frames < 128 || e.source_frames > 1440000 || e.frames > 1440000 - e.skipped || e.lfe < 0.0 || e.lfe > 1.0 || e.trim <= 0.0 || e.trim > 1.0 ||
+            e.contact < -1000000000000 || e.contact > 1000000000000 { fail .Invalid }
+        if spot_type(e.sound).is_none() || (e.mono != "mid" && e.mono != "left" && e.mono != "right") ||
+            e.skipped + e.frames > e.source_frames { fail .Invalid }
+        let first = e.contact - m.start - (if e.sound == "Riser" { e.source_frames.to_i64() } else { 0i64 })
+        if e.offset != std.num.max(0i64, first).to_u64() || e.skipped != std.num.max(0i64, -first).to_u64() ||
+            e.frames != std.num.min(e.source_frames - e.skipped, m.frames - e.offset) { fail .Invalid }
+        cost += e.source_frames
+        if cost > 28800000 { fail .Invalid }
+    }
+    for i in 0..m.assets.len() {
+        let a = m.assets[i]
+        if a.file != game_expected(i, count) { fail .Invalid }
+        let n = if i < count { 1u64 } else if i == count { 2u64 } else if i == count + 1 { 6u64 }
+            else if i == count + 2 { 4u64 } else { 0u64 }
+        let length = if i < count { m.events[i].frames } else { m.frames }
+        let expected = if i == count + 5 { 16777216u64 } else if n == 0 { 2097152u64 } else if n <= 2 { 44 + n * 2 * length }
+            else { 68 + n * 3 * length }
+        if a.bytes > expected || (n != 0 && a.bytes != expected) { fail .Invalid }
+        let b = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, a.file), a.bytes) ?? fail .Source
+        if b.len() != a.bytes || std.enc.hex_32(std.hash.blake3(b.view_of())) != a.blake3 { fail .Source }
+        if n > 0 && (std.bytes.load_u16_le(b.view_of(), 22).to_u64() != n ||
+            std.bytes.load_u32_le(b.view_of(), 24) != 48000) { fail .Invalid }
+        if i == count + 3 && game_markers(m) != b { fail .Invalid }
+        if i == count + 4 {
+            let layout = std.json.decode<GameLayout>(b.to_str() ?? fail .Invalid) ?? fail .Invalid
+            if layout.schema != 1 || layout.paths.len() != count { fail .Invalid }
+            for j in 0..count {
+                let e = m.events[j]
+                let p = layout.paths[j]
+                if p.id != e.id || p.lfe != e.lfe || !spatial_point_ok(p.start) || !spatial_point_ok(p.end) ||
+                    e.start != spatial_at(p, e.skipped, e.source_frames) ||
+                    e.end != spatial_at(p, e.skipped + e.frames - 1, e.source_frames) { fail .Invalid }
+            }
+        }
+        if i == count + 5 && (b.to_str() ?? fail .Invalid) != game_scene(m) { fail .Invalid }
+    }
+    m
+}
+
+pub fn game_export(sheet: FoleySheet, root: str, path: str, layout: GameLayout)
+    -> GameManifest needs { std.sys.Fs } fails { GameFault }
+{
+    if path.is_empty() || path.ends_with("/") || path.contains("\u{0}") || path.len() > 3900 { fail .Invalid }
+    if std.sys.Fs.exists(path) ?? fail .Write { fail .Exists }
+    let plan = game_layout(sheet, layout)?
+    let parent = std.path.parent(path) ?? "."
+    let (pid, token) = std.sys.Fs.temp_seed("game")
+    let folder = std.path.join(parent, ".bloodsynth-game-$pid-$token")
+    std.sys.Fs.create_dir_mode(folder, 448u32) ?? fail .Write
+    let pending = true
+    defer { if pending { let _ = try std.sys.Fs.remove_tree(folder) } }
+    game_stage(sheet, root, folder, plan)?
+    let manifest = game_verify(folder) ?? fail .Write
+    std.sys.Fs.create_dir_mode(path, 448u32) catch { e => {
+        if e.kind == .Exists { fail .Exists }
+        fail .Write
+    } }
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(folder), std.path.OsPath.from_str(path)) catch { _ => {
+        std.sys.Fs.remove(path) ?? fail .Write
+        fail .Write
+    } }
+    pending = false
+    manifest
+}

@@ -1,0 +1,23 @@
+namespace device
+
+test "CoreMIDI real-time bytes are opt-in and do not destroy running status" {
+    provide { Output } {
+        let .Some(ctx) = Output.allocate(1, MIDI_SIZE) else { assert false }
+        defer Output.release(ctx)
+        let m = MidiInput { ctx: .Some(ctx) }
+        let base = ctx.raw()
+        let _ = midi_byte(base, 1, 0, 250)
+        assert m.poll().is_none()
+        m.clock(true)
+        let state = 0u64
+        for b in [250u8, 145, 61, 248, 100, 62, 0, 252, 251, 254] { state = midi_byte(base, 2, state, b) }
+        assert state == 145
+        for status in [250u8, 248, 145, 145, 252, 251] {
+            let .Some(e) = m.poll() else { assert false; return }
+            assert e.status == status
+        }
+        m.clock(false)
+        let _ = midi_byte(base, 3, state, 248)
+        assert m.poll().is_none()
+    }
+}

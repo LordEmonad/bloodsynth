@@ -1,0 +1,193 @@
+/// Conservative source and direct-link check for the self-contained G0 tree.
+/// Always run from the workspace root. Unrecognized files require review.
+namespace audit
+
+priv fn allowed_file(name: str) -> bool {
+    name.ends_with(".blood") || name.ends_with(".md") || name.ends_with(".json") ||
+        name.ends_with(".csv") || name == ".gitignore" || name == ".gitattributes" ||
+        name == "LICENSE" || name == ".DS_Store"
+}
+
+// The two README illustrations are native, offscreen renders of the
+// example session. Review replacements explicitly, like other fixtures.
+priv fn screenshot_digest(path: str) -> str {
+    match path {
+        "./docs/screens/Director.png" => "ddedc69c3e536eb1309ac38016f45d6ddb49b7887a71a3d0e11169bb603d481b"
+        "./docs/screens/Forge.png" => "64a07c2ed8760462be0aed28bd84ab31029d29f6a13f162514b08b10c9055e7a"
+        _ => ""
+    }
+}
+
+/// All dependencies in G0 are local workspace members. Even an inactive
+/// target block with a foreign input invalidates the source claim.
+priv fn manifest_ok(contents: str) -> bool {
+    let denied: Vec<str> = ["c_sources", "c_flags", "include_dirs", "lib_dirs", "ld_flags",
+        "libs", "source", ".Path", ".Git", ".Blood", "dlopen", "dlsym", "*", "\\", "LoadLibrary", "GetProcAddress"]
+    for term in denied {
+        if contents.contains(term) { return false }
+    }
+    true
+}
+
+/// Only the literal Blood audio batch patterns are expected. Preserve the
+/// strict wildcard denial everywhere else, including FFI symbol names.
+priv fn approved_batches(dir: str, text: str) -> str {
+    // These exact AppKit selector literals contain the reserved manifest
+    // word "source". Keep source fields and every other spelling forbidden.
+    if dir == "./studio" {
+        return text.replace("\"beginDraggingSessionWithItems:event:source:\"", "\"drag\"")
+            .replace("\"draggingSession:sourceOperationMaskForDraggingContext:\"", "\"copyMask\"")
+            .replace("\"URLForResource:withExtension:\"", "\"bundleURL\"")
+    }
+    if dir == "./pkg/audio/sfx" {
+        return text.replace("\"pkg/audio/sfx/*.blood\"", "\"sfx\"").replace("\"pkg/audio/sfx/*_tests.blood\"", "\"tests\"")
+    }
+    if dir != "./pkg/audio" { return text.clone() }
+    let clean = text.clone()
+    for batch in ["core", "dsp", "verify", "sample", "score", "tests"] {
+        clean = clean.replace("\"pkg/audio/$batch/*.blood\"", "\"$batch\"")
+    }
+    clean
+}
+
+priv fn scan(dir: str, depth: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if depth > 16 {
+        std.sys.Stdio.eprintln("audit refused excessive directory nesting in $dir")
+        return false
+    }
+    let pass = true
+    for entry in std.sys.Fs.list(dir)? {
+        let name = entry.name
+        let file = "$dir/$name"
+        if entry.kind == .Dir {
+            if depth == 0 && (name == ".git" || name == ".blood" || name == ".toolchain" || name == "target") {
+                continue
+            }
+            if !scan(file, depth + 1)? { pass = false }
+        } else if entry.kind == .File && !screenshot_digest(file).is_empty() {
+            let image = std.sys.Fs.read_regular_bounded_nofollow(file,1000000)?
+            if std.enc.hex_32(std.hash.blake3(image.view_of())) != screenshot_digest(file) {
+                std.sys.Stdio.eprintln("audit refused unreviewed screenshot $file")
+                pass = false
+            }
+        } else if entry.kind != .File || (!allowed_file(name) && file != "./docs/licenses/blood/UNICODE-LICENSE.txt") {
+            std.sys.Stdio.eprintln("audit refused unexpected input $file")
+            pass = false
+        } else if name == "package.blood" || name == "workspace.blood" {
+            if name == "workspace.blood" && depth != 0 { return false }
+            if name == "package.blood" {
+                let known = false
+                for member in members() { if dir == "./${directory(member)}" { known = true } }
+                if !known { std.sys.Stdio.eprintln("unknown package $dir"); return false }
+            }
+            let manifest = std.sys.Fs.read_text(file)?
+            if !manifest_ok(approved_batches(dir, manifest)) {
+                std.sys.Stdio.eprintln("audit refused unreviewed link or dependency in $file")
+                pass = false
+            }
+        }
+    }
+    pass
+}
+
+priv fn system_link(path: str) -> bool {
+    if path == "/usr/lib/libSystem.B.dylib" || path == "/usr/lib/libobjc.A.dylib" { return true }
+    let frameworks: Vec<str> = ["Foundation", "AppKit", "CoreFoundation", "CoreGraphics", "CoreText",
+        "CoreMIDI", "CoreAudio", "AudioToolbox", "AudioUnit", "QuartzCore", "CoreMedia", "CoreVideo", "AVFoundation", "ImageIO"]
+    for fw in frameworks {
+        let base = "/System/Library/Frameworks/$fw.framework"
+        if path == "$base/$fw" || path == "$base/Versions/A/$fw" || path == "$base/Versions/C/$fw" { return true }
+    }
+    false
+}
+
+priv fn linked(executable: str, identity: str = "") -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/otool")
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, executable)
+    let listing = std.sys.Process.run_status(cmd)?
+    if listing.status != (std.sys.Exit.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln(listing.stderr)
+        return false
+    }
+    let pending = !identity.is_empty()
+    if pending {
+        if identity != "@rpath/au.dylib" && identity != "@rpath/vst.dylib" && identity != "@rpath/clap.dylib" { return false }
+        let check = std.sys.command("/usr/bin/otool")
+        std.sys.arg(mut check, "-D")
+        std.sys.arg(mut check, executable)
+        let own = std.sys.Process.run_status(check)?
+        if own.status != (std.sys.Exit.Code { code: 0u8 }) || own.stdout.trim() != "$executable:\n$identity" { return false }
+    }
+    let count: u64 = 0
+    for line in listing.stdout.lines() {
+        if !line.starts_with("\t") { continue }
+        let parts = line.trim().split(" (compatibility version")
+        if pending && parts.len() == 2 && parts[0] == identity { pending = false; continue }
+        if parts.len() != 2 || !system_link(parts[0]) {
+            std.sys.Stdio.eprintln("audit refused direct link $line")
+            return false
+        }
+        std.sys.Stdio.write_out("  ${parts[0]}\n")?
+        count += 1
+    }
+    !pending && count > 0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("workspace.blood")? {
+            std.sys.Stdio.eprintln("run audit at the Bloodsynth workspace root")
+            return 2u8
+        }
+        if !scan(".", 0)? { return 1u8 }
+        std.sys.Stdio.write_out("Source inventory passed.\n")?
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "--rt-ir" {
+            if args.len() != 2 { return 2u8 }
+            return if rt_ir(args[1])? { 0u8 } else { 1u8 }
+        }
+        if !args.is_empty() && args[0] == "--clap" {
+            if args.len() != 4 || !resolved()? { return 1u8 }
+            // Only the exact generated Mach-O data descriptor is reviewed.
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("target/clap-entry.o", 1488)?
+            if bytes.len() != 1488 || std.enc.hex_32(std.hash.blake3(bytes.view_of())) !=
+                "df44ac0ad566688f07b03c9032735773d6667cf1e45d05f8f3c2d5b31a20295d" { return 1u8 }
+            for name in ["clap.dylib", "clapbundle"] {
+                let map = std.sys.Fs.read_text("${args[3]}/$name.map")?
+                let identity = if name.ends_with(".dylib") { "@rpath/$name" } else { "" }
+                if !inspect_map(map, name, Roots { cache: args[1].clone(), sdk: args[2].clone() })? || !linked("target/$name", identity)? {
+                    std.sys.Stdio.eprintln("CLAP audit refused $name")
+                    return 1u8
+                }
+            }
+            return 0u8
+        }
+        if !args.is_empty() && args[0] == "--plugins" {
+            if args.len() != 4 || !resolved()? { return 1u8 }
+            for name in ["au.dylib", "vst.dylib", "au-host", "vstbundle"] {
+                let map = std.sys.Fs.read_text("${args[3]}/$name.map")?
+                let identity = if name.ends_with(".dylib") { "@rpath/$name" } else { "" }
+                if !inspect_map(map, name, Roots { cache: args[1].clone(), sdk: args[2].clone() })? || !linked("target/$name", identity)? {
+                    std.sys.Stdio.eprintln("Plugin audit refused $name")
+                    return 1u8
+                }
+            }
+            return 0u8
+        }
+        if !args.is_empty() && args[0] == "--maps" {
+            if args.len() != 4 || !resolved()? { return 1u8 }
+            for name in ["bloodsynth", "studio", "device", "picture", "bundle", "audit"] {
+                let map = std.sys.Fs.read_text("${args[3]}/$name.map")?
+                if !inspect_map(map, name, Roots { cache: args[1].clone(), sdk: args[2].clone() })? || !linked("target/$name")? { return 1u8 }
+            }
+            return 0u8
+        }
+        if !resolved()? { return 1u8 }
+        for arg in args {
+            if arg.starts_with("-") || !linked(arg)? { return 1u8 }
+            std.sys.Stdio.write_out("Direct links passed for $arg.\n")?
+        }
+        0u8
+    }
+}

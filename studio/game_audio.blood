@@ -1,0 +1,112 @@
+namespace studio
+
+priv fn game_peak(samples: [f32]) -> f64 fails { GameFault } {
+    let peak = 0.0
+    for x in samples {
+        if !x.is_finite() { fail .Source }
+        peak = std.num.max(peak, x.abs().to_f64())
+    }
+    peak
+}
+
+// No automatic boost. Keep a 1 dB margin when an integer delivery needs trim.
+priv fn game_trim(peak: f64) -> f64 {
+    if peak > 0.8912509381337456 { 0.8912509381337456 / peak } else { 1.0 }
+}
+
+priv fn game_wave(samples: [f32], channels: u64, trim: f64) -> Vec<u8> fails { GameFault } {
+    if (channels != 1 && channels != 2 && channels != 4 && channels != 6) ||
+        samples.len == 0 || samples.len % channels != 0 || samples.len / channels > 5760000 ||
+        !trim.is_finite() || trim <= 0.0 || trim > 1.0 { fail .Invalid }
+    let surround = channels > 2
+    let width = if surround { 3u64 } else { 2u64 }
+    let size = samples.len * width
+    let head = if surround { 68u64 } else { 44u64 }
+    let bytes = Vec.with_capacity<u8>(head + size)
+    bytes.push_str("RIFF")
+    bytes.push_u32_le((head + size - 8).to_u32())
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(if surround { 40u32 } else { 16u32 })
+    bytes.push_u16_le(if surround { 0xfffeu16 } else { 1u16 })
+    bytes.push_u16_le(channels.to_u16())
+    bytes.push_u32_le(48000)
+    bytes.push_u32_le((48000 * width * channels).to_u32())
+    bytes.push_u16_le((channels * width).to_u16())
+    bytes.push_u16_le((width * 8).to_u16())
+    if surround {
+        bytes.push_u16_le(22)
+        bytes.push_u16_le(24)
+        // The four spherical harmonics are unassigned to speakers.
+        bytes.push_u32_le(if channels == 6 { 0x60fu32 } else { 0u32 })
+        bytes.push_u32_le(1)
+        bytes.push_u16_le(0)
+        bytes.push_u16_le(16)
+        bytes.push_u64_be(0x800000aa00389b71u64)
+    }
+    bytes.push_str("data")
+    bytes.push_u32_le(size.to_u32())
+    let scale = if surround { 8388608.0 } else { 32768.0 }
+    for i in 0..samples.len {
+        let x = samples[i].to_f64() * trim
+        if !x.is_finite() || x.abs() > 1.0 { fail .Source }
+        // One LSB triangular dither, preserving exact digital silence.
+        let random = std.rand.splitmix_word(498377 + channels, i)
+        let noise = ((random >> 32).to_f64() - (random & 0xffffffff).to_f64()) / 4294967296.0
+        let y = if x == 0.0 { 0.0 } else { std.num.clamp((x * scale + noise).round(), -scale, scale - 1.0) }
+        let word = if y < 0.0 { y + 2.0 * scale } else { y }
+        if surround { bytes.push_u24_le(word.to_u32()) }
+        else { bytes.push_u16_le(word.to_u16()) }
+    }
+    bytes
+}
+
+priv fn game_vlq(mut bytes: Vec<u8>, n: u64) {
+    if n >= 2097152 { bytes.push(((n >> 21) | 128).to_u8()) }
+    if n >= 16384 { bytes.push((((n >> 14) & 127) | 128).to_u8()) }
+    if n >= 128 { bytes.push((((n >> 7) & 127) | 128).to_u8()) }
+    bytes.push((n & 127).to_u8())
+}
+
+// SMF type 0. 24,000 PPQN at 120 BPM represents one sample per tick.
+// Marker text is printable ASCII and keeps the unique emitter index.
+priv fn game_markers(m: GameManifest) -> Vec<u8> {
+    let track: Vec<u8> = [0, 255, 81, 3, 7, 161, 32]
+    let prev = 0u64
+    let order = Vec.new<u64>()
+    for i in 0..m.events.len() {
+        let contact = m.events[i].contact
+        if contact >= m.start && contact <= m.start + m.frames.to_i64() { order.push(i) }
+    }
+    order.sort_by { i, j =>
+        let a = m.events[i].contact
+        let b = m.events[j].contact
+        if a < b || a == b && i < j { .Less } else if i == j { .Equal } else { .Greater }
+    }
+    for i in order {
+        let marker = (m.events[i].contact - m.start).to_u64()
+        game_vlq(mut track, marker - prev)
+        prev = marker
+        track.push(255)
+        track.push(6)
+        let label = "${i + 1} ${m.events[i].id}"
+        game_vlq(mut track, label.len())
+        for j in 0..label.len() {
+            let c = label.byte(j)
+            track.push(if c >= 32 && c < 127 { c } else { 95u8 })
+        }
+    }
+    game_vlq(mut track, m.frames - prev)
+    track.push(255)
+    track.push(47)
+    track.push(0)
+    let midi = Vec.new<u8>()
+    midi.push_str("MThd")
+    midi.push_u32_be(6)
+    midi.push_u16_be(0)
+    midi.push_u16_be(1)
+    midi.push_u16_be(24000)
+    midi.push_str("MTrk")
+    midi.push_u32_be(track.len().to_u32())
+    for byte in track { midi.push(byte) }
+    midi
+}

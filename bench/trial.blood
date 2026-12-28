@@ -1,0 +1,194 @@
+/// Numeric, offline comparisons. Prepare from two immutable, same-rate PCM sources.
+namespace bench
+
+@derive(Copy, Eq)
+pub enum Mode { Abx, Preference }
+@derive(Copy, Eq)
+pub enum Label { A, B, X }
+@derive(Copy, Eq)
+pub enum Choice { A, B, Tie }
+
+@derive(Copy, Eq, Show)
+pub enum Error { BadSettings, BadInterval, NonFinite, TooQuiet }
+
+/// Frame offsets align two independently padded buffers. Both use the declared layout.
+pub struct Settings {
+    reference_id: str
+    candidate_id: str
+    reference_start: u64
+    candidate_start: u64
+    frames: u64
+    channels: u64 = 2
+    sample_rate: u32 = 48000
+    mode: Mode = .Abx
+    seed: u64
+    ordinal: u64
+    max_rms: f64 = 0.1
+    peak_ceiling: f64 = 0.9
+}
+
+/// Reveal only after a decision. Decimal seed and ordinal strings survive JSON readers using doubles.
+@derive(std.Json)
+pub struct Record {
+    version: u32 = 1
+    mode: str
+    seed: str
+    ordinal: str
+    reference_id: str
+    candidate_id: str
+    reference_start: u64
+    candidate_start: u64
+    frames: u64
+    sample_rate: u32
+    channels: u64
+    reference_rms: f64
+    candidate_rms: f64
+    max_rms: f64
+    peak_ceiling: f64
+    matched_rms: f64
+    reference_gain: f64
+    candidate_gain: f64
+    reference_is_a: bool
+    x_is_a: Option<bool>
+    order: str
+    choice: str
+    correct: Option<bool>
+    preferred_id: Option<str>
+}
+
+pub struct Trial {
+    priv settings: Settings
+    priv reference: Vec<f32>
+    priv candidate: Vec<f32>
+    priv reference_rms: f64
+    priv candidate_rms: f64
+    priv matched: f64
+    priv reference_is_a: bool
+    priv x_is_a: bool
+    priv order: str = ""
+    priv closed: bool = false
+}
+
+@derive(Copy)
+priv struct Levels {
+    start: u64
+    count: u64
+    rms: f64
+    peak: f64
+}
+
+priv fn measure(source: [f32], start: u64, s: Settings) -> Levels fails { Error } {
+    let available = source.len() / s.channels
+    if source.len() % s.channels != 0 || start > available || s.frames > available - start {
+        fail .BadInterval
+    }
+    let first = start * s.channels
+    let count = s.frames * s.channels
+    let peak = 0.0f64
+    let power = 0.0f64
+    for i in first..(first + count) {
+        let x = source[i].to_f64()
+        if !x.is_finite() { fail .NonFinite }
+        power += x * x
+        peak = std.num.max(peak, x.abs())
+    }
+    let rms = std.f64.sqrt(power / count.to_f64())
+    if rms < 1.0e-8 { fail .TooQuiet }
+    Levels { start: first, count, rms, peak }
+}
+
+priv fn scale(source: [f32], levels: Levels, matched: f64) -> Vec<f32> {
+    let gain = matched / levels.rms
+    let out = Vec.with_capacity<f32>(levels.count)
+    for i in levels.start..(levels.start + levels.count) {
+        out.push((source[i].to_f64() * gain).to_f32())
+    }
+    out
+}
+
+/// RMS-match by attenuation only. A high crest factor in either excerpt lowers both targets.
+pub fn prepare(move settings: Settings, reference: [f32], candidate: [f32]) -> Trial fails { Error } {
+    if settings.reference_id.trim().is_empty() || settings.candidate_id.trim().is_empty()
+        || settings.reference_id == settings.candidate_id || settings.channels == 0 || settings.channels > 8
+        || settings.sample_rate == 0 || settings.sample_rate > 192000 || settings.frames == 0
+        || settings.frames > 60 * settings.sample_rate.to_u64()
+        || settings.frames > 5_760_000 / settings.channels
+        || !settings.max_rms.is_finite() || settings.max_rms < 1.0e-8 || settings.max_rms > 1.0
+        || !settings.peak_ceiling.is_finite() || settings.peak_ceiling < 1.0e-8 || settings.peak_ceiling > 1.0 {
+        fail .BadSettings
+    }
+    let r = measure(reference, settings.reference_start, settings)?
+    let c = measure(candidate, settings.candidate_start, settings)?
+    let crest = std.num.max(r.peak / r.rms, c.peak / c.rms)
+    let cap = std.num.min(settings.max_rms, settings.peak_ceiling / crest)
+    let matched = std.num.min(cap, std.num.min(r.rms, c.rms))
+    if matched < 1.0e-8 { fail .TooQuiet }
+    let draw = std.rand.splitmix_word(settings.seed, settings.ordinal)
+    Trial {
+        settings: move settings
+        reference: scale(reference, r, matched)
+        candidate: scale(candidate, c, matched)
+        reference_rms: r.rms
+        candidate_rms: c.rms
+        matched
+        reference_is_a: (draw & 1) == 0
+        x_is_a: (draw & 2) == 0
+    }
+}
+
+/// Copy a complete excerpt to an anonymous destination. Record successful requests only.
+/// Never call this offline operation from a realtime render callback.
+pub fn Trial.audition(mut t: Trial, key: Label, mut out: [f32]) -> bool {
+    if t.closed || t.order.len() >= 4096 || out.len() != t.reference.len() { return false }
+    if key == .X && t.settings.mode != .Abx { return false }
+    let is_a = key == .A || (key == .X && t.x_is_a)
+    let src = if is_a == t.reference_is_a { t.reference.view_of() } else { t.candidate.view_of() }
+    for i in 0..out.len() { out[i] = src[i] }
+    t.order.push(match key { .A => "A", .B => "B", .X => "X" })
+    true
+}
+
+/// One vote per completed trial. Preference ties are valid. ABX is forced choice.
+pub fn Trial.decide(mut t: Trial, choice: Choice) -> Option<Record> {
+    let abx = t.settings.mode == .Abx
+    if t.closed || !t.order.contains("A") || !t.order.contains("B")
+        || (abx && (choice == .Tie || !t.order.contains("X"))) { return .None }
+    t.closed = true
+    let preferred: Option<str> = if abx || choice == .Tie { .None }
+        else if (choice == .A) == t.reference_is_a { .Some(t.settings.reference_id.clone()) }
+        else { .Some(t.settings.candidate_id.clone()) }
+    .Some(Record {
+        mode: if abx { "ABX" } else { "preference" }
+        seed: "${t.settings.seed}"
+        ordinal: "${t.settings.ordinal}"
+        reference_id: t.settings.reference_id.clone()
+        candidate_id: t.settings.candidate_id.clone()
+        reference_start: t.settings.reference_start
+        candidate_start: t.settings.candidate_start
+        frames: t.settings.frames
+        sample_rate: t.settings.sample_rate
+        channels: t.settings.channels
+        reference_rms: t.reference_rms
+        candidate_rms: t.candidate_rms
+        matched_rms: t.matched
+        max_rms: t.settings.max_rms
+        peak_ceiling: t.settings.peak_ceiling
+        reference_gain: t.matched / t.reference_rms
+        candidate_gain: t.matched / t.candidate_rms
+        reference_is_a: t.reference_is_a
+        x_is_a: if abx { .Some(t.x_is_a) } else { .None }
+        order: t.order.clone()
+        choice: match choice { .A => "A", .B => "B", .Tie => "tie" }
+        correct: if abx { .Some((choice == .A) == t.x_is_a) } else { .None }
+        preferred_id: move preferred
+    })
+}
+
+pub fn Record.to_json(r: Record) -> str { std.json.encode(r) }
+
+/// For generating an offline facilitator key, never for a live listener.
+/// Consume the trial and leave the study ledger completely unvoted.
+pub fn reveal_pair(move t: Trial) -> Option<bool> {
+    if t.settings.mode != .Preference || t.closed || t.order != "AB" { return .None }
+    .Some(t.reference_is_a)
+}

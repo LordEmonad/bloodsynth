@@ -1,0 +1,88 @@
+/// The host owns its returned CFArray. Keep its AUPreset records alive even
+/// when the instance closes before the host releases its copy of the list.
+namespace au
+
+priv const PRESET: u64 = 304
+priv const USER_NAME: u64 = 312
+
+priv extern service Presets {
+    fn list(allocator: u64, capacity: i64, @ptr callbacks: [u64]) -> u64 = "CFArrayCreateMutable"
+    fn append(list: u64, value: u64) = "CFArrayAppendValue"
+    fn count(list: u64) -> i64 = "CFArrayGetCount"
+    fn record(list: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex"
+    fn text(allocator: u64, @ptr bytes: [u8], n: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes"
+    fn retain(value: u64) -> u64 = "CFRetain"
+    fn add(ptr: u64, value: u64, order: i32) -> u64 = "__atomic_fetch_add_8"
+    fn sub(ptr: u64, value: u64, order: i32) -> u64 = "__atomic_fetch_sub_8"
+    @c_symbol("bsau_hold") fn hold_ptr() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("bsau_release") fn release_ptr() -> std.ffi.CFn<fn(u64, u64)>
+}
+
+@c_fn("bsau_hold")
+pub fn hold(_allocator: u64, record: u64) -> u64 {
+    provide { Presets } {
+        let _ = Presets.add(record + 16, 1, 4)
+        record
+    }
+}
+
+@c_fn("bsau_release")
+pub fn release(_allocator: u64, record: u64) {
+    provide { Presets, CF, Native } {
+        if Presets.sub(record + 16, 1, 4) == 1 {
+            CF.release(get(record + 8))
+            Native.free(record)
+        }
+    }
+}
+
+priv fn preset_name(i: u64) -> u64 needs { Presets } {
+    let name = resonance.voice_name(i / 3, i % 3)
+    Presets.text(0, std.bytes.of_str(name), name.len().to_i64(), 0x08000100, 0)
+}
+
+priv fn catalog() -> u64 needs { Native, Presets, CF } {
+    let callbacks = [0u64, Presets.hold_ptr().raw(), Presets.release_ptr().raw(), 0u64, 0u64]
+    let list = Presets.list(0, 12, callbacks)
+    if list == 0 { return 0 }
+    for i in 0..12 {
+        let r = Native.alloc(1, 24)
+        if r == 0 { CF.release(list); return 0 }
+        let name = preset_name(i)
+        if name == 0 { Native.free(r); CF.release(list); return 0 }
+        put(r, i)
+        put(r + 8, name)
+        Presets.append(list, r)
+    }
+    list
+}
+
+priv fn choose(p: u64, data: u64) -> bool needs { Native, Presets, CF, std.Unsafe } {
+    let index = std.ffi.Ptr.from_raw<i32>(data).read()
+    if index >= 12 { return false }
+    let name = 0u64
+    if index < 0 {
+        let title = std.ffi.Ptr.from_raw<u64>(data + 8).read()
+        if title != 0 { name = Presets.retain(title) }
+        put(p + PRESET, 0)
+    } else {
+        let id = index.to_u64()
+        let patch = resonance.voice_preset(id / 3, id % 3)
+        let values = [patch.mode.to_f64(), patch.color, patch.motion, patch.drive, patch.release, patch.spread, 0.85, 0.0]
+        for i in 0..8 { put(p + PARAMS + i * 8, values[i].to_f32().to_bits().to_u64()) }
+        put(p + PRESET, id + 1)
+        put(p + RECALL, get(p + IN) + 1)
+    }
+    let old = Native.swap(p + USER_NAME, name, 4)
+    if old != 0 { CF.release(old) }
+    true
+}
+
+priv fn current(p: u64, out: u64) needs { Native, Presets, CF, std.Unsafe } {
+    let id = get(p + PRESET)
+    let name = if id > 0 { preset_name(id - 1) } else if get(p + USER_NAME) != 0 {
+        Presets.retain(get(p + USER_NAME))
+    } else { CF.key(0, c"Bloodsynth", 0x08000100) }
+    std.ffi.MutPtr.from_raw<i32>(out).write(id.to_i32() - 1)
+    std.ffi.MutPtr.from_raw<u64>(out + 8).write(name)
+}

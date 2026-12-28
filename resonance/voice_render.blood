@@ -1,0 +1,205 @@
+namespace resonance
+
+priv fn cycle(x: f64) -> f64 {
+    if x < 0.0 || x >= 1.0 { return x - std.f64.floor(x) }
+    x
+}
+
+// Piecewise quadratic step correction centered on each discontinuity.
+priv fn blep(t: f64, width: f64) -> f64 {
+    if t < width {
+        let r = 1.0 - t / width
+        return -r * r
+    }
+    if t > 1.0 - width {
+        let r = 1.0 + (t - 1.0) / width
+        return r * r
+    }
+    0.0
+}
+
+priv fn ramp(t: f64, width: f64) -> f64 { 2.0 * t - 1.0 - blep(t, width) }
+priv fn pulse_wave(t: f64, width: f64, duty: f64) -> f64 {
+    let start = if t < duty { 1.0 } else { 0.0 }
+    2.0 * (start - duty) + blep(t, width) - blep(cycle(t - duty), width)
+}
+
+/// Smoothly attenuate each partial over the last 10% below Nyquist.
+priv fn headroom(step: f64) -> f64 { std.num.clamp((0.49 - step) * 20.0, 0.0, 1.0) }
+
+/// Antiderivative antialiasing for x / sqrt(1 + drive*x*x). Rationalizing
+/// the divided difference avoids cancellation at equal successive inputs.
+@inline
+priv fn antialiased_drive(mut state: ColorState, x: f64, drive: f64) -> f64 {
+    let norm = std.f64.sqrt(1.0 + drive * x * x)
+    let y = (x + state.prior) / (norm + state.norm)
+    state.prior = x
+    state.norm = norm
+    y
+}
+
+@inline
+priv fn sound_lane(mut t: Tone, mut op: Operators, mut state: ColorState, k: Keys,
+    channel: Channel, master: f64, p: VoicePatch, table: [f32], cells: [MorphCell],
+    scalar: bool, env: Contour) {
+    let slew = env.smooth
+    t.step += slew * (t.target - t.step)
+    t.slide += slew * (channel.slide - t.slide)
+    let touch = std.num.max(master, std.num.max(k.after, channel.pressure))
+    op.force += slew * (touch - op.force)
+    let press = op.force
+    if k.down || k.sustained {
+        let level = k.velocity * (env.sustain + (1.0 - env.sustain) * state.decay)
+        t.envelope += env.rise * (level - t.envelope)
+    } else { t.envelope *= env.fall }
+    state.decay *= env.decay
+    if state.decay < 0.00000001 { state.decay = 0.0 }
+    let contour = state.decay * p.motion
+    let force = press * 0.31
+    let bright = std.num.min(1.0, 0.65 * p.color + 0.17 * t.slide + 0.37 * contour + force)
+    let step = t.step
+    let step_b = step * (1.0 + 0.0081 * p.spread)
+    let depth = if p.mode == 3 {
+        0.08 + 0.40 * p.motion + 0.43 * contour + force
+    } else { 0.03 + 0.36 * contour + 0.17 * press }
+    let carrier = modulation(mut op, table, step, depth, p.color, scalar)
+    let a = 0.0
+    let b = 0.0
+    let fill = 0.0
+    if p.mode == 0 {
+        let duty = 0.16 + t.slide * 0.43 + contour * 0.17
+        a = clean_saw(t.phase, step, table, scalar)
+        b = clean_pulse(t.detuned, step_b, duty, table, scalar)
+        fill = 0.62 * a + 0.38 * b + 0.09 * carrier
+    } else {
+        b = basic_sine(table, t.detuned, scalar)
+        if p.mode == 1 {
+            let index = std.num.min(1.0, 0.46 * p.color + 0.24 * t.slide + 0.33 * contour + 0.31 * press)
+            a = basic_sine(table, t.phase, scalar) + morph(t.phase, step, index, cells, scalar)
+            fill = 0.61 * a + 0.25 * b + 0.14 * carrier
+        } else if p.mode == 2 {
+            let emphasis = bright * (0.14 + 0.86 * state.decay)
+            a = additive(table, t.phase, step, emphasis * (1.24 - t.slide),
+                emphasis * (0.18 + 0.98 * t.slide), scalar)
+            fill = a + 0.19 * b + 0.09 * carrier
+        } else {
+            a = basic_sine(table, t.phase, scalar)
+            fill = 0.11 * a + 0.14 * b + 0.75 * carrier
+        }
+    }
+    t.phase = phase_step(t.phase + step)
+    t.detuned = phase_step(t.detuned + step_b)
+    // Two cascaded poles open with strike weight, slide and pressure.
+    let cutoff = (0.023 + 0.89 * bright * bright) * (0.58 + 0.42 * k.velocity)
+    let coeff = std.num.min(0.98, cutoff * env.bandwidth + 4.7 * step)
+    t.low += coeff * (fill - t.low)
+    t.pole += coeff * (t.low - t.pole)
+    let drive = p.drive * std.num.clamp(1.35 - 7.0 * step, 0.0, 1.0)
+    let body = antialiased_drive(mut state, t.pole * (1.0 + 3.2 * drive), drive)
+    let gain = t.envelope * (0.80 + 0.33 * press)
+    // The side channel vanishes in mono. A single key still has width.
+    state.side += coeff * ((a - b) - state.side)
+    let mid = body * gain
+    let side = p.spread * (state.side * 0.26 * gain + mid * state.pan)
+    if op.fade > 0 {
+        let amount = op.fade.to_f64() / 48.0
+        mid += (op.ghost - mid) * amount
+        side += (state.old_side - side) * amount
+        op.fade -= 1
+    }
+    op.last = mid
+    state.last_side = side
+}
+
+priv fn voice_bound(x: f64) -> f32 { (0.67 * x / std.f64.sqrt(1.0 + x * x)).to_f32() }
+
+pub fn Synth.frame(mut s: Synth) -> Stereo {
+    let left = 0.0
+    let right = 0.0
+    let slew = s.env.smooth
+    s.current.motion += slew * (s.params.motion - s.current.motion)
+    s.current.color += slew * (s.params.color - s.current.color)
+    s.current.drive += slew * (s.params.drive - s.current.drive)
+    s.current.spread += slew * (s.params.spread - s.current.spread)
+    let master = s.channels[0].pressure
+    let wobble = 0.0
+    if s.pedals {
+        wobble = 0.022 * basic_sine(s.sine, s.vibrato, s.accurate)
+        s.vibrato = phase_step(s.vibrato + s.vibrato_step)
+    }
+    for i in 0..VOICES {
+        let k = s.keys[i]
+        if k.age == 0 { continue }
+        if s.pedals {
+            let c = s.channels[k.channel]
+            let amount = std.num.max(c.wheel, s.channels[0].wheel)
+            let expression = if k.channel == 0 { c.expression } else { c.expression * s.channels[0].expression }
+            // The existing pitch slew smooths both wheel depth and bends.
+            s.tones[i].step += slew * s.tones[i].target * amount * wobble
+            s.color[i].expression += slew * (expression - s.color[i].expression)
+        }
+        sound_lane(mut s.tones[i], mut s.ops[i], mut s.color[i], k, s.channels[k.channel],
+            master, s.current, s.sine, s.timbre, s.accurate, s.env)
+        let mid = s.ops[i].last * s.color[i].expression
+        let side = s.color[i].last_side * s.color[i].expression
+        left += mid + side
+        right += mid - side
+        if !k.down && !k.sustained && s.tones[i].envelope < 0.000001 {
+            s.keys[i] = Keys {}
+            s.ops[i] = Operators {}
+            s.tones[i] = Tone {}
+            s.color[i] = ColorState {}
+        }
+    }
+    Stereo { left: voice_bound(left * 0.21), right: voice_bound(right * 0.21) }
+}
+
+pub fn Synth.render(mut s: Synth, mut pcm: [f32]) {
+    for i in 0..(pcm.len / 2) {
+        let pair = s.frame()
+        pcm[2 * i] = pair.left
+        pcm[2 * i + 1] = pair.right
+    }
+    if pcm.len % 2 != 0 { pcm[pcm.len - 1] = 0.0 }
+}
+
+/// Offline audition of one note. A linked stereo source shares the input
+/// clock. A fast source envelope plays pressure without multiplying two
+/// high-frequency audio signals together.
+pub fn performance(source: [f32], rate: u64, note: u8, velocity: f64, frames: u64,
+    patch: VoicePatch) -> Option<Vec<f32>> {
+    if rate < 32000 || rate > 192000 || note >= 128 || source.len % 2 != 0 ||
+        frames == 0 || frames > rate * 60 || !velocity.is_finite() || velocity <= 0.0 || velocity > 1.0 { return .None }
+    let s = Synth.new(rate)
+    s.patch(patch)
+    let mix = if source.len == 0 { 0.0 } else { s.params.blend }
+    let output = Vec.with_capacity<f32>(frames * 2)
+    s.midi(0x90, note, std.num.max(1u64, (127.0 * velocity + 0.5).to_u64()).to_u8())
+    let release = frames * 3 / 4
+    let edge = std.num.max(1u64, std.num.min(rate / 80, frames / 4))
+    let follower = 0.0
+    let attack = 1.0 - std.f64.exp(-1300.0 / rate.to_f64())
+    let relax = 1.0 - std.f64.exp(-23.0 / rate.to_f64())
+    for i in 0..frames {
+        if 2 * i + 1 < source.len {
+            let a = source[2 * i].to_f64()
+            let b = source[2 * i + 1].to_f64()
+            if !a.is_finite() || !b.is_finite() { return .None }
+            let peak = std.num.min(1.0, 2.8 * std.num.max(a.abs(), b.abs()))
+            follower += (peak - follower) * (if peak > follower { attack } else { relax })
+        } else { follower *= 1.0 - relax }
+        s.channels[0].pressure = follower * mix
+        if i == release { s.midi(0x80, note, 0) }
+        let p = s.frame()
+        let t = std.num.min(1.0, (frames - 1 - i).to_f64() / edge.to_f64())
+        let fade = t * t * (3.0 - 2.0 * t)
+        for ch in 0..2 {
+            let sample = if ch == 0 { p.left.to_f64() } else { p.right.to_f64() }
+            let raw = if 2 * i + ch < source.len { source[2 * i + ch].to_f64() } else { 0.0 }
+            let tone = sample * (1.0 - 0.48 * mix)
+            let signal = tone + raw * mix * (0.48 * velocity + 0.15 * follower)
+            output.push(voice_bound(signal * 1.4 * fade))
+        }
+    }
+    .Some(move output)
+}

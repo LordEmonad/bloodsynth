@@ -1,0 +1,113 @@
+namespace studio
+
+priv fn recipe_input() -> Vec<u8> {
+    let samples = Vec.new<f32>()
+    for i in 0..13000 {
+        samples.push((0.32 * std.f64.sin(i.to_f64() * 0.153)).to_f32())
+        samples.push((0.18 * std.f64.cos(i.to_f64() * 0.079)).to_f32())
+    }
+    resonance.stereo_wave(samples.view_of(), 44100) ?? []
+}
+
+test "Source Keep verifies the full original, edited range and exact seed across reopening and removal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_recipe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/chair.wav"
+        let root = "${dir.path()}/keeps"
+        let raw = recipe_input()
+        std.sys.Fs.write(path, raw)?
+        let s = session.Source.open(raw.view_of())?
+        s.link_path = path.clone()
+        let version = s.byte_version()
+        s.trim(501, 10901)?
+        s.reverse()?
+        s.pan(-0.375)?
+        assert s.byte_version() == version
+        assert save_recipe(root, "k", 0, s, 2)? == 1
+        assert save_recipe(root, "k", 0, s, 2)? == 1
+        let o = session.open_keep(root, 1)?
+        assert o.keep.source == path && !o.missing_source && o.keep.log.starts_with("sample/v1 ")
+        let r = std.json.decode<SampleRecipe>(o.keep.log[SAMPLE_PREFIX.len()..o.keep.log.len()])?
+        assert r.blake3 == version && r.rate == 44100
+        assert r.first == 501 && r.end == 10901 && r.reversed && r.balance == -0.375 && !r.bypass
+        assert r.seed == 41 && r.grain == 3675 && r.overlap == 4 && r.duration == 10400
+        assert check_recipe(o) == .Verified
+        let .Some(printed) = effect_render(s, 2) else { assert false; return }
+        assert printed == o.wav
+        let changed = raw.clone()
+        changed[58] ^= 1
+        std.sys.Fs.write(path, changed)?
+        assert check_recipe(o) == .AudioOnly
+        std.sys.Fs.write(path, raw)?
+        assert check_recipe(o) == .Verified
+        std.sys.Fs.remove(path)?
+        let missing = session.open_keep(root, 1)?
+        assert missing.missing_source && missing.wav == printed
+        assert recall_status(missing) == .AudioOnly
+        assert check_recipe(o) == .AudioOnly
+        missing.keep.gap = true
+        assert recall_status(missing) == .Gap
+    }
+}
+
+test "Source recipes reject unsupported algorithms and seed drift even when the print is silent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_seed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/quiet.wav"
+        let root = "${dir.path()}/keeps"
+        let wav = source_fixture(512)
+        std.sys.Fs.write(path, wav)?
+        let s = session.Source.take(move wav)?
+        s.link_path = path.clone()
+        s.trim(10, 400)?
+        s.pan(0.72)?
+        s.bypass(true)?
+        let rev = save_recipe(root, "silence", 0, s, 2)?
+        let o = session.open_keep(root, rev)?
+        assert check_recipe(o) == .Verified
+        let original = o.keep.log.clone()
+        o.keep.log = original.replace("sample/v1 ", "sample/v2 ")
+        assert check_recipe(o) == .AudioOnly
+        o.keep.log = original.replace("source-v1/", "source-v2/")
+        assert check_recipe(o) == .AudioOnly
+        o.keep.log = original.replace("\"seed\":41", "\"seed\":42")
+        assert check_recipe(o) == .AudioOnly
+        o.keep.log = original.clone()
+        o.keep.source = "relative.wav"
+        assert check_recipe(o) == .AudioOnly
+        o.keep.source = dir.path().clone()
+        assert check_recipe(o) == .AudioOnly
+        o.keep.source = path.clone()
+        o.first = 9
+        o.end = 23
+        o.wav[58] ^= 1
+        assert check_recipe(o) == .AudioOnly
+    }
+}
+
+test "each Source treatment rebuilds and a reopened standalone print cannot inherit an external link" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_effects")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/source.wav"
+        let root = "${dir.path()}/keeps"
+        let raw = recipe_input()
+        std.sys.Fs.write(path, raw)?
+        let s = session.Source.take(move raw)?
+        s.link_path = path.clone()
+        for i in 0..7 {
+            let rev = save_recipe(root, "take-$i", i, s, i)?
+            let o = session.open_keep(root, rev)?
+            assert recall_status(o) == .Verified
+        }
+        let .Some(clip) = library_clip(session.open_keep(root, 1)?) else { assert false; return }
+        assert clip.link_path.is_empty()
+        let saved = save_recipe(root, "plain", 7, clip, 0)?
+        let o = session.open_keep(root, saved)?
+        assert o.keep.log.is_empty() && o.keep.source.is_empty()
+        assert check_recipe(o) == .AudioOnly
+        assert (try save_recipe(root, "invalid", 8, clip, 7)).is_err()
+    }
+}

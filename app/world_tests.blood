@@ -1,0 +1,56 @@
+namespace bloodsynth
+
+test "same edited source yields distinct prop, machine and creature prints with preserved input checksum" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_world")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/source.wav"
+        let samples = Vec.new<f32>()
+        for i in 0..20000 {
+            let t = i.to_f64() / 44100.0
+            samples.push((0.25 * std.f64.sin(6.283 * 270.0 * t)).to_f32())
+            samples.push((0.15 * std.f64.cos(6.283 * 250.0 * t)).to_f32())
+        }
+        let wav = resonance.stereo_wave(samples, 44100)?
+        std.sys.Fs.write(path, wav)?
+        let previous = ""
+        for scene in ["break", "gear", "creature"] {
+            let out = "${dir.path()}/$scene.wav"
+            let command: Vec<str> = ["world", path.clone(), scene.clone(), out.clone(), "--trim", "200", "15200",
+                "--reverse", "--seed", "921", "--pitch", "0.31", "--grain", "0.82", "--protect"]
+            let result = world_command(command)?
+            assert result.source == pcm_read(path)?.byte_version() && result.selection.reversed
+            assert result.controls.seed == 921 && result.controls.protect
+            let s = pcm_read(out)?
+            assert s.rate() == 44100 && s.frames() == 15000 && s.floating() && s.attack().is_some()
+            assert s.byte_version() != previous
+            previous = s.byte_version()
+            let occupied: Option<WorldPrint> = try world_command(command)
+            assert occupied.is_none()
+        }
+        assert std.sys.Fs.read(path)? == wav
+    }
+}
+
+test "world CLI exposes named presets and preserves exact v1 replay with explicit version" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_variation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/source.wav"
+        let out = "${dir.path()}/out.wav"
+        let data = Vec.filled<f32>(8000, 0.0)
+        data[440] = 0.52
+        std.sys.Fs.write(path, resonance.stereo_wave(data, 48000)?)?
+        let old = world_command(["world", path.clone(), "break", out.clone(), "--legacy"])?
+        assert old.version == 1 && old.preset == ""
+        let expected = resonance.world_legacy(data, 48000, .Break, resonance.Shape {})?
+        assert std.sys.Fs.read(out)? == resonance.stereo_wave(expected, 48000)?
+        let fresh = "${dir.path()}/new.wav"
+        let bad: Option<WorldPrint> = try world_command(["world", path.clone(), "break", fresh.clone(), "--preset", "3"])
+        assert bad.is_none() && !std.sys.Fs.exists(fresh)?
+        let p = world_command(["world", path.clone(), "break", fresh.clone(), "--preset", "0", "--grain", "0.33"])?
+        assert p.version == 2 && p.preset == "Window" && p.controls.grain == 0.33
+        assert p.controls.color == resonance.world_preset(.Break, 0).color
+        assert std.sys.Fs.read(fresh)? != std.sys.Fs.read(out)?
+    }
+}

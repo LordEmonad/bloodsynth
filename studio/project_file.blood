@@ -1,0 +1,197 @@
+/// Portable studio project. Only plain data goes on disk. All feature
+/// decoders validate before the document replaces a working session.
+namespace studio
+
+priv const PROJECT_MAX: u64 = 536870912
+priv const PROJECT_JSON: u64 = 33554432
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ProjectHeader {
+    schema: u64 = 1
+    pilot: Vec<PilotMemo> = []
+    surface: u64
+    pattern: u64
+    take: str
+    kept: str
+    previous: str
+    head: f64
+    looped: bool
+    rig: resonance.Rig
+    material: bool
+    controls: Vec<f64>
+    snap: bool
+    trace: bool
+    guides: bool
+    rack: Option<ProjectRack> = .None
+    cues: Option<ProjectCues> = .None
+    mix: Option<ProjectMix> = .None
+    direction: Option<ProjectDirection> = .None
+    field: ProjectShape
+    source: ProjectShape
+    selection: Option<session.Region> = .None
+    effect: u64
+    edge: u64
+    sync: bool
+    duration: u64
+    events: Vec<device.MidiEvent>
+    forge_patch: Option<str> = .None
+    finish: Option<Finish> = .None
+    dna: str
+    media: Vec<str> = []
+}
+
+priv struct LoadedStudio {
+    s: Studio
+    work: Workspace
+    audio: Option<session.Source> = .None
+}
+
+priv fn project_put(mut b: Vec<u8>, data: [u8]) -> bool {
+    if b.len() + 8 + data.len > PROJECT_MAX { return false }
+    b.push_u64_le(data.len)
+    b.push_bytes(data)
+    true
+}
+
+priv fn project_get(b: [u8], mut pos: u64, cap: u64) -> Option<Vec<u8>> {
+    if pos > b.len || b.len - pos < 8 { return .None }
+    let count = std.bytes.load_u64_le(b, pos)
+    pos += 8
+    if count > cap || count > b.len - pos { return .None }
+    let out = Vec.with_capacity<u8>(count)
+    out.push_bytes(b[pos..pos + count])
+    pos += count
+    .Some(move out)
+}
+
+priv fn project_pcm(mut b: Vec<u8>, pcm: Vec<f32>) -> bool {
+    if pcm.is_empty() { b.push_u64_le(0); return true }
+    if pcm.len() > 12000000 || pcm.len() % 2 != 0 || b.len() + pcm.len()*4 + 8 > PROJECT_MAX { return false }
+    b.push_u64_le(pcm.len()*4)
+    for v in pcm.view_of() {
+        if !v.is_finite() { return false }
+        b.push_u32_le(v.to_bits())
+    }
+    true
+}
+
+priv fn project_samples(b: [u8], mut pos: u64, frames: u64) -> Option<Vec<f32>> {
+    if pos > b.len || b.len - pos < 8 { return .None }
+    let size = std.bytes.load_u64_le(b, pos)
+    pos += 8
+    if size % 8 != 0 || size > frames*8 || size > b.len - pos { return .None }
+    let out = Vec.with_capacity<f32>(size / 4)
+    for i in 0..(size/4) {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(b, pos + 4*i))
+        if !v.is_finite() { return .None }
+        out.push(v)
+    }
+    pos += size
+    .Some(move out)
+}
+
+priv fn project_gesture(t: Take) -> str {
+    if t.points.is_empty() { "" } else { encoded_take(t) }
+}
+
+priv fn project_transport(h: ProjectHeader) -> Option<Studio> {
+    if h.schema != 1 || h.surface > 2 || h.pattern > 3 || h.controls.len() != 4 || h.edge < 1 ||
+        h.edge > 2 || h.effect > 6 { return .None }
+    let r = h.rig
+    if !r.pickup_x.is_finite() || !r.pickup_y.is_finite() || r.pickup_x.abs() > 1.0 || r.pickup_y.abs() > 1.0 ||
+        !unit_dial(r.grip) || !unit_dial(r.roughness) || !unit_dial(r.support) { return .None }
+    for x in h.controls { if !unit_dial(x) { return .None } }
+    let t = decoded_take(h.take) ?? return .None
+    if !h.head.is_finite() || h.head < 0.0 || h.head > t.duration { return .None }
+    t.head = h.head
+    let s = Studio { mode: h.surface, pattern: h.pattern, take: move t, looped: h.looped,
+        material: h.material, rig: r, v: Visual { size: h.controls[0], tension: h.controls[1],
+        decay: h.controls[2], trail: h.controls[3], snap: h.snap, trace: h.trace, guides: h.guides } }
+    if !h.kept.is_empty() { s.kept = decoded_take(h.kept) ?? return .None }
+    if !h.previous.is_empty() { s.previous = decoded_take(h.previous) ?? return .None }
+    .Some(move s)
+}
+
+priv fn project_performance(h: ProjectHeader) -> Option<Performance> {
+    if h.events.len() > 131072 || h.duration > 1800000000000 { return .None }
+    let p = Performance { sync: h.sync, duration: h.duration }
+    let last = 0u64
+    for e in h.events {
+        if e.stamp_ns < last || e.stamp_ns > p.duration || e.a > 127 || e.b > 127 || e.status < 128 { return .None }
+        if e.status < 240 { p.channels += 1 }
+        else if e.status == 248 && p.sync { p.pulses += 1 }
+        else { return .None }
+        last = e.stamp_ns
+        p.events.push(e)
+    }
+    .Some(move p)
+}
+
+priv fn project_bytes(s: Studio, w: Workspace, audio: Option<session.Source>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if s.take.recording || w.desks.performance.armed { return .None }
+    let data = Vec.new<u8>()
+    data.push_bytes(std.bytes.of_str("BSSTUDIO").view_of())
+    let field = project_shape(w.field, mut data) ?? return .None
+    let source = project_shape(w.source, mut data) ?? return .None
+    let p = w.desks.performance
+    let h = ProjectHeader { pilot: w.pilot.clone(), surface: s.mode, pattern: s.pattern, take: encoded_take(s.take),
+        kept: project_gesture(s.kept), previous: project_gesture(s.previous), head: s.take.head, looped: s.looped,
+        rig: s.rig, material: s.material, controls: [s.v.size,s.v.tension,s.v.decay,s.v.trail],
+        snap: s.v.snap, trace: s.v.trace, guides: s.v.guides, field: move field, source: move source,
+        effect: w.effect, edge: w.edge, sync: p.sync, events: p.events.clone(), duration: p.duration, finish: w.finish.clone(), dna: dna_snapshot(w.dna) }
+    if audio is .Some(a) {
+        h.selection = .Some(a.state())
+        if !project_put(mut data, a.original_bytes()) { return .None }
+    }
+    if w.desks.forge is .Some(f) { h.forge_patch = .Some(forge_snapshot(f)) }
+    if w.desks.rack_state is .Some(d) { h.rack = .Some(project_rack(d)) }
+    if w.desks.session_mix is .Some(m) { h.mix = .Some(project_mix(m, mut data) ?? return .None) }
+    if w.desks.session_cues is .Some(c) { h.cues = .Some(project_cues(c)) }
+    if w.desks.direction is .Some(d) { h.direction = .Some(project_director(d, mut data) ?? return .None) }
+    if !project_media(w.desks, mut h, mut data) { return .None }
+    let text = std.json.encode(h)
+    if text.len() > PROJECT_JSON || data.len() + text.len() + 72 > PROJECT_MAX { return .None }
+    data.push_bytes(std.bytes.of_str(text).view_of())
+    data.push_u64_le(text.len())
+    let digest = std.enc.hex_32(std.hash.blake3(data.view_of()))
+    data.push_bytes(std.bytes.of_str(digest).view_of())
+    .Some(move data)
+}
+
+priv fn project_decode(bytes: [u8], cache: str) -> Option<LoadedStudio> needs { std.sys.Fs } {
+    if bytes.len < 82 || bytes.len > PROJECT_MAX || !std.bytes.eq(bytes[0..8],std.bytes.of_str("BSSTUDIO").view_of()) { return .None }
+    let end = bytes.len - 72
+    let n = std.bytes.load_u64_le(bytes, end)
+    if n > PROJECT_JSON || n > end - 8 { return .None }
+    let digest = std.enc.hex_32(std.hash.blake3(bytes[0..end+8]))
+    if !std.bytes.eq(bytes[end+8..bytes.len],std.bytes.of_str(digest).view_of()) { return .None }
+    let b = bytes[0..end-n]
+    let pos = 8u64
+    let text = std.text.from_utf8_slice(bytes[end-n..end]) ?? return .None
+    let h = std.json.decode<ProjectHeader>(text) ?? return .None
+    let s = project_transport(h) ?? return .None
+    if h.finish is .Some(f) && !finish_valid(f) { return .None }
+    if !pilot_history_ok(h.pilot) { return .None }
+    let w = Workspace { pilot: h.pilot.clone(), finish: h.finish.clone(), effect: h.effect, edge: h.edge, dna: dna_restore(h.dna) ?? return .None }
+    w.field = project_unshape(h.field, b, mut pos) ?? return .None
+    w.source = project_unshape(h.source, b, mut pos) ?? return .None
+    let input = Option<session.Source>.None
+    if h.selection is .Some(r) {
+        let wave = project_get(b, mut pos, session.PCM_MAX_BYTES) ?? return .None
+        let src = session.Source.take(move wave) ?? return .None
+        src.trim(r.first, r.end) ?? return .None
+        if r.reversed { src.reverse() ?? return .None }
+        src.pan(r.pan) ?? return .None
+        src.bypass(r.bypass) ?? return .None
+        input = .Some(move src)
+    }
+    w.desks.performance = project_performance(h) ?? return .None
+    if h.forge_patch is .Some(raw) { w.desks.forge = .Some(forge_restore(raw) ?? return .None) }
+    if h.rack is .Some(r) { w.desks.rack_state = .Some(project_unrack(r) ?? return .None) }
+    if h.mix is .Some(m) { w.desks.session_mix = .Some(project_unmix(m, b, mut pos) ?? return .None) }
+    if h.cues is .Some(c) { w.desks.session_cues = .Some(project_uncues(c) ?? return .None) }
+    if h.direction is .Some(d) { w.desks.direction = .Some(project_undirect(d, b, mut pos) ?? return .None) }
+    if !project_unmedia(mut w.desks, h.media, b, mut pos, cache, digest) || pos != b.len { return .None }
+    .Some(LoadedStudio { s: move s, work: move w, audio: move input })
+}

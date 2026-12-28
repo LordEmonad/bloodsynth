@@ -1,0 +1,150 @@
+/// Generation-gated plan exchange. The owner serializes calls at frame
+/// boundaries. An owned snapshot and retired plan may move to a worker.
+namespace engine
+
+pub struct GraphHost {
+    priv live: SignalPlan
+    priv history: Vec<f32>
+    priv stamp: u64 = HISTORY_SEED
+    priv request: u64 = 0
+    priv generation: u64 = 0
+}
+
+pub struct GraphSnapshot {
+    priv generation: u64
+    priv prefix: Vec<f32>
+    priv stamp: u64
+}
+
+pub struct GraphChange {
+    priv generation: u64
+    priv plan: SignalPlan
+    priv retired: bool = false
+    priv stamp: u64
+}
+
+pub fn GraphHost.new(g: Graph, capacity: u64) -> GraphHost fails { GraphFault } {
+    let live = compile_graph(g)?
+    if live.offline { fail problem(0, .OfflineOnly) }
+    if capacity == 0 || capacity > GRAPH_FRAMES { fail problem(0, .Budget) }
+    GraphHost { live: move live, history: Vec.filled<f32>(capacity * 2, 0.0) }
+}
+
+pub fn GraphHost.generation(h: GraphHost) -> u64 { h.generation }
+pub fn GraphHost.position(h: GraphHost) -> u64 { h.live.cursor }
+
+pub fn GraphHost.render(mut h: GraphHost, input: [f32], mut output: [f32]) -> bool {
+    let head = h.live.cursor
+    if !h.live.block(input, mut output) { return false }
+    remember(mut h, input, head)
+    true
+}
+
+priv fn remember(mut h: GraphHost, input: [f32], head: u64) {
+    if head < h.history.len() / 2 {
+        let count = std.num.min(input.len, h.history.len() - head * 2)
+        h.stamp = history_stamp(h.stamp, input[0..count])
+        for i in 0..count { h.history[head * 2 + i] = input[i] }
+    }
+}
+
+/// Control-side copy. A new request invalidates all earlier preparations.
+/// Never invent a quiet predecessor once the exact history quota runs out.
+pub fn GraphHost.snapshot(mut h: GraphHost, generation: u64) -> GraphSnapshot fails { GraphFault } {
+    if generation <= h.request { fail problem(0, .Generation) }
+    if h.live.cursor > h.history.len() / 2 { fail problem(0, .History) }
+    let prefix = Vec.with_capacity<f32>(h.live.cursor * 2)
+    for i in 0..(h.live.cursor * 2) { prefix.push(h.history[i]) }
+    h.request = generation
+    GraphSnapshot { generation, prefix: move prefix, stamp: h.stamp }
+}
+
+priv fn replay_prefix(mut p: SignalPlan, history: [f32], end: u64) {
+    for i in p.cursor..end {
+        let _ = graph_tick(mut p, Stereo { l: history[i * 2].to_f64(), r: history[i * 2 + 1].to_f64() })
+    }
+}
+
+pub fn GraphSnapshot.prepare(s: GraphSnapshot, g: Graph) -> GraphChange fails { GraphFault } {
+    let p = compile_graph(g)?
+    if p.offline { fail problem(0, .OfflineOnly) }
+    replay_prefix(mut p, s.prefix.view_of(), s.prefix.len() / 2)
+    GraphChange { generation: s.generation, plan: move p, stamp: s.stamp }
+}
+
+/// Catch up a bounded number of input frames then exchange ownership. The
+/// caller must release the returned retired state away from the render lane.
+pub fn GraphHost.activate(mut h: GraphHost, mut change: GraphChange, boundary: u64) fails { GraphFault } {
+    if change.retired || change.generation != h.request || change.generation <= h.generation {
+        fail problem(0, .Generation)
+    }
+    if boundary != h.live.cursor || change.plan.cursor > boundary ||
+        boundary - change.plan.cursor > 4096 || h.live.latency_frames != change.plan.latency_frames {
+        fail problem(0, .Boundary)
+    }
+    if boundary > h.history.len() / 2 { fail problem(0, .History) }
+    if history_stamp(change.stamp, h.history[(2 * change.plan.cursor)..(2 * boundary)]) != h.stamp { fail problem(0, .History) }
+    replay_prefix(mut change.plan, h.history.view_of(), boundary)
+    std.mem.swap(mut h.live, mut change.plan)
+    h.generation = change.generation
+    change.retired = true
+}
+
+priv const HISTORY_SEED: u64 = 14695981039346656037
+
+// A cheap lineage check protects against accidentally delivering a worker
+// result to the wrong instance with coincident generation and position.
+@overflow(wrap)
+priv fn history_stamp(seed: u64, data: [f32]) -> u64 {
+    let stamp = seed
+    for x in data { stamp = (stamp ^ x.to_bits().to_u64()) * 1099511628211 }
+    stamp
+}
+
+pub fn GraphChange.retired(c: GraphChange) -> bool { c.retired }
+pub fn GraphChange.position(c: GraphChange) -> u64 { c.plan.cursor }
+pub fn GraphChange.generation(c: GraphChange) -> u64 { c.generation }
+
+/// Amortize replay when a worker finishes more than one catch-up window
+/// behind. Return the outstanding frame count, leaving live DSP untouched.
+pub fn GraphHost.catch_up(h: GraphHost, mut change: GraphChange, quota: u64) -> u64 fails { GraphFault } {
+    if change.retired || change.generation != h.request || change.generation <= h.generation {
+        fail problem(0, .Generation)
+    }
+    if quota == 0 || quota > 4096 { fail problem(0, .Budget) }
+    let head = h.live.cursor
+    let from = change.plan.cursor
+    if from > head || h.live.latency_frames != change.plan.latency_frames { fail problem(0, .Boundary) }
+    if head > h.history.len() / 2 { fail problem(0, .History) }
+    let end = std.num.min(head, from + quota)
+    let stamp = history_stamp(change.stamp, h.history[(2*from)..(2*end)])
+    if end == head && stamp != h.stamp { fail problem(0, .History) }
+    replay_prefix(mut change.plan, h.history.view_of(), end)
+    change.stamp = stamp
+    head - end
+}
+
+/// Activate at this boundary, ramping both complete histories over a single
+/// user-sized block. On rejection output, generation and live state survive.
+/// The old plan remains in change for off-lane disposal, even after the fade.
+pub fn GraphHost.transition(mut h: GraphHost, mut change: GraphChange, boundary: u64,
+    input: [f32], mut output: [f32]) fails { GraphFault }
+{
+    if input.len != output.len || input.len < 4 || input.len > 8192 || !valid_stereo(input) {
+        fail problem(0, .Input)
+    }
+    h.activate(mut change, boundary)?
+    let count = input.len / 2
+    for i in 0..count {
+        let x = Stereo { l: input[2*i].to_f64(), r: input[2*i+1].to_f64() }
+        let old = graph_tick(mut change.plan, x)
+        let next = graph_tick(mut h.live, x)
+        let t = i.to_f64() / (count - 1).to_f64()
+        let w = t * t * (3.0 - 2.0*t)
+        let left = if i + 1 == count || old.l == next.l { next.l } else { old.l + w * (next.l - old.l) }
+        let right = if i + 1 == count || old.r == next.r { next.r } else { old.r + w * (next.r - old.r) }
+        output[2*i] = rate_float(left)
+        output[2*i+1] = rate_float(right)
+    }
+    remember(mut h, input, boundary)
+}

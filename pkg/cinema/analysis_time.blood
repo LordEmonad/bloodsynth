@@ -1,0 +1,97 @@
+/// Adapted from Bloodshot's core rhythm, exact wide-time division and measure formatting.
+namespace cinema
+
+priv const ANALYSIS_SECOND: u64 = 1000000000
+
+priv fn analysis_seconds(s: f64) -> u64 {
+    if !(s > 0.0) {
+        0
+    } else {
+        let ns_f = s * 1_000_000_000.0 + 0.5
+        if ns_f >= std.u64.MAX.to_f64() { std.u64.MAX } else { ns_f.to_u64() }
+    }
+}
+
+@derive(Copy)
+priv struct AnalysisWide { q: u64, r: u64 }
+
+/// Exact unsigned division of `(hi * 2^64 + lo)` by `d` (requires `hi < d`).
+@budget(max_heap_allocs: 0)
+priv fn analysis_div_wide(hi: u64, lo: u64, d: u64) -> AnalysisWide {
+    if hi == 0 {
+        AnalysisWide { q: lo / d, r: lo % d }
+    } else {
+        let rem: u64 = hi % d
+        let q: u64 = 0
+        for i in 0..64 {
+            let top = rem >> 63
+            let bit = (lo >> (63 - i)) & 1
+            let shifted = (rem << 1) | bit
+            if top != 0 || shifted >= d {
+                rem = shifted.wrapping_sub(d)
+                q = (q << 1) | 1
+            } else {
+                rem = shifted
+                q = q << 1
+            }
+        }
+        AnalysisWide { q, r: rem }
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct BeatGrid {
+    /// Beats per minute (120 = a beat every 0.5 s).
+    pub bpm: f64
+    /// Time of beat 0 in seconds.
+    pub phase_s: f64 = 0.0
+}
+
+/// A grid at `bpm` whose beat 0 is at time 0.
+@budget(max_heap_allocs: 0)
+pub fn BeatGrid.new(bpm: f64) -> BeatGrid { BeatGrid { bpm } }
+
+/// Seconds per beat (a non-positive or non-finite tempo reads as 120 BPM).
+@budget(max_heap_allocs: 0)
+pub fn BeatGrid.period_s(g: BeatGrid) -> f64 {
+    if g.bpm > 0.0 && std.f64.is_finite(g.bpm) { 60.0 / g.bpm } else { 0.5 }
+}
+
+/// Time of beat `n` in seconds.
+@budget(max_heap_allocs: 0)
+pub fn BeatGrid.beat_s(g: BeatGrid, n: u64) -> f64 {
+    g.phase_s + n.to_f64() * g.period_s()
+}
+
+/// Time of beat `n` in nanoseconds (0 for a beat before time 0, saturating at `u64.MAX`).
+@budget(max_heap_allocs: 0)
+pub fn BeatGrid.beat_ns(g: BeatGrid, n: u64) -> u64 { analysis_seconds(g.beat_s(n)) }
+
+priv fn analysis_format(v: f64, decimals: u32) -> str {
+    if !std.f64.is_finite(v) { return "0.0" }
+    let dec = if decimals <= 6u32 { decimals } else { 6u32 }
+    let scale: u64 = 1
+    for _ in 0..dec.to_u64() { scale = scale.wrapping_mul(10) }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    if av * scale.to_f64() >= std.u64.MAX.to_f64() { return std.json.encode(v) }
+    let scaled = std.f64.floor(av * scale.to_f64() + 0.5).to_u64()
+    if scaled == 0 {
+        if dec == 0u32 { return "0" }
+        let z: str = "0."
+        for _ in 0..dec.to_u64() { z.push("0") }
+        return z
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let out: str = if neg { "-$whole" } else { "$whole" }
+    if dec == 0u32 { return out }
+    out.push(".")
+    let div = scale / 10
+    for _ in 0..dec.to_u64() {
+        let d = (frac / div) % 10
+        out.push("$d")
+        div = if div > 1 { div / 10 } else { 1 }
+    }
+    out
+}

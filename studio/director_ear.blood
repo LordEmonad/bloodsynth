@@ -1,0 +1,202 @@
+/// Local Director feedback. The meter consumes rendered 48 kHz stereo frames.
+/// The five descriptors are amplitude-independent proxies for audition. They
+/// are useful for relative comparisons, not artistic verdicts.
+namespace studio
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct EarGoal {
+    pub lufs: f64 = -20.0
+    pub ceiling: f64 = -1.6
+    pub weight: f64 = -1.0
+    pub brightness: f64 = -1.0
+    pub width: f64 = -1.0
+    pub punch: f64 = -1.0
+    pub tail: f64 = -1.0
+    // Descriptor order above, low bit first. A one-sided goal cannot
+    // penalize material already past the requested minimum or maximum.
+    pub at_least: u32 = 0
+    pub at_most: u32 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct EarReport {
+    pub frames: u64 = 0
+    pub peak_frame: u64 = 0
+    pub lufs: f64 = -120.0
+    pub true_peak: f64 = -120.0
+    pub peak: f64 = -120.0
+    pub rms: f64 = -120.0
+    pub crest: f64 = 0.0
+    pub correlation: f64 = 0.0
+    pub dc: f64 = 0.0
+    pub weight: f64 = 0.0
+    pub brightness: f64 = 0.0
+    pub width: f64 = 0.0
+    pub punch: f64 = 0.0
+    pub tail: f64 = 0.0
+    pub clipped: u64 = 0
+    pub clicks: u64 = 0
+}
+
+@derive(std.Json)
+pub struct EarTrial {
+    pub action: str
+    pub score: f64
+    pub lufs: f64
+    pub true_peak: f64
+    pub accepted: bool
+}
+
+pub struct EarResult {
+    pub sheet: FoleySheet
+    pub samples: Vec<f32>
+    pub before: EarReport
+    pub after: EarReport
+    pub attempts: u64
+    pub accepted: u64
+    pub summary: str
+    pub trials: Vec<EarTrial> = []
+}
+
+pub fn EarGoal.valid(g: EarGoal) -> bool {
+    if g.at_least > 31 || g.at_most > 31 || (g.at_least & g.at_most) != 0 { return false }
+    if !g.lufs.is_finite() || !g.ceiling.is_finite() { return false }
+    if g.lufs != 0.0 && (g.lufs < -60.0 || g.lufs > -6.0) { return false }
+    if g.ceiling < -12.0 || g.ceiling > -0.1 { return false }
+    for x in [g.weight, g.brightness, g.width, g.punch, g.tail] {
+        if !x.is_finite() || (x != -1.0 && (x < 0.0 || x > 1.0)) { return false }
+    }
+    true
+}
+
+// Second-order Butterworth low/high pass pair. Separate state per channel
+// keeps opposite-polarity sounds measurable. No FFT window can miss a hit
+// that starts on the first frame or lands in the final partial block.
+@derive(Copy)
+priv struct EarBand {
+    b0: f64
+    b1: f64
+    a1: f64
+    a2: f64
+    z1: f64 = 0.0
+    z2: f64 = 0.0
+}
+
+priv fn ear_band(hz: f64, high: bool) -> EarBand {
+    let w = std.f64.TAU * hz / 48000.0
+    let c = std.f64.cos(w)
+    let k = std.f64.sin(w) * 0.7071067811865476
+    let norm = 1.0 / (1.0 + k)
+    let b0 = 0.5 * norm * (if high { 1.0 + c } else { 1.0 - c })
+    EarBand { b0, b1: (if high { -2.0 } else { 2.0 }) * b0,
+        a1: -2.0 * c * norm, a2: (1.0 - k) * norm }
+}
+
+priv fn ear_energy(mut b: EarBand, sample: f64) -> f64 {
+    let y = b.b0 * sample + b.z1
+    b.z1 = b.b1 * sample - b.a1 * y + b.z2
+    b.z2 = b.b0 * sample - b.a2 * y
+    y * y
+}
+
+priv fn ear_unit(x: f64) -> f64 { std.num.clamp(x, 0.0, 1.0) }
+
+/// The quiet floor is defined for a silent but structurally valid buffer.
+/// Reject non-finite or oversized renders before invoking the broadcast meter.
+pub fn ear_measure(samples: [f32]) -> Option<EarReport> {
+    if samples.len == 0 || samples.len % 2 != 0 || samples.len > 12000000 { return .None }
+    let n = samples.len / 2
+    let mean_l = 0.0
+    let mean_r = 0.0
+    let peak = 0.0
+    let at = 0u64
+    let clicks = 0u64
+    let slope_sq = 0.0025
+    for j in 0..n {
+        let i = j * 2
+        let l = samples[i].to_f64()
+        let r = samples[i+1].to_f64()
+        if !l.is_finite() || !r.is_finite() || l.abs() > 65536.0 || r.abs() > 65536.0 { return .None }
+        mean_l += l
+        mean_r += r
+        let v = std.num.max(l.abs(), r.abs())
+        if v > peak { peak = v; at = j }
+        if j == 0 { continue }
+        // Same first-difference test as audio.verify.qa.
+        let step = std.num.max((l - samples[i-2].to_f64()).abs(), (r - samples[i-1].to_f64()).abs())
+        if step > 0.42 && step * step > 196.0 * slope_sq { clicks += 1 }
+        slope_sq = 0.985 * slope_sq + 0.015 * step * step
+    }
+    if peak == 0.0 { return .Some(EarReport { frames: n }) }
+    let meter = audio.measure_lufs(samples, 48000)
+    if !meter.integrated_lufs.is_finite() || !meter.true_peak_dbtp.is_finite() { return .None }
+    mean_l /= n.to_f64()
+    mean_r /= n.to_f64()
+    let bass_l = ear_band(180.0, false)
+    let bass_r = bass_l
+    let treble_l = ear_band(3200.0, true)
+    let treble_r = treble_l
+    let left = 0.0
+    let right = 0.0
+    let cross = 0.0
+    let bass = 0.0
+    let treble = 0.0
+    let sum = 0.0
+    let near = 0.0
+    let post = 0.0
+    let late = 0.0
+    let first = if at >= 480 { at - 480 } else { 0u64 }
+    let end = std.num.min(n, at + 4320)
+    for j in 0..n {
+        let l = samples[2 * j].to_f64()
+        let r = samples[2 * j + 1].to_f64()
+        let a = l - mean_l
+        let b = r - mean_r
+        left += a * a
+        right += b * b
+        cross += a * b
+        bass += ear_energy(mut bass_l, a) + ear_energy(mut bass_r, b)
+        treble += ear_energy(mut treble_l, a) + ear_energy(mut treble_r, b)
+        let energy = 0.5 * (l * l + r * r)
+        sum += energy
+        if j >= first && j < end { near += energy }
+        if j >= at { post += energy }
+        if j >= at + 3600 { late += energy }
+    }
+    let rms = audio.lin_to_db(std.f64.sqrt(sum / n.to_f64())).to_f64()
+    let pk = audio.lin_to_db(peak).to_f64()
+    let local = audio.lin_to_db(std.f64.sqrt(near / (end - first).to_f64())).to_f64()
+    let ac = std.num.max(1.0e-18, left + right)
+    let denom = std.f64.sqrt(left * right)
+    let corr = if denom <= 1.0e-12 { 0.0 } else { std.num.clamp(cross / denom, -1.0, 1.0) }
+    // Subtract the energy due solely to a left/right gain difference.
+    // A centered mono voice and its panned copy are both equally narrow.
+    let spread = std.f64.sqrt(ear_unit((denom - cross) / ac))
+    .Some(EarReport {
+        frames: n, peak_frame: at, lufs: meter.integrated_lufs.to_f64(), true_peak: meter.true_peak_dbtp.to_f64(),
+        peak: pk, rms, crest: std.num.max(0.0, pk - rms), correlation: corr, dc: std.num.max(mean_l.abs(), mean_r.abs()),
+        weight: std.f64.sqrt(ear_unit(bass / ac)), brightness: std.f64.sqrt(ear_unit(treble / ac)),
+        width: spread,
+        punch: ear_unit((pk - local - 3.0) / 18.0), tail: ear_unit(late / std.num.max(1.0e-18, post)),
+        clipped: meter.clipped_samples, clicks
+    })
+}
+
+pub fn ear_critique(r: EarReport) -> str {
+    if r.peak <= -119.9 { return "The print is silent. Check muted layers and whether the cues overlap the range." }
+    let issue = if r.clipped > 0 || r.true_peak >= 0.0 { "Pull the loudest hit down before boosting anything." }
+        else if r.dc > 0.005 { "Check the DC offset on sustained layers." }
+        else if r.correlation < -0.1 { "The channels oppose one another. Check the sound in mono." }
+        else if r.clicks > 0 { "Check ${r.clicks} abrupt steps against the intended hits." }
+        else if r.true_peak > -1.0 { "Leave more true-peak headroom." }
+        else if r.lufs <= -70.0 { "Below the loudness gate. Check the source before adding gain." }
+        else if r.lufs < -32.0 { "The print is quiet. Raise the body while watching the peak." }
+        else if r.weight > 0.84 { "Bass dominates. Try a short bright edge for definition on small speakers." }
+        else if r.brightness > 0.65 { "Strong high end. Try dulling the brightest layer." }
+        else if r.tail > 0.72 { "Most energy after the peak lingers beyond 75 ms. Shorten the ring for tighter sync." }
+        else if r.width < 0.05 { "The image is near mono. Spread supporting layers to open it up." }
+        else if r.punch > 0.79 { "The peak is brief. Compare a stronger body to the attack." }
+        else { "The levels leave headroom. Check how the tail sits against the next cue." }
+    "${short_number(r.lufs)} LUFS · ${short_number(r.true_peak)} dBTP. $issue"
+}

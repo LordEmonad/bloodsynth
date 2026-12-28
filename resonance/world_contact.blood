@@ -1,0 +1,127 @@
+namespace resonance
+
+// Pressure from the source and smooth variations in travel control the
+// friction clock. The clock runs in distance, independent of host block size.
+priv fn contact_v2(mut v: WorldVoice, p: Shape, source: f64, u: f64) -> Layers {
+    let rate = v.rate
+    let roll = v.kind == .Roll
+    let stick = v.kind == .Stick
+    let tear = v.kind == .Tear
+    let noise = bipolar(p.seed ^ 11, v.at)
+    let side = bipolar(p.seed ^ 325, v.at)
+    if v.at % 32 == 0 {
+        let t = v.at.to_f64() / rate
+        let speed = 0.16 + 1.74 * p.motion
+        let travel = t * speed
+        let stroke = soften(u * 13.0) * soften((1.0 - u) * 9.0)
+        let rocking = (0.76 + 0.25 * drift(p.seed ^ 221, travel * 2.5) + 0.57 * v.field.pressure)
+        let grip = 0.5 + 0.5 * drift(p.seed ^ 107, travel * 7.7)
+        let velocity = speed * (if roll { 0.63 + 0.29 * rocking } else { rocking }) * (0.24 + 0.76 * stroke)
+        v.field.velocity = velocity
+        let bend = (0.54 + p.pitch) * (0.94 + 0.14 * grip)
+        let small = if roll { 0.59 } else if tear { 1.95 } else { 1.0 }
+        let stretch = if stick { 0.67 + velocity * 0.81 } else { 1.0 }
+        let friction = if stick { 1.4 } else if tear { 0.42 } else { 0.85 }
+        let tone = bend * small
+        tune_bell(mut v.poles[0], rate, 292.0 * tone, 0.0087 * friction)
+        tune_bell(mut v.poles[1], rate, 753.0 * tone * stretch, 0.0046 * friction)
+        tune_bell(mut v.poles[2], rate, (1539.0 + 510.0 * grip) * tone, 0.0026 * friction)
+        tune_bell(mut v.poles[3], rate, (3420.0 + 1655.0 * p.color) * tone, 0.00083 * friction)
+        let hard = 0.62 + 0.91 * p.color
+        tune_bell(mut v.poles[4], rate, 83.0 * hard, 0.014)
+        tune_bell(mut v.poles[5], rate, 205.0 * hard, 0.0062)
+        tune_bell(mut v.poles[6], rate, 633.0 * hard, 0.0026)
+        tune_bell(mut v.poles[7], rate, (1270.0 + 690.0 * grip) * hard, 0.0014)
+        v.field.pan = drift(p.seed ^ 67, travel * 1.6) * 0.34
+        v.field.gust = grip
+    }
+    let speed = v.field.velocity
+    let pressure = (0.45 + v.level * (0.63 + p.voice)) * (0.6 + 0.56 * v.field.gust)
+    let load = pressure * std.num.min(1.5, 1.78 * speed)
+    let rough = 0.24 + p.grain
+    let contact = 0.0
+    let floor = 0.0
+    let grain = 0.0
+    let shear = 0.0
+    let raw = noise + p.voice * source * 0.83
+    v.air += (raw - v.air) * std.num.min(0.93, (3200.0 + 21400.0 * p.color) / rate)
+    v.hiss += (raw - v.hiss) * 1270.0 / rate
+    if roll {
+        // Eccentric load and a once-per-turn flat spot, superposed on the
+        // seven smaller contact patches. The support takes the heavier hit.
+        let bump = v.shaft.tick((speed * 258000.0).to_i64())
+        let turn = v.shaft.phase()
+        let eccentric = 0.67 + 0.27 * wave(turn + 0.12)
+        if bump != 0 {
+            v.event += 1
+            let flat = if v.event % 7 == 0 { 0.69 } else { 0.0 }
+            floor = (flat + 0.52 * eccentric + 0.21 * rough * noise.abs()) * load
+            contact = floor * (0.63 + noise * 0.36)
+            v.field.burst = floor
+            let size = 0.68 + 0.66 * p.pitch
+            let bearing = (950.0 + 720.0 * noise.abs()) * size
+            fragment(mut v.field, rate, bearing, 0.0026, floor * 0.68, -0.35, 0.0)
+            v.field.next = v.at + (rate * (0.0025 + 0.0021 * p.grain)).to_u64()
+        }
+        if scatter(p.seed ^ 37, v.at) * rate < speed * (160.0 + 525.0 * p.grain) {
+            contact += noise * load * (0.027 + 0.205 * p.grain)
+            floor += 0.74 * contact
+        }
+        if v.at == v.field.next && v.at > 0 {
+            fragment(mut v.field, rate, 1700.0 + 1200.0 * p.color, 0.0017, v.field.burst * 0.86, 0.33, 0.0)
+            contact -= v.field.burst * 0.59
+        }
+        v.field.burst = drain(v.field.burst, 145.0, rate)
+        grain = (v.air * 0.41 + v.hiss * 1.01) * (load * rough * eccentric + v.field.burst)
+        shear = v.hiss * load * (0.18 + eccentric)
+    } else {
+        // A loaded contact breaks free at a new displacement threshold.
+        // Paper releases clusters of secondary fibres. Rubber recatches
+        // periodically and loads the body while the contact sticks.
+        let density = if tear { 39.0 + p.grain * 171.0 } else if stick { 71.0 + p.grain * 234.0 }
+            else { 240.0 + 2050.0 * p.grain }
+        let jitter = if stick { 0.066 + 0.23 * v.field.gust } else { 0.77 }
+        let threshold = 1.0 + jitter * bipolar(p.seed ^ 852, v.event)
+        v.phase += speed * density / rate
+        v.friction += (speed + source * 0.48 - v.friction) * 1430.0 / rate
+        if v.phase >= threshold {
+            v.phase -= threshold
+            v.event += 1
+            let tension = v.friction
+            v.friction *= if stick { -0.78 } else { 0.17 }
+            let strength = if stick { 0.31 * tension } else if tear { 0.23 + 0.54 * noise.abs() }
+                else { 0.034 + 0.135 * noise.abs() }
+            contact = strength * pressure * (if stick { 1.0 } else { side })
+            v.field.cluster = contact.abs()
+            floor = contact * (if tear { 0.09 } else { 0.48 })
+        }
+        v.field.cluster = drain(v.field.cluster, if tear { 376.0 } else { 1130.0 }, rate)
+        if tear {
+            if scatter(p.seed ^ 811, v.at) * rate < 7350.0 * v.field.cluster {
+                contact += v.field.cluster * side * 0.89
+                v.field.burst = v.field.cluster
+            }
+            v.field.burst = drain(v.field.burst, 1950.0, rate)
+            grain = (v.air - 1.12 * v.hiss) * (load * 0.28 + 6.7 * v.field.cluster + 2.8 * v.field.burst) + (raw - v.air) * v.field.cluster * (2.4 + p.color * 2.8)
+            shear = load * (v.air - v.hiss) * 0.039
+        } else {
+            let rub = if stick { 0.33 + v.field.cluster * 2.8 } else { 1.4 + 1.18 * v.field.gust }
+            grain = (v.air + 0.3 * v.hiss) * rough * rub * load
+            shear = if stick { (v.friction - speed) * 0.16 * pressure } else { v.hiss * pressure }
+        }
+    }
+    let a = ring(mut v.poles[0], grain, contact)
+    let b = ring(mut v.poles[1], grain, -contact)
+    let c = ring(mut v.poles[2], grain, contact * 0.78)
+    let d = ring(mut v.poles[3], grain, -contact * 0.53)
+    let f = ring(mut v.poles[4], grain, floor)
+    let g = ring(mut v.poles[5], grain, floor * -0.74)
+    let h = ring(mut v.poles[6], grain, floor * 0.57)
+    let rub = ring(mut v.poles[7], grain, floor * -0.33)
+    let scratch = (0.11 + p.breath * 0.17) * grain
+    let detail = (a * 0.74 + b * 0.77) * (if tear { 0.26 } else { 1.0 }) + c * 0.64 + d * 0.44 + scratch
+    let width = 0.096 * v.field.side * load * p.voice + v.field.pan * detail + (c - d) * 0.19 + side * scratch.abs() * 0.23
+    let bed = f + g + 0.81 * h + shear
+    let ticks = if roll { impacts(mut v.field) } else { WorldPair {} }
+    Layers { detail: combine(detail - width + ticks.left, detail + width + ticks.right), bed: combine(bed + 0.62 * rub, bed - 0.21 * h + rub) }
+}

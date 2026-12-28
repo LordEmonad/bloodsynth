@@ -1,0 +1,40 @@
+/// Explicit native smoke test. No device, clipboard, model or user session.
+namespace studio
+
+priv fn room_check(app: Id, win: Id) -> bool needs { Kit, std.sys.Fs } {
+    let panel = plane(Kit.content(win), "Director check")
+    defer Kit.detach(panel)
+    let field = room_field(win, "A bright laser")
+    defer Kit.detach(field)
+    let c = cue_model()
+    let before = std.json.encode(c.sheet)
+    let d = DirectorRoom { source: before.clone(), root: c.root.clone() }
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let index = 0u64
+    for text in ["Listen", native_text(Kit.get_text(field)), "Refine"] {
+        room_submit(mut d, c, text, Kit.uptime(clock), false)
+        if !d.busy { return false }
+        let .Some(j) = d.job else { return false }
+        let path = j.dir.clone()
+        if index == 2 { let _ = room_poll(mut d, Kit.uptime(clock), true) }
+        while d.busy {
+            let _ = Kit.next(app, 0, Kit.after(Kit.date_class(), 0.02), mode, true)
+            let _ = room_poll(mut d, Kit.uptime(clock), false)
+        }
+        if std.sys.Fs.exists(path) ?? true { return false }
+        if d.takes.len() != std.num.min(2u64, index + 1) || std.json.encode(c.sheet) != before { return false }
+        let l = geometry(win, false)
+        d.review = index == 2
+        room_paint(panel, l, d)
+        Kit.frame(field, room_box(l, 17))
+        Kit.update(app)
+        index += 1
+    }
+    let t = d.takes[1].print
+    if t.info.action != "create" || t.samples.is_empty() || t.original.is_empty() { return false }
+    let replay = spot_mix(t.sheet, c.root) ?? return false
+    if replay != t.samples || !review_commit(mut d, mut c) || std.json.encode(c.sheet) == before { return false }
+    room_undo(mut d, mut c)
+    std.json.encode(c.sheet) == before && pilot_check(app,win,panel,field)
+}

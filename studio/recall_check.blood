@@ -1,0 +1,37 @@
+namespace studio
+
+// Synthetic integration driver. Use a new directory for write and a
+// second process for read. Neither mode registers an audio callback.
+priv fn recall_check(root: str, write: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, device.Output } fails { std.sys.IoError } {
+    if root.is_empty() { return 2 }
+    if write && std.sys.Fs.exists(root)? { return 2 }
+    let .Ok(head) = try session.recover(root) else { return 3 }
+    if head.incomplete > 0 || head.revision != (if write { 0u64 } else { 10u64 }) { return 3 }
+    std.sys.Stdio.write_out("phase,synthetic,request,attack,first,end,elapsed_ns,verified\n")?
+    let count = 0u64
+    for i in 0..10 {
+        let start = std.perf.now_ns()
+        let target = (240 + 7 * i) * 256
+        let id = "synthetic-$i"
+        let rev = i + 1
+        if write {
+            let .Some(take) = device.history_phrase(i) else { return 4 }
+            let .Some(d) = new_draft(move take, i, id, "Synthetic / ${surface_name(i % 3)} / $rev") else { return 5 }
+            if d.clip.state().first < 21040 || d.clip.state().first > target || d.clip.state().end <= target { return 6 }
+            let .Ok(saved) = try commit_phrase(root, d) else { return 7 }
+            if saved != rev { return 8 }
+        }
+        let .Ok(o) = try session.open_keep(root, rev) else { return 9 }
+        if o.keep.start < 21040 || o.keep.request_id != id || o.first != 0 { return 10 }
+        let first = o.keep.start.to_u64()
+        let .Ok(clip) = try session.Source.open(o.wav.view_of()) else { return 11 }
+        let .Some(attack) = clip.attack() else { return 12 }
+        let end = first + clip.frames()
+        let ok = first + attack == target && o.end == clip.frames() && recall_status(o) == .Verified
+        let span = std.perf.now_ns() - start
+        let phase = if write { "commit" } else { "reopen" }
+        std.sys.Stdio.write_out("$phase,true,$i,$target,$first,$end,$span,$ok\n")?
+        if ok && span <= 15000000000 { count += 1 }
+    }
+    if count == 10 { 0u8 } else { 13u8 }
+}

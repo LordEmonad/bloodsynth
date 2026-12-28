@@ -1,0 +1,133 @@
+namespace resonance
+
+// Five disjoint instruments share these delay-free filters and contact states.
+// No clock, random stream or event queue is shared between instances.
+priv struct Excitation {
+    onset: u64 = 0
+    next: u64 = 0
+    last: u64 = 0
+    stress: f64 = 0.0
+    cluster: f64 = 0.0
+    burst: f64 = 0.0
+    tail: f64 = 0.0
+    scatter: f64 = 0.0
+    velocity: f64 = 0.0
+    side_lp: f64 = 0.0
+    source_lp: f64 = 0.0
+    pressure: f64 = 0.0
+    side: f64 = 0.0
+    gust: f64 = 0.0
+    rumble: f64 = 0.0
+    color: f64 = 0.0
+    pan: f64 = 0.0
+    events: [Fragment; 20] = [Fragment {}; 20]
+    active: u64 = 0
+}
+
+// A bounded bank of overlapping impacts. Each has its own modal frequency,
+// sign, lifetime, stereo position and decay. No shared carrier between hits.
+@derive(Copy)
+priv struct Fragment {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    a: f64 = 0.0
+    b: f64 = 0.0
+    pan: f64 = 0.0
+    left: u64 = 0
+    sweep: f64 = 0.0
+}
+
+priv fn fragment(mut f: Excitation, rate: f64, hz: f64, decay: f64, amp: f64, pan: f64, sweep: f64) {
+    if f.active >= 20 { return }
+    let theta = TURN * std.num.min(0.38, hz / rate)
+    let loss = std.f64.exp(-1.0 / (rate * decay))
+    f.events[f.active] = Fragment {
+        x: amp, a: loss * std.f64.cos(theta), b: loss * std.f64.sin(theta),
+        pan, left: (7.0 * rate * decay).to_u64(), sweep: theta * sweep / (rate * decay)
+    }
+    f.active += 1
+}
+
+priv fn impacts(mut f: Excitation) -> WorldPair {
+    let left = 0.0
+    let right = 0.0
+    let j = 0u64
+    while j < f.active {
+        let d = f.events[j]
+        let x = d.a * d.x - d.b * d.y
+        d.y = d.b * d.x + d.a * d.y
+        d.x = x
+        if d.sweep != 0.0 {
+            let a = d.a - d.b * d.sweep
+            d.b += d.a * d.sweep
+            d.a = a
+        }
+        left += d.y * (1.0 - d.pan)
+        right += d.y * (1.0 + d.pan)
+        d.left -= 1
+        if d.left == 0 {
+            f.active -= 1
+            f.events[j] = f.events[f.active]
+        } else {
+            f.events[j] = d
+            j += 1
+        }
+    }
+    combine(left, right)
+}
+
+priv fn bipolar(seed: u64, i: u64) -> f64 { 2.0 * scatter(seed, i) - 1.0 }
+
+// Smooth noise at a physical modulation rate, independent of block partition.
+priv fn drift(seed: u64, time: f64) -> f64 {
+    let i = time.to_u64()
+    let x = soften(time - i.to_f64())
+    bipolar(seed, i) * (1.0 - x) + x * bipolar(seed, i + 1)
+}
+
+priv fn drain(x: f64, speed: f64, rate: f64) -> f64 {
+    if x.abs() < 1e-12 { return 0.0 }
+    x * (1.0 - std.num.min(0.96, speed / rate))
+}
+
+// Isolate texture from the DC and pitch of the exciter. Source transients,
+// its stereo difference and its slow pressure envelope play different roles.
+priv fn strike_frame(mut v: WorldVoice, input: [f32], p: Shape) -> Layers {
+    let i = v.at
+    let l = input[2 * i].to_f64() * v.gain
+    let r = input[2 * i + 1].to_f64() * v.gain
+    let mono = 0.6 * l + 0.4 * r
+    let volume = std.num.max(l.abs(), r.abs())
+    let follow = if volume > v.level { 1200.0 } else { 32.0 }
+    v.level += (volume - v.level) * follow / v.rate
+    v.field.pressure += (v.level - v.field.pressure) * 40.0 / v.rate
+    v.field.source_lp += (mono - v.field.source_lp) * 4500.0 / v.rate
+    v.field.side_lp += (0.5 * (r - l) - v.field.side_lp) * 4500.0 / v.rate
+    v.field.side = 0.5 * (r - l) - v.field.side_lp
+    let source = mono - v.field.source_lp
+    let u = i.to_f64() / v.frames.to_f64()
+    match v.kind {
+        .Break => fracture(mut v, p, source),
+        .Scrape | .Roll | .Stick | .Tear => contact_v2(mut v, p, source, u),
+        .Engine | .Gear => machine(mut v, p, source),
+        .Wind | .Water | .Fire => weather(mut v, p, source),
+        .Cloud => swarm(mut v, p, input),
+        .Creature => utter(mut v, p, source, u)
+    }
+}
+
+/// Supply the same linked stereo selection used to prepare WorldVoice.
+/// Time and control-rate updates are absolute, including inside short blocks.
+pub fn WorldVoice.render(mut v: WorldVoice, input: [f32], p: Shape, stem: WorldStem, mut out: [f32]) -> bool {
+    if !legal_shape(p) || input.len != v.frames * 2 || out.len % 2 != 0 || out.len / 2 > v.frames - v.at { return false }
+    for j in 0..(out.len / 2) {
+        let layers = strike_frame(mut v, input, p)
+        let fade = soften(v.at.to_f64() * 2300.0 / v.rate) * soften((v.frames - 1 - v.at).to_f64() * 90.0 / v.rate)
+        let d = if stem == .Bed { 0.0 } else { 0.47 * fade }
+        let b = if stem == .Detail { 0.0 } else { 0.43 * fade }
+        out[2 * j] = (d * tame(layers.detail.left) + b * tame(layers.bed.left)).to_f32()
+        out[2 * j + 1] = (d * tame(layers.detail.right) + b * tame(layers.bed.right)).to_f32()
+        v.at += 1
+    }
+    true
+}

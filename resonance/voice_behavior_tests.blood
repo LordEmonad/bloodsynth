@@ -1,0 +1,104 @@
+namespace resonance
+
+test "archived v1 one-note performance keeps all four stereo print hashes" {
+    let source = [0.125f32; 512]
+    let hashes = [
+        "5c059cf9fe77d4d8cb08892e733ba82e7813eaff7a98e1595513dd81336aa470",
+        "0b415927a2c45962d9d20b9395584b760fc72422ef97dfac48f738f6cce74de1",
+        "b1c5384a3eb2fd657c33681c376d5ef3dc569ebec240dcc8c8895cea3c536aa8",
+        "c844dc791597006d9bdc3f7eaa5b7743905793a3a77e931e56162b086ccb31b2"
+    ]
+    for mode in 0..4 {
+        let .Some(samples) = performance_legacy(source, 48000, 69, 0.82, 8192, VoicePatch { mode }) else { assert false }
+        let wav = stereo_wave(samples.view_of(), 48000)?
+        assert std.enc.hex_32(std.hash.blake3(wav.view_of())) == hashes[mode]
+    }
+}
+
+test "all twelve preset attacks have usable level, tails, distinct prints and fold to mono" {
+    let hashes = Vec.new<str>()
+    let names = Vec.new<str>()
+    for mode in 0..4 {
+        for variation in 0..3 {
+            let patch = voice_preset(mode, variation)
+            let name = voice_name(mode, variation)
+            assert patch.mode == mode && !name.is_empty()
+            let .Some(pcm) = performance([], 48000, 61, 0.86, 8192, patch) else { assert false }
+            let wave = stereo_wave(pcm.view_of(), 48000)?
+            let hash = std.enc.hex_32(std.hash.blake3(wave.view_of()))
+            for prior in hashes { assert prior != hash }
+            for prior in names { assert prior != name }
+            hashes.push(move hash)
+            names.push(move name)
+            let mid = 0.0
+            let side = 0.0
+            let tail = 0.0
+            for i in 0..8192 {
+                let l = pcm[2 * i].to_f64()
+                let r = pcm[2 * i + 1].to_f64()
+                assert l.is_finite() && r.is_finite() && l.abs() < 0.67 && r.abs() < 0.67
+                mid += (l + r) * (l + r)
+                side += (l - r) * (l - r)
+                if i > 6144 { tail += l.abs() + r.abs() }
+            }
+            assert mid > 0.3 && side > 0.000001 && mid > side && tail > 0.001
+            assert pcm[16382] == 0.0 && pcm[16383] == 0.0
+        }
+    }
+}
+
+test "member wheel bends one key, expression and pressure taper, master resets sustain" {
+    let s = Synth.new(48000)
+    s.midi(145, 60, 104)
+    s.midi(146, 60, 104)
+    s.midi(177, 1, 127)
+    s.midi(178, 11, 0)
+    s.midi(208, 98, 0)
+    let target = s.tones[0].target
+    for _ in 0..2048 { let _ = s.frame() }
+    assert s.tones[0].step > target * 1.019 && s.tones[1].step == target
+    assert s.color[0].expression == 1.0 && s.color[1].expression < 0.001
+    assert s.ops[0].force > 0.75 && s.ops[1].force > 0.75
+    s.midi(176, 64, 127)
+    s.midi(176, 123, 0)
+    assert s.keys[0].sustained && s.keys[1].sustained
+    s.midi(176, 121, 0)
+    assert !s.keys[0].sustained && !s.keys[1].sustained
+    s.midi(176, 120, 0)
+    assert !s.pedals && s.channels[1].wheel == 0.0 && s.channels[2].expression == 1.0
+    let pair = s.frame()
+    assert pair.left == 0.0 && pair.right == 0.0
+}
+
+test "contour attacks, decays and releases independently, with mono and reproducible render partitions" {
+    let s = Synth.new(44100)
+    let p = voice_preset(2, 0)
+    p.spread = 0.0
+    p.release = 0.0
+    s.patch(p)
+    s.midi(144, 62, 102)
+    let copy = s
+    let out = [0.0f32; 2048]
+    let check = [0.0f32; 2048]
+    s.render(mut out)
+    copy.render(mut check[0..94])
+    copy.render(mut check[94..2048])
+    assert out == check && s.tones[0].envelope > 0.48
+    for i in 0..1024 { assert out[2 * i].to_bits() == out[2 * i + 1].to_bits() }
+    for _ in 0..14000 { let _ = s.frame() }
+    assert s.tones[0].envelope < 0.14 && s.tones[0].envelope > 0.09
+    s.midi(144, 62, 0)
+    for _ in 0..7000 { let _ = s.frame() }
+    assert s.active() == 0
+}
+
+test "nonfinite linkage rejected and silent blend leaves the free-running instrument unchanged" {
+    let source = [0.4f32; 2048]
+    let p = VoicePatch { blend: 0.0 }
+    let .Some(a) = performance(source, 48000, 53, 0.7, 1024, p) else { assert false }
+    let .Some(b) = performance([], 48000, 53, 0.7, 1024, p) else { assert false }
+    assert a == b
+    source[2047] = std.f32.from_bits(0x7FC00000)
+    assert performance(source, 48000, 53, 0.7, 1024, p).is_none()
+    assert performance([], 0, 53, 0.7, 1024, p).is_none()
+}

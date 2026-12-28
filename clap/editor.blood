@@ -1,0 +1,215 @@
+/// Embedded Cocoa view. CLAP confines all AppKit access to the main thread.
+/// The host owns the outer window. The plug-in owns only its child view,
+/// controls and one disposable action target per editor.
+namespace clap
+
+priv const WIDTH: u32 = 580
+priv const HEIGHT: u32 = 374
+priv const TARGET: u64 = 632
+priv const CLASS: u64 = 640
+priv const CONTROLS: u64 = 648
+priv const LABELS: u64 = 728
+
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+priv extern service Ui {
+    @objc_class("NSView") priv fn view() -> Obj
+    @objc_class("NSApplication") priv fn app() -> Obj
+    @objc("sharedApplication") priv fn shared(k: Obj) -> Obj
+    @objc_class("NSObject") priv fn object() -> Obj
+    @objc_class("NSColor") priv fn color() -> Obj
+    @objc_class("NSFont") priv fn font() -> Obj
+    @objc_class("NSAppearance") priv fn appearance() -> Obj
+    @objc("appearanceNamed:") priv fn named(k: Obj, value: Obj) -> Obj
+    @objc("setAppearance:") priv fn apply(o: Obj, value: Obj)
+    @objc("colorWithSRGBRed:green:blue:alpha:") priv fn rgb(k: Obj, r: f64, g: f64, b: f64, a: f64) -> Obj
+    @objc("setBackgroundColor:") priv fn background(o: Obj, value: Obj)
+    @objc("setDrawsBackground:") priv fn draws(o: Obj, x: bool)
+    @objc("setTrackFillColor:") priv fn track(o: Obj, value: Obj)
+    @objc("setTextColor:") priv fn ink(o: Obj, value: Obj)
+    @objc("boldSystemFontOfSize:") priv fn bold(k: Obj, size: f64) -> Obj
+    @objc("setFont:") priv fn typeface(o: Obj, value: Obj)
+    @objc_class("NSString") priv fn string() -> Obj
+    @objc("stringWithUTF8String:") priv fn text(k: Obj, name: std.ffi.CStr) -> Obj
+    @objc_class("NSTextField") priv fn field() -> Obj
+    @objc("labelWithString:") priv fn label(k: Obj, name: Obj) -> Obj
+    @objc("setStringValue:") priv fn set_text(o: Obj, value: Obj)
+    @objc_class("NSSlider") priv fn slider() -> Obj
+    @objc_class("NSPopUpButton") priv fn menu() -> Obj
+    @objc("alloc") priv fn alloc(k: Obj) -> Obj
+    @objc("initWithFrame:") priv fn frame(o: Obj, move rect: Rect) -> Obj
+    @objc("initWithFrame:pullsDown:") priv fn popup(o: Obj, move rect: Rect, down: bool) -> Obj
+    @objc("setFrame:") priv fn size(o: Obj, move rect: Rect)
+    @objc("addSubview:") priv fn add(o: Obj, view: Obj)
+    @objc("removeFromSuperview") priv fn remove(o: Obj)
+    @objc("setHidden:") priv fn hidden(o: Obj, hide: bool)
+    @objc("release") priv fn release(o: Obj)
+    @objc("setTag:") priv fn tag(o: Obj, i: u64)
+    @objc("tag") priv fn index(o: Obj) -> u64
+    @objc("setAction:") priv fn action(o: Obj, sel: Obj)
+    @objc("setTarget:") priv fn target(o: Obj, action: Option<Obj>)
+    @objc("setContinuous:") priv fn continuous(o: Obj, x: bool)
+    @objc("setMaxValue:") priv fn max(o: Obj, x: f64)
+    @objc("setDoubleValue:") priv fn level(o: Obj, x: f64)
+    @objc("doubleValue") priv fn read(o: Obj) -> f64
+    @objc("addItemWithTitle:") priv fn item(o: Obj, text: Obj)
+    @objc("selectItemAtIndex:") priv fn select(o: Obj, i: u64)
+    @objc("indexOfSelectedItem") priv fn selected(o: Obj) -> u64
+    @objc("setAccessibilityLabel:") priv fn accessibility(o: Obj, text: Obj)
+    @objc("sendAction:to:") priv fn send(o: Obj, sel: Obj, target: Obj) -> bool
+    priv fn new_class(k: Obj, name: std.ffi.CStr, n: u64) -> Option<Obj> = "objc_allocateClassPair"
+    priv fn register(k: Obj) = "objc_registerClassPair"
+    priv fn dispose(k: Obj) = "objc_disposeClassPair"
+    priv fn selector(name: std.ffi.CStr) -> Obj = "sel_registerName"
+    priv fn bind(k: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>, enc: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("bsclap_adjust") priv fn imp() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
+    priv fn make(k: Obj, bytes: u64) -> Option<Obj> = "class_createInstance"
+    priv fn extra(o: Obj) -> u64 = "object_getIndexedIvars"
+    priv fn pool() -> Obj = "objc_autoreleasePoolPush"
+    priv fn drain(pool: Obj) = "objc_autoreleasePoolPop"
+}
+
+priv fn obj(slot: u64) -> Obj needs { std.Unsafe } { Obj { raw: word(slot) } }
+
+priv fn title(s: str) -> Obj needs { Ui } {
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(s) ?? c""
+        return Ui.text(Ui.string(), text)
+    }
+}
+
+priv fn box(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+
+priv fn label(view: Obj, s: str, move rect: Rect) -> Obj needs { Ui } {
+    let o = Ui.label(Ui.field(), title(s))
+    Ui.size(o, move rect)
+    Ui.add(view, o)
+    o
+}
+
+priv fn refresh(p: u64) needs { Native, Ui, std.Unsafe } {
+    Native.write(p + NEEDS_SYNC, 0, 3)
+    if word(p + WINDOW) == 0 { return }
+    for i in 0..9 {
+        let control = obj(p + CONTROLS + 8 * i)
+        let x = value(p, i)
+        if i == 0 || i == 8 { Ui.select(control, x.to_u64()) }
+        else {
+            Ui.level(control, x)
+            Ui.set_text(obj(p + LABELS + 8 * i), title(formatted(i, x)))
+        }
+    }
+    Ui.select(obj(p + CONTROLS + 72), 0)
+}
+
+priv fn stage(p: u64, i: u64, x: f64) needs { Native } {
+    if valid(i, x) {
+        set_value(p, i, x)
+        Native.write(p + EDITS + 8 * i, x.to_bits() + 1, 3)
+    }
+}
+
+@c_fn("bsclap_adjust")
+pub fn adjust(receiver: Obj, _cmd: Obj, sender: Obj) {
+    provide { Ui, Native, std.Unsafe } {
+        let p = word(Ui.extra(receiver))
+        if p == 0 { return }
+        let i = Ui.index(sender)
+        if i == 9 {
+            let index = Ui.selected(sender)
+            if index == 0 || index > 12 { return }
+            let v = resonance.voice_preset((index - 1) / 3, (index - 1) % 3)
+            let values = [v.mode.to_f64(), v.color, v.motion, v.drive, v.release, v.spread]
+            for j in 0..6 { stage(p, j, values[j]) }
+        } else if i == 0 || i == 8 { stage(p, i, Ui.selected(sender).to_f64()) }
+        else if i < 8 { stage(p, i, Ui.read(sender)) }
+        refresh(p)
+        let host = word(p + HOST)
+        provide { Host } {
+            let params = host_params(host)
+            if params != 0 && word(params + 16) != 0 { Host.notify(word(params + 16), host) }
+            else if host != 0 && word(host + 72) != 0 { Host.notify(word(host + 72), host) }
+        }
+    }
+}
+
+priv fn destroy_editor(p: u64) needs { Native, Ui, std.Unsafe } {
+    if word(p + WINDOW) == 0 { return }
+    Native.write(p + LIVE, 0, 3)
+    for i in 0..10 { Ui.target(obj(p + CONTROLS + 8 * i), .None) }
+    Ui.remove(obj(p + WINDOW))
+    Ui.release(obj(p + WINDOW))
+    put(p + WINDOW, 0)
+    let t = obj(p + TARGET)
+    put(Ui.extra(t), 0)
+    Ui.release(t)
+    Ui.dispose(obj(p + CLASS))
+}
+
+priv fn create_editor(p: u64) -> bool needs { Native, Ui, std.Unsafe } {
+    if word(p + WINDOW) != 0 { return false }
+    let selector = Ui.selector(c"adjustBloodsynth:")
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str("BloodsynthCLAP$p") ?? return false
+        let k = Ui.new_class(Ui.object(), name, 0) ?? return false
+        if !Ui.bind(k, selector, Ui.imp(), c"v@:@") { Ui.dispose(k); return false }
+        Ui.register(k)
+        put(p + CLASS, k.raw)
+    }
+    let .Some(target) = Ui.make(obj(p + CLASS), 8) else { Ui.dispose(obj(p + CLASS)); return false }
+    put(Ui.extra(target), p)
+    put(p + TARGET, target.raw)
+    let rect = box(0.0, 0.0, WIDTH.to_f64(), HEIGHT.to_f64())
+    let view = Ui.frame(Ui.alloc(Ui.view()), move rect)
+    put(p + WINDOW, view.raw)
+    Ui.hidden(view, true)
+    Ui.apply(view, Ui.named(Ui.appearance(), title("NSAppearanceNameDarkAqua")))
+    let bg = label(view, "", box(0.0, 0.0, WIDTH.to_f64(), HEIGHT.to_f64()))
+    Ui.background(bg, Ui.rgb(Ui.color(), 0.076, 0.067, 0.093, 1.0))
+    Ui.draws(bg, true)
+    let accent = Ui.rgb(Ui.color(), 1.0, 0.33, 0.39, 1.0)
+    let brand = label(view, "Bloodsynth", box(22.0, 319.0, 176.0, 36.0))
+    Ui.typeface(brand, Ui.bold(Ui.font(), 24.0))
+    Ui.ink(brand, accent)
+    let _ = label(view, "Engine", box(22.0, 287.0, 85.0, 21.0))
+    for i in 0..10 {
+        let control = if i == 9 {
+            let m = Ui.popup(Ui.alloc(Ui.menu()), box(337.0, 321.0, 222.0, 27.0), false)
+            Ui.item(m, title("Load preset…"))
+            for j in 0..12 { Ui.item(m, title(resonance.voice_name(j / 3, j % 3))) }
+            m
+        } else if i == 0 || i == 8 {
+            let x = if i == 0 { 123.0 } else { 350.0 }
+            let m = Ui.popup(Ui.alloc(Ui.menu()), box(x, 285.0, 209.0, 27.0), false)
+            for j in 0..=max_value(i).to_u64() { Ui.item(m, title(formatted(i, j.to_f64()))) }
+            m
+        } else {
+            let y = 286.0 - i.to_f64() * 37.0
+            let _ = label(view, param_name(i), box(22.0, y, 98.0, 21.0))
+            let val = label(view, "", box(477.0, y, 88.0, 21.0))
+            put(p + LABELS + 8 * i, val.raw)
+            let slider = Ui.frame(Ui.alloc(Ui.slider()), box(125.0, y, 330.0, 23.0))
+            Ui.max(slider, 1.0)
+            Ui.track(slider, accent)
+            Ui.continuous(slider, true)
+            slider
+        }
+        let name = if i == 9 { "Load preset" } else { param_name(i) }
+        Ui.accessibility(control, title(name))
+        Ui.tag(control, i)
+        Ui.target(control, .Some(target))
+        Ui.action(control, selector)
+        put(p + CONTROLS + 8 * i, control.raw)
+        Ui.add(view, control)
+        Ui.release(control)
+    }
+    Native.write(p + LIVE, 1, 3)
+    refresh(p)
+    true
+}

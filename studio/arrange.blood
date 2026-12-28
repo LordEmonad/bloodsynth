@@ -1,0 +1,147 @@
+/// A short shot in session samples. Clip placement and source time stay
+/// independent of the guide's presentation cadence.
+namespace studio
+
+priv const SHOT_MAX: u64 = 120 * 48000
+
+priv struct Cut {
+    patch_key: str = ""
+    guide: picture.Guide = picture.Guide {}
+    clock: picture.GuideClock = picture.GuideClock.new()
+    view: picture.Display = picture.Display { frame: .None, offset: 0, dropped: 0 }
+    pixels: Vec<u32> = []
+    at: u64 = 0
+    total: u64
+    start: u64 = 0
+    end: u64
+    cue: u64 = 0
+    extra_cue: u64 = 0
+    looping: bool = false
+    rights: bool = false
+    dry: Vec<f32>
+    room: Vec<f32>
+    extra: Vec<f32> = []
+    motion: Vec<Stroke> = []
+    saved: str = ""
+    message: str = ""
+    held: u64 = 0
+    hover: u64 = 0
+    playing: bool = false
+    delivered: bool = false
+}
+
+priv fn arrange_mix(input: [f32], p: Patch) -> Option<Cut> {
+    let .Some(wet) = shape_render(input, p, .Draft) else { return .None }
+    let .Some(direct) = load_patch(std.json.encode(p)) else { return .None }
+    direct.draft.fx.room = 0.0
+    let .Some(dry) = shape_render(input, direct, .Draft) else { return .None }
+    if wet.len() < dry.len() || wet.len() > SHOT_MAX * 2 { return .None }
+    for i in 0..dry.len() { wet[i] -= dry[i] }
+    let n = std.num.min(SHOT_MAX, wet.len() / 2 + 48000)
+    .Some(Cut { patch_key: std.json.encode(p), total: n, end: n, dry: move dry, room: move wet })
+}
+
+priv fn add_clip(mut mix: Vec<f32>, data: Vec<f32>, at: u64, first: u64) {
+    let begin = std.num.max(first, at)
+    let end = std.num.min(first + mix.len() / 2, at + data.len() / 2)
+    if begin >= end { return }
+    for i in (2 * begin)..(2 * end) { mix[i - first * 2] += data[i - at * 2] }
+}
+
+priv fn shot_print(a: Cut, first: u64, end: u64) -> Option<Vec<u8>> {
+    if end <= first || end > a.total || a.total > SHOT_MAX { return .None }
+    let mix = Vec.filled<f32>(2 * (end - first), 0.0)
+    let dry = a.dry.clone()
+    let tail = a.room
+    apply_stroke(mut dry, a.motion)
+    add_clip(mut mix, dry, a.cue, first)
+    add_clip(mut mix, a.extra, a.extra_cue, first)
+    add_clip(mut mix, tail, a.cue, first)
+    (try resonance.stereo_wave(mix.view_of(), 48000)).ok()
+}
+
+priv fn shot_save_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let staged = std.sys.AtomicFile.create(path, 384u32) ?? return false
+    if (try staged.write_all(bytes)).is_err() { std.sys.AtomicFile.abort(move staged); return false }
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    if (try std.sys.Fs.close(move fd)).is_err() || synced.is_err() { return false }
+    (try std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path))).is_ok()
+}
+
+priv fn shot_clip(mut d: session.Delivery, root: str, name: str, pcm: Vec<f32>, at: u64, room: bool)
+    -> bool needs { std.sys.Fs }
+{
+    if pcm.is_empty() { return true }
+    let wav = resonance.stereo_wave(pcm.view_of(), 48000) ?? return false
+    let path = std.path.join(root, "$name.wav")
+    if !shot_save_file(path, wav.view_of()) { return false }
+    d.clips.push(session.DeliveryClip {
+        file: move path, at: at.to_i64(), rights: "collect", length: pcm.len() / 2,
+        bus: if room { "room" } else { "dry" }, version: std.enc.hex_32(std.hash.blake3(wav.view_of()))
+    })
+    true
+}
+
+priv fn shot_collect(a: Cut, p: Patch, input: [f32], root: str, free: u64) -> str needs { std.sys.Fs } {
+    if !a.rights { return "Confirm collection rights for every source first" }
+    let reserve = 8 * 1024 * 1024 + 4 * (input.len + a.dry.len() + a.room.len() + a.extra.len())
+    if free < reserve * 2 + a.total * 42 { return "Not enough free space for audio, stems and editable sources" }
+    if (try std.sys.Fs.create_dir_mode(root, 448u32)).is_err() { return "Choose a new project folder name" }
+    let d = session.Delivery { start: 0, length: a.total, bwf: true, clips: [] }
+    let dry = a.dry.clone()
+    apply_stroke(mut dry, a.motion)
+    let patch_json = std.bytes.of_str(std.json.encode(p))
+    let original = resonance.stereo_wave(input, 48000) ?? return "Input unavailable"
+    if !shot_save_file(std.path.join(root, "shape.json"), patch_json.view_of()) ||
+        !shot_save_file(std.path.join(root, "input.wav"), original.view_of()) ||
+        !shot_clip(mut d, root, "direct", dry, a.cue, false) ||
+        !shot_clip(mut d, root, "room", a.room, a.cue, true) ||
+        !shot_clip(mut d, root, "offscreen", a.extra, a.extra_cue, false) { return "Media incomplete. Retry in a new folder." }
+    for name in ["shape.json", "input.wav"] {
+        d.extras.push(session.DeliveryAsset { file: std.path.join(root, name), label: name.clone(), rights: "collect" })
+    }
+    let plan = session.check_delivery(d, true) catch { err => return "Check failed (${std.text.show(err)})" }
+    let edit = std.bytes.of_str(std.json.encode_pretty(d))
+    if !shot_save_file(std.path.join(root, "edit.json"), edit.view_of()) { return "Could not write edit.json" }
+    let path = std.path.join(root, "Delivery")
+    let _ = session.deliver_with_budget(d, path, true, free - reserve) catch { err => return "Delivery failed (${std.text.show(err)}). Allow ${(plan.audio_bytes + plan.source_bytes) / 1000000 + 1} MB. Retry from edit.json." }
+    let _ = session.verify_delivery(path) catch { err => return "Verification failed (${std.text.show(err)})" }
+    ""
+}
+
+priv fn shot_update(mut a: Cut) {
+    let last = a.view.frame
+    a.view = a.clock.present(a.guide, a.at.to_i64())
+    if last == a.view.frame && !a.pixels.is_empty() { return }
+    if a.view.frame is .Some(i) {
+        let frame = a.guide.frames[i]
+        if a.pixels.len() != frame.pixels.len() { a.pixels = Vec.filled<u32>(frame.pixels.len(), 0) }
+        for j in 0..frame.pixels.len() {
+            let v = frame.pixels[j].to_u32()
+            a.pixels[j] = 0xff000000u32 | (v << 16) | (v << 8) | v
+        }
+    }
+}
+
+priv fn shot_guide(mut a: Cut, path: str)
+    needs { std.sys.Fs, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
+{
+    let g = picture.read_guide(path, Atomic.new(false)) catch { e => { a.message = "Guide unavailable (${std.text.show(e)})"; return } }
+    if g.frames.is_empty() { a.message = "No guide frames"; return }
+    let n = g.frames[g.frames.len() - 1].end
+    if n <= 0 || n > SHOT_MAX.to_i64() { a.message = "Choose a shot ending within 120 seconds"; return }
+    a.pixels = []
+    a.guide = move g
+    a.clock = picture.GuideClock.new()
+    a.start = 0
+    a.end = n.to_u64()
+    a.total = a.end
+    a.cue = std.num.min(a.cue, a.total - 1)
+    a.extra_cue = std.num.min(a.extra_cue, a.total - 1)
+    a.at = 0
+    a.saved = ""
+    a.message = "Shot duration follows picture. Sounds beyond the cut are trimmed."
+    shot_update(mut a)
+}

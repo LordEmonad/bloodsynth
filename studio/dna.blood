@@ -1,0 +1,110 @@
+/// Sound DNA stores fitted spectral features. Both sources are self-contained.
+/// No original sample arrays, file paths or external links enter a patch.
+namespace studio
+
+priv const DNA_HOP: u64 = 480
+priv const DNA_FFT: u64 = 2048
+priv const DNA_TONES: u64 = 8
+priv const DNA_BANDS: u64 = 14
+pub const DNA_LIMIT: u64 = 2097152
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DnaSlice {
+    pub hz10: Vec<u32>
+    pub peaks: Vec<u16>
+    pub bands: Vec<u16>
+    pub shape: Vec<u16>
+    pub pan: i64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DnaProfile {
+    pub frames: u64
+    pub peak: f64
+    pub slices: Vec<DnaSlice>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DnaControls {
+    pub morph: f64 = 0.0
+    pub tone: f64 = 1.0
+    pub noise: f64 = 1.0
+    pub transient: f64 = 1.0
+    pub decay: f64 = 1.0
+    pub pitch: f64 = 0.0
+    pub brightness: f64 = 0.0
+    pub width: f64 = 0.6
+    pub seed: u64 = 41
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DnaPatch {
+    pub schema: u64 = 1
+    pub controls: DnaControls = DnaControls {}
+    pub a: DnaProfile
+    pub b: Option<DnaProfile> = .None
+}
+
+priv fn dna_profile_ok(p: DnaProfile) -> bool {
+    if p.frames < 480 || p.frames > 1440000 || p.slices.len() != (p.frames + DNA_HOP - 1) / DNA_HOP ||
+        !p.peak.is_finite() || p.peak <= 0.0 || p.peak > 16.0 { return false }
+    for s in p.slices {
+        if s.peaks.len() > DNA_TONES || s.hz10.len() != s.peaks.len() || s.bands.len() != DNA_BANDS ||
+            s.shape.len() != 8 || s.pan < -1000 || s.pan > 1000 { return false }
+        for hz in s.hz10 { if hz < 160 || hz > 220000 { return false } }
+    }
+    true
+}
+
+pub fn dna_valid(p: DnaPatch) -> bool {
+    let c = p.controls
+    if p.schema != 1 || !dna_profile_ok(p.a) { return false }
+    if p.b is .Some(other) {
+        if !dna_profile_ok(other) { return false }
+    } else if c.morph != 0.0 { return false }
+    for x in [c.tone, c.noise, c.transient] {
+        if !x.is_finite() || x < 0.0 || x > 2.0 { return false }
+    }
+    c.morph >= 0.0 && c.morph <= 1.0 && c.decay >= 0.25 && c.decay <= 3.0 &&
+        c.pitch.abs() <= 24.0 && c.brightness.abs() <= 1.0 && c.width >= 0.0 && c.width <= 1.0
+}
+
+pub fn dna_decode(text: str) -> Option<DnaPatch> {
+    if text.is_empty() || text.len() > DNA_LIMIT { return .None }
+    let .Ok(p) = try std.json.decode<DnaPatch>(text) else { return .None }
+    if !dna_valid(p) { return .None }
+    .Some(move p)
+}
+
+pub fn dna_read(path: str) -> Option<DnaPatch> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, DNA_LIMIT) ?? return .None
+    dna_decode(bytes.to_str() ?? return .None)
+}
+
+pub fn dna_from_wav(path: str) -> Option<DnaProfile> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, session.PCM_MAX_BYTES) ?? return .None
+    let buf = audio.decode_wav(raw.view_of()) ?? return .None
+    dna_analyze(buf)
+}
+
+priv fn dna_factory_voice(buf: audio.Buffer, peak: f64) -> Option<DnaProfile> {
+    // Leave 60 ms before the strike for the demo. Imported WAVs retain
+    // their original time origin.
+    let samples = Vec.filled<f32>(5760, 0.0)
+    for i in 0..(buf.samples.len() - 5760) { samples.push(buf.samples[i]) }
+    let p = dna_fit(samples.view_of()) ?? return .None
+    p.peak = peak
+    .Some(move p)
+}
+
+pub fn dna_example() -> Option<DnaPatch> {
+    let .Some(a) = cinema.effect(4, 76800, cinema.Hit { pitch: 0.35, color: 0.89, fit: true }) else { return .None }
+    let .Some(b) = cinema.effect(9, 96000, cinema.Hit { pitch: 0.48, color: 0.34, speed: 0.85, fit: true }) else { return .None }
+    let left = dna_factory_voice(a, 0.78) ?? return .None
+    let right = dna_factory_voice(b, 0.77) ?? return .None
+    .Some(DnaPatch { a: move left, b: .Some(move right), controls: DnaControls { morph: 0.38 } })
+}

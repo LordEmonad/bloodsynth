@@ -1,0 +1,203 @@
+/// AVAssetReader boundary for the short local SDR fixture. Borrowed Cocoa
+/// objects live only inside the pool. Never return a pointer to pooled storage.
+namespace picture
+
+@derive(Copy)
+@repr(transparent)
+priv struct Ref { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Stamp {
+    value: i64
+    scale: i32 = 30000
+    flags: u32 = 1
+    epoch: i64 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Clip {
+    start: Stamp
+    duration: Stamp
+}
+
+pub extern service Reader {
+    priv fn pool() -> Ref = "objc_autoreleasePoolPush"
+    priv fn drain(pool: Ref) = "objc_autoreleasePoolPop"
+    @objc_class("NSString") priv fn strings() -> Ref
+    @objc("stringWithUTF8String:") priv fn string(k: Ref, text: std.ffi.CStr) -> Ref
+    @objc_class("NSURL") priv fn urls() -> Ref
+    @objc("fileURLWithPath:") priv fn url(k: Ref, path: Ref) -> Option<Ref>
+    @objc_class("AVURLAsset") priv fn assets() -> Ref
+    @objc("URLAssetWithURL:options:") priv fn asset(k: Ref, url: Ref, options: u64) -> Option<Ref>
+    @objc("tracksWithMediaType:") priv fn tracks(asset: Ref, kind: Ref) -> Ref
+    @objc("firstObject") priv fn first(items: Ref) -> Option<Ref>
+    @objc("formatDescriptions") priv fn formats(track: Ref) -> Ref
+    @objc_class("AVAssetReader") priv fn readers() -> Ref
+    @objc("assetReaderWithAsset:error:") priv fn reader(k: Ref, asset: Ref, err: u64) -> Option<Ref>
+    @objc_class("NSNumber") priv fn numbers() -> Ref
+    @objc("numberWithUnsignedInt:") priv fn number(k: Ref, n: u32) -> Ref
+    @objc_class("NSDictionary") priv fn dictionaries() -> Ref
+    @objc("dictionaryWithObject:forKey:") priv fn settings(k: Ref, value: Ref, key: Ref) -> Ref
+    @objc_class("AVAssetReaderTrackOutput") priv fn outputs() -> Ref
+    @objc("assetReaderTrackOutputWithTrack:outputSettings:") priv fn output(k: Ref, track: Ref, options: Ref) -> Option<Ref>
+    @objc("setTimeRange:") priv fn range(reader: Ref, move clip: Clip)
+    @objc("timeRange") priv fn bounds(track: Ref) -> Clip
+    @objc("canAddOutput:") priv fn accepts(reader: Ref, output: Ref) -> bool
+    @objc("addOutput:") priv fn add(reader: Ref, output: Ref)
+    @objc("startReading") priv fn start(reader: Ref) -> bool
+    @objc("copyNextSampleBuffer") priv fn next(output: Ref) -> Option<Ref>
+    @objc("cancelReading") priv fn cancel(reader: Ref)
+    @objc("status") priv fn status(reader: Ref) -> i64
+    priv fn pts(sample: Ref) -> Stamp = "CMSampleBufferGetPresentationTimeStamp"
+    priv fn duration(sample: Ref) -> Stamp = "CMSampleBufferGetDuration"
+    priv fn pixels(sample: Ref) -> Option<Ref> = "CMSampleBufferGetImageBuffer"
+    priv fn lock(buffer: Ref, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress"
+    priv fn unlock(buffer: Ref, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress"
+    priv fn width(buffer: Ref) -> u64 = "CVPixelBufferGetWidth"
+    priv fn height(buffer: Ref) -> u64 = "CVPixelBufferGetHeight"
+    priv fn kind(buffer: Ref) -> u32 = "CVPixelBufferGetPixelFormatType"
+    priv fn stride(buffer: Ref, plane: u64) -> u64 = "CVPixelBufferGetBytesPerRowOfPlane"
+    priv fn base(buffer: Ref, plane: u64) -> Option<std.ffi.Ptr<u8>> = "CVPixelBufferGetBaseAddressOfPlane"
+}
+
+priv const YUV420: u32 = 0x34323076
+
+priv fn file_url(path: str) -> Ref needs { Reader } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .System }
+        let name = Reader.string(Reader.strings(), cpath)
+        let .Some(url) = Reader.url(Reader.urls(), name) else { fail .System }
+        return url
+    }
+}
+
+priv fn luma(buffer: Ref) -> u8 needs { Reader, std.Unsafe } fails { Error } {
+    if Reader.width(buffer) != 32 || Reader.height(buffer) != 16 || Reader.kind(buffer) != YUV420 {
+        fail .Raster
+    }
+    if Reader.lock(buffer, 1) != 0 { fail .System }
+    defer { let _ = Reader.unlock(buffer, 1) }
+    let stride = Reader.stride(buffer, 0)
+    if stride < 32 || stride > 65536 { fail .InvalidVideo }
+    let .Some(bytes) = Reader.base(buffer, 0) else { fail .InvalidVideo }
+    let y = bytes.read()
+    // The locked 420v plane has 16 rows of 32 luma bytes plus possible padding.
+    for row in 0..16 {
+        for x in 0..32 { if bytes.read_at(row * stride + x) != y { fail .Luma } }
+    }
+    y
+}
+
+priv struct Decoded {
+    frames: Vec<Frame> = []
+    levels: Vec<u8> = []
+}
+
+priv fn ticks(stamp: Stamp) -> i64 fails { Error } {
+    if stamp.flags != 1 || stamp.epoch != 0 || stamp.scale <= 0 { fail .Time }
+    let scaled = stamp.value.checked_mul(30000) catch { std.Overflow {} => fail .Overflow }
+    if scaled % stamp.scale.to_i64() != 0 { fail .Scale }
+    scaled / stamp.scale.to_i64()
+}
+
+priv fn append_sample(mut result: Decoded, packet: Ref)
+    needs { Reader, Media, std.Unsafe } fails { Error }
+{
+    defer Media.release(packet.raw)
+    let at = ticks(Reader.pts(packet))?
+    let span = Reader.duration(packet)
+    let duration = if span.flags == 0 { 0i64 } else { ticks(span)? }
+    let .Some(pixel) = Reader.pixels(packet) else { fail .InvalidVideo }
+    let value = luma(pixel)?
+    result.frames.push(Frame { at, duration })
+    result.levels.push(value)
+}
+
+// Test harness can flip the normal cancellation flag between two actual reads.
+// No cancellation races an outstanding copyNextSampleBuffer call.
+priv fn read_movie(path: str, start: i64, cancel: Atomic<bool>, stop_after: u64)
+    -> Decoded needs { Reader, Media, std.Unsafe } fails { Error }
+{
+    if cancel.load(.Acquire) { fail .Cancelled }
+    if start < 0 || start >= 7007 { fail .Duration }
+    let pool = Reader.pool()
+    defer Reader.drain(pool)
+    let url = file_url(path)?
+    let .Some(asset) = Reader.asset(Reader.assets(), url, 0) else { fail .Asset }
+    let video = Reader.string(Reader.strings(), c"vide")
+    let .Some(track) = Reader.first(Reader.tracks(asset, video)) else { fail .Track }
+    let bounds = Reader.bounds(track)
+    let end = ticks(bounds.duration)?
+    if ticks(bounds.start)? != 0 || end != 7007 { fail .Time }
+    let .Some(desc) = Reader.first(Reader.formats(track)) else { fail .Description }
+    if Media.subtype(desc.raw) != 0x61766331 || !transfer_709(desc.raw)?
+        || Media.dimensions(desc.raw) != (Size { width: 32, height: 16 }) { fail .Metadata }
+    let .Some(reader) = Reader.reader(Reader.readers(), asset, 0) else { fail .System }
+    let key = Reader.string(Reader.strings(), c"PixelFormatType")
+    let kind = Reader.number(Reader.numbers(), YUV420)
+    let settings = Reader.settings(Reader.dictionaries(), kind, key)
+    let .Some(output) = Reader.output(Reader.outputs(), track, settings) else { fail .System }
+    if !Reader.accepts(reader, output) { fail .Output }
+    Reader.add(reader, output)
+    if start != 0 {
+        let clip = Clip { start: Stamp { value: start }, duration: Stamp { value: end - start } }
+        Reader.range(reader, move clip)
+    }
+    if !Reader.start(reader) { fail .StartRead }
+    defer { if Reader.status(reader) == 1 { Reader.cancel(reader) } }
+    let result = Decoded {}
+    while !cancel.load(.Acquire) {
+        let .Some(packet) = Reader.next(output) else { break }
+        append_sample(mut result, packet)?
+        if result.frames.len() > 4 { fail .Limit }
+        if result.frames.len() == stop_after { cancel.store(true, .Release) }
+    }
+    if cancel.load(.Acquire) {
+        if Reader.status(reader) != 1 { fail .System }
+        Reader.cancel(reader)
+        if Reader.status(reader) != 4 { fail .System }
+        fail .Cancelled
+    }
+    if Reader.status(reader) != 2 || result.frames.is_empty() { fail .EndRead }
+    // Decoded samples on this host may lack a duration. This fixture is
+    // continuous, so the next PTS or the measured track end closes the span.
+    for i in 0..result.frames.len() {
+        let f = result.frames[i]
+        let next = if i + 1 == result.frames.len() { end } else { result.frames[i + 1].at }
+        if f.at < start || next <= f.at || next > end { fail .Time }
+        if f.duration != 0 && f.duration != next - f.at { fail .Duration }
+        result.frames[i].duration = next - f.at
+    }
+    result
+}
+
+priv fn verify_frames(shot: Decoded, from: u64) fails { Error } {
+    let expected = [
+        Frame { at: 0, duration: 1001 }, Frame { at: 1001, duration: 2002 },
+        Frame { at: 3003, duration: 1001 }, Frame { at: 4004, duration: 3003 }
+    ]
+    let levels: [u8; 4] = [16, 90, 160, 235]
+    let positions: [i64; 4] = [0, 1602, 4805, 6406]
+    let index = Index.build(30000, shot.frames.view_of(), Atomic.new(false))?
+    if index.len() + from != 4 || index.gaps() != 0 { fail .Time }
+    for i in 0..index.len() {
+        let f = shot.frames[i]
+        if f != expected[from + i] || sample(f.at, 30000)? != positions[from + i] { fail .Time }
+        if shot.levels[i] != levels[from + i] { fail .Luma }
+        let .Some(item) = index.at(f.at) else { fail .Time }
+        if item.decode != i || item.end != f.at + f.duration { fail .Time }
+    }
+}
+
+priv fn movie_probe(path: str) -> Decoded needs { Reader, Media, std.Unsafe } fails { Error } {
+    let cancel = Atomic.new(false)
+    let full = read_movie(path, 0, cancel, 0)?
+    verify_frames(full, 0)?
+    let interrupted = try read_movie(path, 0, cancel, 1)
+    if !(interrupted is .Err(.Cancelled)) || !cancel.load(.Acquire) { fail .System }
+    let restart = read_movie(path, 3003, Atomic.new(false), 0)?
+    verify_frames(restart, 2)?
+    full
+}

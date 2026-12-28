@@ -1,0 +1,104 @@
+namespace resonance
+
+// Scraping crossings depend on accumulated distance. Rolling and tearing have
+// separate contact clocks. Breakage has three dry impacts on a protected bus.
+priv fn material(mut v: WorldVoice, p: Shape, source: f64, noise: f64, u: f64) -> Layers {
+    let broken = v.kind == .Break
+    let color = if broken && p.protect { 0.5 } else { p.pitch }
+    if v.at % 32 == 0 {
+        let tone = 0.63 + 0.86 * color
+        tune_bell(mut v.poles[0], v.rate, 723.0 * tone, 0.068)
+        tune_bell(mut v.poles[1], v.rate, 1632.7 * tone, 0.041)
+        tune_bell(mut v.poles[2], v.rate, 3114.5 * tone, 0.024)
+        tune_bell(mut v.poles[3], v.rate, 91.0 + 268.0 * p.color, 0.048)
+        tune_bell(mut v.poles[4], v.rate, 386.0 + 984.0 * p.color, 0.019)
+        tune_bell(mut v.poles[5], v.rate, 1452.0 + 3693.0 * p.color, 0.012)
+    }
+    let speed = (0.12 + p.motion * 1.55) * (0.76 + 0.22 * wave(1.37 * u) + 0.29 * v.level)
+    let touch = 0.22 + 1.6 * v.level
+    let kick: f64 = 0.0
+    let debris: f64 = 0.0
+    let scrape: f64 = 0.0
+    if broken {
+        let scale = std.num.min(v.frames, (v.rate * 1.2).to_u64())
+        if v.at == scale / 50 { kick = 0.8 }
+        if v.at == scale / 11 { kick = -0.47 }
+        if v.at == scale / 3 { kick = 0.55 }
+        kick *= 0.77 + 0.46 * scatter(if p.protect { 41u64 } else { p.seed }, 5)
+        let t = v.at.to_f64() / v.rate
+        let activity = if v.at >= scale / 50 { std.f64.exp(-t * (2.5 + 2.4 * p.motion)) } else { 0.0 }
+        if scatter(p.seed ^ 33, v.at) * v.rate < (10.0 + 280.0 * p.grain) * activity {
+            debris = (0.12 + 0.75 * noise.abs()) * std.f64.sqrt(activity)
+        }
+        scrape = noise * activity * p.grain + 0.32 * source
+    } else if v.kind == .Roll {
+        let edge = v.shaft.tick((speed * 285000.0).to_i64())
+        let angle = v.shaft.phase()
+        if edge != 0 {
+            kick = (0.08 + 0.26 * noise.abs()) * touch * (1.0 + 0.63 * wave(angle))
+            debris = kick
+        }
+        scrape = touch * (wave(angle) + p.grain * (noise + wave(angle * 37.0) * 0.33))
+    } else {
+        let tear = v.kind == .Tear
+        let stick = v.kind == .Stick
+        let density = if tear { 19.0 + 91.0 * p.grain } else if stick { 63.0 + 184.0 * p.grain } else { 465.0 + 1670.0 * p.grain }
+        let threshold = 0.71 + 0.58 * scatter(p.seed, v.event)
+        v.phase += speed * density / v.rate
+        v.friction += (speed + 0.41 * source - v.friction) * 880.0 / v.rate
+        if v.phase >= threshold {
+            v.phase -= threshold
+            v.event += 1
+            let drag = v.friction
+            v.friction *= if stick { -0.68 } else { 0.23 }
+            kick = (if stick { 0.31 * drag } else if tear { 0.35 } else { 0.044 }) * touch * (0.5 + noise.abs())
+            v.packet = if tear { 0.55 + noise.abs() } else { 0.23 }
+        }
+        v.packet *= 1.0 - (if tear { 520.0 } else { 1330.0 }) / v.rate
+        scrape = if tear { v.packet * (noise * 3.5 + source) }
+            else { touch * (0.45 + p.grain) * (noise * 0.97 + source * p.voice + v.friction * 0.3) }
+        debris = kick * (0.52 + p.color * noise)
+    }
+    let drive = if broken { 0.0 } else { scrape }
+    let a = ring(mut v.poles[0], drive, kick)
+    let b = ring(mut v.poles[1], drive, kick * 0.72)
+    let c = ring(mut v.poles[2], drive * 0.37, kick * 0.40)
+    let f = ring(mut v.poles[3], scrape, debris)
+    let g = ring(mut v.poles[4], scrape, -0.65 * debris)
+    let h = ring(mut v.poles[5], scrape, 0.36 * debris)
+    let rough = 0.10 * scrape
+    Layers {
+        detail: combine(a + 0.75 * b - 0.45 * c, 0.80 * a + b + 0.63 * c),
+        bed: combine(0.63 * f + 0.56 * g - 0.34 * h + rough, 0.83 * f + 0.46 * g + 0.34 * h + rough)
+    }
+}
+
+priv fn rotating(mut v: WorldVoice, p: Shape, source: f64, noise: f64) -> Layers {
+    let engine_mode = v.kind == .Engine
+    let edge = v.shaft.tick((360000.0 + 2880000.0 * p.motion).round().to_i64())
+    let turn = v.shaft.phase()
+    let order = if engine_mode { 2.0 } else { 24.0 }
+    if v.at % 32 == 0 {
+        tune_bell(mut v.poles[0], v.rate, 93.0 + 135.0 * p.pitch, 0.022)
+        tune_bell(mut v.poles[1], v.rate, 355.0 + 1030.0 * p.color, 0.014)
+        tune_bell(mut v.poles[2], v.rate, 1280.0 + 1130.0 * p.color, 0.009)
+    }
+    let load = 0.26 + p.voice * (0.38 + 0.68 * v.level)
+    let pulse = 0.0
+    if edge > 0 {
+        v.event += 1
+        let fault = if v.event % 24 == 0 { 1.4 * p.grain } else { 0.0 }
+        pulse = if engine_mode { load * (0.45 + 0.12 * noise + 0.08 * wave(turn + 0.25)) }
+            else { load * (0.035 + fault + 0.03 * noise) }
+        v.packet = pulse
+    }
+    v.packet *= 1.0 - (if engine_mode { 275.0 } else { 1800.0 }) / v.rate
+    let body = ring(mut v.poles[0], source, pulse)
+    let mesh = ring(mut v.poles[1], noise * v.packet, -0.53 * pulse)
+    let edge_tone = ring(mut v.poles[2], noise * p.breath, 0.27 * pulse)
+    let order_tone = wave(turn * order + 0.08 * p.grain * wave(turn))
+    let growl = load * (0.22 * wave(turn) + 0.24 * order_tone + 0.075 * wave(turn * order * 2.0))
+    let exhaust = 0.24 * noise * v.packet + source * 0.16
+    Layers { detail: combine(growl + mesh - edge_tone, growl * 0.93 + mesh + edge_tone),
+        bed: combine(body * 0.72 + exhaust, body * 0.90 + exhaust) }
+}

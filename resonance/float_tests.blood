@@ -1,0 +1,80 @@
+namespace resonance
+
+priv fn sample32(wave: [u8], i: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(wave, 58 + 4 * i))
+}
+
+test "IEEE stereo Print agrees with the live scalar path through frame 129, pressure, motion and release" {
+    let a = Motion { at: 129.0 / 48000.0, x: -0.5, y: 0.0, down: true, pressure: 0.25 }
+    let b = Motion { at: 641.0 / 48000.0, x: 0.5, y: -0.125, down: true, pressure: 1.0 }
+    let c = Motion { at: 897.0 / 48000.0, x: 0.25, y: 0.25, down: true, pressure: 0.50 }
+    let rig = Rig { pickup_x: 0.37, pickup_y: -0.14, grip: 0.12, support: 0.31, roughness: 0.55 }
+    let .Some(wave) = print_float([a, b, c], 1024.0 / 48000.0, 2, 0.62, 0.15, 0.73, rig) else { assert false }
+    let data = wave.view_of()
+    assert std.bytes.load_u32_le(data, 0) == 0x46464952
+    assert std.bytes.load_u32_le(data, 4).to_u64() == data.len - 8
+    assert std.bytes.load_u32_le(data, 8) == 0x45564157
+    assert std.bytes.load_u32_le(data, 12) == 0x20746D66
+    assert std.bytes.load_u32_le(data, 16) == 18 && std.bytes.load_u16_le(data, 36) == 0
+    assert std.bytes.load_u16_le(data, 20) == 3 && std.bytes.load_u16_le(data, 22) == 2
+    assert std.bytes.load_u32_le(data, 24) == 48000 && std.bytes.load_u32_le(data, 28) == 384000
+    assert std.bytes.load_u16_le(data, 32) == 8 && std.bytes.load_u16_le(data, 34) == 32
+    assert std.bytes.load_u32_le(data, 38) == 0x74636166 && std.bytes.load_u32_le(data, 42) == 4
+    let frames = std.bytes.load_u32_le(data, 46).to_u64()
+    assert frames > 1024 + 2880 && frames <= 1024 + 288000
+    assert std.bytes.load_u32_le(data, 50) == 0x61746164
+    assert std.bytes.load_u32_le(data, 54).to_u64() == 8 * frames && data.len == 58 + frames * 8
+    let body = Body.new(48000.0)
+    body.control(2, 0.62, 0.15)
+    body.setup(rig)
+    for i in 0..1536 {
+        if i == 129 { body.strike(a.x, a.y, attack(0.73, a.pressure)) }
+        if i >= 129 && i <= 641 {
+            let t = (i - 129).to_f64() / 512.0
+            body.press(-0.5 + t, -0.125 * t, true, 0.25 + 0.75 * t)
+        }
+        if i > 641 && i <= 897 {
+            let t = (i - 641).to_f64() / 256.0
+            body.press(0.5 - 0.25 * t, -0.125 + 0.375 * t, true, 1.0 - 0.5 * t)
+        }
+        if i == 1024 { body.touch(0.25, 0.25, false) }
+        let sample = body.frame()
+        assert sample32(data, 2 * i) == sample.left * 0.25f32
+        assert sample32(data, 2 * i + 1) == sample.right * 0.25f32
+    }
+    assert sample32(data, 258) != 0.0 && sample32(data, 259) != 0.0
+    for i in 0..(frames * 2) {
+        let s = sample32(data, i)
+        assert s.is_finite() && s.abs() <= 0.19501f32
+    }
+    for i in (data.len - 8)..data.len { assert data[i] == 0 }
+}
+
+test "stationary pressure automation changes only the later sound, malformed pressure fails before print" {
+    let p = Motion { at: 0.0, x: 0.1, y: -0.1, down: true }
+    let hold = Motion { at: 0.03, ..p }
+    let push = Motion { pressure: 0.93, ..hold }
+    let .Some(a) = print_float([p, hold], 0.05, 0, 0.5, 0.0, 0.64, Rig {}) else { assert false }
+    let .Some(b) = print_float([p, push], 0.05, 0, 0.5, 0.0, 0.64, Rig {}) else { assert false }
+    assert sample32(a.view_of(), 0) == sample32(b.view_of(), 0)
+    assert sample32(a.view_of(), 4400) != sample32(b.view_of(), 4400)
+    let nan = std.f64.from_bits(0x7FF8000000000000u64)
+    let invalid = Motion { pressure: nan, ..p }
+    assert print_float([invalid], 0.1, 0, 0.2, 0.3, 0.4, Rig {}) is .None
+    assert print_float([p], 0.1, 0, 0.2, 0.3, 0.4, Rig { grip: -0.2 }) is .None
+    assert print_float([p], 0.1, 0, 0.2, 0.3, 0.4, Rig { pickup_x: nan }) is .None
+    assert print_wav([p, Motion { down: false, ..push }], 0.05, 0, 0.2, 0.3, 0.4) is .None
+}
+
+test "rigged PCM24 is the matching IEEE print rounded to signed 24-bit samples" {
+    let p = Motion { at: 0.0, x: 0.05, y: -0.1, down: true, pressure: 0.71 }
+    let rig = Rig { grip: 0.6, pickup_y: 0.63, support: 0.51 }
+    let .Some(a) = print_float([p], 0.05, 0, 0.5, 0.0, 0.64, rig) else { assert false }
+    let .Some(b) = print_pcm24([p], 0.05, 0, 0.5, 0.0, 0.64, rig) else { assert false }
+    let samples = (a.len() - 58) / 4
+    assert samples * 3 == b.len() - 44
+    for i in 0..samples {
+        let value = sample32(a.view_of(), i).to_f64() * 8388608.0
+        assert (value - unpack24(b.view_of(), 44 + 3 * i).to_f64()).abs() <= 0.65
+    }
+}

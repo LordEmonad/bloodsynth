@@ -1,0 +1,151 @@
+namespace studio
+
+test "Shape invariants round trip mappings, MIDI learn, inverted ranges and one reversible drag" {
+    let p = patch(4)
+    p.controls[1].name = "Flutter"
+    p.controls[1].low = 0.9
+    p.controls[1].high = 0.1
+    assert !map_cc(mut p, 1, 64, 127)
+    assert map_cc(mut p, 1, 12, 0)
+    assert p.draft.motion == 0.9
+    assert map_cc(mut p, 128, 12, 127)
+    assert (p.draft.motion - 0.1).abs() < 1e-9
+    let raw = std.json.encode(p)
+    let .Some(copy) = load_patch(raw) else { assert false; return }
+    assert copy.controls[1].name == "Flutter" && copy.controls[1].cc == 12
+    let s = session.Source.take(recipe_input())?
+    let .Some(q) = lab_model(s, move copy) else { assert false; return }
+    for w in [960.0f64, 1280.0] {
+        let l = layout(w, w * 0.66 + 10.0, false)
+        for i in 1..117 {
+            let b = lab_box(l, i)
+            if b.w == 0.0 { continue }
+            assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= l.w && b.y + b.h <= l.h
+            assert shape_hit(l, middle(b)) == i
+        }
+        lab_remember(mut q)
+        q.held = 41
+        lab_drag(mut q, l, middle(lab_box(l, 41)), true)
+        assert q.p.draft.motion == 0.5
+        lab_revert(mut q)
+        assert std.json.encode(q.p) == raw
+    }
+    assert load_patch("{}").is_none()
+    p.draft.fx.pitch = 40.0
+    assert !p.valid()
+    assert load_patch(std.json.encode(p)).is_none()
+}
+
+test "Shape original is a null and every model yields a repeatable finite stereo effect" {
+    let s = session.Source.take(recipe_input())?
+    let .Some(input) = lab_input(s) else { assert false; return }
+    assert input.len() == (13000 * 48000 + 22050) / 44100 * 2
+    for model in 0..17 {
+        let p = patch(model)
+        let .Some(a) = shape_render(input.view_of(), p, .Draft) else { assert false; return }
+        assert a.len() == input.len()
+        if model == 0 { assert a == input }
+        let (peak, rms) = levels(a)
+        assert peak.is_finite() && rms > 0.0
+        p.anchor()
+        let .Some(silent) = shape_render(input.view_of(), p, .Difference) else { assert false; return }
+        for v in silent { assert v == 0.0f32 }
+    }
+}
+
+test "Punch changes only the selected instance, then shared room decay survives outside the cut" {
+    let s = session.Source.take(recipe_input())?
+    let .Some(input) = lab_input(s) else { assert false; return }
+    let p = patch(4)
+    p.draft.fx.room = 0.7
+    p.first = 0.25
+    p.end = 0.7
+    p.punch = true
+    p.stroke = [Stroke { at: 0.0, gain: 0.3 }, Stroke { at: 1.0, gain: 0.9 }]
+    let .Some(a) = shape_render(input.view_of(), p, .Pin) else { assert false; return }
+    let .Some(b) = shape_render(input.view_of(), p, .Draft) else { assert false; return }
+    let .Some(diff) = shape_render(input.view_of(), p, .Difference) else { assert false; return }
+    assert a.len() == b.len() && b.len() == input.len() + 192000
+    let tail = 0.0
+    for i in 0..b.len() {
+        assert diff[i] == b[i] - a[i]
+        if i < 2 * ((input.len() / 2) / 4) { assert diff[i] == 0.0f32 }
+        if i >= input.len() { tail += diff[i].abs().to_f64() }
+    }
+    assert tail > 0.0
+    let .Some(ma) = shape_render(input.view_of(), p, .MatchedPin) else { assert false; return }
+    let .Some(mb) = shape_render(input.view_of(), p, .MatchedDraft) else { assert false; return }
+    let (_, ra) = levels(ma)
+    let (_, rb) = levels(mb)
+    assert ra > 0.0 && (ra - rb).abs() < 1e-6
+}
+
+test "Shape Keep preserves both revisions and falls back to its print if linked audio changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_shape")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/source.wav"
+        let root = "${dir.path()}/takes"
+        let bytes = recipe_input()
+        std.sys.Fs.write(path, bytes)?
+        let s = session.Source.open(bytes.view_of())?
+        s.link_path = path.clone()
+        s.trim(204, 9404)?
+        s.reverse()?
+        let p = patch(16)
+        p.draft.protect = true
+        p.draft.fx.room = 0.2
+        p.anchor()
+        assert keep_shape(root, "before", 0, s, p)? == 1
+        p.vary()
+        p.punch = true
+        assert keep_shape(root, "answer", 1, s, p)? == 2
+        assert keep_shape(root, "answer", 1, s, p)? == 2
+        let a = session.open_keep(root, 1)?
+        let b = session.open_keep(root, 2)?
+        assert a.wav != b.wav
+        assert recall_status(a) == .Verified && recall_status(b) == .Verified
+        bytes[100] ^= 1
+        std.sys.Fs.write(path, bytes)?
+        assert recall_status(b) == .AudioOnly
+        assert session.open_keep(root, 2)?.wav == b.wav
+    }
+}
+
+test "Arrange preserves deliberate silence, placement, rights, project assets and the rendered master" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_arrange")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/shot"
+        let s = session.Source.take(recipe_input())?
+        let .Some(input) = lab_input(s) else { assert false; return }
+        let p = patch(9)
+        p.draft.fx.room = 0.35
+        let .Some(a) = arrange_mix(input.view_of(), p) else { assert false; return }
+        a.at = 3421
+        shot_edit(mut a, 9)
+        assert a.cue == 3421
+        a.at = 5902
+        shot_edit(mut a, 25)
+        a.extra = input.clone()
+        a.motion = [Stroke { at: 0.0, gain: 0.6 }, Stroke { at: 0.75, gain: 1.0 }]
+        assert !shot_collect(a, p, input.view_of(), root, std.u64.MAX).is_empty()
+        a.rights = true
+        assert !shot_collect(a, p, input.view_of(), root, 500).is_empty()
+        assert shot_collect(a, p, input.view_of(), root, std.u64.MAX).is_empty()
+        let take = session.delivery_excerpt("$root/Delivery", "master", 0, a.total)?
+        let .Some(wav) = shot_print(a, 0, a.total) else { assert false; return }
+        let x = session.Source.take(move wav)?
+        let y = session.Source.take(move take)?
+        assert x.frames() == y.frames() && y.frames() == a.total
+        for i in 0..x.frames() {
+            let left = x.sample(i)
+            let right = y.sample(i)
+            assert (left.left - right.left).abs() < 1e-6f32 && (left.right - right.right).abs() < 1e-6f32
+            if i < a.cue || i >= a.total - 4800 { assert left.left == 0.0f32 && left.right == 0.0f32 }
+        }
+        assert read_patch("$root/Delivery/shape.json").is_some()
+        assert !shot_collect(a, p, input.view_of(), root, std.u64.MAX).is_empty()
+        let _ = session.verify_delivery("$root/Delivery")?
+    }
+}

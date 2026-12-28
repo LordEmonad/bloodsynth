@@ -1,0 +1,201 @@
+/// A bounded event and resonator bank driven by one linked stereo selection.
+namespace resonance
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum World { Scrape, Roll, Stick, Tear, Break, Engine, Gear, Wind, Water, Fire, Cloud, Creature }
+
+@derive(Copy, Eq, Show)
+pub enum WorldError { Source, Parameter, Range }
+
+@derive(Copy, Eq, Show)
+pub enum WorldStem { Mix, Detail, Bed }
+
+@derive(std.Json)
+pub struct Shape {
+    pub seed: u64 = 41
+    pub motion: f64 = 0.5
+    pub grain: f64 = 0.5
+    pub color: f64 = 0.5
+    pub pitch: f64 = 0.5
+    pub breath: f64 = 0.35
+    pub voice: f64 = 0.7
+    pub answer: f64 = 0.5
+    pub protect: bool = false
+}
+
+priv fn legal_shape(p: Shape) -> bool {
+    legal_control(p.motion) && legal_control(p.grain) && legal_control(p.color) &&
+    legal_control(p.pitch) && legal_control(p.breath) && legal_control(p.voice) && legal_control(p.answer)
+}
+
+/// Fractional turn in units of 1/(60 * 1000 * rate). Crossings are signed.
+/// The half-open boundary convention is reversible even at a stopped rotation.
+@derive(Copy)
+pub struct Shaft {
+    priv position: i64 = 0
+    priv period: i64
+    priv teeth: i64
+}
+
+pub fn Shaft.new(rate: u32, teeth: u64) -> Shaft fails { WorldError } {
+    if rate < 8000 || rate > 384000 || teeth == 0 || teeth > 128 { fail .Range }
+    Shaft { period: 60000 * rate.to_i64(), teeth: teeth.to_i64() }
+}
+
+pub fn Shaft.tick(mut s: Shaft, milli_rpm: i64) -> i64 {
+    let old = s.position * s.teeth / s.period
+    s.position += std.num.clamp(milli_rpm, -12000000i64, 12000000i64)
+    let wrap = 0i64
+    if s.position >= s.period { s.position -= s.period; wrap = s.teeth }
+    if s.position < 0 { s.position += s.period; wrap = -s.teeth }
+    wrap + s.position * s.teeth / s.period - old
+}
+
+pub fn Shaft.phase(s: Shaft) -> f64 { s.position.to_f64() / s.period.to_f64() }
+
+@derive(Copy)
+priv struct Bell {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    a: f64 = 0.0
+    b: f64 = 0.0
+    gain: f64 = 0.0
+}
+
+priv fn tune_bell(mut b: Bell, rate: f64, hz: f64, seconds: f64) {
+    let angle = TURN * std.num.min(0.44, hz / rate)
+    let r = std.f64.exp(-1.0 / (rate * seconds))
+    b.a = r * std.f64.cos(angle)
+    b.b = r * std.f64.sin(angle)
+    b.gain = (1.0 - r) * 2.0
+}
+
+priv fn ring(mut b: Bell, continuous: f64, kick: f64) -> f64 {
+    let v = b.x + kick + b.gain * continuous
+    b.x = b.a * v - b.b * b.y
+    b.y = b.b * v + b.a * b.y
+    b.y
+}
+
+@derive(Copy)
+priv struct WorldPair { left: f64 = 0.0, right: f64 = 0.0 }
+
+@derive(Copy)
+priv struct Layers { detail: WorldPair = WorldPair {}, bed: WorldPair = WorldPair {} }
+
+pub struct WorldVoice {
+    priv kind: World
+    priv rate: f64
+    priv frames: u64
+    priv at: u64 = 0
+    priv shaft: Shaft
+    priv poles: [Bell; 8] = [Bell {}; 8]
+    priv gain: f64
+    priv level: f64 = 0.0
+    priv phase: f64 = 0.0
+    priv friction: f64 = 0.0
+    priv packet: f64 = 0.0
+    priv event: u64 = 0
+    priv tracks: Vec<Guide>
+    priv stride: u64
+    priv pitch: f64 = 0.0
+    priv voiced: f64 = 0.0
+    priv air: f64 = 0.0
+    priv hiss: f64 = 0.0
+    priv lobes: [Drop; 12] = [Drop {}; 12]
+    priv field: Excitation = Excitation {}
+}
+
+/// Control-thread preparation. Retain the same immutable source across render calls.
+pub fn WorldVoice.new(input: [f32], rate: u32, kind: World) -> WorldVoice fails { WorldError } {
+    check_audio(input, rate, SAMPLE_LIMIT) catch { _ => fail .Source }
+    let frames = input.len / 2
+    let stride = rate.to_u64() / 80
+    let tracks = Vec.new<Guide>()
+    let peak = 0.0
+    for x in input { peak = std.num.max(peak, x.to_f64().abs()) }
+    if kind == .Creature {
+        let start: u64 = 0
+        while start < frames {
+            let length = std.num.min(frames, stride * 3)
+            let first = std.num.min(start, frames - length)
+            tracks.push(estimate(input[(2 * first)..(2 * (first + length))], rate))
+            start += stride
+        }
+    }
+    let onset = frames / 50
+    if kind == .Break && peak > 1e-6 {
+        for j in 0..frames {
+            if std.num.max(input[2 * j].abs(), input[2 * j + 1].abs()).to_f64() > 0.16 * peak {
+                onset = j
+                break
+            }
+        }
+    }
+    let teeth = if kind == .Engine { 2u64 } else if kind == .Roll { 7u64 } else { 24u64 }
+    WorldVoice {
+        kind, rate: rate.to_f64(), frames, stride, tracks: move tracks, shaft: Shaft.new(rate, teeth)?,
+        gain: 0.70 / std.num.max(0.015, peak), field: Excitation { onset }
+    }
+}
+
+priv fn combine(l: f64, r: f64) -> WorldPair { WorldPair { left: l, right: r } }
+priv fn wave(phase: f64) -> f64 { std.f64.sin(TURN * phase) }
+priv fn tame(x: f64) -> f64 { x / std.f64.sqrt(1.0 + x * x) }
+priv fn soften(x: f64) -> f64 {
+    let v = std.num.clamp(x, 0.0, 1.0)
+    v * v * (3.0 - 2.0 * v)
+}
+
+/// Parameter changes take effect on the next block. The resonators update on
+/// a fixed 32-frame clock. The last block ends exactly at the selected boundary.
+priv fn render_world_v1(mut v: WorldVoice, input: [f32], p: Shape, stem: WorldStem, mut out: [f32]) -> bool {
+    if !legal_shape(p) || input.len != v.frames * 2 || out.len % 2 != 0 || out.len / 2 > v.frames - v.at { return false }
+    for j in 0..(out.len / 2) {
+        let i = v.at
+        let u = i.to_f64() / v.frames.to_f64()
+        let l = input[2 * i].to_f64() * v.gain
+        let r = input[2 * i + 1].to_f64() * v.gain
+        let mono = 0.56 * l + 0.44 * r
+        let volume = std.num.max(l.abs(), r.abs())
+        let follow = if volume > v.level { 600.0 } else { 28.0 }
+        v.level += (volume - v.level) * follow / v.rate
+        let noise = 2.0 * scatter(p.seed, i) - 1.0
+        let layers = match v.kind {
+            .Engine | .Gear => rotating(mut v, p, mono, noise),
+            .Wind | .Water | .Fire | .Cloud => atmosphere(mut v, input, p, mono, noise),
+            .Creature => creature(mut v, p, mono, u),
+            _ => material(mut v, p, mono, noise, u)
+        }
+        let fade = soften(i.to_f64() * 1600.0 / v.rate) * soften((v.frames - 1 - i).to_f64() * 90.0 / v.rate)
+        let d = if stem == .Bed { 0.0 } else { 0.45 * fade }
+        let b = if stem == .Detail { 0.0 } else { 0.45 * fade }
+        let dry = if v.kind == .Creature && u < 0.5 && p.protect { 0.07 * 0.7 } else { 0.07 * p.voice }
+        out[2 * j] = (d * tame(layers.detail.left) + b * tame(layers.bed.left + dry * l)).to_f32()
+        out[2 * j + 1] = (d * tame(layers.detail.right) + b * tame(layers.bed.right + dry * r)).to_f32()
+        v.at += 1
+    }
+    true
+}
+
+pub fn world_stem(input: [f32], rate: u32, kind: World, p: Shape, stem: WorldStem) -> Vec<f32> fails { WorldError } {
+    if !legal_shape(p) { fail .Parameter }
+    let v = WorldVoice.new(input, rate, kind)?
+    let out = Vec.filled<f32>(input.len, 0.0)
+    if !v.render(input, p, stem, mut out.items.slice_mut(0, input.len)) { fail .Range }
+    out
+}
+
+pub fn world(input: [f32], rate: u32, kind: World, p: Shape) -> Vec<f32> fails { WorldError } {
+    world_stem(input, rate, kind, p, .Mix)?
+}
+
+/// Exact replay for externally saved Shape/v1 prints. The historical DSP,
+/// including its gain staging and coefficient clock, remains in render_world_v1.
+pub fn world_legacy(input: [f32], rate: u32, kind: World, p: Shape) -> Vec<f32> fails { WorldError } {
+    if !legal_shape(p) { fail .Parameter }
+    let v = WorldVoice.new(input, rate, kind)?
+    let out = Vec.filled<f32>(input.len, 0.0)
+    if !render_world_v1(mut v, input, p, .Mix, mut out.items.slice_mut(0, input.len)) { fail .Range }
+    out
+}

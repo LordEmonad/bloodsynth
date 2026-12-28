@@ -1,0 +1,45 @@
+/// Bloodsynth's Fold mark. Distances use a 1024 unit canvas, y increasing down.
+namespace bundle
+
+priv fn unit(v: f64) -> f64 { std.num.clamp(v, 0.0, 1.0) }
+
+/// The wave tapers into the edge of the disc. Convert its vertical offset
+/// to a distance along the normal so the steep centre stays smooth.
+priv fn coverage(x: f64, y: f64, aa: f64, tiny: bool) -> f64 {
+    let radius = 432.0
+    let disc = unit(0.5 + (radius - std.f64.sqrt(x * x + y * y)) / aa)
+    if disc == 0.0 { return 0.0 }
+    let u = x / radius
+    let fall = unit(1.0 - u * u)
+    let center = 1.35 * x * fall * fall
+    let thickness = radius * (if tiny { 0.20 } else { 0.155 }) * fall * std.f64.sqrt(fall)
+    let slope = 1.35 * fall * (1.0 - 5.0 * u * u)
+    disc * unit(0.5 + ((y - center).abs() - thickness) / (aa * std.f64.sqrt(1.0 + slope * slope)))
+}
+
+/// Sample coverage only. Straight red at partial alpha keeps the contour
+/// free of a dark fringe on light wallpaper and in the translucent Dock.
+priv fn raster(side: u64) -> Vec<u8> {
+    let grid = if side <= 256 { 256 / side } else { 1u64 }
+    let step = 1024.0 / (side * grid).to_f64()
+    let samples = (grid * grid).to_f64()
+    let bytes = Vec.with_capacity<u8>(side * side * 4)
+    for y in 0..side {
+        for x in 0..side {
+            let a = 0.0f64
+            for j in 0..grid {
+                for i in 0..grid {
+                    let px = ((x * grid + i).to_f64() + 0.5) * step - 512.0
+                    let py = ((y * grid + j).to_f64() + 0.5) * step - 512.0
+                    a += coverage(px, py, step, side <= 32)
+                }
+            }
+            let alpha = (255.0 * a / samples + 0.5).to_u8()
+            bytes.push(if alpha == 0 { 0u8 } else { 255u8 })
+            bytes.push(if alpha == 0 { 0u8 } else { 50u8 })
+            bytes.push(if alpha == 0 { 0u8 } else { 40u8 })
+            bytes.push(alpha)
+        }
+    }
+    bytes
+}

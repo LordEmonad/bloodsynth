@@ -1,0 +1,367 @@
+/// Same-process AUv2 Cocoa editor. One autoreleased child view per request.
+/// The view retains its action target. That target owns a main-loop timer
+/// and invalidates it on deallocation. No editor state enters the render path.
+namespace au
+
+priv const WIDTH: u32 = 580
+priv const HEIGHT: u32 = 374
+priv const CONTROLS: u64 = 24
+priv const LABELS: u64 = 96
+priv const SHOWN: u64 = 160
+
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+priv extern service Ui {
+    @objc_class("NSView") priv fn view() -> Obj
+    @objc_class("NSApplication") priv fn app() -> Obj
+    @objc("sharedApplication") priv fn shared(k: Obj) -> Obj
+    @objc_class("NSObject") priv fn object() -> Obj
+    @objc_class("NSColor") priv fn color() -> Obj
+    @objc_class("NSFont") priv fn font() -> Obj
+    @objc_class("NSAppearance") priv fn appearance() -> Obj
+    @objc("appearanceNamed:") priv fn named(k: Obj, value: Obj) -> Obj
+    @objc("setAppearance:") priv fn apply(o: Obj, value: Obj)
+    @objc("colorWithSRGBRed:green:blue:alpha:") priv fn rgb(k: Obj, r: f64, g: f64, b: f64, a: f64) -> Obj
+    @objc("setBackgroundColor:") priv fn background(o: Obj, value: Obj)
+    @objc("setDrawsBackground:") priv fn draws(o: Obj, x: bool)
+    @objc("setTrackFillColor:") priv fn track(o: Obj, value: Obj)
+    @objc("setTextColor:") priv fn ink(o: Obj, value: Obj)
+    @objc("boldSystemFontOfSize:") priv fn bold(k: Obj, size: f64) -> Obj
+    @objc("setFont:") priv fn typeface(o: Obj, value: Obj)
+    @objc_class("NSString") priv fn string() -> Obj
+    @objc("stringWithUTF8String:") priv fn text(k: Obj, name: std.ffi.CStr) -> Obj
+    @objc_class("NSTextField") priv fn field() -> Obj
+    @objc("labelWithString:") priv fn label(k: Obj, name: Obj) -> Obj
+    @objc("setStringValue:") priv fn set_text(o: Obj, value: Obj)
+    @objc_class("NSSlider") priv fn slider() -> Obj
+    @objc_class("NSPopUpButton") priv fn menu() -> Obj
+    @objc("alloc") priv fn alloc(k: Obj) -> Obj
+    @objc("initWithFrame:") priv fn frame(o: Obj, move rect: Rect) -> Obj
+    @objc("initWithFrame:pullsDown:") priv fn popup(o: Obj, move rect: Rect, down: bool) -> Obj
+    @objc("setFrame:") priv fn size(o: Obj, move rect: Rect)
+    @objc("addSubview:") priv fn add(o: Obj, view: Obj)
+    @objc_class("NSWindow") priv fn panel() -> Obj
+    @objc("initWithContentRect:styleMask:backing:defer:") priv fn init_panel(o: Obj, move rect: Rect, style: u64, backing: u64, lazy: bool) -> Obj
+    @objc("setContentView:") priv fn content(panel: Obj, view: Option<Obj>)
+    @objc("isVisible") priv fn visible(panel: Obj) -> bool
+    @objc("release") priv fn release(o: Obj)
+    @objc("setTag:") priv fn tag(o: Obj, i: u64)
+    @objc("tag") priv fn index(o: Obj) -> u64
+    @objc("setAction:") priv fn action(o: Obj, sel: Obj)
+    @objc("setTarget:") priv fn target(o: Obj, action: Option<Obj>)
+    @objc("setContinuous:") priv fn continuous(o: Obj, x: bool)
+    @objc("setMaxValue:") priv fn max(o: Obj, x: f64)
+    @objc("setDoubleValue:") priv fn level(o: Obj, x: f64)
+    @objc("doubleValue") priv fn read(o: Obj) -> f64
+    @objc("addItemWithTitle:") priv fn item(o: Obj, text: Obj)
+    @objc("selectItemAtIndex:") priv fn select(o: Obj, i: u64)
+    @objc("indexOfSelectedItem") priv fn selected(o: Obj) -> u64
+    @objc("setAccessibilityLabel:") priv fn accessibility(o: Obj, text: Obj)
+    @objc("sendAction:to:") priv fn send(o: Obj, sel: Obj, target: Obj) -> bool
+    priv fn new_class(k: Obj, name: std.ffi.CStr, n: u64) -> Option<Obj> = "objc_allocateClassPair"
+    priv fn register(k: Obj) = "objc_registerClassPair"
+    priv fn dispose(k: Obj) = "objc_disposeClassPair"
+    priv fn selector(name: std.ffi.CStr) -> Obj = "sel_registerName"
+    priv fn bind(k: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>, enc: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("bsau_adjust") priv fn imp() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
+    priv fn make(k: Obj, bytes: u64) -> Option<Obj> = "class_createInstance"
+    priv fn extra(o: Obj) -> u64 = "object_getIndexedIvars"
+    priv fn pool() -> Obj = "objc_autoreleasePoolPush"
+    priv fn drain(pool: Obj) = "objc_autoreleasePoolPop"
+    @objc("autorelease") priv fn autorelease(o: Obj) -> Obj
+    @objc("init") priv fn init(o: Obj) -> Obj
+    @objc("window") priv fn window(o: Obj) -> Option<Obj>
+    @objc("target") priv fn owner(o: Obj) -> Option<Obj>
+    @objc("retain") priv fn retain(o: Obj) -> Obj
+    @objc_class("NSThread") priv fn thread() -> Obj
+    @objc("isMainThread") priv fn main_thread(k: Obj) -> bool
+    @objc_super("mouseDown:") priv fn begin(slider: Obj, k: Obj, event: Obj)
+    @c_symbol("bsau_begin") priv fn begin_ptr() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
+    @objc("viewWithTag:") priv fn by_tag(o: Obj, tag: u64) -> Option<Obj>
+    @objc_class("NSBundle") priv fn package() -> Obj
+    @objc("bundleWithURL:") priv fn bundle(k: Obj, url: Obj) -> Option<Obj>
+    @objc("principalClass") priv fn principal(bundle: Obj) -> Option<Obj>
+    @objc("load") priv fn load(o: Obj) -> bool
+    priv fn runtime_class(name: Obj) -> Option<Obj> = "NSClassFromString"
+    @objc("classNamed:") priv fn named_class(o: Obj, name: Obj) -> Option<Obj>
+    @objc("interfaceVersion") priv fn version(o: Obj) -> u32
+    @objc("uiViewForAudioUnit:withSize:") priv fn create(o: Obj, unit: u64, move size: Preferred) -> Option<Obj>
+    priv fn attach(v: Obj, key: Obj, value: Option<Obj>, policy: u64) = "objc_setAssociatedObject"
+    priv fn existing(name: std.ffi.CStr) -> Option<Obj> = "objc_lookUpClass"
+    priv fn protocol(name: std.ffi.CStr) -> Option<Obj> = "objc_getProtocol"
+    priv fn adopt(k: Obj, proto: Obj) -> bool = "class_addProtocol"
+    priv fn conforms(k: Obj, proto: Obj) -> bool = "class_conformsToProtocol"
+    priv fn install(k: Obj, sel: Obj, imp: u64, enc: std.ffi.CStr) -> bool = "class_addMethod"
+    priv fn destroy(@ptr pair: [u64], cmd: Obj) = "objc_msgSendSuper"
+    priv fn lock(k: Obj) -> i32 = "objc_sync_enter"
+    priv fn unlock(k: Obj) -> i32 = "objc_sync_exit"
+    @c_symbol("bsau_create_view") priv fn view_ptr() -> std.ffi.CFn<fn(Obj, Obj, u64, f64, f64) -> u64>
+    @c_symbol("bsau_version") priv fn version_ptr() -> std.ffi.CFn<fn(Obj, Obj) -> u32>
+    @c_symbol("bsau_name") priv fn name_ptr() -> std.ffi.CFn<fn(Obj, Obj) -> Obj>
+    @c_symbol("bsau_dealloc") priv fn dealloc_ptr() -> std.ffi.CFn<fn(Obj, Obj) -> ()>
+    @c_symbol("bsau_tick") priv fn tick_ptr() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    priv fn current() -> u64 = "CFRunLoopGetCurrent"
+    priv fn now() -> f64 = "CFAbsoluteTimeGetCurrent"
+    priv fn timer(allocator: u64, at: f64, interval: f64, flags: u64, order: i64, cb: u64, @ptr ctx: [u64]) -> u64 = "CFRunLoopTimerCreate"
+    priv fn add_timer(loop_id: u64, timer: u64, mode: Obj) = "CFRunLoopAddTimer"
+    priv fn invalidate(timer: u64) = "CFRunLoopTimerInvalidate"
+    priv fn from_id(name: u64) -> u64 = "CFBundleGetBundleWithIdentifier"
+    priv fn location(bundle: u64) -> u64 = "CFBundleCopyBundleURL"
+    priv fn set_param(listener: u64, sender: u64, @ptr param: [u64], x: f32, offset: u32) -> i32 = "AUParameterSet"
+    priv fn gesture(listener: u64, sender: u64, @ptr event: [u64]) -> i32 = "AUEventListenerNotify"
+    priv fn notify(listener: u64, sender: u64, @ptr param: [u64]) -> i32 = "AUParameterListenerNotify"
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Preferred { w: f64, h: f64 }
+
+priv fn obj(slot: u64) -> Obj needs { Native } { Obj { raw: get(slot) } }
+
+priv fn title(s: str) -> Obj needs { Ui } {
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(s) ?? c""
+        return Ui.text(Ui.string(), text)
+    }
+}
+
+priv fn box(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+
+priv fn label(view: Obj, s: str, move rect: Rect) -> Obj needs { Ui } {
+    let o = Ui.label(Ui.field(), title(s))
+    Ui.size(o, move rect)
+    Ui.add(view, o)
+    o
+}
+
+
+// Register each process-wide class once. A host can request the property
+// from several instances before a single editor is made.
+priv fn register_editor(bundle: u64) -> bool needs { Ui, Presets } {
+    let key = Ui.object()
+    if Ui.lock(key) != 0 { return false }
+    defer { let _ = Ui.unlock(key) }
+    if Ui.existing(c"BloodsynthAUSlider11").is_none() {
+        let slider = Ui.new_class(Ui.slider(), c"BloodsynthAUSlider11", 0) ?? return false
+        if !Ui.bind(slider, Ui.selector(c"mouseDown:"), Ui.begin_ptr(), c"v@:@") {
+            Ui.dispose(slider)
+            return false
+        }
+        Ui.register(slider)
+        // The Objective-C runtime keeps registered classes for process life.
+        // Keep their method implementations available for the same lifetime.
+        let _ = Presets.retain(bundle)
+    }
+    if Ui.existing(c"BloodsynthAUController11").is_none() {
+        let ctor = Ui.new_class(Ui.object(), c"BloodsynthAUController11", 0) ?? return false
+        if !Ui.bind(ctor, Ui.selector(c"adjustBloodsynth:"), Ui.imp(), c"v@:@") ||
+            !Ui.install(ctor, Ui.selector(c"dealloc"), Ui.dealloc_ptr().raw(), c"v@:") {
+            Ui.dispose(ctor)
+            return false
+        }
+        Ui.register(ctor)
+    }
+    if Ui.existing(c"BloodsynthAUViewFactory11").is_some() { return true }
+    let k = Ui.new_class(Ui.object(), c"BloodsynthAUViewFactory11", 0) ?? return false
+    if !Ui.install(k, Ui.selector(c"interfaceVersion"), Ui.version_ptr().raw(), c"I@:") ||
+        !Ui.install(k, Ui.selector(c"description"), Ui.name_ptr().raw(), c"@@:") ||
+        !Ui.install(k, Ui.selector(c"uiViewForAudioUnit:withSize:"), Ui.view_ptr().raw(), c"@@:^v{CGSize=dd}") {
+        Ui.dispose(k)
+        return false
+    }
+    if Ui.protocol(c"AUCocoaUIBase") is .Some(base) {
+        if !Ui.adopt(k, base) { Ui.dispose(k); return false }
+    }
+    Ui.register(k)
+    true
+}
+
+priv fn publish_view(out: u64) -> bool needs { Ui, CF, Presets, std.Unsafe } {
+    let identifier = CF.key(0, c"local.bloodsynth.instrument.au", 0x08000100)
+    if identifier == 0 { return false }
+    defer CF.release(identifier)
+    let bundle = Ui.from_id(identifier)
+    if bundle == 0 || !register_editor(bundle) { return false }
+    let location = Ui.location(bundle)
+    if location == 0 { return false }
+    let name = CF.key(0, c"BloodsynthAUViewFactory11", 0x08000100)
+    if name == 0 { CF.release(location); return false }
+    let data = std.ffi.MutPtr.from_raw<u64>(out)
+    data.write(location)
+    data.write_at(1, name)
+    true
+}
+
+@c_fn("bsau_version")
+pub fn interface_version(_receiver: Obj, _sel: Obj) -> u32 { 0 }
+
+@c_fn("bsau_name")
+pub fn editor_name(_receiver: Obj, _sel: Obj) -> Obj {
+    provide { Ui } { title("Bloodsynth") }
+}
+
+@c_fn("bsau_dealloc")
+pub fn release_editor(receiver: Obj, cmd: Obj) {
+    provide { Ui, Native, CF } {
+        let p = Ui.extra(receiver)
+        let timer = get(p + 16)
+        if timer != 0 { Ui.invalidate(timer); CF.release(timer) }
+        Ui.destroy([receiver.raw, Ui.object().raw], cmd)
+    }
+}
+
+@c_fn("bsau_tick")
+pub fn editor_tick(_timer: u64, p: u64) {
+    provide { Ui, Native, Probe } {
+        if Ui.window(obj(p + 8)).is_some() { refresh_editor(p) }
+    }
+}
+
+priv fn refresh_editor(p: u64) needs { Ui, Native, Probe } {
+    let unit = get(p)
+    for i in 0..8 {
+        let x = 0.0f32
+        if Probe.value(unit, i.to_u32(), 0, 0, mut x) != 0 || !valid_parameter(i.to_u32(), x) { continue }
+        let bits = 1 + x.to_bits().to_u64()
+        if get(p + SHOWN + i * 8) == bits { continue }
+        put(p + SHOWN + i * 8, bits)
+        let control = obj(p + CONTROLS + i * 8)
+        if i == 0 { Ui.select(control, x.to_u64()) }
+        else {
+            Ui.level(control, x.to_f64())
+            let value = (x * 1000.0f32 + 0.5f32).to_u64()
+            Ui.set_text(obj(p + LABELS + 8 * i), title("${value/10}.${value%10}%"))
+        }
+    }
+}
+
+// Bracket each pointer drag once even when the continuous control sends
+// many values. Keyboard and accessibility actions form discrete gestures.
+@c_fn("bsau_begin")
+pub fn begin_slider(slider: Obj, _cmd: Obj, event: Obj) {
+    provide { Ui, Native } {
+        let k = Ui.existing(c"BloodsynthAUSlider11") ?? return
+        let target = Ui.owner(slider) ?? return
+        let tag = Ui.index(slider)
+        if tag < 101 || tag > 107 { return }
+        let owner = Ui.retain(target)
+        defer Ui.release(owner)
+        let p = Ui.extra(owner)
+        let view = Ui.retain(obj(p + 8))
+        defer Ui.release(view)
+        let unit = get(p)
+        put(p + 224, tag)
+        let _ = Ui.gesture(0, 0, [1u64, unit, tag - 100, 0u64])
+        Ui.begin(slider, k, event)
+        let _ = Ui.gesture(0, 0, [2u64, unit, tag - 100, 0u64])
+        put(p + 224, 0)
+    }
+}
+
+@c_fn("bsau_adjust")
+pub fn adjust(receiver: Obj, _cmd: Obj, sender: Obj) {
+    provide { Ui, Native, Probe, CF, Presets } {
+        let p = Ui.extra(receiver)
+        let unit = get(p)
+        let tag = Ui.index(sender)
+        if tag < 100 || tag > 108 { return }
+        let i = tag - 100
+        if i == 8 {
+            let index = Ui.selected(sender)
+            if index == 0 || index > 12 { return }
+            let name = preset_name(index-1)
+            if name == 0 { return }
+            defer CF.release(name)
+            if Probe.set(unit, 36, 0, 0, [index-1, name], 16) == 0 {
+                for j in 0..8 { let _ = Ui.notify(0, 0, [unit, j, 0u64]) }
+            }
+            Ui.select(sender, 0)
+        } else {
+            let x = if i == 0 { Ui.selected(sender).to_f32() } else { Ui.read(sender).to_f32() }
+            if valid_parameter(i.to_u32(), x) {
+                let discrete = get(p + 224) != tag
+                if discrete { let _ = Ui.gesture(0, 0, [1u64, unit, i, 0u64]) }
+                let _ = Ui.set_param(0, 0, [unit, i, 0u64], x, 0)
+                if discrete { let _ = Ui.gesture(0, 0, [2u64, unit, i, 0u64]) }
+            }
+            put(p + SHOWN + i * 8, 0)
+        }
+        refresh_editor(p)
+    }
+}
+
+// On Apple silicon an NSSize argument occupies the first two floating
+// point registers. This fixed-size view accepts but ignores the preference.
+@c_fn("bsau_create_view")
+pub fn make_editor(_receiver: Obj, _sel: Obj, unit: u64, _w: f64, _h: f64) -> u64 {
+    provide { Ui, Native, Probe } {
+        if unit == 0 || !Ui.main_thread(Ui.thread()) { return 0 }
+        let k = Ui.existing(c"BloodsynthAUController11") ?? return 0
+        let target = Ui.make(k, 232) ?? return 0
+        defer Ui.release(target)
+        let p = Ui.extra(target)
+        let view = Ui.frame(Ui.alloc(Ui.view()), box(0.0, 0.0, WIDTH.to_f64(), HEIGHT.to_f64()))
+        put(p, unit)
+        put(p + 8, view.raw)
+        let selector = Ui.selector(c"adjustBloodsynth:")
+        Ui.attach(view, selector, .Some(target), 1)
+        draw_editor(view, target, p, selector)
+        refresh_editor(p)
+        let timer = Ui.timer(0, Ui.now() + 0.06, 0.06, 0, 0, Ui.tick_ptr().raw(), [0u64, p, 0u64, 0u64, 0u64])
+        if timer != 0 {
+            put(p + 16, timer)
+            Ui.add_timer(Ui.current(), timer, title("kCFRunLoopDefaultMode"))
+        }
+        Ui.autorelease(view).raw
+    }
+}
+
+priv fn draw_editor(view: Obj, target: Obj, p: u64, selector: Obj) needs { Ui, Native } {
+    Ui.apply(view, Ui.named(Ui.appearance(), title("NSAppearanceNameDarkAqua")))
+    let bg = label(view, "", box(0.0, 0.0, WIDTH.to_f64(), HEIGHT.to_f64()))
+    Ui.background(bg, Ui.rgb(Ui.color(), 0.076, 0.067, 0.093, 1.0))
+    Ui.draws(bg, true)
+    let accent = Ui.rgb(Ui.color(), 1.0, 0.33, 0.39, 1.0)
+    let brand = label(view, "Bloodsynth", box(22.0, 319.0, 176.0, 36.0))
+    Ui.typeface(brand, Ui.bold(Ui.font(), 24.0))
+    Ui.ink(brand, accent)
+    let _ = label(view, "Engine", box(22.0, 287.0, 85.0, 21.0))
+    let _ = label(view, "AU   /   MIDI + MPE", box(412.0, 287.0, 147.0, 21.0))
+    let slider_class = Ui.existing(c"BloodsynthAUSlider11") ?? Ui.slider()
+    let names = ["Engine", "Color", "Motion", "Drive", "Release", "Spread", "Output", "Beat pulse", "Load preset"]
+    for i in 0..9 {
+        let control = if i == 8 {
+            let m = Ui.popup(Ui.alloc(Ui.menu()), box(337.0, 321.0, 222.0, 27.0), false)
+            Ui.item(m, title("Load preset…"))
+            for j in 0..12 { Ui.item(m, title(resonance.voice_name(j / 3, j % 3))) }
+            m
+        } else if i == 0 {
+            let m = Ui.popup(Ui.alloc(Ui.menu()), box(123.0, 285.0, 222.0, 27.0), false)
+            for name in ["Subtractive", "Wavetable", "Additive", "FM"] { Ui.item(m, title(name)) }
+            m
+        } else {
+            let y = 286.0 - i.to_f64() * 37.0
+            let _ = label(view, names[i], box(22.0, y, 98.0, 21.0))
+            let val = label(view, "", box(477.0, y, 88.0, 21.0))
+            put(p + LABELS + 8 * i, val.raw)
+            let slider = Ui.frame(Ui.alloc(slider_class), box(125.0, y, 330.0, 23.0))
+            Ui.max(slider, 1.0)
+            Ui.track(slider, accent)
+            Ui.continuous(slider, true)
+            slider
+        }
+        Ui.accessibility(control, title(names[i]))
+        Ui.tag(control, 100 + i)
+        Ui.target(control, .Some(target))
+        Ui.action(control, selector)
+        put(p + CONTROLS + 8 * i, control.raw)
+        Ui.add(view, control)
+        Ui.release(control)
+    }
+}

@@ -1,0 +1,139 @@
+/// Offline analysis reads immutable, finite stereo sources through the same
+/// WAV path as Source. It never starts a device or alters input samples.
+namespace bloodsynth
+
+priv fn analysis_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  analyze INPUT.wav       Print signal QA, spectrum, chroma, partials and onsets as JSON\n")?
+    std.sys.Stdio.write_out("    --section NAME START_S END_S   --stem NAME STEM.wav   Repeat for spans and aligned stems\n")?
+    std.sys.Stdio.write_out("    --align REFERENCE.wav [--lag-ms N]   Positive offset means INPUT.wav arrives late\n")?
+    std.sys.Stdio.write_out("    --at SECONDS   --chord 0,4,7   --f0 HZ   --fps NUM DEN   Export stereo RMS keys\n")?
+    std.sys.Stdio.write_out("    --spectrogram NEW.png | --seam NEW.png   Save one diagnostic image\n")?
+    std.sys.Stdio.write_out("    --loop | --allow-in --allow-out   --lufs MIN MAX   --ceiling DBTP   --strict\n")?
+}
+
+priv struct AnalysisStem { name: str, path: str }
+
+priv struct AnalysisOptions {
+    spans: Vec<cinema.SectionMark> = []
+    stems: Vec<AnalysisStem> = []
+    align: str = ""
+    lag: f64 = 250.0
+    chord: Vec<u32> = []
+    at: f64 = -1.0
+    f0: f64 = 0.0
+    num: u32 = 0
+    den: u32 = 1
+    image: str = ""
+    seam: bool = false
+    strict: bool = false
+    gate: cinema.AudioGateConfig = cinema.AudioGateConfig {}
+    qa: cinema.AudioQaConfig = cinema.AudioQaConfig {}
+}
+
+priv fn analysis_arg(args: Vec<str>, i: u64) -> str fails { UsageFault } {
+    let x = arg(args, i)?
+    if x.starts_with("--") { fail .Option }
+    x
+}
+
+priv fn analysis_val(args: Vec<str>, i: u64, low: f64, high: f64) -> f64 fails { UsageFault } {
+    let x = std.num.parse_f64(arg(args, i)?) ?? fail UsageFault.Number
+    if !x.is_finite() || x < low || x > high { fail .Number }
+    x
+}
+
+priv fn analysis_options(args: Vec<str>) -> AnalysisOptions fails { UsageFault } {
+    let opts = AnalysisOptions {}
+    let seen = Vec.new<str>()
+    let i = 2u64
+    while i < args.len() {
+        let k = args[i]
+        i += 1
+        if k == "--section" {
+            let label = analysis_arg(args, i)?
+            if opts.spans.len() >= 32 || label.len() > 128 { fail .Option }
+            for m in opts.spans { if m.name == label { fail .Option } }
+            let start = analysis_val(args, i + 1, 0.0, 86400.0)?
+            let end = analysis_val(args, i + 2, start, 86400.0)?
+            if end <= start { fail .Number }
+            opts.spans.push(cinema.SectionMark { name: move label, start_s: start, end_s: end })
+            i += 3
+            continue
+        }
+        if k == "--stem" {
+            let label = analysis_arg(args, i)?
+            if opts.stems.len() >= 16 || label.len() > 128 { fail .Option }
+            for s in opts.stems { if s.name == label { fail .Option } }
+            opts.stems.push(AnalysisStem { name: move label, path: analysis_arg(args, i + 1)? })
+            i += 2
+            continue
+        }
+        if seen.contains(k) { fail .Option }
+        seen.push(k.clone())
+        if k == "--strict" { opts.strict = true; continue }
+        if k == "--loop" { opts.qa.is_loop = true; continue }
+        if k == "--allow-in" { opts.qa.allow_sof_hard_cut = true; continue }
+        if k == "--allow-out" { opts.qa.allow_eof_hard_cut = true; continue }
+        if k == "--lufs" {
+            opts.gate.min_lufs = analysis_val(args, i, -120.0, 24.0)?.to_f32()
+            opts.gate.max_lufs = analysis_val(args, i + 1, opts.gate.min_lufs.to_f64(), 24.0)?.to_f32()
+            i += 2
+            continue
+        }
+        if k == "--fps" {
+            let num = number(args, i)?
+            let den = number(args, i + 1)?
+            if num > 4294967295 || den > 4294967295 || den == 0 || num < den || num > 240 * den { fail .Number }
+            opts.num = num.to_u32()
+            opts.den = den.to_u32()
+            i += 2
+            continue
+        }
+        if k == "--ceiling" { opts.gate.max_true_peak_dbtp = analysis_val(args, i, -120.0, 24.0)?.to_f32() }
+        else if k == "--at" { opts.at = analysis_val(args, i, 0.0, 86400.0)? }
+        else if k == "--f0" { opts.f0 = analysis_val(args, i, 10.0, 12000.0)? }
+        else if k == "--lag-ms" { opts.lag = analysis_val(args, i, 1.0, 2000.0)? }
+        else if k == "--align" { opts.align = analysis_arg(args, i)? }
+        else if k == "--spectrogram" || k == "--seam" {
+            if !opts.image.is_empty() { fail .Option }
+            opts.image = analysis_arg(args, i)?
+            if !opts.image.ends_with(".png") { fail .Option }
+            opts.seam = k == "--seam"
+        } else if k == "--chord" {
+            let list = arg(args, i)?.split(",")
+            for pc in list {
+                let v = std.num.parse_u64(pc) ?? fail UsageFault.Number
+                if v > 11 || opts.chord.contains(v.to_u32()) { fail .Number }
+                opts.chord.push(v.to_u32())
+            }
+            if opts.chord.is_empty() { fail .Option }
+        } else { fail .Option }
+        i += 1
+    }
+    if seen.contains("--lag-ms") && opts.align.is_empty() { fail .Option }
+    if opts.qa.is_loop && (opts.qa.allow_sof_hard_cut || opts.qa.allow_eof_hard_cut) { fail .Option }
+    opts
+}
+
+priv struct AnalysisResult { body: str, passed: bool }
+
+priv fn analysis_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() <= 1 || args[1] == "--help" { analysis_help()?; return 0u8 }
+    let opts = analysis_options(args) catch { _ => {
+        std.sys.Stdio.eprintln("Invalid analysis options. See analyze --help.")
+        return 2u8
+    } }
+    let result = analysis_command(args[1], opts) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Analysis file operation failed ($kind). Use regular sources and a new diagnostic PNG path.")
+            return 1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("Check stereo WAV inputs, matching rates, section boundaries and report size. See docs/Analysis.md.")
+            return 2u8
+        }
+    }
+    std.sys.Stdio.write_out(result.body)?
+    std.sys.Stdio.write_out("\n")?
+    if opts.strict && !result.passed { 3u8 } else { 0u8 }
+}

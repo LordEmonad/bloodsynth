@@ -1,0 +1,136 @@
+namespace session
+
+@derive(std.Json)
+pub struct DeliveryPlan {
+    pub spans: Vec<DeliverySpan>
+    pub frames: u64
+    pub audio_bytes: u64
+    pub source_bytes: u64
+    pub assets: u64
+}
+
+priv struct FrozenMix {
+    edit: Delivery
+    sources: Vec<Source>
+    source_files: Vec<str>
+    slots: Vec<u64>
+    extras: Vec<Vec<u8>>
+    plan: DeliveryPlan
+}
+
+priv fn delivery_extra(file: str, remaining: u64) -> Vec<u8> needs { std.sys.Fs } fails { DeliveryError } {
+    let stat = std.sys.Fs.stat(file) ?? fail .MissingMedia
+    if stat.kind != .File { fail .MissingMedia }
+    if stat.len > PCM_MAX_BYTES || stat.len > remaining { fail .Limit }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, stat.len) ?? fail .MissingMedia
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn delivery_media(path: str, remaining: u64) -> Source needs { std.sys.Fs } fails { DeliveryError } {
+    let stat = std.sys.Fs.stat(path) ?? fail .MissingMedia
+    if stat.kind != .File { fail .MissingMedia }
+    if stat.len > PCM_MAX_BYTES || stat.len > remaining { fail .Limit }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, stat.len) ?? fail .MissingMedia
+    let source = Source.take(std.bytes.Bytes.into_vec(move bytes)) ?? fail .SourceFormat
+    if source.rate() != 48000 { fail .SourceFormat }
+    source
+}
+
+priv fn media_name(version: str) -> str { "source-$version.wav" }
+
+priv fn delivery_plan(d: Delivery, collect: bool) -> FrozenMix needs { std.sys.Fs } fails { DeliveryError } {
+    let spans = d.spans()?
+    for c in d.clips { check_delivery_clip(c, collect)? }
+    check_assets(d, collect)?
+    let source_files = Vec.new<str>()
+    let slots = Vec.new<u64>()
+    let sources = Vec.new<Source>()
+    let paths = Map.new<str, u64>()
+    let identities = Map.new<str, u64>()
+    let versions = Vec.new<str>()
+    let used: u64 = 0
+    let edit = d.clone()
+    for i in 0..d.clips.len() {
+        let c = d.clips[i]
+        let slot = if paths.lookup(c.file) is .Some(hit) { hit }
+        else {
+            let s = delivery_media(c.file, DELIVERY_INPUT - used)?
+            let hash = s.byte_version()
+            let id = if identities.lookup(hash) is .Some(shared) { shared }
+            else {
+                let next = sources.len()
+                used += s.original.len()
+                sources.push(move s)
+                versions.push(hash.clone())
+                source_files.push(media_name(hash))
+                let _ = identities.insert(hash.clone(), next)
+                next
+            }
+            let _ = paths.insert(c.file.clone(), id)
+            id
+        }
+        if !c.version.is_empty() && c.version != versions[slot] { fail .ChangedMedia }
+        if c.first + c.length + c.tail > sources[slot].frames() { fail .Range }
+        edit.clips[i].version = versions[slot].clone()
+        if collect { edit.clips[i].file = source_files[slot].clone() }
+        slots.push(slot)
+    }
+    let extras = Vec.new<Vec<u8>>()
+    for i in 0..d.extras.len() {
+        let item = d.extras[i]
+        let bytes = delivery_extra(item.file, DELIVERY_INPUT - used)?
+        let hash = keep_hash(bytes.view_of())
+        if !item.version.is_empty() && item.version != hash { fail .ChangedMedia }
+        edit.extras[i].version = move hash
+        if collect { edit.extras[i].file = item.label.clone() }
+        used += bytes.len()
+        extras.push(move bytes)
+    }
+    let frames = d.head + d.length + d.tail
+    let bytes = (58 * spans.len() + 8 * frames) * 3
+    if d.bwf { bytes += 3 * (bwf_length() * spans.len() + 6 * frames) }
+    let plan = DeliveryPlan { spans: move spans, frames, audio_bytes: bytes, source_bytes: used, assets: sources.len() + extras.len() }
+    FrozenMix { edit: move edit, sources: move sources, source_files: move source_files, slots: move slots, extras: move extras, plan: move plan }
+}
+
+pub fn check_delivery(d: Delivery, collect: bool) -> DeliveryPlan needs { std.sys.Fs } fails { DeliveryError } {
+    let frozen = delivery_plan(d, collect)?
+    move frozen.plan
+}
+
+priv struct MixTile {
+    dry: Vec<f64>
+    room: Vec<f64>
+}
+
+priv fn tile() -> MixTile {
+    MixTile { dry: Vec.filled<f64>(DELIVERY_BLOCK * 2, 0.0), room: Vec.filled<f64>(DELIVERY_BLOCK * 2, 0.0) }
+}
+
+/// Render the compensated source overlap only. Both leading handles and
+/// trailing recorded decays remain available even across a segment boundary.
+priv fn fill_tile(f: FrozenMix, start: i64, frames: u64, mut t: MixTile) {
+    for i in 0..(2 * frames) { t.dry[i] = 0.0; t.room[i] = 0.0 }
+    for j in 0..f.edit.clips.len() {
+        let c = f.edit.clips[j]
+        let at = c.at - c.latency.to_i64()
+        let a = std.num.max(at, start)
+        let b = std.num.min(at + (c.length + c.tail).to_i64(), start + frames.to_i64())
+        if b <= a { continue }
+        let source = f.sources[f.slots[j]]
+        let offset = c.first + (a - at).to_u64()
+        let target = (a - start).to_u64()
+        let room = c.bus == "room"
+        for i in 0..(b - a).to_u64() {
+            let x = source.original_at(offset + i)
+            let k = 2 * (target + i)
+            if room {
+                t.room[k] += x.left.to_f64() * c.gain
+                t.room[k + 1] += x.right.to_f64() * c.gain
+            } else {
+                t.dry[k] += x.left.to_f64() * c.gain
+                t.dry[k + 1] += x.right.to_f64() * c.gain
+            }
+        }
+    }
+}

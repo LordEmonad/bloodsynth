@@ -1,0 +1,89 @@
+/// Presentation order for one stream. Input index is the decode ordinal.
+/// Keep signed track ticks through the edit and round only resolved endpoints.
+namespace picture
+
+pub const MAX_FRAMES: u64 = 1000000
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Empty, Limit, Scale, Duration, Overflow, Duplicate, Overlap, Cancelled,
+    InvalidImage, InvalidVideo, System, Asset, Track, Description, Metadata, Output, StartRead, EndRead, Time, Raster, Luma
+}
+
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub at: i64
+    pub duration: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Exposure {
+    pub start: i64
+    pub end: i64
+    pub decode: u64
+}
+
+pub struct Index {
+    priv scale: i64
+    priv ordered: Vec<Exposure>
+    priv gaps: u64
+}
+
+priv fn valid_scale(scale: i64) -> bool { scale > 0 && scale <= 2147483647 }
+
+/// Cue placement and picture indexing use the same signed rounding rule.
+pub fn sample(ticks: i64, scale: i64) -> i64 fails { Error } {
+    if !valid_scale(scale) { fail .Scale }
+    let time = session.Time { ticks, scale: scale.to_u32() }
+    let .Ok(result) = try time.samples() else { fail .Overflow }
+    result
+}
+
+pub fn Index.build(scale: i64, frames: [Frame], cancel: Atomic<bool>) -> Index fails { Error } {
+    if cancel.load(.Acquire) { fail .Cancelled }
+    if !valid_scale(scale) { fail .Scale }
+    if frames.len == 0 { fail .Empty }
+    if frames.len > MAX_FRAMES { fail .Limit }
+    let ordered = Vec.with_capacity<Exposure>(frames.len)
+    for i in 0..frames.len {
+        if cancel.load(.Acquire) { fail .Cancelled }
+        let f = frames[i]
+        if f.duration <= 0 { fail .Duration }
+        let end = f.at.checked_add(f.duration) catch { std.Overflow {} => fail .Overflow }
+        ordered.push(Exposure { start: f.at, end, decode: i })
+    }
+    ordered.sort_by { a, b => a.start.cmp(b.start) }
+    let gaps: u64 = 0
+    for i in 1..ordered.len() {
+        if cancel.load(.Acquire) { fail .Cancelled }
+        let prev = ordered[i - 1]
+        let item = ordered[i]
+        if item.start == prev.start { fail .Duplicate }
+        if item.start < prev.end { fail .Overlap }
+        if item.start > prev.end { gaps += 1 }
+    }
+    if cancel.load(.Acquire) { fail .Cancelled }
+    Index { scale, ordered: move ordered, gaps }
+}
+
+pub fn Index.scale(index: Index) -> i64 { index.scale }
+pub fn Index.len(index: Index) -> u64 { index.ordered.len() }
+pub fn Index.gaps(index: Index) -> u64 { index.gaps }
+pub fn Index.frame(index: Index, ordinal: u64) -> Option<Exposure> {
+    if ordinal >= index.ordered.len() { return .None }
+    .Some(index.ordered[ordinal])
+}
+
+/// Exact presentation lookup, with no manufactured hold across missing frames.
+pub fn Index.at(index: Index, ticks: i64) -> Option<Exposure> {
+    let lo: u64 = 0
+    let hi = index.ordered.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let item = index.ordered[mid]
+        if ticks < item.start { hi = mid }
+        else if ticks >= item.end { lo = mid + 1 }
+        else { return .Some(item) }
+    }
+    .None
+}

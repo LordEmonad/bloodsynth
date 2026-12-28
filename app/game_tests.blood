@@ -1,0 +1,30 @@
+namespace bloodsynth
+
+test "game CLI preserves a cancelling stereo source as a usable mono emitter and rejects a changed manifest" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_game_cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let input = "$base/Sheet.json"
+        let layout = "$base/Pan.json"
+        let folder = "$base/Out"
+        let clip = cinema.synthesize_sine_stereo(48000, 0.1, 330.0, 0.3)
+        for j in 0..clip.frames() { clip.samples[2 * j + 1] = -clip.samples[2 * j] }
+        mix_float(base, "wide.wav", clip)?
+        let sheet = studio.FoleySheet { frames: 4800, cues: [
+            studio.SpotSound { id: "wide", sound: "Sample", length: 4800, body: "wide.wav",
+                at: session.Time { ticks: 0, scale: 48000 } }] }
+        std.sys.write_text(input, std.json.encode(sheet))?
+        std.sys.write_text(layout, game_command(["game", "layout", input.clone()])?)?
+        assert game_command(["game", "export", input.clone(), folder.clone(), layout.clone()])?.starts_with("Exported 1")
+        assert game_command(["game", "verify", folder.clone()])?.starts_with("Verified 7")
+        let m = studio.game_verify(folder)?
+        assert m.events[0].mono == "left"
+        let audio_out = std.sys.Fs.read("$folder/Emitter-1.wav")?
+        let active = for i in 44..audio_out.len() { if audio_out[i] != 0 { break true } } else { false }
+        assert active
+        m.events[0].contact = 135
+        std.sys.write_text("$folder/Manifest.json", std.json.encode(m))?
+        assert (try game_command(["game", "verify", folder.clone()])).is_err()
+    }
+}

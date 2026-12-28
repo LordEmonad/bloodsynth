@@ -1,0 +1,31 @@
+namespace bloodsynth
+
+test "cinema Foley checks local WAVs, prints kit impacts, rejects traversal and preserves existing files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_cues")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let audio_in = cinema.synthesize_sine_stereo(48000, 0.25, 817.0, 0.24)
+        mix_float(base, "body.wav", audio_in)?
+        mix_float(base, "edge.wav", audio_in)?
+        let sheet = studio.spot_example()
+        sheet.cues[1].sound = "Sample"
+        sheet.cues[1].body = "body.wav"
+        let input = "$base/cues.json"
+        let output = "$base/contact.wav"
+        std.sys.write_text(input, std.json.encode(sheet))?
+        assert foley_command(["foley", "check", input.clone()])?.starts_with("Checked")
+        sheet.cues[1].sound = "Kit impact"
+        sheet.cues[1].edge = "edge.wav"
+        std.sys.write_text(input, std.json.encode(sheet))?
+        let call: Vec<str> = ["foley", "print", input.clone(), output.clone()]
+        assert foley_command(call)?.starts_with("Printed")
+        assert pcm_read(output)?.frames() == sheet.frames
+        let repeat: Option<str> = try foley_command(call)
+        assert repeat.is_none()
+        sheet.cues[1].body = "../body.wav"
+        std.sys.write_text(input, std.json.encode(sheet))?
+        let invalid: Option<str> = try foley_command(["foley", "check", input.clone()])
+        assert invalid.is_none()
+    }
+}

@@ -1,0 +1,173 @@
+namespace resonance
+
+// Independent slow, gust and flutter clocks avoid a short repeating wave.
+// Two turbulent streams drive the core and edges of the same obstacle.
+priv fn air_mass(mut v: WorldVoice, p: Shape, t: f64) {
+    let time = t * (0.28 + 1.68 * p.motion)
+    let slow = drift(p.seed ^ 756, time * 0.68)
+    let gust = drift(p.seed ^ 126, time * 2.6)
+    let small = drift(p.seed ^ 961, time * 11.7)
+    let wind = v.kind == .Wind
+    let water = v.kind == .Water
+    let rise = 0.56 + 0.23 * slow + 0.16 * gust + 0.09 * small
+    v.field.gust = std.num.clamp(rise + 0.45 * p.voice * v.field.pressure, 0.12, 1.15)
+    v.field.pan = 0.42 * drift(p.seed ^ 812, time * 1.12)
+    v.field.scatter = std.f64.sqrt(v.rate / 48000.0)
+    let scale = 0.45 + 1.11 * p.pitch
+    let f = scale * (if wind { 76.0 + 109.0 * v.field.gust } else if water { 439.0 } else { 113.0 + 23.0 * slow })
+    let edge = 0.54 + 1.18 * p.color
+    let gust_edge = if wind { gust * 0.17 } else { gust }
+    let flutter = if wind { small * 0.093 } else { small }
+    tune_bell(mut v.poles[0], v.rate, f, if wind { 0.036 } else { 0.0059 })
+    tune_bell(mut v.poles[1], v.rate, f * (1.83 + 0.16 * slow), if wind { 0.022 } else { 0.0027 })
+    tune_bell(mut v.poles[2], v.rate, (624.0 + 241.0 * gust_edge) * edge, 0.0034)
+    tune_bell(mut v.poles[3], v.rate, (2070.0 + 601.0 * flutter) * edge, 0.0015)
+    tune_bell(mut v.poles[4], v.rate, (3100.0 - 520.0 * gust_edge) * edge, 0.0012)
+    tune_bell(mut v.poles[5], v.rate, (4400.0 + 930.0 * flutter) * edge, 0.00082)
+    tune_bell(mut v.poles[6], v.rate, 72.0 + 51.0 * p.pitch, 0.008)
+    tune_bell(mut v.poles[7], v.rate, 145.0 + 74.0 * p.pitch, 0.004)
+}
+
+// Water has a brief splash and a chirping entrained bubble whose pitch
+// rises during the decay. Fire has a sparse pressure pop followed by a
+// transient burst of smaller embers. A surge raises the local event rate.
+priv fn droplets(mut v: WorldVoice, p: Shape, water: bool, noise: f64, side: f64) -> WorldPair {
+    let rate = v.rate
+    let seed = p.seed ^ 831
+    let chance = scatter(seed, v.at)
+    let density = if water { 28.0 + 512.0 * p.grain } else { 3.6 + 49.0 * p.grain }
+    let intensity = v.field.velocity * (0.38 + 1.26 * p.motion)
+    let cluster = if water { 662.0 } else { 249.0 }
+    if chance * rate < density * intensity + v.field.cluster * cluster {
+        let size = scatter(seed ^ 795, v.at)
+        let pan = 0.83 * bipolar(seed ^ 365, v.at)
+        let large = chance * rate < density * intensity * (if water { 0.065 } else { 0.36 })
+        let scale = (0.44 + 1.18 * p.pitch)
+        if large { v.field.cluster = 0.56 + 0.44 * size }
+        if water {
+            let gain = (0.054 + 0.21 * size * size) * (if large { 1.0 } else { 0.58 })
+            let hz = scale * (if large { 311.0 + 960.0 * (1.0 - size) } else { 940.0 + 3220.0 * (1.0 - size) })
+            fragment(mut v.field, rate, hz, 0.0017 + 0.0058 * size, gain, pan, 0.031)
+            v.field.burst = std.num.max(v.field.burst, gain)
+        } else {
+            let amp = if large { 0.38 + 0.34 * size } else { 0.037 + 0.23 * size * size }
+            let hz = scale * (441.0 + 2060.0 * size * size)
+            fragment(mut v.field, rate, hz, 0.0011, amp * 0.71, pan, -0.059)
+            fragment(mut v.field, rate, hz * 3.4, 0.00064, -amp * 0.69, pan, -0.018)
+            v.field.burst = std.num.max(v.field.burst, amp)
+        }
+    }
+    v.field.cluster = drain(v.field.cluster, if water { 49.0 } else { 27.0 }, rate)
+    v.field.burst = drain(v.field.burst, if water { 445.0 } else { 1130.0 }, rate)
+    let drops = impacts(mut v.field)
+    let spray = (v.field.burst + (if water { 0.0 } else { v.field.cluster * 0.047 })) * (0.76 + 0.64 * p.color)
+    combine(drops.left + noise * spray, drops.right + (0.71 * noise + 0.52 * side) * spray)
+}
+
+priv fn weather(mut v: WorldVoice, p: Shape, source: f64) -> Layers {
+    let rate = v.rate
+    if v.at % 32 == 0 { air_mass(mut v, p, v.at.to_f64() / rate) }
+    let wind = v.kind == .Wind
+    let water = v.kind == .Water
+    let f = v.field.scatter
+    let noise = bipolar(p.seed ^ 664, v.at) * f
+    let side = bipolar(p.seed ^ 313, v.at) * f
+    v.field.velocity += (v.field.gust - v.field.velocity) * 112.0 / rate
+    let speed = v.field.velocity
+    let rough = if wind { 0.39 + p.grain } else { 1.0 }
+    let top = std.num.min(0.95, (2950.0 + 14400.0 * p.color) / rate)
+    let bottom = (if water { 2703.0 } else if wind { 590.0 } else { 897.0 }) / rate
+    v.air += (noise - v.air) * bottom
+    v.hiss += (side - v.hiss) * bottom
+    v.field.rumble += (noise - v.field.rumble) * top
+    v.field.color += (side - v.field.color) * top
+    v.friction += (v.air - v.friction) * 133.0 / rate
+    let air = v.air - v.friction
+    let turbulence = v.field.rumble - v.air + 0.053 * p.voice * source
+    let edge = v.field.color - v.hiss + 0.076 * p.voice * v.field.side
+    let a = ring(mut v.poles[0], v.field.rumble, 0.0)
+    let b = ring(mut v.poles[1], 0.43 * v.field.rumble + v.field.color, 0.0)
+    let c = ring(mut v.poles[2], turbulence, 0.0)
+    let d = ring(mut v.poles[3], turbulence, 0.0)
+    let e = ring(mut v.poles[4], edge, 0.0)
+    let g = ring(mut v.poles[5], edge, 0.0)
+    let body = ring(mut v.poles[6], v.air, 0.0)
+    let sub = ring(mut v.poles[7], v.hiss, 0.0)
+    let scatter = p.breath * (if water { 1.16 } else if wind { 0.57 } else { 0.21 })
+    let width = speed * (0.51 * v.hiss + 0.66 * sub + scatter * (0.35 * edge + g - e))
+    let wash = speed * (air * 1.26 + 1.5 * body + scatter * (turbulence * 0.45 + d + 0.28 * e))
+    if wind {
+        let howl = speed * speed * (3.5 * a + 1.52 * b)
+        let rustle = speed * rough * (0.66 * c + 0.22 * d)
+        let detail = howl + rustle
+        let across = v.field.pan * detail + speed * (0.89 * b + rough * 0.54 * e)
+        return Layers { detail: combine(detail - across, detail + across),
+            bed: combine(1.7 * wash - width, 1.7 * wash + width) }
+    }
+    let hits = droplets(mut v, p, water, noise, side)
+    let color = if water { 0.48 * (a + c) + 0.91 * d } else { 1.85 * a + b + 0.56 * c }
+    let bed = wash * (if water { 0.55 } else { 0.91 }) + color * speed
+    Layers { detail: hits, bed: combine(bed - width * 0.68, bed + width * 0.68) }
+}
+
+// Every grain samples one trajectory on both channels. Rates remain at or
+// below unity even on reverse voices. This avoids resampling a high partial
+// above Nyquist. A zero-slope quartic window tapers towards each end.
+priv fn seed_swarm(mut v: WorldVoice, p: Shape) {
+    if v.at < v.field.next { return }
+    let dice = scatter(p.seed ^ 91, v.event)
+    let window = (0.051 + 0.236 * p.color) * (0.62 + 0.76 * dice)
+    let span = std.num.min(v.frames, std.num.max(1u64, (window * v.rate).to_u64()))
+    let stride = span.to_f64() / (2.6 + 8.8 * p.grain)
+    v.field.next = v.at + std.num.max(1u64, (stride * (0.69 + 0.51 * dice)).to_u64())
+    v.event += 1
+    for j in 0..12 {
+        if v.lobes[j].age < v.lobes[j].length { continue }
+        let pitch = 0.25 + p.pitch * 0.7
+        let step = std.num.clamp(pitch + bipolar(p.seed ^ 54, v.event) * p.breath * 0.39, 0.125, 1.0)
+        let backwards = scatter(p.seed ^ 17, v.event) < 0.49 * p.motion
+        let range = (v.frames - span).to_f64()
+        let center = v.at.to_f64() / v.frames.to_f64()
+        let offset = bipolar(p.seed ^ 734, v.event) * 0.73 * p.motion
+        let place = std.num.clamp(center + offset, 0.0, 1.0)
+        let random = scatter(p.seed ^ 15, v.event)
+        let start = ((place * p.voice + random * (1.0 - p.voice)) * range).to_u64()
+        let pan = 0.74 * bipolar(p.seed ^ 83, v.event)
+        let gain = (0.43 + 0.28 * dice) / (0.68 + p.grain)
+        let phase = if backwards { (span - 1).to_f64() } else { 0.0 }
+        v.lobes[j] = Drop { length: span, gain, pan, start, phase, step: if backwards { -step } else { step } }
+        break
+    }
+}
+
+priv fn swarm(mut v: WorldVoice, p: Shape, input: [f32]) -> Layers {
+    seed_swarm(mut v, p)
+    let left = 0.0
+    let right = 0.0
+    let halo_l = 0.0
+    let halo_r = 0.0
+    for j in 0..12 {
+        let d = v.lobes[j]
+        if d.age >= d.length { continue }
+        let x = (d.age.to_f64() + 0.5) / d.length.to_f64()
+        let window = 4.0 * x * (1.0 - x)
+        let i = std.num.min(d.length - 1, std.num.max(0.0, d.phase).to_u64())
+        let frac = d.phase - i.to_f64()
+        let at = 2 * (i + d.start)
+        let after = std.num.min(at + 2, input.len - 2)
+        let gain = window * window * d.gain * v.gain
+        let l = (input[at].to_f64() * (1.0 - frac) + input[after].to_f64() * frac) * gain
+        let r = (input[at + 1].to_f64() * (1.0 - frac) + input[after + 1].to_f64() * frac) * gain
+        if j % 3 == 1 {
+            halo_l += l * (1.0 - d.pan)
+            halo_r += r * (1.0 + d.pan)
+        } else {
+            left += l * (1.0 - d.pan)
+            right += r * (1.0 + d.pan)
+        }
+        d.age += 1
+        d.phase += d.step
+        v.lobes[j] = d
+    }
+    Layers { detail: combine(left, right), bed: combine(halo_l, halo_r) }
+}

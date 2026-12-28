@@ -1,0 +1,69 @@
+namespace studio
+
+// View-local AppKit delivery. No global gesture recognizer, event tap,
+// polling device or generated pointer event. A snapshot lives for at most
+// one pass of the window loop. Only the main thread owns the associations.
+priv fn register_finger(k: Id) needs { Kit } {
+    let imp = Kit.touch_imp()
+    assert Kit.install_touch(k, Kit.selector(c"touchesBeganWithEvent:"), imp, c"v@:@")
+    assert Kit.install_touch(k, Kit.selector(c"touchesMovedWithEvent:"), imp, c"v@:@")
+    assert Kit.install_touch(k, Kit.selector(c"touchesEndedWithEvent:"), imp, c"v@:@")
+    assert Kit.install_touch(k, Kit.selector(c"touchesCancelledWithEvent:"), imp, c"v@:@")
+}
+
+@c_fn("bloodsynth_finger")
+pub fn finger_callback(view: Id, sel: Id, event: Id) {
+    provide { Kit } {
+        if Kit.touch_mask(view) & 2 == 0 { return }
+        let key = Kit.selector(c"bloodsynthTouchSet")
+        if sel.raw == Kit.selector(c"touchesCancelledWithEvent:").raw {
+            Kit.attach(view, key, .None, 1)
+            Kit.attach(view, Kit.selector(c"bloodsynthTouchCancel"), .Some(Kit.number_bool(Kit.number_class(), true)), 1)
+            return
+        }
+        // Touching = Began | Moved | Stationary. Cocoa filters resting thumbs.
+        Kit.attach(view, key, .Some(Kit.touching(event, 7, view)), 1)
+    }
+}
+
+priv fn finger_sync(view: Id, mut s: Studio, l: Layout, available: bool, now: f64) -> bool needs { Kit } {
+    let allow = available && !s.help && s.finger.enabled
+    let mask = if allow { 2u64 } else { 0u64 }
+    let changed_mask = Kit.touch_mask(view) != mask
+    if !allow && !changed_mask && !s.finger.active && !s.finger.enabled { return false }
+    if changed_mask { Kit.allow_touch(view, mask) }
+    let key = Kit.selector(c"bloodsynthTouchSet")
+    let cancel = Kit.selector(c"bloodsynthTouchCancel")
+    let owner = Kit.selector(c"bloodsynthTouchOwner")
+    if !allow || Kit.attached(view, cancel) is .Some(_) {
+        let release = finger_lift(mut s, now)
+        if !allow { s.finger = Finger {} } else { s.finger = Finger { enabled: true } }
+        if changed_mask || allow || release {
+            Kit.attach(view, key, .None, 1)
+            Kit.attach(view, owner, .None, 1)
+            Kit.attach(view, cancel, .None, 1)
+        }
+        return changed_mask || release
+    }
+    if s.finger.active && (s.captured != .Surface || !s.g.contact) {
+        let _ = finger_lift(mut s, now)
+        s.finger.blocked = true
+    }
+    let refresh = s.finger.refresh
+    s.finger.refresh = false
+    let .Some(touches) = Kit.attached(view, key) else { return refresh }
+    defer Kit.attach(view, key, .None, 1)
+    let count = Kit.touch_count(touches)
+    if count != 1 {
+        Kit.attach(view, owner, .None, 1)
+        return finger_input(mut s, l, count, false, false, Pair { x: 0.0, y: 0.0 }, now)
+    }
+    let .Some(touch) = Kit.one_touch(touches) else { return finger_lift(mut s, now) }
+    if Kit.event_type(touch) != 1 || Kit.resting(touch) { return finger_lift(mut s, now) }
+    let identity = Kit.touch_identity(touch)
+    let same = if Kit.attached(view, owner) is .Some(earlier) { Kit.identical(identity, earlier) } else { false }
+    let began = Kit.touch_phase(touch) == 1
+    let change = finger_input(mut s, l, count, began, same, Kit.touch_position(touch), now)
+    if began && s.finger.active { Kit.attach(view, owner, .Some(identity), 1) }
+    change || refresh
+}

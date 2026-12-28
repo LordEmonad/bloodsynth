@@ -1,0 +1,71 @@
+namespace session
+
+priv fn transfer_payload(fd: std.os.Fd, out: std.os.Fd, size: u64)
+    needs { std.sys.Fs } fails { DeliveryError }
+{
+    let at: u64 = 0
+    while at < size {
+        let n = std.num.min(262144u64, size - at)
+        let bytes = std.sys.Fs.read_exact_at(fd, at, n) ?? fail .Corrupt
+        delivery_write(out, bytes.view_of())?
+        at += n
+    }
+    delivery_sync(out)?
+}
+
+priv fn transfer_file(source: str, dir: str, leaf: str, limit: u64)
+    needs { std.sys.Fs } fails { DeliveryError }
+{
+    let fd = std.sys.Fs.open(std.path.join(source, leaf), .ReadNonBlockNoFollow) ?? fail .Corrupt
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .Corrupt
+    if stat.kind != .File || stat.len > limit { fail .Corrupt }
+    let out = delivery_create(std.path.join(dir, leaf))?
+    let sent = try transfer_payload(fd, out, stat.len)
+    let closed = try std.sys.Fs.close(move out)
+    if sent is .Err(err) { fail err }
+    if closed is .Err(e) { fail deliver_io(e) }
+}
+
+/// Copy just the named members of a verified package. The receiving directory
+/// gets its own synchronised stage, including a byte-identical manifest.
+pub fn transfer_delivery(source: str, root: str) -> DeliveryReceipt needs { std.sys.Fs } fails { DeliveryError } {
+    if root.is_empty() || root.contains("\u{0}") || root.ends_with("/") || root.len() > 3900 { fail .Invalid }
+    let r = verify_delivery(source)?
+    let manifest = delivery_text(std.path.join(source, "manifest.json"))?
+    if std.sys.Fs.exists(root) catch { e => fail deliver_io(e) } {
+        let current = latest_delivery(root, r.request)?
+        if delivery_text(std.path.join(root, "manifest.json"))? != manifest { fail .Exists }
+        return current
+    }
+    let parent = std.path.parent(root) ?? "."
+    let (pid, nonce) = std.sys.Fs.temp_seed(root)
+    let dir = std.path.join(parent, ".bloodsynth-transfer-$pid-$nonce")
+    std.sys.Fs.create_dir_mode(dir, 448u32) catch { e => fail deliver_io(e) }
+    let pending = true
+    defer { if pending { let _ = try std.sys.Fs.remove_tree(dir) } }
+    let text = delivery_text(std.path.join(source, "timeline.json"))?
+    if keep_hash(text) != r.timeline { fail .Corrupt }
+    write_asset(std.path.join(dir, "timeline.json"), text)?
+    if r.collected {
+        let d = std.json.decode<Delivery>(text) ?? fail .Corrupt
+        let seen = Set.new<str>()
+        for c in d.clips {
+            if !delivery_digest(c.version) || c.file != media_name(c.version) { fail .Corrupt }
+            if seen.contains(c.version) { continue }
+            let _ = seen.insert(c.version.clone())
+            transfer_file(source, dir, c.file, PCM_MAX_BYTES)?
+        }
+        check_assets(d, true)?
+        for item in d.extras { transfer_file(source, dir, item.label, PCM_MAX_BYTES)? }
+    }
+    for file in r.files { transfer_file(source, dir, file.file, file.bytes)? }
+    write_asset(std.path.join(dir, "manifest.json"), manifest)?
+    sync_delivery_dir(dir)?
+    let checked = verify_delivery(dir)?
+    if checked.request != r.request || std.json.encode(checked) != std.json.encode(r) { fail .Corrupt }
+    promote_delivery(dir, root)?
+    pending = false
+    sync_delivery_dir(parent) catch { _ => fail .Pending }
+    checked
+}

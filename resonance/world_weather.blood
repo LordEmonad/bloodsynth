@@ -1,0 +1,86 @@
+namespace resonance
+
+@derive(Copy)
+priv struct Drop {
+    age: u64 = 0
+    length: u64 = 0
+    phase: f64 = 0.0
+    step: f64 = 0.0
+    gain: f64 = 0.0
+    pan: f64 = 0.0
+    start: u64 = 0
+}
+
+// Admit a bounded population. Fully occupied pools drop a new event without
+// chopping any existing window. One trajectory reads both source channels.
+priv fn spawn_drop(mut v: WorldVoice, p: Shape) {
+    let cloud = v.kind == .Cloud
+    let water = v.kind == .Water
+    let density = if cloud { 15.0 + 128.0 * p.grain } else { 5.0 + 245.0 * p.grain }
+    if v.at > 0 && scatter(p.seed ^ 557, v.at) * v.rate >= density * (0.33 + p.motion + v.level) { return }
+    for j in 0..12 {
+        if v.lobes[j].age < v.lobes[j].length { continue }
+        v.event += 1
+        let size = scatter(p.seed ^ 11, v.event)
+        let pan = 1.48 * scatter(p.seed ^ 27, v.event) - 0.74
+        let life = if cloud { 0.030 + 0.12 * p.color } else if water { 0.018 + 0.072 * size } else { 0.003 + 0.016 * size }
+        let length = std.num.min(v.frames, (life * v.rate).to_u64())
+        let start = (scatter(p.seed ^ 151, v.event) * (v.frames - length).to_f64()).to_u64()
+        let hz = (385.0 + 2320.0 * (1.0 - size) * (1.0 - size)) * (0.67 + p.pitch)
+        v.lobes[j] = Drop { length, start, pan, step: std.num.min(0.31, hz / v.rate), gain: 0.17 + 0.44 * size }
+        break
+    }
+}
+
+priv fn atmosphere(mut v: WorldVoice, input: [f32], p: Shape, mono: f64, noise: f64) -> Layers {
+    let t = v.at.to_f64() / v.rate
+    let gust = 0.52 + 0.23 * wave(t * (0.19 + 0.42 * p.motion)) + 0.11 * wave(t * 1.17 + 0.24 * wave(t * 0.115)) + 0.25 * v.level
+    v.air += (noise - v.air) * (185.0 + 1480.0 * p.motion) / v.rate
+    v.hiss += (noise - v.hiss) * (2300.0 + 4400.0 * p.color) / v.rate
+    let wind = v.kind == .Wind
+    let cloud = v.kind == .Cloud
+    let water = v.kind == .Water
+    if v.at % 32 == 0 {
+        let hz = (113.0 + 269.0 * p.pitch) * (0.44 + gust)
+        tune_bell(mut v.poles[0], v.rate, hz, 0.048)
+        tune_bell(mut v.poles[1], v.rate, hz * (1.62 + 0.57 * p.color), 0.036)
+        tune_bell(mut v.poles[2], v.rate, 2050.0 + 1170.0 * p.color, 0.0032)
+    }
+    let drive = v.hiss + p.voice * mono * 0.35
+    let howl = ring(mut v.poles[0], drive, 0.0)
+    let branch = ring(mut v.poles[1], drive, 0.0)
+    let spray = ring(mut v.poles[2], drive, 0.0)
+    if wind {
+        let across = 0.68 + 0.28 * wave(t * (0.13 + 0.34 * p.motion) - 0.09)
+        let bass = gust * (1.42 * v.air + 0.21 * drive * p.grain)
+        return Layers { detail: combine(gust * (3.2 * howl + branch), across * (2.1 * howl + 2.8 * branch)),
+            bed: combine(bass - p.breath * spray, 0.87 * bass + across * spray) }
+    }
+    spawn_drop(mut v, p)
+    let left = 0.0
+    let right = 0.0
+    for i in 0..12 {
+        let d = v.lobes[i]
+        if d.age >= d.length { continue }
+        let a = d.age.to_f64() / d.length.to_f64()
+        let at = 2 * (d.start + d.age)
+        let raw = (input[at].to_f64() * 0.60 + input[at + 1].to_f64() * 0.40) * v.gain
+        if cloud {
+            let win = d.gain * (0.5 - 0.5 * std.f64.cos(TURN * a))
+            left += input[at].to_f64() * v.gain * win * (1.0 - 0.42 * d.pan)
+            right += input[at + 1].to_f64() * v.gain * win * (1.0 + 0.42 * d.pan)
+        } else {
+            let burst = if water { 0.66 * wave(d.phase) + 0.41 * noise * std.f64.exp(-a * 42.0) }
+                else { 0.72 * noise + 0.36 * wave(d.phase) }
+            let hit = d.gain * (burst + raw * p.voice) * (1.0 - a) * std.f64.exp(-5.5 * a)
+            left += hit * (1.0 - d.pan)
+            right += hit * (1.0 + d.pan)
+            d.phase += d.step * (1.0 + 0.32 * a)
+        }
+        d.age += 1
+        v.lobes[i] = d
+    }
+    let wash = if cloud { 0.065 * p.breath * drive } else if water { 0.19 * v.hiss + 0.38 * spray }
+        else { gust * (1.45 * v.air + 0.42 * howl) }
+    Layers { detail: combine(left, right), bed: combine(wash + branch * 0.2, 0.91 * wash - branch * 0.13) }
+}

@@ -1,0 +1,81 @@
+namespace bloodsynth
+
+@derive(std.Json)
+priv struct Input {
+    at: i64
+    action: str
+    value: f32
+}
+
+@derive(std.Json, Copy)
+priv struct Segment {
+    frames: u64
+    value: f32
+}
+
+@derive(std.Json)
+priv struct Trace {
+    schema: u32
+    provenance: str
+    rate: u64
+    first: i64
+    events: Vec<Input>
+    expected: Vec<Segment>
+}
+
+test "recorded G0 contract stays exact under nonuniform host partitions" {
+    let data = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/trace.json")? }
+    let trace = std.json.decode<Trace>(data)?
+    assert trace.schema == 1u32 && !trace.provenance.is_empty()
+    assert trace.rate == engine.RATE && engine.RATE == session.RATE.to_u64()
+    let reference: Vec<f32> = []
+    for s in trace.expected {
+        for _ in 0..s.frames {
+            reference.push(s.value)
+            reference.push(s.value)
+        }
+    }
+    assert reference.len() == 2314
+    let sizes: Vec<u64> = [1, 31, 64, 127, 128, 257, 470, 471, 512, 1024]
+    for size in sizes {
+        let d = engine.Driver.new(trace.first)
+        for e in trace.events {
+            let action: engine.Action = match e.action {
+                "hit" => .Hit
+                "hold" => .Hold
+                "gain" => .Gain
+                "release" => .Release
+                _ => { assert false; .Release }
+            }
+            assert d.push(engine.Event { at: e.at, action, value: e.value }) == .Accepted
+        }
+        let actual = Vec.filled<f32>(reference.len(), 0.0)
+        let offset: u64 = 0
+        while offset < actual.len() {
+            let end = std.num.min(offset + size * 2, actual.len())
+            assert d.render(trace.first + (offset / 2).to_i64(), mut actual[offset..end])
+            offset = end
+        }
+        assert actual == reference
+        assert d.stats().applied == trace.events.len() && d.pending() == 0
+    }
+}
+
+test "a verified project cue drives exactly one stereo impulse on the attack" {
+    let (p, cmd) = provide { std.sys.Host } {
+        let a = std.json.decode<session.Project>(std.sys.Fs.read_text("fixtures/porter.json")?)?
+        let b = std.json.decode<session.Place>(std.sys.Fs.read_text("fixtures/place.json")?)?
+        (move a, move b)
+    }
+    let _ = p.place(cmd)?
+    let _ = p.place(cmd)?
+    let d = engine.Driver.new(167592)
+    for cue in p.cues {
+        assert d.push(engine.Event { at: cue.receipt.attack_sample, action: .Hit, value: 0.5 }) == .Accepted
+    }
+    let out: [f32; 2048] = [0.0; 2048]
+    assert d.render(167592, mut out)
+    for i in 0..2048 {
+        assert out[i] == (if i / 2 == 576 { 0.5 } else { 0.0 })
+    }
+}

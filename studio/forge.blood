@@ -1,0 +1,211 @@
+/// Only user-authored data goes into a project. No PCM, derived tables,
+/// native views, search results, presentation flags or paths are serialized.
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ForgeBook {
+    schema: u64 = 1
+    patch: ForgePatch
+    pin: Option<ForgePatch> = .None
+    query: str = ""
+    stars: Vec<u64> = []
+    starred: bool = false
+    lane: u64 = 2
+    page: u64 = 0
+}
+
+priv struct Forge {
+    book: ForgeBook
+    clean: str = ""
+    undo: Vec<ForgePatch> = []
+    redo: Vec<ForgePatch> = []
+    hits: Vec<u64> = []
+    hover: u64 = 0
+    held: u64 = 0
+    root: u64 = 60
+    last: u64 = 65
+    advanced: bool = false
+    comparing: bool = false
+    repeat: bool = false
+    auto: bool = false
+    requested: bool = false
+    playing: bool = false
+    progress: f64 = 0.0
+    message: str = ""
+}
+
+priv const FORGE_ROWS: u64 = 9
+
+priv fn forge_filter(mut f: Forge, locate: bool) {
+    if locate { f.root = forge_root(f.book.patch.note) }
+    let all = forge_search(f.book.query)
+    f.hits = []
+    for slot in all {
+        if f.book.starred && !f.book.stars.contains(slot) { continue }
+        if locate && slot == f.book.patch.slot { f.book.page = f.hits.len() / FORGE_ROWS }
+        f.hits.push(slot)
+    }
+    if f.book.page * FORGE_ROWS >= f.hits.len() { f.book.page = 0 }
+}
+
+priv fn forge_model() -> Forge {
+    let .Some(patch) = forge_preset(0) else { assert false }
+    let f = Forge { book: ForgeBook { patch: move patch } }
+    f.clean = std.json.encode(f.book.patch)
+    forge_filter(mut f, true)
+    move f
+}
+
+priv fn forge_dirty(f: Forge) -> bool { f.clean != std.json.encode(f.book.patch) }
+priv fn forge_snapshot(f: Forge) -> str { std.json.encode(f.book) }
+
+priv fn forge_restore(raw: str) -> Option<Forge> {
+    if raw.len() > 65536 { return .None }
+    let book = std.json.decode<ForgeBook>(raw) ?? return .None
+    if book.schema != 1 || !book.patch.valid() || book.query.len() > 96 || book.lane >= 6 ||
+        book.page >= 112 || book.stars.len() > FORGE_COUNT { return .None }
+    if book.pin is .Some(a) { if !a.valid() { return .None } }
+    for byte in std.bytes.of_str(book.query) { if byte < 32 || byte == 127 { return .None } }
+    let seen = [false; 1000]
+    for i in book.stars {
+        if i >= FORGE_COUNT || seen[i] { return .None }
+        seen[i] = true
+    }
+    let f = Forge { book: move book }
+    f.root = forge_root(f.book.patch.note)
+    f.clean = std.json.encode(f.book.patch)
+    forge_filter(mut f, false)
+    .Some(move f)
+}
+
+priv fn forge_shelve(mut stack: Vec<ForgePatch>, p: ForgePatch) {
+    if stack.len() >= 32 { let _ = stack.remove(0) ?? return }
+    stack.push(p.clone())
+}
+
+priv fn forge_start_edit(mut f: Forge) {
+    forge_shelve(mut f.undo, f.book.patch)
+    f.redo.clear()
+    f.comparing = false
+    f.message = ""
+}
+
+priv fn forge_refresh(mut f: Forge) {
+    f.requested = f.playing || f.auto
+}
+
+priv fn forge_undo(mut f: Forge, redo: bool) {
+    let p = if redo { f.redo.pop() ?? return } else { f.undo.pop() ?? return }
+    if redo { forge_shelve(mut f.undo, f.book.patch) }
+    else { forge_shelve(mut f.redo, f.book.patch) }
+    f.book.patch = move p
+    f.comparing = false
+    f.message = if redo { "Redone" } else { "Undone" }
+    forge_filter(mut f, true)
+    forge_refresh(mut f)
+}
+
+priv fn forge_load(mut f: Forge, move p: ForgePatch) {
+    forge_start_edit(mut f)
+    f.book.patch = move p
+    f.clean = std.json.encode(f.book.patch)
+    forge_filter(mut f, true)
+    forge_refresh(mut f)
+}
+
+priv fn forge_select(mut f: Forge, slot: u64) {
+    let .Some(p) = forge_preset(slot) else { return }
+    if slot != f.book.patch.slot { forge_load(mut f, move p) }
+    else { f.requested = true }
+}
+
+priv fn forge_step(mut f: Forge, next: bool) {
+    let n = f.hits.len()
+    if n == 0 { return }
+    let at = f.book.page * FORGE_ROWS
+    for i in 0..n {
+        if f.hits[i] == f.book.patch.slot {
+            at = (i + (if next { 1u64 } else { n - 1 })) % n
+            break
+        }
+    }
+    let slot = f.hits[at]
+    forge_select(mut f, slot)
+}
+
+priv fn forge_star(mut f: Forge, slot: u64) {
+    if slot >= FORGE_COUNT { return }
+    if f.book.stars.contains(slot) {
+        for i in 0..f.book.stars.len() {
+            if f.book.stars[i] == slot { let _ = f.book.stars.remove(i) ?? return; break }
+        }
+    } else { f.book.stars.push(slot) }
+    forge_filter(mut f, false)
+}
+
+// One drag is one undo transaction. Fill every crossed sample in both
+// directions. The oscillator's seam always shares a single value.
+priv fn forge_draw(mut f: Forge, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() { return }
+    let lane = f.book.lane
+    let i = (forge_unit(x) * 64.0 + 0.5).to_u64()
+    let v = forge_unit(y)
+    let last = f.last
+    if last < 65 && i != last {
+        let start = f.book.patch.curves[lane][last]
+        let distance = std.num.max(i, last) - std.num.min(i, last)
+        for j in 1..distance {
+            let index = if i > last { last + j } else { last - j }
+            f.book.patch.curves[lane][index] = forge_unit(start + (v - start) * j.to_f64() / distance.to_f64())
+        }
+    }
+    f.book.patch.curves[lane][i] = v
+    if lane < 2 && (i == 0 || i == 64) {
+        f.book.patch.curves[lane][0] = v
+        f.book.patch.curves[lane][64] = v
+    }
+    f.last = i
+}
+
+priv fn forge_transform(mut f: Forge, action: u64) {
+    let lane = f.book.lane
+    let curve = f.book.patch.curves[lane].clone()
+    forge_start_edit(mut f)
+    if action == 0 {
+        let .Some(base) = forge_preset(f.book.patch.slot) else { return }
+        f.book.patch.curves[lane] = base.curves[lane].clone()
+    } else {
+        for i in 0..65 {
+            f.book.patch.curves[lane][i] = if action == 1 { 1.0 - curve[i] }
+                else if action == 2 { curve[64-i] }
+                else if lane < 2 { (curve[(i+63)%64] + 2.0 * curve[i] + curve[(i+1)%64]) * 0.25 }
+                else if i == 0 || i == 64 { curve[i] }
+                else { (curve[i-1] + 2.0 * curve[i] + curve[i+1]) * 0.25 }
+        }
+    }
+    forge_refresh(mut f)
+}
+
+priv fn forge_current(f: Forge) -> ForgePatch {
+    if f.comparing && f.book.pin is .Some(p) { return p.clone() }
+    f.book.patch.clone()
+}
+
+priv fn forge_root(note: u64) -> u64 { std.num.min(84u64, note / 12 * 12) }
+
+priv fn forge_keynote(mut f: Forge, id: u64) {
+    let note = f.book.patch.note
+    let divisions = f.book.patch.modulation.divisions
+    if id == 17 { note = std.num.max(24i64, note.to_i64() - divisions.to_i64()).to_u64() }
+    else if id == 18 { note = std.num.min(96u64, note + divisions) }
+    else if id >= 50 && id < 63 { note = f.root + (id - 50) }
+    else { return }
+    if note != f.book.patch.note {
+        forge_start_edit(mut f)
+        f.book.patch.note = note
+        if id < 50 { f.root = forge_root(note) }
+    }
+    f.comparing = false
+    f.requested = true
+}

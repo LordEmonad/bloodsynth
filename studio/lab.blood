@@ -1,0 +1,203 @@
+/// The patch is reusable. Placement and a linked source version live in the Keep.
+namespace studio
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Tone {
+    pub model: u64 = 0
+    pub residual: bool = false
+    pub protect: bool = false
+    pub seed: u64 = 41
+    pub note: u64 = 48
+    pub color: f64 = 0.58
+    pub motion: f64 = 0.45
+    pub grain: f64 = 0.32
+    pub tuning: f64 = 0.42
+    pub air: f64 = 0.36
+    pub blend: f64 = 0.55
+    pub answer: f64 = 0.5
+    pub fx: engine.Shape = engine.Shape {}
+    pub bypass: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Mapping {
+    pub name: str
+    pub low: f64 = 0.0
+    pub high: f64 = 1.0
+    pub cc: u64 = 128
+}
+
+@derive(Copy, std.Json)
+pub struct Stroke { pub at: f64, pub gain: f64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Patch {
+    pub schema: u64 = 1
+    pub pin: Tone
+    pub draft: Tone
+    pub controls: Vec<Mapping>
+    pub punch: bool = false
+    pub first: f64 = 0.5
+    pub end: f64 = 1.0
+    pub stroke: Vec<Stroke> = []
+    pub pinned_stroke: Vec<Stroke> = []
+}
+
+pub fn model_name(id: u64) -> str {
+    match id {
+        0 => "Source"
+        1 => "Subtractive"
+        2 => "Wavetable"
+        3 => "Additive"
+        4 => "FM / PM"
+        5 => "Scrape"
+        6 => "Roll"
+        7 => "Stick-slip"
+        8 => "Tear"
+        9 => "Break"
+        10 => "Engine"
+        11 => "Gears"
+        12 => "Wind"
+        13 => "Water"
+        14 => "Fire"
+        15 => "Cloud"
+        16 => "Creature"
+        _ => cinema.effect_name(id - 17)
+    }
+}
+
+pub fn patch(model: u64) -> Patch {
+    let controls = Vec.new<Mapping>()
+    for i in 0..6 {
+        controls.push(Mapping { name: dial_name(model, i) })
+    }
+    let draft = Tone { model }
+    if model >= 17 && model <= 50 { cinema_preset(mut draft, 0) }
+    Patch { schema: 2, draft, pin: Tone {}, controls: move controls }
+}
+
+priv fn unit_dial(v: f64) -> bool { v.is_finite() && v >= 0.0 && v <= 1.0 }
+
+priv fn dial(t: Tone, i: u64) -> f64 {
+    match i {
+        0 => t.color
+        1 => t.motion
+        2 => t.grain
+        3 => t.tuning
+        4 => t.air
+        5 => t.blend
+        6 => t.fx.dynamics
+        7 => t.fx.drive
+        8 => t.fx.occlusion
+        9 => t.fx.room
+        10 => (t.fx.pitch + 12.0) / 24.0
+        _ => (t.fx.stretch - 0.5) / 1.5
+    }
+}
+
+priv fn set_dial(mut t: Tone, i: u64, value: f64) {
+    let v = std.num.clamp(value, 0.0, 1.0)
+    match i {
+        0 => { t.color = v }
+        1 => { t.motion = v }
+        2 => { t.grain = v }
+        3 => { t.tuning = v }
+        4 => { t.air = v }
+        5 => { t.blend = v }
+        6 => { t.fx.dynamics = v }
+        7 => { t.fx.drive = v }
+        8 => { t.fx.occlusion = v }
+        9 => { t.fx.room = v }
+        10 => { t.fx.pitch = v * 24.0 - 12.0 }
+        _ => { t.fx.stretch = 0.5 + v * 1.5 }
+    }
+}
+
+priv fn tone_ok(t: Tone) -> bool {
+    if t.model > 50 || t.note > 127 || t.bypass > 31 || !unit_dial(t.answer) ||
+        !t.fx.frequency.is_finite() || t.fx.frequency < 80.0 || t.fx.frequency > 16000.0 ||
+        !t.fx.mask.is_finite() || t.fx.mask.abs() > 1.0 { return false }
+    for i in 0..12 { if !unit_dial(dial(t, i)) { return false } }
+    true
+}
+
+priv fn stroke_ok(points: Vec<Stroke>) -> bool {
+    if points.len() > 256 { return false }
+    let last = -1.0
+    for p in points {
+        if !unit_dial(p.at) || !unit_dial(p.gain) || p.at <= last { return false }
+        last = p.at
+    }
+    true
+}
+
+pub fn Patch.valid(p: Patch) -> bool {
+    if (p.schema != 1 && p.schema != 2) || p.controls.len() != 6 || !tone_ok(p.pin) || !tone_ok(p.draft) ||
+        !unit_dial(p.first) || !unit_dial(p.end) || p.end <= p.first ||
+        !stroke_ok(p.stroke) || !stroke_ok(p.pinned_stroke) { return false }
+    if p.schema == 1 && (p.pin.model > 16 || p.draft.model > 16) { return false }
+    for m in p.controls {
+        if m.name.len() > 14 || !valid_title(m.name) || !unit_dial(m.low) || !unit_dial(m.high) || m.cc > 128 { return false }
+    }
+    true
+}
+
+pub fn load_patch(raw: str) -> Option<Patch> {
+    if raw.len() > 65536 { return .None }
+    let p = std.json.decode<Patch>(raw) ?? return .None
+    if !p.valid() { return .None }
+    .Some(move p)
+}
+
+pub fn Patch.anchor(mut p: Patch) {
+    p.pin = p.draft
+    p.pinned_stroke = p.stroke.clone()
+    p.punch = false
+}
+
+pub fn Patch.vary(mut p: Patch) {
+    let t = p.draft
+    t.seed = (t.seed % 4294967296 * 1664525 + 1013904223) % 4294967296
+    t.answer = (t.seed % 997).to_f64() / 996.0
+    for i in 0..6 {
+        if t.protect && t.model == 16 { continue }
+        if t.protect && i != 2 && i != 0 { continue }
+        let noise = ((t.seed >> (i * 5)) & 31).to_f64() / 31.0
+        let index = macro_index(p, i)
+        set_dial(mut t, index, dial(t, index) * 0.58 + noise * 0.42)
+    }
+    p.draft = t
+}
+
+priv fn map_cc(mut p: Patch, learn: u64, cc: u8, data: u8) -> bool {
+    if cc >= 120 || cc == 64 || cc == 74 || data > 127 { return false }
+    if learn < 6 { p.controls[learn].cc = cc.to_u64() }
+    let changed = false
+    for i in 0..6 {
+        let m = p.controls[i]
+        if m.cc == cc.to_u64() {
+            let index = macro_index(p, i)
+            set_dial(mut p.draft, index, m.low + (m.high - m.low) * data.to_f64() / 127.0)
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn voice_patch(t: Tone) -> resonance.VoicePatch {
+    resonance.VoicePatch { mode: if t.model >= 1 && t.model <= 4 { t.model - 1 } else { 0 },
+        color: t.color, motion: t.motion, drive: t.grain, blend: t.blend, release: t.air, spread: t.tuning }
+}
+
+pub fn shape_plan(t: Tone) -> engine.Graph {
+    let fx = t.fx
+    if (t.bypass & 16) != 0 { fx.room = 0.0 }
+    let g = engine.shape_graph(fx)
+    for i in 0..5 {
+        if (t.bypass & (1u64 << i)) != 0 { g.nodes[i + 1].bypass = true }
+    }
+    g
+}

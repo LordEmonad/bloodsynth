@@ -1,0 +1,183 @@
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ProjectRack {
+    voice: u64
+    pitch: u64
+    intensity: f64
+    length_ms: u64
+    tempo: u64
+    pan: f64
+    room: f64
+    steps: Vec<u64>
+    loaded: bool
+    score: str
+    track: u64
+    looped: bool
+}
+
+priv fn project_rack(d: RackDesk) -> ProjectRack {
+    ProjectRack { voice: d.voice, pitch: d.pitch, intensity: d.intensity, length_ms: d.length_ms,
+        tempo: d.tempo, pan: d.pan, room: d.room, steps: d.steps.clone(), loaded: d.loaded,
+        score: if d.score.tracks.is_empty() { "" } else { std.json.encode(d.score) }, track: d.track, looped: d.looped }
+}
+
+priv fn project_unrack(r: ProjectRack) -> Option<RackDesk> {
+    if r.voice >= 23 || r.pitch < 24 || r.pitch > 96 || !unit_dial(r.intensity) || r.intensity < 0.01 ||
+        r.length_ms < 50 || r.length_ms > 3000 || r.tempo < 45 || r.tempo > 240 || !r.pan.is_finite() ||
+        r.pan.abs() > 1.0 || !unit_dial(r.room) || r.steps.len() != 16 { return .None }
+    for step in r.steps { if step > 2 { return .None } }
+    let score = cinema.ScoreFile { schema: 1, frames: 0, tracks: [] }
+    if !r.score.is_empty() {
+        score = std.json.decode<cinema.ScoreFile>(r.score) ?? return .None
+        let _ = score.validate() ?? return .None
+        if r.track >= score.tracks.len() { return .None }
+    } else if r.loaded || r.track != 0 { return .None }
+    let d = RackDesk { voice: r.voice, pitch: r.pitch, intensity: r.intensity, length_ms: r.length_ms,
+        tempo: r.tempo, pan: r.pan, room: r.room, steps: r.steps.clone(), loaded: r.loaded,
+        score: move score, track: r.track, looped: r.looped }
+    rackdesk_render(mut d)
+    .Some(move d)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ProjectCues {
+    sheet: FoleySheet
+    layout: GameLayout
+    selected: u64
+    head: u64
+    cycle: bool
+}
+
+priv fn project_cues(d: CueDesk) -> ProjectCues {
+    ProjectCues { sheet: d.sheet.clone(), layout: d.layout.clone(), selected: d.selected, head: d.head, cycle: d.cycle }
+}
+
+priv fn project_uncues(c: ProjectCues) -> Option<CueDesk> {
+    if c.selected >= c.sheet.cues.len() || c.head >= c.sheet.frames { return .None }
+    let _ = game_layout(c.sheet,c.layout) ?? return .None
+    .Some(CueDesk { sheet: c.sheet.clone(), layout: c.layout.clone(), saved: std.json.encode(c.sheet),
+        spatial_saved: std.json.encode(c.layout), selected: c.selected, head: c.head, cycle: c.cycle })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ProjectMix {
+    selected: u64
+    source: u64
+    focus: u64
+    mute: Vec<bool>
+    solo: Vec<bool>
+    gain: Vec<f64>
+    pan: Vec<f64>
+    send: Vec<f64>
+    duck: f64
+    target: f64
+    ceiling: f64
+    decay: f64
+}
+
+priv fn project_mix(m: MixDesk, mut data: Vec<u8>) -> Option<ProjectMix> {
+    let mix = ProjectMix { selected: m.selected, source: m.source, focus: m.focus, mute: [], solo: [],
+        gain: [], pan: [], send: [], duck: m.duck, target: m.target, ceiling: m.ceiling, decay: m.decay }
+    for i in 0..3 {
+        let l = m.lanes[i]
+        mix.mute.push(l.mute)
+        mix.solo.push(l.solo)
+        mix.gain.push(l.gain)
+        mix.pan.push(l.pan)
+        mix.send.push(l.send)
+        if i != 0 && !project_pcm(mut data, l.audio) { return .None }
+    }
+    if !project_pcm(mut data, m.impulse) { return .None }
+    .Some(move mix)
+}
+
+priv fn project_unmix(m: ProjectMix, data: [u8], mut pos: u64) -> Option<MixDesk> {
+    if m.selected >= 3 || m.source >= 3 || m.focus < 10 || m.focus > 22 || m.mute.len() != 3 || m.solo.len() != 3 ||
+        m.gain.len() != 3 || m.pan.len() != 3 || m.send.len() != 3 { return .None }
+    let d = MixDesk { selected: m.selected, source: m.source, focus: m.focus, duck: m.duck, target: m.target, ceiling: m.ceiling, decay: m.decay }
+    for i in 0..3 {
+        if i > 0 { mixdesk_set(mut d, i, project_samples(data, mut pos, 2880000) ?? return .None) }
+        d.lanes[i].mute = m.mute[i]
+        d.lanes[i].solo = m.solo[i]
+        d.lanes[i].gain = m.gain[i]
+        d.lanes[i].pan = m.pan[i]
+        d.lanes[i].send = m.send[i]
+    }
+    d.impulse = project_samples(data, mut pos, 144000) ?? return .None
+    for id in 10..=22 {
+        let v = desk_value(d,id)
+        if !v.is_finite() || v < -0.0000001 || v > 1.0000001 { return .None }
+    }
+    .Some(move d)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ProjectShape {
+    current: str
+    undo: Vec<str>
+    matched: bool
+    select: u64
+    bank: u64
+    cut: Option<ProjectCut> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ProjectCut {
+    total: u64
+    at: u64
+    start: u64
+    end: u64
+    cue: u64
+    extra: u64
+    looping: bool
+    motion: Vec<Stroke>
+    frames: Vec<ProjectFrame> = []
+}
+
+@derive(Copy,std.Json)
+priv struct ProjectFrame { pts: session.Time, at: i64, end: i64 }
+
+priv fn project_shape(m: ShapeMemory, mut data: Vec<u8>) -> Option<ProjectShape> {
+    let h = ProjectShape { current: m.patch_json.clone(), undo: m.undo.clone(), matched: m.matched, select: m.select, bank: m.bank }
+    if m.cut is .Some(c) {
+        let cut = ProjectCut { total: c.total, at: c.at, start: c.start, end: c.end,
+            cue: c.cue, extra: c.extra_cue, looping: c.looping, motion: c.motion.clone() }
+        if !project_pcm(mut data, c.extra) { return .None }
+        for f in c.guide.frames {
+            cut.frames.push(ProjectFrame { pts: f.pts, at: f.at, end: f.end })
+            if !project_put(mut data, f.pixels.view_of()) { return .None }
+        }
+        h.cut = .Some(move cut)
+    }
+    .Some(move h)
+}
+
+priv fn project_unshape(h: ProjectShape, b: [u8], mut pos: u64) -> Option<ShapeMemory> {
+    if h.select >= 6 || h.bank >= 3 || h.undo.len() > 256 ||
+        (!h.current.is_empty() && load_patch(h.current).is_none()) { return .None }
+    for raw in h.undo { if load_patch(raw).is_none() { return .None } }
+    let m = ShapeMemory { patch_json: h.current.clone(), baseline: h.current.clone(), undo: h.undo.clone(),
+        matched: h.matched, select: h.select, bank: h.bank }
+    if h.cut is .Some(c) {
+        if c.total < 1 || c.total > SHOT_MAX || c.at > c.total || c.end > c.total || c.start >= c.end ||
+            c.cue >= c.total || c.extra >= c.total || !stroke_ok(c.motion) || c.frames.len() > 7200 { return .None }
+        let a = Cut { total: c.total, at: c.at, start: c.start, end: c.end, cue: c.cue, extra_cue: c.extra,
+            looping: c.looping, motion: c.motion.clone(), dry: [], room: [], extra: project_samples(b, mut pos, SHOT_MAX) ?? return .None }
+        let last = -5760001i64
+        for f in c.frames {
+            if f.at < last || f.at >= f.end || f.end > c.total.to_i64() || (f.pts.samples() ?? return .None) != f.at { return .None }
+            let pixels = project_get(b, mut pos, 14400) ?? return .None
+            if pixels.len() != 14400 { return .None }
+            a.guide.frames.push(picture.GuideFrame { pts: f.pts, at: f.at, end: f.end, pixels: move pixels })
+            last = f.end
+        }
+        m.cut = .Some(move a)
+    }
+    .Some(move m)
+}

@@ -1,0 +1,63 @@
+namespace bloodsynth
+
+test "qualification rejects scripted decisions even when their levels and choices check out" {
+    provide { std.sys.Host } {
+        let rows = std.json.decode<Vec<BenchEnvelope>>(evidence_text("fixtures/listening.json")?)?
+        let score = ListeningScore { build: "synthetic" }
+        for e in rows {
+            check_vote(e.result, e.completed)?
+            check_levels(e)?
+            assert (try accept_listening(e, mut score)) is .Err(.Synthetic)
+        }
+        assert score.preference == 0 && score.surface_abx == 0
+        let x = rows[0].clone()
+        x.synthetic = false
+        assert (try accept_listening(x, mut score)) is .Err(.Synthetic)
+        x.result.reference_gain *= 0.91
+        assert (try check_levels(x)) is .Err(.Levels)
+        assert (try check_vote(x.result, "AB")) is .Err(.Audition)
+        x.result.correct = .Some(true)
+        assert (try check_vote(x.result, x.completed)) is .Err(.Vote)
+        x.result.reference_is_a = !x.result.reference_is_a
+        assert (try check_vote(x.result, x.completed)) is .Err(.Assignment)
+    }
+}
+
+test "qualification rejects synthetic practice and enforces eight independent completions without a lost release" {
+    let trial = LessonReceipt { protocol: "bloodsynth/lesson/v1", synthetic: true,
+        attempt_id: "1234567890abcdef1234567890abcdef", elapsed: 42.0, completed: true,
+        slide_seconds: 1.4, distance: 0.5 }
+    assert (try check_lesson(trial)) is .Err(.Synthetic)
+    for n in 7..=9 {
+        let score = PlayerScore { build: "synthetic" }
+        for i in 0..10 {
+            let row = Observation { participant: "sim$i", file: "none", fresh: true, unaided: i < n,
+                missed_releases: if n == 9 && i == 0 { 1u64 } else { 0u64 } }
+            count_attempt(mut score, trial, row)?
+        }
+        assert score.exercise_passed == (n == 8)
+    }
+    trial.synthetic = false
+    trial.elapsed = 60.0
+    assert (try check_lesson(trial)) is .Err(.Lesson)
+    trial.completed = false
+    check_lesson(trial)?
+    trial.completed = true
+    trial.elapsed = 42.0
+    trial.slide_seconds = 0.99
+    assert (try check_lesson(trial)) is .Err(.Lesson)
+    trial.slide_seconds = 1.0
+    trial.distance = 0.3
+    check_lesson(trial)?
+    assert (try receipt_path("cohort.json", "../candidate.json")) is .Err(.File)
+}
+
+test "qualification recomputes the edited mounting and refuses a default or impossible comparison" {
+    let values: [f64; 7] = [0.43, 0.52, 0.0, 0.0, 0.0, 0.0, 0.5]
+    assert studio.comparison_levels(1, values).is_none()
+    values[4] = 1.2
+    assert studio.comparison_levels(1, values).is_none()
+    values[4] = 0.75
+    let .Some(levels) = studio.comparison_levels(1, values) else { assert false; return }
+    assert levels[0] != levels[1] && levels[2] <= levels[0] && levels[2] <= levels[1]
+}

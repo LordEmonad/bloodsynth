@@ -1,0 +1,147 @@
+namespace studio
+
+// Scalar and array controls use linear fractions unless the guide names a
+// physical unit. No command accepts a filename. Only project buses can feed
+// cycle extraction, spectral fitting or the finishing chain.
+priv fn pilot_timbre_guide() -> str {
+    r#"Use name for a named control and value for its number (0..1 unless specified). Use only listed fields.
+forge.preset index=1+100*family+10*motion+color (1..1000). Family 0..9 Glass Brass Bass Reed Strings Chime Choir Machine Drum Air. Motion 0..9 Bloom Strike Swell Flicker Fall Ripple Sweep Pulse Bend Drift. Color 0..9 Moonlit Ember Frost Velvet Copper Deep Wired Tidal Dust Solar. forge.pin, forge.recall. forge.set names tone drive width phase noise echo space pitch_depth note(24..96 int) length_ms(100..8000 int) a4(400..480 int Hz) edo(12..53 int) cents(-100..100 int) lfo_hz(0.1..18) lfo_depth delay_ms(0..480 int,0 auto) wet bypass(0/1). forge.set name lfo_target text scan|pitch|filter|gain|pan|phase.
+forge.draw name wave_a|wave_b|scan|pitch|filter|volume values 2..65 evenly spaced 0..1 points, pitch center .5. forge.transform same name text reset|invert|reverse|smooth. forge.cycle name wave_a|wave_b input project bus, optional values [start,length] frames. Reads first 2s of selection. Example {"op":"forge.draw","name":"scan","values":[0,0.8,0.2,1]}.
+dna.analyze name a|b input project bus, optional values [start,length] in 48k frames, 480..1440000 frames non-silent. A before B. dna.demo, dna.swap, dna.set names morph(needs B) tone/noise/transient(0..2) pitch(-24..24 semitones) brightness(-1..1) width decay(0.25..3) seed(uint32). dna.to_forge fits two cycles, pitch and envelopes to a new Forge draft.
+finish.input input gesture|rack|forge|dna|cues|source (direct selected audio). finish.preset name reset|punch|cassette|rewind. finish.set names low mid high attack drive flutter reverse echo width wet target(0 off,-18,-23,-14 LUFS) bypass(1 sets wet and target to 0,0 restores wet to 1).
+Shape ops optional input gesture(default)|source. shape.model index 0..50 = Source Subtractive Wavetable Additive FM Scrape Roll Stick Tear Break Engine Gears Wind Water Fire Cloud Creature Impact Riser Wood Glass Metal Bell Felt Clatter Friction Whoosh Latch Stamp SubDrop Tick Page Key Gong Bow Brass Choir Bronze Drum Swell Glide Sweep Harmonic SampleHit GrainScan Tape Chorus Declick Vocoder Reflections Master. shape.preset index 0..2. shape.set names color motion grain(voice drive) tuning(spread) air(release) blend answer note(0..127 int) seed(uint32) protect/residual(0/1) dynamics fx_drive occlusion room pitch(-12..12 semitones) stretch(0.5..2) mask(-1..1) frequency(80..16000 Hz). shape.macro index 0..5 value normalized. shape.bypass name mask|dynamics|drive|occlusion|room value 0/1. shape.draw values 2..256 evenly spaced gain points or [] to clear. shape.pin, shape.vary, shape.punch values [start,end] fractions or [] to disable."#
+}
+
+priv fn timbre_index(label: str, names: [str]) -> Option<u64> {
+    for i in 0..names.len { if label == names[i] { return .Some(i) } }
+    .None
+}
+
+priv fn timbre_integer(x: f64, lo: f64, hi: f64) -> bool {
+    x.is_finite() && x >= lo && x <= hi && x.round() == x
+}
+
+// n name, i input, k index, v value, a values, t text.
+priv fn timbre_args(s: PilotStep, allowed: str) -> bool {
+    (s.name.is_empty() || allowed.contains("n")) && (s.input.is_empty() || allowed.contains("i")) &&
+        (s.index == 0 || allowed.contains("k")) && (s.value == 0.0 || allowed.contains("v")) &&
+        (s.values.is_empty() || allowed.contains("a")) && (s.text.is_empty() || allowed.contains("t"))
+}
+
+priv fn pilot_timbre(mut doc: LoadedStudio, step: PilotStep) -> bool needs { std.sys.Fs } {
+    if !step.value.is_finite() || step.values.len() > 256 { return false }
+    for v in step.values { if !v.is_finite() { return false } }
+    if step.op.starts_with("forge.") { return timbre_forge(mut doc, step) }
+    if step.op.starts_with("dna.") { return timbre_dna(mut doc, step) }
+    if step.op.starts_with("finish.") { return timbre_finish(mut doc, step) }
+    if step.op.starts_with("shape.") {
+        if step.input == "source" {
+            let .Some(src) = doc.audio else { return false }
+            if src.length() == 0 || src.length() > src.rate().to_u64() * 60 { return false }
+            return timbre_shape(mut doc.work.source, step)
+        }
+        if step.input.is_empty() || step.input == "gesture" { return timbre_shape(mut doc.work.field, step) }
+    }
+    false
+}
+
+priv fn timbre_finish(mut doc: LoadedStudio, s: PilotStep) -> bool needs { std.sys.Fs } {
+    let f = doc.work.finish.clone() ?? Finish {}
+    if s.op == "finish.input" && timbre_args(s, "i") {
+        f.input = timbre_index(s.input, ["gesture","rack","forge","dna","cues","source"]) ?? return false
+        let samples = finish_source(doc.s,doc.work,doc.audio,f.input) ?? return false
+        if samples.is_empty() || samples.len() > 5760000 || samples.len() % 2 != 0 { return false }
+        for x in samples { if !x.is_finite() || x.abs() > 16.0 { return false } }
+    } else if s.op == "finish.preset" && timbre_args(s, "n") {
+        let id = timbre_index(s.name, ["reset","punch","cassette","rewind"]) ?? return false
+        f.knobs = finish_preset(id).knobs
+    } else if s.op == "finish.set" && timbre_args(s, "nv") {
+        if s.name == "target" {
+            if s.value == 0.0 { f.level = 0 }
+            else if s.value == -18.0 { f.level = 1 }
+            else if s.value == -23.0 { f.level = 2 }
+            else if s.value == -14.0 { f.level = 3 }
+            else { return false }
+        } else if s.name == "bypass" {
+            if !timbre_integer(s.value, 0.0, 1.0) { return false }
+            f.knobs[9] = 1.0 - s.value
+            if s.value == 1.0 { f.level = 0 }
+        } else {
+            let id = timbre_index(s.name, ["low","mid","high","attack","drive","flutter","reverse","echo","width","wet"]) ?? return false
+            f.knobs[id] = s.value
+        }
+    } else { return false }
+    if !finish_valid(f) { return false }
+    doc.work.finish = .Some(move f)
+    true
+}
+
+priv fn timbre_shape_dial(mut p: Patch, s: PilotStep) -> bool {
+    let v = s.value
+    if s.op == "shape.macro" && timbre_args(s, "ikv") {
+        if s.index >= 6 || !unit_dial(v) { return false }
+        let id = macro_index(p, s.index)
+        set_dial(mut p.draft, id, v)
+        return true
+    }
+    if !timbre_args(s, "inv") { return false }
+    if s.op == "shape.bypass" {
+        let i = timbre_index(s.name, ["mask","dynamics","drive","occlusion","room"]) ?? return false
+        if !timbre_integer(v, 0.0, 1.0) { return false }
+        let bit = 1u64 << i
+        p.draft.bypass = (p.draft.bypass & (31 - bit)) | (v.to_u64() << i)
+        return true
+    }
+    if s.op != "shape.set" { return false }
+    if timbre_index(s.name, ["color","motion","grain","tuning","air","blend","dynamics","fx_drive","occlusion","room"]) is .Some(i) {
+        if !unit_dial(v) { return false }
+        set_dial(mut p.draft, i, v)
+    } else if s.name == "note" && timbre_integer(v, 0.0, 127.0) { p.draft.note = v.to_u64() }
+    else if s.name == "seed" && timbre_integer(v, 0.0, 4294967295.0) { p.draft.seed = v.to_u64() }
+    else if s.name == "protect" && timbre_integer(v, 0.0, 1.0) { p.draft.protect = v != 0.0 }
+    else if s.name == "residual" && timbre_integer(v, 0.0, 1.0) { p.draft.residual = v != 0.0 }
+    else if s.name == "frequency" { p.draft.fx.frequency = v }
+    else if s.name == "mask" { p.draft.fx.mask = v }
+    else if s.name == "pitch" && v >= -12.0 && v <= 12.0 { p.draft.fx.pitch = v }
+    else if s.name == "stretch" && v >= 0.5 && v <= 2.0 { p.draft.fx.stretch = v }
+    else if s.name == "answer" { p.draft.answer = v }
+    else { return false }
+    true
+}
+
+priv fn timbre_shape(mut memory: ShapeMemory, s: PilotStep) -> bool {
+    let p = if memory.patch_json.is_empty() { patch(9) } else { load_patch(memory.patch_json) ?? return false }
+    let before = std.json.encode(p)
+    if s.op == "shape.model" && timbre_args(s, "ik") {
+        if s.index > 50 || (p.schema == 1 && s.index > 16) { return false }
+        select_model(mut p, s.index)
+    } else if s.op == "shape.preset" && timbre_args(s, "ik") {
+        if !p.factory(s.index) { return false }
+    } else if s.op == "shape.pin" && timbre_args(s, "i") { p.anchor() }
+    else if s.op == "shape.vary" && timbre_args(s, "i") { p.vary() }
+    else if s.op == "shape.punch" && timbre_args(s, "ia") {
+        p.punch = !s.values.is_empty()
+        if p.punch {
+            if s.values.len() != 2 { return false }
+            p.first = s.values[0]
+            p.end = s.values[1]
+        }
+    } else if s.op == "shape.draw" && timbre_args(s, "ia") {
+        let n = s.values.len()
+        if n == 1 { return false }
+        p.stroke = []
+        for i in 0..n { p.stroke.push(Stroke { at: i.to_f64() / (n-1).to_f64(), gain: s.values[i] }) }
+    } else if !timbre_shape_dial(mut p, s) { return false }
+    if !p.valid() { return false }
+    let encoded = std.json.encode(p)
+    if encoded.len() > 65536 { return false }
+    if memory.baseline.is_empty() { memory.baseline = before.clone() }
+    if before != encoded {
+        if memory.undo.len() >= 32 { memory.undo = memory.undo.slice(memory.undo.len()-31,memory.undo.len()) }
+        memory.undo.push(move before)
+    }
+    memory.patch_json = move encoded
+    memory.changed = memory.patch_json != memory.baseline
+    memory.bank = p.draft.model / 17
+    true
+}

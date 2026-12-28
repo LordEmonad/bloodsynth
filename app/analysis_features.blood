@@ -1,0 +1,60 @@
+namespace bloodsynth
+
+// Stronger channel for pitched analysis. Linked stereo energy for onset
+// alignment keeps opposite-polarity impacts visible in the reference.
+priv fn analysis_lane(buf: audio.Buffer, lane: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(buf.frames())
+    for i in 0..buf.frames() {
+        if lane < 2 { out.push(buf.samples[2 * i + lane]) }
+        else {
+            let a = buf.samples[2 * i]
+            let b = buf.samples[2 * i + 1]
+            out.push(std.f32.sqrt(0.5 * (a * a + b * b)))
+        }
+    }
+    out
+}
+
+priv fn analysis_features(buf: audio.Buffer, o: AnalysisOptions) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, UsageFault, session.PcmError }
+{
+    let sr = buf.sample_rate
+    let peak = 0.0
+    let index = 0u64
+    let power: [f64; 2] = [0.0; 2]
+    for i in 0..buf.samples.len() {
+        let v = buf.samples[i].to_f64()
+        if v.abs() > peak { peak = v.abs(); index = i }
+        power[i % 2] += v * v
+    }
+    let side = if power[0] >= power[1] { 0u64 } else { 1u64 }
+    let channel = if side == 0 { "left" } else { "right" }
+    let lane = analysis_lane(buf, side)
+    let guess = cinema.estimate_f0_hz(lane.view_of(), sr, 42.0, 1600.0)
+    let f0 = if o.f0 > 0.0 { o.f0 } else { guess }
+    let partials = cinema.track_partials(lane.view_of(), sr, f0, 24u32, cinema.PartialSpec {})
+    let center = if o.at < 0.0 { index / 2 } else { std.num.min(buf.frames() - 1, (o.at * sr.to_f64()).round().to_u64()) }
+    let t = audio.frame_to_ns(center, sr)
+    let env = cinema.envelope(buf, 4.0, 65.0)
+    let at = env.at(buf, t)
+    let s = cinema.AudioSpectrum.new(4096)
+    s.at(buf, t)
+    let bands: [f32; 64] = [0.0; 64]
+    let high = std.num.min(20000.0f32, sr.to_f32() * 0.5)
+    s.log_bands(20.0, high, mut bands)
+    let peaks = cinema.spectrum_peaks(s, 12)
+    let report = "{\"peak_frame\":${index / 2},\"peak_channel\":${index % 2},\"peak\":$peak"
+    report.push(",\"snapshot_frame\":$center,\"envelope_rms\":${at.rms},\"envelope_peak\":${at.peak}")
+    report.push(",\"bin_hz\":${s.bin_hz},\"log_range_hz\":[20,$high],\"log_power\":${std.json.encode([x for x in bands])}")
+    report.push(",\"peaks\":${std.json.encode(peaks)},\"partial_channel\":${std.json.encode(channel)}")
+    report.push(",\"estimated_f0_hz\":$guess,\"used_f0_hz\":$f0,\"partials\":${std.json.encode(partials)}")
+    if !o.align.is_empty() {
+        let reference = analysis_load(o.align, sr, session.PCM_MAX_FRAMES)?
+        let ref = analysis_lane(reference, 2)
+        let got = analysis_lane(buf, 2)
+        let fit = cinema.onset_alignment(ref.view_of(), got.view_of(), sr, o.lag)
+        report.push(",\"reference\":${std.json.encode(o.align)},\"alignment\":${std.json.encode(fit)}")
+    }
+    report.push("}")
+    report
+}

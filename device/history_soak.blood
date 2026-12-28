@@ -1,0 +1,51 @@
+namespace device
+
+/// Cross an actual 60-second wrap on the default output. Never open input,
+/// call the audible path or change hardware parameters. Schedule from HEAD
+/// so a missed control tick cannot turn a request into a falsely timed hit.
+priv fn history_soak() -> u8 needs { Output, std.sys.Stdio } fails { std.sys.IoError } {
+    let live = Live.new()
+    if !live.open_muted() { return 1 }
+    defer live.close()
+    if live.history().armed || !live.arm_history() { return 2 }
+    let hz = live.rate().to_u64()
+    for second in 0..62 {
+        let mode = second % 3
+        let mix: Monitor = match second % 4 { 0 => .Dim, 1 => .Solo, 2 => .DimSolo, _ => .Normal }
+        live.monitor(mix, 0.32, -0.04)
+        for sub in 0..8 {
+            let x = -0.7 + sub.to_f64() * 0.2
+            live.shape(resonance.Rig { pickup_x: x * 0.3, grip: x * x, support: 0.3 }, 0.54)
+            live.update(mode, 0.4, 0.69, x, -0.25, sub < 6)
+            if !live.active() { return 3 }
+            if sub == 0 && !live.pulse(x, -0.25, 0.73) { return 4 }
+            if !await_audio(live, hz * (8 * second + sub + 1) / 8) { return 5 }
+        }
+    }
+    let head = live.history()
+    if head.first == 0 || head.end - head.first != 60 * hz || head.gaps != 0 || head.event_gaps != 0 { return 6 }
+    if live.reserve_history(head.generation, 0, 1).is_some() { return 7 }
+    let began = std.perf.now_ns()
+    let .Some(clip) = live.reserve_history(head.generation, head.first, head.end) else { return 8 }
+    let reserve = std.perf.now_ns() - began
+    live.disarm_history()
+    live.damp()
+    for _ in 0..200 {
+        if live.settled() { break }
+        let _ = Output.pause(1000u32)
+    }
+    let measured = live.snapshot()
+    let quiet = live.settled()
+    let lifts = live.lift
+    live.close()
+    let start = std.perf.now_ns()
+    let exact = verify_history(clip.pcm.view_of(), clip.log.view_of()) == 1
+    let replay = std.perf.now_ns() - start
+    std.sys.Stdio.write_out("first,end,batches,log_bytes,reserve_ns,replay_ns,exact,lifts,settled,${trace_header()}\n")?
+    std.sys.Stdio.write_out("${clip.first},${clip.end},${clip.events},${clip.log.len()},$reserve,$replay,$exact,$lifts,$quiet,${measured.csv()}\n")?
+    if !quiet || !exact || lifts != 62 || live.error() != 0 || measured.muted != 1 || measured.nonzero != 0 ||
+        measured.submitted != 62 || measured.retired != 62 || measured.dropped != 0 ||
+        measured.ack != measured.cutoff || measured.faults != 0 || measured.foreign != 1 ||
+        measured.allocs != 0 || measured.copies != 0 || measured.coherent != 1 || measured.late != 0 { return 9 }
+    0
+}

@@ -1,0 +1,125 @@
+/// Shape v1 compatibility for archived renders. Only the single offline
+/// note path is retained. No realtime path calls this renderer.
+namespace resonance
+
+priv fn legacy_table_sine(table: [f32], phase: f64, accurate: bool) -> f64 {
+    let t = cycle(phase)
+    if accurate { return std.f64.sin(TURN * t) }
+    let at = t * 1024.0
+    let i = std.num.min(at.to_u64(), 1023u64)
+    let a = table[i].to_f64()
+    a + (table[i + 1].to_f64() - a) * (at - i.to_f64())
+}
+
+priv fn legacy_oscillator(p: VoicePatch, t: Tone, table: [f32], accurate: bool, step_b: f64) -> f64 {
+    if p.mode == 0 {
+        return 0.63 * ramp(t.phase, t.step) + 0.37 * pulse_wave(t.detuned, step_b, 0.25 + t.slide * 0.5)
+    }
+    let a = legacy_table_sine(table, t.phase, accurate)
+    let b = legacy_table_sine(table, t.detuned, accurate)
+    if p.mode == 1 {
+        // A continuous morph between a sine and an odd-harmonic table.
+        let h3 = legacy_table_sine(table, t.phase * 3.0, accurate) * headroom(t.step * 3.0)
+        let h5 = legacy_table_sine(table, t.phase * 5.0, accurate) * headroom(t.step * 5.0)
+        return 0.66 * (a + t.slide * (0.38 * h3 + 0.17 * h5)) + 0.34 * b
+    }
+    if p.mode == 2 {
+        let sum = 0.52 * a + 0.30 * b
+        for j in 2..9 {
+            let h = j.to_f64()
+            let w = headroom(t.step * h)
+            if w == 0.0 { break }
+            sum += w * (0.15 + 0.45 * p.color) / h * legacy_table_sine(table, t.phase * h, accurate)
+        }
+        return sum
+    }
+    0.52 * a + 0.48 * b
+}
+
+priv fn legacy_operator_chain(mut op: Operators, table: [f32], step: f64, depth: f64, accurate: bool) -> f64 {
+    // Two cascaded phase modulators and an instantaneous frequency modulator.
+    // Reduce modulation progressively as the upper sidebands approach Nyquist.
+    let index = 0.29 * depth * headroom(step * 7.0)
+    let d = legacy_table_sine(table, op.d, accurate) * headroom(3.0 * step)
+    let c = legacy_table_sine(table, op.c + index * d, accurate) * headroom(2.0 * step)
+    let b = legacy_table_sine(table, op.b + index * c, accurate)
+    let a = legacy_table_sine(table, op.a + index * b, accurate)
+    op.a = cycle(op.a + step)
+    op.b = cycle(op.b + step * (1.0 + index * d))
+    op.c = cycle(op.c + step * 2.0)
+    op.d = cycle(op.d + step * 3.0)
+    a
+}
+
+priv fn legacy_lane(mut t: Tone, mut op: Operators, k: Keys, channel: Channel, patch: VoicePatch,
+    table: [f32], accurate: bool, smooth: f64, rise: f64, fall: f64) -> f64 {
+    t.step += smooth * (t.target - t.step)
+    t.slide += smooth * (channel.slide - t.slide)
+    op.force += smooth * (std.num.max(k.after, channel.pressure) - op.force)
+    if k.down || k.sustained { t.envelope += rise * (k.velocity - t.envelope) }
+    else { t.envelope *= fall }
+    let step_b = t.step * (1.0 + 0.009 * patch.spread)
+    let osc = legacy_oscillator(patch, t, table, accurate, step_b)
+    let modulated = legacy_operator_chain(mut op, table, t.step, 0.75 * patch.motion + 0.25 * op.force, accurate)
+    t.phase = cycle(t.phase + t.step)
+    t.detuned = cycle(t.detuned + step_b)
+    let mix = if patch.mode == 3 { 0.85 } else { 0.08 + patch.motion * 0.28 }
+    let input = osc + (modulated - osc) * mix
+    let bright = std.num.min(1.0, 0.72 * patch.color + 0.23 * t.slide + 0.24 * op.force)
+    let coefficient = std.num.min(0.97, 0.039 + 0.84 * bright * bright + 4.0 * t.step)
+    t.low += coefficient * (input - t.low)
+    t.pole += coefficient * (t.low - t.pole)
+    let y = t.pole * (1.0 + patch.drive * 4.0)
+    let driven = y / std.f64.sqrt(1.0 + patch.drive * y * y)
+    let sample = driven * t.envelope * (0.71 + 0.29 * op.force)
+    if op.fade > 0 {
+        let a = op.fade.to_f64() / 48.0
+        sample += (op.ghost - sample) * a
+        op.fade -= 1
+    }
+    op.last = sample
+    sample
+}
+
+/// Offline audition of one note. A linked stereo source shares the input
+/// clock. Its instantaneous pair supplies a carrier and modulates the voice.
+pub fn performance_legacy(source: [f32], rate: u64, note: u8, velocity: f64, frames: u64,
+    patch: VoicePatch) -> Option<Vec<f32>> {
+    if rate < 32000 || rate > 192000 || note >= 128 || source.len % 2 != 0 ||
+        frames == 0 || frames > rate * 60 || !velocity.is_finite() || velocity <= 0.0 || velocity > 1.0 { return .None }
+    let hz = rate.to_f64()
+    let p = sanitize_voice(patch)
+    let rise = 1.0 - std.f64.exp(-650.0 / hz)
+    let smooth = 1.0 - std.f64.exp(-210.0 / hz)
+    let fall = std.f64.exp(-1.0 / (hz * (0.010 + 0.56 * p.release * p.release)))
+    let sine = [0.0f32; 1025]
+    for i in 0..1024 { sine[i] = std.f64.sin(TURN * i.to_f64() / 1024.0).to_f32() }
+    let step = std.num.min(0.45, 440.0 * std.f64.exp((note.to_f64() - 69.0) * 0.05776226504666211) / hz)
+    let tone = Tone { step, target: step, slide: 0.5 }
+    let op = Operators {}
+    let k = Keys { age: 1, key: note.to_u64(), velocity: std.num.max(1u64, (127.0 * velocity + 0.5).to_u64()).to_f64() / 127.0, down: true }
+    let pan = ((k.key % 7).to_f64() - 3.0) * 0.12 * p.spread
+    let mix = if source.len == 0 { 0.0 } else { p.blend }
+    let output = Vec.with_capacity<f32>(frames * 2)
+    let release = frames * 3 / 4
+    let edge = std.num.max(1u64, std.num.min(rate / 80, frames / 4))
+    for i in 0..frames {
+        if i == release { k.down = false }
+        let active = if !k.down && tone.envelope < 0.000001 { 0.0 } else {
+            legacy_lane(mut tone, mut op, k, Channel {}, p, sine, false, smooth, rise, fall)
+        }
+        let pair = Stereo { left: voice_bound(active * (1.0 - pan) * 0.19),
+            right: voice_bound(active * (1.0 + pan) * 0.19) }
+        let t = std.num.min(1.0, (frames - 1 - i).to_f64() / edge.to_f64())
+        let fade = t * t * (3.0 - 2.0 * t)
+        for ch in 0..2 {
+            let sample = if ch == 0 { pair.left.to_f64() } else { pair.right.to_f64() }
+            let raw = if 2 * i + ch < source.len { source[2 * i + ch].to_f64() } else { 0.0 }
+            if !raw.is_finite() { return .None }
+            let pitched = sample * (1.0 - 0.62 * mix)
+            let signal = pitched + raw * mix * (0.52 * velocity + sample * p.motion)
+            output.push(voice_bound(signal * 1.4 * fade))
+        }
+    }
+    .Some(move output)
+}

@@ -1,0 +1,61 @@
+namespace picture
+
+// Original Baseline level 1 metadata. Two by one 16-pixel macroblocks,
+// progressive scan and an explicit BT.709 primaries/transfer/matrix triplet.
+// SPS/PPS contain no coded picture or slice.
+priv fn format_probe() -> Video needs { Media } fails { Error } {
+    h264(sequence_parameters(), picture_parameters())?
+}
+
+priv fn sequence_probe(cancel: Atomic<bool>) -> Sequence needs { Media } fails { Error } {
+    let frames = [
+        Frame { at: 0, duration: 1001 },
+        Frame { at: 3003, duration: 2002 },
+        Frame { at: 1001, duration: 1001 }
+    ]
+    let images = Vec.new<Vec<u8>>()
+    images.push(still(16))
+    images.push(still(160))
+    images.push(still(90))
+    let seq = png_sequence(30000, frames, images.view_of(), cancel, 0)?
+    let .Some(second) = seq.index.frame(1) else { fail .InvalidImage }
+    if seq.levels[0] != 16 || seq.levels[1] != 160 || seq.levels[second.decode] != 90
+        || second.decode != 2 || seq.index.at(1001) != .Some(second)
+        || seq.index.at(2002).is_some() || seq.index.gaps() != 1
+        || sample(second.start, seq.index.scale())? != 1602 {
+        fail .InvalidImage
+    }
+    seq
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, Media, Reader, std.Unsafe } {
+        let cancel = Atomic.new(false)
+        let seq = sequence_probe(cancel) catch { fault => {
+            std.sys.Stdio.eprintln("PNG sequence failed ($fault)")
+            return 1u8
+        } }
+        std.sys.Stdio.write_out("PNG first components 16, 90, 160 in presentation order. Pixel backing ${seq.size.width}x${seq.size.height}. ${seq.index.len()} exposures, ${seq.index.gaps()} gap, second exposure at sample 1602.\n")?
+        let video = format_probe() catch { fault => {
+            std.sys.Stdio.eprintln("H.264 metadata failed ($fault)")
+            return 2u8
+        } }
+        if !video.transfer_709 || video.size.width != 32 || video.size.height != 16 { return 3u8 }
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_picture")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/probe.mp4"
+        std.sys.Fs.write(path, movie_bytes())?
+        let shot = movie_probe(path) catch { fault => {
+            std.sys.Stdio.eprintln("H.264 decode failed ($fault)")
+            return 4u8
+        } }
+        std.sys.Stdio.write_out("H.264 BT.709, 32x16. Track scale 30000. All luma pixels verified.\n")?
+        for i in 0..shot.frames.len() {
+            let f = shot.frames[i]
+            let position = sample(f.at, 30000) ?? -1
+            std.sys.Stdio.write_out("Frame $i, PTS ${f.at}, duration ${f.duration}, sample $position, Y ${shot.levels[i]}\n")?
+        }
+        std.sys.Stdio.write_out("Cancelled after one frame. Restart at PTS 3003 returned two frames.\n")?
+        0u8
+    }
+}

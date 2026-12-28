@@ -1,0 +1,157 @@
+/// File-independent, exact nearest-neighbor index. A region names a synchronized
+/// microphone group. Relinking never moves the region or changes its provenance.
+namespace session
+
+pub const LIBRARY_LIMIT: u64 = 100000
+
+@derive(Copy, Eq, Show)
+pub enum LibraryError { Invalid, Full, Duplicate, Clock, Version, Weights, Missing }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Features {
+    pub duration: f64
+    pub brightness: f64
+    pub attack: f64
+    pub tone: f64
+    pub release: f64
+    pub motion: f64
+}
+
+pub fn even_weights() -> Features {
+    Features { duration: 1.0, brightness: 1.0, attack: 1.0, tone: 1.0, release: 1.0, motion: 1.0 }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Microphone { pub label: str, pub path: str, pub version: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Recording {
+    pub origin: str
+    pub rights: str
+    pub rate: u32
+    pub frames: u64
+    pub mics: Vec<Microphone>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Indexed {
+    pub group: u64
+    pub first: u64
+    pub end: u64
+    pub features: Features
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Library {
+    priv schema: u64
+    priv groups: Vec<Recording>
+    priv regions: Vec<Indexed>
+}
+
+pub fn Library.new() -> Library { Library { schema: 1, groups: [], regions: [] } }
+pub fn Library.count(c: Library) -> u64 { c.regions.len() }
+pub fn Library.recordings(c: Library) -> u64 { c.groups.len() }
+
+pub fn Library.recording(c: Library, group: u64) -> Option<view Recording> { c.groups.get_view(group) }
+pub fn Library.region(c: Library, id: u64) -> Option<view Indexed> {
+    if id >= c.count() { return .None }
+    c.regions.get_view(id)
+}
+
+priv fn good_name(s: str) -> bool { !s.trim().is_empty() && s.len() <= 256 && !s.contains("\u{0}") }
+priv fn local_leaf(path: str) -> bool {
+    path.len() <= 4096 && path.starts_with("/") && !path.starts_with("//") &&
+        !path.contains("\u{0}") && std.path.normalize(path) == path
+}
+
+priv fn metrics_ok(f: Features, limit: f64) -> bool {
+    for x in [f.duration, f.brightness, f.attack, f.tone, f.release, f.motion] {
+        if !x.is_finite() || x < 0.0 || x > limit { return false }
+    }
+    true
+}
+
+pub fn Library.validate(c: Library) fails { LibraryError } {
+    if c.schema != 1 || c.count() > LIBRARY_LIMIT || c.recordings() > c.count() { fail .Invalid }
+    let seen = Set.new<str>()
+    let cursor: u64 = 0
+    for i in 0..c.recordings() {
+        let g = c.groups[i]
+        if !good_name(g.origin) || !good_name(g.rights) || g.rate < 8000 || g.rate > 384000 ||
+            g.frames == 0 || g.frames > PCM_MAX_FRAMES || g.mics.is_empty() || g.mics.len() > 16 { fail .Invalid }
+        for j in 0..g.mics.len() {
+            let m = g.mics[j]
+            if !good_name(m.label) || !local_leaf(m.path) || m.version.len() != 64 { fail .Invalid }
+            for b in m.version.chars() {
+                if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { fail .Invalid }
+            }
+            for k in 0..j { if g.mics[k].label == m.label { fail .Duplicate } }
+            if seen.contains(m.version) { fail .Duplicate }
+            let _ = seen.insert(m.version.clone())
+        }
+        let frame: u64 = 0
+        while cursor < c.count() && c.regions[cursor].group == i {
+            let r = c.regions[cursor]
+            if !metrics_ok(r.features, 1.0) || r.first != frame || r.first >= r.end || r.end > g.frames { fail .Invalid }
+            frame = r.end
+            cursor += 1
+        }
+        if frame != g.frames { fail .Invalid }
+    }
+    if cursor != c.count() { fail .Invalid }
+}
+
+priv fn used_version(c: Library, version: str) -> bool {
+    for g in c.groups { for m in g.mics { if m.version == version { return true } } }
+    false
+}
+
+/// Window zero selects one region per recording, otherwise retain the short final region.
+pub fn Library.index(mut c: Library, s: Source, path: str, origin: str, rights: str, window: u64)
+    -> u64 fails { LibraryError }
+{
+    if !local_leaf(path) || !good_name(origin) || !good_name(rights) { fail .Invalid }
+    let width = if window == 0 { s.frames() } else { std.num.min(window, s.frames()) }
+    let n = 1 + (s.frames() - 1) / width
+    if n > LIBRARY_LIMIT - c.count() { fail .Full }
+    let version = s.byte_version()
+    if used_version(c, version) { fail .Duplicate }
+    let group = c.recordings()
+    c.groups.push(Recording {
+        origin: origin.clone(), rights: rights.clone(), rate: s.rate(), frames: s.frames(),
+        mics: [Microphone { label: "main", path: path.clone(), version: move version }]
+    })
+    for i in 0..n {
+        let first = i * width
+        let end = std.num.min(first + width, s.frames())
+        c.regions.push(Indexed { group, first, end, features: describe_region(s, first, end) })
+    }
+    group
+}
+
+pub fn Library.attach(mut c: Library, group: u64, label: str, path: str, s: Source) fails { LibraryError } {
+    if group >= c.recordings() || !good_name(label) || !local_leaf(path) { fail .Invalid }
+    if c.groups[group].mics.len() == 16 { fail .Full }
+    if c.groups[group].frames != s.frames() || c.groups[group].rate != s.rate() { fail .Clock }
+    for m in c.groups[group].mics { if m.label == label { fail .Duplicate } }
+    let version = s.byte_version()
+    if used_version(c, version) { fail .Duplicate }
+    c.groups[group].mics.push(Microphone { label: label.clone(), path: path.clone(), version: move version })
+}
+
+pub fn Library.relink(mut c: Library, group: u64, label: str, path: str, s: Source) fails { LibraryError } {
+    if group >= c.recordings() || !local_leaf(path) { fail .Invalid }
+    if c.groups[group].frames != s.frames() || c.groups[group].rate != s.rate() { fail .Clock }
+    for i in 0..c.groups[group].mics.len() {
+        if c.groups[group].mics[i].label != label { continue }
+        if c.groups[group].mics[i].version != s.byte_version() { fail .Version }
+        c.groups[group].mics[i].path = path.clone()
+        return
+    }
+    fail .Missing
+}

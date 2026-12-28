@@ -1,0 +1,152 @@
+/// Read-only 64-bit macOS probes. Opaque addresses are only passed between
+/// framework calls. Every owning result is balanced before leaving its scope.
+namespace picture
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct Size {
+    pub width: i32
+    pub height: i32
+}
+
+@derive(Copy, Eq)
+pub struct Video {
+    pub size: Size
+    pub transfer_709: bool
+}
+
+@repr(C)
+@derive(Copy)
+priv struct ByteRange { start: i64, count: i64 }
+
+@derive(Copy)
+priv struct Still { size: Size, level: u8 }
+
+pub extern service Media {
+    priv fn data(allocator: u64, @ptr bytes: [u8], count: i64) -> u64 = "CFDataCreate"
+    priv fn base(data: u64) -> u64 = "CFDataGetBytePtr"
+    priv fn length(data: u64) -> i64 = "CFDataGetLength"
+    priv fn bytes(data: u64, move span: ByteRange, @ptr mut target: [u8]) = "CFDataGetBytes"
+    priv fn release(owner: u64) = "CFRelease"
+    priv fn string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    priv fn equal(a: u64, b: u64) -> u8 = "CFEqual"
+    priv fn source(data: u64, options: u64) -> u64 = "CGImageSourceCreateWithData"
+    priv fn count(source: u64) -> u64 = "CGImageSourceGetCount"
+    priv fn image(source: u64, at: u64, options: u64) -> u64 = "CGImageSourceCreateImageAtIndex"
+    priv fn status(source: u64, at: u64) -> i32 = "CGImageSourceGetStatusAtIndex"
+    priv fn width(image: u64) -> u64 = "CGImageGetWidth"
+    priv fn height(image: u64) -> u64 = "CGImageGetHeight"
+    priv fn stride(image: u64) -> u64 = "CGImageGetBytesPerRow"
+    priv fn provider(image: u64) -> u64 = "CGImageGetDataProvider"
+    priv fn copy_pixels(provider: u64) -> u64 = "CGDataProviderCopyData"
+    priv fn avc(allocator: u64, count: u64, @ptr bases: [u64], @ptr sizes: [u64],
+        prefix: i32, @ptr mut output: [u64]) -> i32 = "CMVideoFormatDescriptionCreateFromH264ParameterSets"
+    priv fn subtype(description: u64) -> u32 = "CMFormatDescriptionGetMediaSubType"
+    priv fn dimensions(description: u64) -> Size = "CMVideoFormatDescriptionGetDimensions"
+    priv fn field(description: u64, key: u64) -> u64 = "CMFormatDescriptionGetExtension"
+}
+
+priv fn png_bounds(bytes: [u8]) -> Size fails { Error } {
+    if bytes.len < 45 || bytes.len > 67108864 { fail .InvalidImage }
+    let header: [u8; 16] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+    for i in 0..16 { if bytes[i] != header[i] { fail .InvalidImage } }
+    let end: [u8; 12] = [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+    for i in 0..12 { if bytes[bytes.len - 12 + i] != end[i] { fail .InvalidImage } }
+    let width = std.bytes.load_u32_be(bytes, 16)
+    let height = std.bytes.load_u32_be(bytes, 20)
+    if width == 0 || height == 0 { fail .InvalidImage }
+    if width > 8192 || height > 8192 || width * height > 16777216 { fail .Limit }
+    Size { width: width.to_i32(), height: height.to_i32() }
+}
+
+/// Request the pixel backing to exercise lazy decode. Read the first component for fixture identity.
+priv fn png(bytes: [u8]) -> Still needs { Media } fails { Error } {
+    let expected = png_bounds(bytes)?
+    let data = Media.data(0, bytes, bytes.len.to_i64())
+    if data == 0 { fail .System }
+    defer Media.release(data)
+    let source = Media.source(data, 0)
+    if source == 0 { fail .InvalidImage }
+    defer Media.release(source)
+    if Media.count(source) != 1 { fail .InvalidImage }
+    let image = Media.image(source, 0, 0)
+    if image == 0 { fail .InvalidImage }
+    defer Media.release(image)
+    let h = Media.height(image)
+    if Media.width(image) != expected.width.to_u64() || h != expected.height.to_u64() { fail .InvalidImage }
+    let stride = Media.stride(image)
+    if stride == 0 || stride > 268435456 / h { fail .Limit }
+    let provider = Media.provider(image)
+    if provider == 0 { fail .InvalidImage }
+    let raw = Media.copy_pixels(provider)
+    if raw == 0 { fail .InvalidImage }
+    defer Media.release(raw)
+    if Media.length(raw) < (stride * h).to_i64() || Media.status(source, 0) != 0 { fail .InvalidImage }
+    let first: [u8; 1] = [0]
+    Media.bytes(raw, ByteRange { start: 0, count: 1 }, mut first)
+    Still { size: expected, level: first[0] }
+}
+
+priv fn transfer_709(description: u64) -> bool needs { Media } fails { Error } {
+    let key = Media.string(0, c"CVImageBufferTransferFunction", 0x08000100)
+    if key == 0 { fail .System }
+    defer Media.release(key)
+    let field = Media.field(description, key)
+    if field == 0 { return false }
+    let value = Media.string(0, c"ITU_R_709_2", 0x08000100)
+    if value == 0 { fail .System }
+    defer Media.release(value)
+    Media.equal(field, value) != 0
+}
+
+/// Parameter-set NAL units only, with no Annex B start codes or length fields.
+priv fn h264(sps: [u8], pps: [u8]) -> Video needs { Media } fails { Error } {
+    if sps.len < 5 || sps.len > 65535 || pps.len < 2 || pps.len > 65535 { fail .InvalidVideo }
+    if (sps[0] & 159) != 7 || (pps[0] & 159) != 8 { fail .InvalidVideo }
+    let seq = Media.data(0, sps, sps.len.to_i64())
+    if seq == 0 { fail .System }
+    defer Media.release(seq)
+    let pic = Media.data(0, pps, pps.len.to_i64())
+    if pic == 0 { fail .System }
+    defer Media.release(pic)
+    let bases: [u64; 2] = [Media.base(seq), Media.base(pic)]
+    if bases[0] == 0 || bases[1] == 0 { fail .System }
+    let sizes: [u64; 2] = [sps.len, pps.len]
+    let out: [u64; 1] = [0]
+    let status = Media.avc(0, 2, bases, sizes, 4, mut out)
+    let desc = out[0]
+    if desc == 0 { fail .InvalidVideo }
+    defer Media.release(desc)
+    if status != 0 || Media.subtype(desc) != 0x61766331 { fail .InvalidVideo }
+    let size = Media.dimensions(desc)
+    if size.width <= 0 || size.height <= 0 { fail .InvalidVideo }
+    Video { size, transfer_709: transfer_709(desc)? }
+}
+
+priv struct Sequence {
+    priv index: Index
+    priv size: Size
+    priv levels: Vec<u8>
+}
+
+/// The caller supplies resident, single-frame PNG packets in decode order.
+/// Inspect one at a time. Cancellation never publishes an incomplete sequence.
+priv fn png_sequence(scale: i64, frames: [Frame], images: [Vec<u8>], cancel: Atomic<bool>, stop_after: u64)
+    -> Sequence needs { Media } fails { Error }
+{
+    if images.len != frames.len { fail .InvalidImage }
+    let index = Index.build(scale, frames, cancel)?
+    let size = Size { width: 0, height: 0 }
+    let levels = Vec.with_capacity<u8>(images.len)
+    for i in 0..images.len {
+        if cancel.load(.Acquire) { fail .Cancelled }
+        let frame = png(images[i].view_of())?
+        let dimensions = frame.size
+        levels.push(frame.level)
+        if i + 1 == stop_after { cancel.store(true, .Release) }
+        if i != 0 && dimensions != size { fail .InvalidImage }
+        size = dimensions
+    }
+    if cancel.load(.Acquire) { fail .Cancelled }
+    Sequence { index: move index, size, levels: move levels }
+}

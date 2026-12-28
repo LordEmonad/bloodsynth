@@ -1,0 +1,191 @@
+/// One immutable file per transaction. No mutable head pointer or lock file.
+namespace session
+
+priv const PREFIX: u64 = 76
+priv const MAGIC: str = "BSKEEP02"
+
+@derive(Copy, Eq)
+priv enum StopAt { None, Created, Prefix, Header, Partial, Complete, Synced, Closed, Linked, Cleaned, Durable }
+
+priv fn keep_hash(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+priv fn keep_path(root: str, revision: u64) -> str { std.path.join(root, "r$revision.bkeep") }
+
+priv fn io_fault(err: std.sys.IoError) -> KeepError {
+    if err.kind is .Other(code) && code == 28 { return .DiskFull }
+    if err.kind == .Exists { return .Concurrent }
+    .Io
+}
+
+priv fn read_envelope(path: str) -> (Record, Vec<u8>, str) needs { std.sys.Fs } fails { KeepError } {
+    let stat = std.sys.Fs.stat(path) catch { _ => fail .Corrupt }
+    if stat.kind != .File || stat.len < PREFIX || stat.len > PREFIX + MAX_HEADER + PCM_MAX_BYTES { fail .Corrupt }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { err => fail io_fault(err) }
+    defer std.sys.close_quiet(move fd)
+    let current = std.sys.Fs.stat_fd(fd) catch { err => fail io_fault(err) }
+    if current.kind != .File || current.len != stat.len || current.file_id() != stat.file_id() { fail .Corrupt }
+    let prefix = std.sys.Fs.read_exact_at(fd, 0, PREFIX) catch { _ => fail .Corrupt }
+    for i in 0..8 { if prefix[i] != MAGIC.byte(i) { fail .Unsupported } }
+    let size = std.bytes.load_u32_le(prefix.view_of(), 8).to_u64()
+    if size > MAX_HEADER || size + PREFIX > stat.len || stat.len - size - PREFIX > PCM_MAX_BYTES { fail .Corrupt }
+    let raw = std.sys.Fs.read_exact_at(fd, PREFIX, size) catch { _ => fail .Corrupt }
+    let digest = keep_hash(raw.view_of())
+    for i in 0..64 { if prefix[12 + i] != digest.byte(i) { fail .Corrupt } }
+    let text = raw.to_str() catch { _ => fail .Corrupt }
+    let rec = std.json.decode<Record>(text) catch { _ => fail .Corrupt }
+    let wav = std.sys.Fs.read_exact_at(fd, PREFIX + size, stat.len - size - PREFIX) catch { _ => fail .Corrupt }
+    if keep_hash(wav.view_of()) != rec.audio { fail .Corrupt }
+    (move rec, move wav, move digest)
+}
+
+priv fn read_record(root: str, revision: u64, wanted: u64, mut a: Archive)
+    needs { std.sys.Fs } fails { KeepError }
+{
+    let (rec, wav, digest) = read_envelope(keep_path(root, revision))?
+    if rec.parent != parent_hash(a, a.report.revision) || rec.keep.expected != revision - 1 { fail .Corrupt }
+    for id in a.ids { if id == rec.keep.request_id { fail .Corrupt } }
+    apply_record(mut a, rec, wav.view_of())?
+    a.ids.push(rec.keep.request_id.clone())
+    a.digests.push(move digest)
+    if wanted == revision && rec.operation == .Save {
+        let t = a.report.takes[a.report.takes.len() - 1]
+        a.opened = .Some(Opened { keep: move rec.keep, wav: move wav,
+            missing_source: t.missing_source, first: 0, end: t.frames })
+    }
+}
+
+priv fn parent_hash(a: Archive, index: u64) -> str {
+    if index == 0 { "" } else { a.digests[index - 1].clone() }
+}
+
+priv fn scan_archive(root: str, wanted: u64) -> Archive needs { std.sys.Fs } fails { KeepError } {
+    if root.trim().is_empty() { fail .Invalid }
+    let a = Archive {}
+    let exists = std.sys.Fs.exists(root) catch { err => fail io_fault(err) }
+    if !exists { return a }
+    let stat = std.sys.Fs.stat(root) catch { err => fail io_fault(err) }
+    if stat.kind != .Dir { fail .Invalid }
+    let files = std.sys.Fs.list(root) catch { err => fail io_fault(err) }
+    let revisions: u64 = 0
+    for file in files {
+        if file.name.starts_with("r") && file.name.ends_with(".bkeep") { revisions += 1 }
+    }
+    if revisions > MAX_REVISIONS { fail .TooLarge }
+    for i in 0..revisions {
+        let result = try read_record(root, i + 1, wanted, mut a)
+        if result is .Err(err) {
+            if err == .Io { fail err }
+            a.blocked = true
+            a.report.incomplete += revisions - i
+            break
+        }
+    }
+    for file in files {
+        if !file.name.starts_with(".pending-") { continue }
+        let done = for hash in a.digests {
+
+            if file.name.starts_with(".pending-$hash-") { break true }
+        } else { false }
+        if !done {
+            a.report.pending.push(file.name.clone())
+            a.report.incomplete += 1
+        }
+    }
+    move a
+}
+
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { KeepError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) catch { err => fail io_fault(err) }
+}
+
+priv fn write_stage(fd: std.os.Fd, header: str, hash: str, wav: [u8], fault: StopAt)
+    needs { std.sys.Fs } fails { KeepError }
+{
+    if fault == .Created { fail .DiskFull }
+    let prefix = Vec.new<u8>()
+    prefix.push_str(MAGIC)
+    prefix.push_u32_le(header.len().to_u32())
+    prefix.push_str(hash)
+    std.sys.Fs.write_all(fd, prefix.view_of()) catch { err => fail io_fault(err) }
+    if fault == .Prefix { fail .DiskFull }
+    std.sys.Fs.write_all(fd, header) catch { err => fail io_fault(err) }
+    if fault == .Header { fail .DiskFull }
+    if fault == .Partial {
+        std.sys.Fs.write_all(fd, wav[0..(wav.len / 2)]) catch { err => fail io_fault(err) }
+        fail .DiskFull
+    }
+    std.sys.Fs.write_all(fd, wav) catch { err => fail io_fault(err) }
+    if fault == .Complete { fail .DiskFull }
+    std.sys.Fs.sync(fd, .Stable) catch { err => fail io_fault(err) }
+    if fault == .Synced { fail .Pending }
+}
+
+priv fn publish(root: str, revision: u64, header: str, digest: str, wav: [u8], fault: StopAt)
+    needs { std.sys.Fs } fails { KeepError }
+{
+    let (pid, seed) = std.sys.Fs.temp_seed(digest)
+    let temp = std.path.OsPath.from_str(std.path.join(root, ".pending-$digest-$pid-$seed"))
+    let fd = std.sys.Fs.open_mode_os(temp, .CreateNew, 384u32) catch { err => fail io_fault(err) }
+    // Production errors leave the in-memory reservation with the caller.
+    // Injected interruptions deliberately retain the stage, as a crash would.
+    let written = try write_stage(fd, header, digest, wav, fault)
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(err) {
+        if fault == .None { std.sys.Fs.remove_os(temp) catch { _ => fail .Pending } }
+        fail err
+    }
+    if closed is .Err(err) { fail io_fault(err) }
+    if fault == .Closed { fail .Pending }
+    let final_path = std.path.OsPath.from_str(keep_path(root, revision))
+    std.sys.Fs.link_os(temp, final_path) catch { err => {
+        std.sys.Fs.remove_os(temp) catch { _ => fail .Pending }
+        fail io_fault(err)
+    } }
+    if fault == .Linked { fail .Pending }
+    std.sys.Fs.remove_os(temp) catch { _ => fail .Pending }
+    if fault == .Cleaned { fail .Pending }
+    sync_folder(root) catch { _ => fail .Pending }
+    if fault == .Durable { fail .Pending }
+}
+
+priv fn commit_record(root: str, move rec: Record, wav: [u8], fault: StopAt) -> u64
+    needs { std.sys.Fs } fails { KeepError }
+{
+    let a = scan_archive(root, 0)?
+    if a.blocked { fail .Corrupt }
+    let expected = rec.keep.expected
+    if expected <= a.report.revision { rec.parent = parent_hash(a, expected) }
+    let header = std.json.encode(rec)
+    if header.len() > MAX_HEADER { fail .TooLarge }
+    let digest = keep_hash(header)
+    for i in 0..a.ids.len() {
+        if a.ids[i] == rec.keep.request_id {
+            if digest != a.digests[i] { fail .ReusedRequest }
+            sync_folder(root) catch { _ => fail .Pending }
+            return i + 1
+        }
+    }
+    if a.report.revision >= MAX_REVISIONS { fail .TooLarge }
+    apply_record(mut a, rec, wav)?
+    let exists = std.sys.Fs.exists(root) catch { err => fail io_fault(err) }
+    if !exists {
+        std.sys.Fs.create_dir_mode(root, 448u32) catch { err => fail io_fault(err) }
+    }
+    let parent = std.path.parent(root) ?? "."
+    sync_folder(parent)?
+    publish(root, a.report.revision, header, digest, wav, fault)?
+    a.report.revision
+}
+
+/// Recover only a complete, linked pending transaction, never an arbitrary
+/// user-supplied path or a partial audio file. Leave the stage intact.
+pub fn retry_pending(root: str, leaf: str) -> u64 needs { std.sys.Fs } fails { KeepError } {
+    let a = scan_archive(root, 0)?
+    if a.blocked { fail .Corrupt }
+    let found = for name in a.report.pending { if name == leaf { break true } } else { false }
+    if !found { fail .Missing }
+    let (rec, wav, digest) = read_envelope(std.path.join(root, leaf))?
+    if !leaf.starts_with(".pending-$digest-") || rec.parent != parent_hash(a, a.report.revision) ||
+        rec.keep.expected != a.report.revision { fail .Stale }
+    commit_record(root, move rec, wav.view_of(), .None)?
+}

@@ -1,0 +1,143 @@
+namespace studio
+
+priv fn shot_bar(l: Layout) -> Rect { row(145.0, 112.0, l.w - 180.0, 168.0) }
+
+priv fn shot_button(l: Layout, id: u64) -> Rect {
+    let bar = shot_bar(l)
+    let x = l.w - 335.0
+    match id {
+        1 => row(l.w - 87.0, l.h - 60.0, 62.0, 33.0)
+        2 => row(l.w - 214.0, l.h - 60.0, 119.0, 33.0)
+        3 => row(l.w - 335.0, l.h - 60.0, 112.0, 33.0)
+        4 => row(32.0, 38.0, 96.0, 37.0)
+        5 => row(140.0, 38.0, 82.0, 37.0)
+        6 => row(230.0, 38.0, 70.0, 37.0)
+        7 => row(308.0, 38.0, 70.0, 37.0)
+        8 => row(386.0, 38.0, 83.0, 37.0)
+        9 => row(488.0, 38.0, 118.0, 37.0)
+        10 => row(l.w - 154.0, 38.0, 124.0, 37.0)
+        11 => row(l.w - 302.0, 38.0, 140.0, 37.0)
+        12 => row(x, 333.0, 147.0, 33.0)
+        13 => row(x + 157.0, 333.0, 149.0, 33.0)
+        14 => row(bar.x, 280.0, bar.w, 38.0)
+        15 => row(bar.x, 224.0, bar.w, 56.0)
+        16 => row(bar.x, 168.0, bar.w, 56.0)
+        17 => row(bar.x, 112.0, bar.w, 56.0)
+        18 => row(x, 376.0, 147.0, 33.0)
+        19 => row(x + 157.0, 376.0, 149.0, 33.0)
+        _ => row(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn cut_hit(l: Layout, at: Pair) -> u64 {
+    for i in 1..20 { if inside(shot_button(l, i), at.x, at.y) { return i } }
+    0
+}
+
+priv fn shot_pos(b: Rect, a: Cut, frame: u64) -> f64 {
+    b.x + b.w * std.num.min(frame, a.total).to_f64() / a.total.to_f64()
+}
+
+priv fn shot_lane(c: Id, l: Layout, a: Cut, id: u64, data: Vec<f32>, start: u64, name: str, ink: u64) needs { Kit } {
+    let r = shot_button(l, id)
+    let y = middle(r).y
+    type_in(name, 32.0, y, 14.0, ink)
+    tile(c, inset(r, 2.0), 5.0, if id == a.hover { 0x27272b } else { 0x19191d })
+    if data.is_empty() { mono("ADD A SOURCE TO PLACE AN OFFSCREEN SOUND", r.x + 16.0, y, 10.0, DIM, 0); return }
+    let x = shot_pos(r, a, start)
+    let end = shot_pos(r, a, start + data.len() / 2)
+    if end <= x { return }
+    dye(c, ink, 0.14)
+    Kit.rect(c, row(x, y - 23.0, end - x, 46.0))
+    box(c, row(x, y - 23.0, 1.5, 46.0), ink)
+    let bins = (end - x).to_u64()
+    let count = std.num.min(a.total - start, data.len() / 2)
+    pen(c, ink, 0.9, 0.85)
+    for k in 0..bins {
+        let pos = k * count / bins
+        let power = 0.0
+        for i in 0..16 {
+            let j = std.num.min(count - 1, pos + i * count / (bins * 16))
+            power = std.num.max(power, std.num.max(data[j * 2].abs(), data[j * 2 + 1].abs()).to_f64())
+        }
+        let h = std.num.clamp(std.f64.sqrt(power) * 27.0, 0.5, 22.0)
+        let px = x + k.to_f64() + 0.5
+        Kit.start(c, px, y - h)
+        Kit.line(c, px, y + h)
+    }
+    Kit.draw(c)
+    if id == 15 && !a.motion.is_empty() {
+        pen(c, PAPER, 1.6, 1.0)
+        Kit.start(c, x, y - 22.0 + a.motion[0].gain * 44.0)
+        for v in a.motion {
+            let u = x + v.at * (data.len() / 2).to_f64() * r.w / a.total.to_f64()
+            if u <= end { Kit.line(c, u, y - 22.0 + v.gain * 44.0) }
+        }
+        Kit.draw(c)
+    }
+}
+
+priv fn shot_paint(panel: Id, l: Layout, mut a: Cut) needs { Kit } {
+    let area = row(0.0, 0.0, l.w, l.h)
+    let image = layer_at(area)
+    let c = context()
+    box(c, area, 0x101013)
+    editorial("Arrange", 85.0, l.h - 43.0, 36.0)
+    mono("SHOT    /    48 kHz    /    ${a.total} FR", 252.0, l.h - 44.0, 11.0, WARM, 0)
+    box(c, row(0.0, l.h - 80.0, l.w, 1.0), EDGE)
+    let labels = ["Back", "Add source", "Open guide", if a.playing { "Stop" } else { "▶   Play" }, "Loop", "In", "Out", "Full",
+        "Mark contact", "Collect", if a.rights { "Rights confirmed" } else { "Confirm rights" },
+        "Clear motion", "Clear source", "", "", "", "", "⠿  Save mix  ↗", "Play delivery"]
+    for id in 1..20 {
+        if id >= 14 && id <= 17 { continue }
+        let b = shot_button(l, id)
+        let on = id == 4 || (id == 10 && a.rights)
+        let lit = (id == 5 && a.looping) || (id == 11 && a.rights)
+        tile(c, b, 7.0, if on { WARM } else if a.hover == id { 0x39393e } else if lit { 0x422820 } else { 0x26262c })
+        words(labels[id - 1], middle(b).x, middle(b).y, 12.5, 0.26, if on { CANVAS } else if lit { WARM }
+            else if id == 19 && a.saved.is_empty() { DIM } else { PAPER }, false, 1)
+    }
+    let preview = row(32.0, 334.0, l.w - 400.0, l.h - 432.0)
+    tile(c, preview, 8.0, 0x08080a)
+    let center = middle(preview)
+    if a.view.frame.is_some() && a.pixels.len() == a.guide.width * a.guide.height {
+        let w = std.num.min(preview.w, preview.h * 16.0 / 9.0)
+        let h = w * 9.0 / 16.0
+        silk_buffer(c, row(center.x - w * 0.5, center.y - h * 0.5, w, h), mut a.pixels.items.slice_mut(0, a.pixels.len()), a.guide.width, a.guide.height)
+    } else {
+        let tag = if a.guide.frames.is_empty() { "Audio only" } else { "Gap in picture" }
+        words(tag, center.x, center.y + 14.0, 22.0, 0.31, PAPER, false, 1)
+        mono("OPEN GUIDE    /    H.264 OR PNG SEQUENCE JSON", center.x, center.y - 18.0, 11.0, SUB, 1)
+    }
+    let x = l.w - 335.0
+    let y = l.h - 114.0
+    mono("PLAYHEAD   /   SAMPLES", x, y, 11.0, WARM, 0)
+    editorial("${a.at}", x, y - 34.0, 39.0)
+    mono("IN   ${a.start}      OUT   ${a.end}", x, y - 73.0, 11.5, SUB, 0)
+    mono("PICTURE   +${a.view.offset} smp    /    ${a.view.dropped} skipped", x, y - 96.0, 11.0, MINT, 0)
+    if l.h > 711.0 {
+        mono("CONTACT    ${a.cue}", x, y - 134.0, 12.0, PAPER, 0)
+        mono("OFFSCREEN  ${a.extra_cue}", x, y - 156.0, 12.0, SUB, 0)
+    }
+    let r = shot_bar(l)
+    for i in 0..9 {
+        let sample = a.total * i / 8
+        let px = shot_pos(r, a, sample)
+        mono(seconds_text(sample.to_f64() / 48000.0), px, 305.0, 10.0, DIM, 1)
+        box(c, row(px, 285.0, 1.0, 7.0), SUB)
+    }
+    let first = shot_pos(r, a, a.start)
+    box(c, row(first, 283.0, shot_pos(r, a, a.end) - first, 2.0), WARM)
+    shot_lane(c, l, a, 15, a.dry, a.cue, "Direct", WARM)
+    shot_lane(c, l, a, 16, a.room, a.cue, "Room", MINT)
+    shot_lane(c, l, a, 17, a.extra, a.extra_cue, "Offscreen", 0xb9b3ed)
+    let head = shot_pos(r, a, a.at)
+    box(c, row(head, 110.0, 1.0, 174.0), PAPER)
+    dot(c, head, 284.0, 4.0, PAPER)
+    box(c, row(0.0, 93.0, l.w, 1.0), EDGE)
+    let hint = if a.hover == 18 { "Drag the full mix to another app or click to save the WAV" } else if a.message.is_empty() { "Scrub the ruler   ·   Draw gain on Direct   ·   Drag Room to move both   ·   Space plays   ·   M marks   ·   ← → nudge by one sample" }
+        else { a.message.clone() }
+    type_in(hint, 32.0, 17.0, 12.0, SUB)
+    complete(image, panel, area)
+    Kit.accessible_value(panel, text_id("Arrange. Sample ${a.at}. Contact ${a.cue}. In ${a.start}. Out ${a.end}. $hint"))
+}

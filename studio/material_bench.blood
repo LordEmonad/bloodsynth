@@ -1,0 +1,45 @@
+namespace studio
+
+// Material mode compares two mountings of one surface with identical
+// excitation. A pass across the groove makes roughness audible too.
+@derive(Copy, std.Json)
+priv struct Fit {
+    tension: f64
+    decay: f64
+    pickup_x: f64
+    pickup_y: f64
+    grip: f64
+    support: f64
+    roughness: f64
+}
+
+@derive(std.Json)
+priv struct FitDecision {
+    protocol: str = "bloodsynth/material/v1"
+    synthetic: bool
+    completed: str
+    fit: Fit
+    result: bench.Record
+}
+
+priv fn audition_fit(s: Studio) -> Option<Fit> {
+    let r = s.rig
+    if !s.material || (r.pickup_x == 0.0 && r.pickup_y == 0.0 && r.grip == 0.0 &&
+        r.support == 0.0 && r.roughness == 0.5) { return .None }
+    .Some(Fit { tension: s.v.tension, decay: s.v.decay, pickup_x: r.pickup_x,
+        pickup_y: r.pickup_y, grip: r.grip, support: r.support, roughness: r.roughness })
+}
+
+priv fn listen_pair(first: u64, mode: bench.Mode, seed: u64, ordinal: u64, fit: Option<Fit>) -> Listening fails { bench.Error } {
+    let .Some(f) = fit else { return comparison(first, mode, seed, ordinal)? }
+    let a = stimulus(first, 127, fit, false)
+    let b = stimulus(first, 421, fit, true)
+    let name = surface_name(first)
+    let settings = bench.Settings {
+        reference_id: "$name original", candidate_id: "$name edited",
+        reference_start: 127, candidate_start: 421, frames: WINDOW_FRAMES,
+        mode, seed, ordinal, max_rms: 0.06, peak_ceiling: 0.20
+    }
+    let trial = bench.prepare(move settings, a.view_of(), b.view_of())?
+    Listening { trial: move trial, mode, ordinal, fit: .Some(f) }
+}

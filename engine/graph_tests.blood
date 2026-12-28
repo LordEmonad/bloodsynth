@@ -1,0 +1,218 @@
+namespace engine
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn checked_block(mut p: SignalPlan, input: [f32], mut output: [f32]) -> bool {
+    p.block(input, mut output)
+}
+
+priv fn simple_graph(move effect: Node) -> Graph { Graph { nodes: [Node { op: .Input }, move effect], output: 1 } }
+
+test "graph neutral Shape, serialization and compensated bypass null the original" {
+    let x: [f32; 8] = [1.0, -0.5, 0.25, 0.5, -0.25, 0.5, 0.0, -0.75]
+    let original = shape_graph(Shape {})
+    let roundtrip = std.json.decode<Graph>(std.json.encode(original))?
+    let y = graph_render(roundtrip, x)?
+    for i in 0..8 { assert x[i].to_bits() == y[i].to_bits() }
+    let g = Graph { output: 3, nodes: [Node { op: .Input },
+        Node { op: .Delay, unit: .Frames, samples: 129, bypass: true },
+        Node { op: .Gain, unit: .Linear }, Node { op: .Mix, unit: .Linear, a: 1, b: 2, value: -1.0 }] }
+    assert compile_graph(g)?.latency() == 129
+    for sample in graph_render(g, x)? { assert sample == 0.0 }
+}
+
+test "graph physical propagation is exactly 4800 samples and bypass leaves no room" {
+    let g = simple_graph(Node { op: .Motion, unit: .Metres, value: 34.3 })
+    g.tail = 4802
+    let y = graph_render(g, [1.0f32, -0.5f32])?
+    for i in 0..9600 { assert y[i] == 0.0 }
+    assert (y[9600].to_f64() - 1.0 / 35.3).abs() < 1e-7 && y[9601] == -y[9600] * 0.5f32
+    assert y[9602] == 0.0
+    g.nodes[1].bypass = true
+    assert graph_render(g, [1.0f32, -0.5f32])?[0] == 1.0
+}
+
+test "graph instantaneous cycles and unit or port errors point to the bad node" {
+    let g = simple_graph(Node { op: .Gain, unit: .Linear, a: 1 })
+    assert (try compile_graph(g)) is .Err(GraphFault { node: 1, issue: .Cycle })
+    g.nodes[1].a = 0
+    g.nodes[1].unit = .Audio
+    assert (try compile_graph(g)) is .Err(GraphFault { node: 1, issue: .Units })
+    g.nodes[1].op = .Compressor
+    g.nodes[1].unit = .Linear
+    assert (try compile_graph(g)) is .Err(GraphFault { node: 1, issue: .Port })
+    g.nodes[1] = Node { op: .Feedback, unit: .Frames }
+    assert (try compile_graph(g)) is .Err(GraphFault { node: 1, issue: .MissingDelay })
+}
+
+test "graph one-sample feedback follows the geometric recurrence across arbitrary partitions" {
+    let g = Graph { output: 2, nodes: [Node { op: .Input },
+        Node { op: .Feedback, unit: .Frames, a: 2, samples: 1, value: 0.5 },
+        Node { op: .Mix, unit: .Linear, b: 1 }] }
+    let p = compile_graph(g)?
+    let x: [f32; 520] = [0.0; 520]
+    x[0] = 1.0
+    let out: [f32; 520] = [0.0; 520]
+    assert checked_block(mut p, x[0..2], mut out[0..2])
+    assert checked_block(mut p, x[2..258], mut out[2..258])
+    assert checked_block(mut p, x[258..520], mut out[258..520])
+    let v: f32 = 1.0
+    for i in 0..100 { assert out[2 * i] == v && out[2 * i + 1] == 0.0; v *= 0.5f32 }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn switch_at(mut host: GraphHost, mut ready: GraphChange, at: u64) -> bool {
+    (try host.activate(mut ready, at)) is .Ok
+}
+
+test "graph swap replays predecessors and stale edits never displace the live state" {
+    let g = shape_graph(Shape { mask: -0.6, drive: 0.3, room: 0.8, dynamics: 0.14 })
+    let h = GraphHost.new(g, 1400)?
+    let p = compile_graph(g)?
+    let x: [f32; 3000] = [0.0; 3000]
+    for i in 0..40 { x[i * 13] = (0.01 * i.to_f64()).to_f32() }
+    let expected: [f32; 3000] = [0.0; 3000]
+    let actual: [f32; 3000] = [0.0; 3000]
+    assert checked_block(mut p, x, mut expected)
+    assert h.render(x[0..434], mut actual[0..434])
+    let stale = h.snapshot(1)?.prepare(g)?
+    let request = h.snapshot(2)?
+    let replacement = request.prepare(g)?
+    assert h.render(x[434..992], mut actual[434..992])
+    assert !switch_at(mut h, mut stale, 496) && h.generation() == 0
+    assert !switch_at(mut h, mut replacement, 495) && h.position() == 496
+    assert switch_at(mut h, mut replacement, 496) && replacement.retired && replacement.plan.cursor == 496
+    assert h.generation() == 2 && !switch_at(mut h, mut replacement, 496)
+    g.nodes[2].a = 2
+    assert (try h.snapshot(3)?.prepare(g)) is .Err
+    assert h.render(x[992..3000], mut actual[992..3000])
+    assert h.generation() == 2 && (try h.snapshot(4)) is .Err(GraphFault { issue: .History, .. })
+    for i in 0..3000 { assert actual[i].to_bits() == expected[i].to_bits() }
+}
+
+test "graph sidechain and parallel send align when either path contains lookahead" {
+    for delayed_key in [true, false] {
+        let g = Graph { output: 3, nodes: [
+            Node { op: .Input }, Node { op: .Delay, unit: .Frames, samples: 117 },
+            Node { op: .Envelope, a: if delayed_key { 1u64 } else { 0u64 } },
+            Node { op: .Compressor, unit: .Linear, a: if delayed_key { 0u64 } else { 1u64 }, b: 2 }
+        ] }
+        let x: [f32; 6] = [1.0, -0.25, 0.0, 0.0, 0.0, 0.0]
+        let out = graph_render(g, x)?
+        // 0.25 detector on a unity impulse, 0.1 threshold and 4:1 slope.
+        assert (out[0].to_f64() - 0.5029733718731741).abs() < 1e-6
+        assert out[1] == -0.25f32 * out[0]
+        assert out[2] == 0.0 && out[3] == 0.0
+        g.nodes[3].bypass = true
+        assert graph_render(g, x)?[0] == 1.0
+    }
+}
+
+priv fn tone_buffer(freq: f64, count: u64) -> Vec<f32> {
+    let pcm = Vec.new<f32>()
+    for i in 0..count {
+        let v = (0.5 * std.f64.cos(6.283185307179586 * freq * i.to_f64() / 48000.0)).to_f32()
+        pcm.push(v)
+        pcm.push(-v)
+    }
+    pcm
+}
+
+test "graph mask nulls its center, preserves a distant tone and dynamic EQ reduces only its band" {
+    let n: u64 = 3600
+    let x = tone_buffer(3000.0, n)
+    let high = tone_buffer(12000.0, n)
+    let g = shape_graph(Shape { frequency: 3000.0, mask: -1.0 })
+    let out = graph_render(g, x.view_of())?
+    let distant = graph_render(g, high.view_of())?
+    for i in 128..(n - 128) {
+        assert out[i * 2].abs() < 1e-5f32
+        assert (distant[i * 2] - high[i * 2]).abs() < 1e-5f32
+    }
+    let eq = shape_graph(Shape { frequency: 3000.0, dynamics: 1.0 })
+    let reduced = graph_render(eq, x.view_of())?
+    let intact = graph_render(eq, high.view_of())?
+    // Near steady state the 0.5 peak contracts toward 0.5 * (0.1/0.5)^0.75.
+    assert (reduced[6400] - 0.149535f32).abs() < 0.012f32
+    assert (intact[6400] - 0.5f32).abs() < 0.002f32
+}
+
+test "graph soft clipping and held four bit quantization agree with scalar references" {
+    let x: [f32; 6] = [0.125, -0.125, 0.5, -0.4, 0.9, -0.9]
+    let sat = simple_graph(Node { op: .Saturate, unit: .Linear, value: 1.0 })
+    let wave = graph_render(sat, x)?
+    assert (wave[0] - 0.76159416f32).abs() < 1e-6f32 && wave[1] == -wave[0]
+    let lo = simple_graph(Node { op: .LoFi, unit: .Bits, value: 4.0, samples: 2 })
+    let y = graph_render(lo, x)?
+    assert y[0] == 0.125 && y[2] == 0.125 && y[3] == -0.125
+    assert y[4] == 0.875 && y[5] == -0.875
+}
+
+test "graph stretch keeps the first transient, controls pitch and preserves stereo phase" {
+    let x = tone_buffer(1000.0, 12000)
+    x[0] = 1.0
+    x[1] = -1.0
+    for pitch in [0.0f64, 12.0, -12.0] {
+        let y = graph_render(shape_graph(Shape { stretch: 1.5, pitch }), x.view_of())?
+        assert y.len() == 36000 && y[0] == 1.0 && y[1] == -1.0
+        let crossings: i64 = 0
+        for i in 1200..15600 {
+            assert y[2 * i] == -y[2 * i + 1]
+            if y[2 * i - 2] <= 0.0 && y[2 * i] > 0.0 { crossings += 1 }
+        }
+        let wanted = if pitch == 0.0 { 300i64 } else if pitch > 0.0 { 600i64 } else { 150i64 }
+        assert crossings >= wanted - 2 && crossings <= wanted + 2
+    }
+}
+
+test "graph convolution head and scheduled stereo tail match direct convolution" {
+    let g = simple_graph(Node { op: .Convolve, unit: .Impulse })
+    for i in 0..149 {
+        g.impulse.push((std.f64.sin(i.to_f64() * 0.44) * 0.2).to_f32())
+        g.impulse.push(if i == 32 || i == 148 { -0.3f32 } else { 0.0f32 })
+    }
+    g.tail = 148
+    let x = tone_buffer(250.0, 387)
+    let y = graph_render(g, x.view_of())?
+    for i in 0..(y.len() / 2) {
+        for c in 0..2 {
+            let expected = 0.0
+            for j in 0..149 {
+                if i >= j && i - j < 387 {
+                    expected += x[2 * (i - j) + c].to_f64() * g.impulse[j * 2 + c].to_f64()
+                }
+            }
+            assert (y[2 * i + c].to_f64() - expected).abs() < 1e-6
+        }
+    }
+}
+
+test "graph moving pressure field filters occluded highs and the room returns a decaying diffuse tail" {
+    let dry: [f32; 2] = [1.0, 0.0]
+    let g = simple_graph(Node { op: .Room, unit: .Linear })
+    g.tail = 96000
+    let y = graph_render(g, dry)?
+    assert y[0] == 1.0 && y[386] == 0.34f32 && y[387] == 0.12f32
+    let first = 0.0
+    let late = 0.0
+    for i in 1000..12000 {
+        first += y[2 * i].to_f64().abs()
+        late += y[2 * (i + 72000)].to_f64().abs()
+    }
+    assert first > 0.2 && late < first * 0.01
+    let moving = simple_graph(Node { op: .Motion, unit: .Metres, value: 0.0, pan: -1.0, to_pan: 1.0, samples: 128 })
+    let x = tone_buffer(12000.0, 512)
+    let m = graph_render(moving, x.view_of())?
+    assert m[0] > 0.70 && m[1] == 0.0 && m[256] == 0.0 && m[257] < -0.70
+    moving.nodes[1].occlusion = 1.0
+    let occluded = graph_render(moving, x.view_of())?
+    assert occluded[769].abs() < 0.02f32
+}
+
+test "graph feedback reads the preceding output even after latency compensation" {
+    let g = Graph { output: 3, nodes: [Node { op: .Input },
+        Node { op: .Delay, unit: .Frames, samples: 71 },
+        Node { op: .Feedback, unit: .Frames, a: 3, samples: 1, value: 0.5 },
+        Node { op: .Mix, unit: .Linear, a: 1, b: 2 }] }
+    let y = graph_render(g, [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    assert y[0] == 1.0 && y[2] == 0.5 && y[4] == 0.25
+}

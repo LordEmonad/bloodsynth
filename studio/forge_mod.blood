@@ -1,0 +1,146 @@
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ForgeMod {
+    pub cents: i64 = 0
+    pub reference: u64 = 440
+    pub divisions: u64 = 12
+    pub target: u64 = 0
+    pub rate: u64 = 35
+    pub depth: f64 = 0.0
+    pub delay_ms: u64 = 0
+    pub wet: f64 = 1.0
+    pub bypass: bool = false
+}
+
+priv fn forge_mod_valid(m: ForgeMod) -> bool {
+    m.cents >= -100 && m.cents <= 100 && m.reference >= 400 && m.reference <= 480 &&
+        m.divisions >= 12 && m.divisions <= 53 && m.target < 6 &&
+        m.rate >= 1 && m.rate <= 180 && m.depth.is_finite() && m.depth >= 0.0 && m.depth <= 1.0 &&
+        m.delay_ms <= 480 && m.wet.is_finite() && m.wet >= 0.0 && m.wet <= 1.0
+}
+
+priv fn forge_hz(p: ForgePatch) -> f64 {
+    let m = p.modulation
+    let octaves = (p.note.to_f64() - 69.0) / m.divisions.to_f64() + m.cents.to_f64() / 1200.0
+    m.reference.to_f64() * std.f64.exp(octaves * 0.6931471805599453)
+}
+
+priv fn forge_param(f: Forge, p: ForgePatch, i: u64) -> f64 {
+    if !f.advanced { return p.macros[i] }
+    let m = p.modulation
+    match i {
+        0 => (m.reference - 400).to_f64()/80.0
+        1 => (m.divisions - 12).to_f64()/41.0
+        2 => (m.cents + 100).to_f64()/200.0
+        3 => m.target.to_f64()/5.0
+        4 => (m.rate - 1).to_f64()/179.0
+        5 => m.depth
+        6 => m.delay_ms.to_f64()/480.0
+        _ => m.wet
+    }
+}
+
+priv fn forge_caption(f: Forge, p: ForgePatch, i: u64) -> str {
+    if !f.advanced { return pct(p.macros[i]) }
+    let m = p.modulation
+    let targets = ["Scan", "Pitch", "Filter", "Gain", "Pan", "Phase"]
+    match i {
+        0 => "${m.reference} Hz"
+        1 => "${m.divisions} EDO"
+        2 => "${m.cents} ¢"
+        3 => targets[m.target].clone()
+        4 => "${m.rate / 10}.${m.rate % 10} Hz"
+        5 => pct(m.depth)
+        6 => if m.delay_ms == 0 { "Auto" } else { "${m.delay_ms} ms" }
+        _ => pct(m.wet)
+    }
+}
+
+priv fn forge_set_param(mut f: Forge, i: u64, x: f64) {
+    if !f.advanced { f.book.patch.macros[i] = x; return }
+    let m = f.book.patch.modulation.clone()
+    match i {
+        0 => { m.reference = 400 + (x * 80.0 + 0.5).to_u64() }
+        1 => { m.divisions = 12 + (x * 41.0 + 0.5).to_u64() }
+        2 => { m.cents = (x * 200.0 + 0.5).to_i64() - 100 }
+        3 => { m.target = (x * 5.0 + 0.5).to_u64() }
+        4 => { m.rate = 1 + (x * 179.0 + 0.5).to_u64() }
+        5 => { m.depth = x }
+        6 => { m.delay_ms = (x * 480.0 + 0.5).to_u64() }
+        _ => { m.wet = x }
+    }
+    f.book.patch.modulation = move m
+}
+
+// For short single-cycle files, use the full wave. For longer sounds, find a
+// loud positive zero crossing in the first two seconds and search for its
+// closest recurring shape. Retain the louder channel for anti-phase stereo.
+priv fn forge_extract(s: session.Source) -> Option<Vec<f64>> {
+    let size = std.num.min(s.frames(), 2 * s.rate().to_u64())
+    if size < 16 { return .None }
+    let a = 0.0
+    let b = 0.0
+    for i in 0..size {
+        let v = s.original_at(i)
+        a += v.left.to_f64() * v.left.to_f64()
+        b += v.right.to_f64() * v.right.to_f64()
+    }
+    let data = Vec.with_capacity<f64>(size)
+    let mean = 0.0
+    for i in 0..size {
+        let v = s.original_at(i)
+        let x = if a >= b { v.left.to_f64() } else { v.right.to_f64() }
+        if !x.is_finite() { return .None }
+        mean += x
+        data.push(x)
+    }
+    mean /= size.to_f64()
+    let peak = 0.0
+    for x in mut data { x -= mean; peak = std.num.max(peak, x.abs()) }
+    if peak < 0.000001 { return .None }
+    let at = 0u64
+    let period = size
+    if size > 4096 {
+        let max_lag = std.num.min(size/4, s.rate().to_u64() / 32)
+        let min_lag = std.num.max(10u64, s.rate().to_u64() / 2400)
+        let max_at = size - max_lag * 2
+        for i in 0..max_at { if data[i].abs() >= 0.44 * peak { at = i; break } }
+        for j in 1..max_lag {
+            let i = at + j
+            if data[i-1] <= 0.0 && data[i] > 0.0 { at = i; break }
+        }
+        let best = -2.0
+        let window = std.num.min(max_lag, size - at - max_lag)
+        for lag in min_lag..max_lag {
+            if data[at + lag - 1] > 0.0 || data[at + lag] <= 0.0 { continue }
+            let power = 0.00000001
+            let dot_product = 0.0
+            for j in 0..window {
+                let x = data[at + j]
+                let y = data[at + j + lag]
+                dot_product += x * y
+                power += x * x + y * y
+            }
+            let match_score = 2.0 * dot_product / power - lag.to_f64() * 0.000005
+            if match_score > best { best = match_score; period = lag }
+        }
+        if period == size { period = max_lag }
+    }
+    let curve = Vec.with_capacity<f64>(65)
+    let scale = 0.0
+    for i in 0..64 {
+        let pos = i * period
+        let j = pos / 64
+        let x = data[at + j]
+        let v = x + (data[at + (j + 1) % period] - x) * (pos % 64).to_f64()/64.0
+        scale = std.num.max(scale, v.abs())
+        curve.push(v)
+    }
+    if scale < 0.000001 { return .None }
+    for v in mut curve { v = forge_unit(0.5 + 0.47 * v / scale) }
+    let first = curve[0]
+    curve.push(first)
+    .Some(move curve)
+}

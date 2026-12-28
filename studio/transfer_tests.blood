@@ -1,0 +1,124 @@
+namespace studio
+
+priv fn contains_midi(bytes: [u8], wanted: [u8]) -> bool {
+    if bytes.len < wanted.len { return false }
+    for i in 0..(bytes.len - wanted.len + 1) {
+        let yes = true
+        for j in 0..wanted.len { if bytes[i + j] != wanted[j] { yes = false; break } }
+        if yes { return true }
+    }
+    false
+}
+
+priv fn synthetic_channel(mut p: Performance, at: u64, status: u8, a: u8 = 0, b: u8 = 0) {
+    let _ = perform_input(mut p, device.MidiEvent { status, a, b, stamp_ns: at, generation: 1 })
+}
+
+test "external MIDI transport preserves a bend, pressure, CC74, a tempo change and releases at stop" {
+    let p = Performance { armed: true, sync: true, waiting: true }
+    synthetic_channel(mut p, 1, 145, 60, 127)
+    assert p.waiting && p.events.is_empty()
+    synthetic_channel(mut p, 10, 250)
+    for i in 0..49 {
+        let ns = 10 + std.num.min(i, 24u64) * 25000000 + (std.num.max(i, 24u64) - 24) * 20000000
+        synthetic_channel(mut p, ns, 248)
+        if i == 0 {
+            synthetic_channel(mut p, ns, 145, 61, 98)
+            synthetic_channel(mut p, ns + 12500000, 225, 11, 97)
+        }
+        if i == 24 { synthetic_channel(mut p, ns, 209, 107) }
+        if i == 36 { synthetic_channel(mut p, ns, 177, 74, 92) }
+    }
+    assert p.armed && perform_midi(p).is_none()
+    synthetic_channel(mut p, 1080000010, 252)
+    assert !p.armed && p.unsaved && p.pulses == 49 && p.channels == 4
+    let .Some(bytes) = perform_midi(p) else { assert false; return }
+    assert contains_midi(bytes.view_of(), [255u8, 81, 3, 9, 39, 192, 0, 145, 61, 98, 20, 225, 11, 97])
+    assert contains_midi(bytes.view_of(), [255u8, 81, 3, 7, 83, 0, 0, 209, 107])
+    assert contains_midi(bytes.view_of(), [131u8, 96, 177, 74, 92, 131, 96, 129, 61, 0, 0, 255, 47, 0])
+    p.sync = false
+    let .Some(second) = perform_midi(p) else { assert false; return }
+    assert second == bytes
+}
+
+test "free performance survives disconnect, pedal reset, input bounds and workspace changes" {
+    let p = Performance { armed: true, origin: 500 }
+    synthetic_channel(mut p, 400, 146, 71, 82)
+    synthetic_channel(mut p, 550, 176, 64, 127)
+    synthetic_channel(mut p, 500000500, 255)
+    assert !p.armed && p.duration == 500000000
+    let .Some(bytes) = perform_midi(p) else { assert false; return }
+    assert contains_midi(bytes.view_of(), [0u8, 146, 71, 82, 0, 176, 64, 127, 135, 64, 130, 71, 0, 0, 176, 64, 0])
+    let work = Workspace {}
+    work.desks.performance = move p
+    assert pending_edits(initial(), work, false).contains("MIDI performance")
+    let timed = Performance { armed: true, sync: true, waiting: true }
+    synthetic_channel(mut timed, 100, 251)
+    synthetic_channel(mut timed, 1800000000101, 145, 60, 98)
+    assert !timed.armed && timed.events.is_empty() && !timed.unsaved
+}
+
+test "MIDI export handles overlapping same-pitch notes, muted lanes, tempo and drum grids" {
+    let f = cinema.ScoreFile { schema: 1, frames: 48000, tracks: [
+        cinema.ScoreTrack { name: "Glass", instrument: "bell", notes: [
+            cinema.ScoreNote { at: 12000, frames: 12000, midi: 64.0, velocity: 1.0 },
+            cinema.ScoreNote { at: 0, frames: 24000, midi: 64.0, velocity: 0.5 }
+        ] },
+        cinema.ScoreTrack { name: "Impact", instrument: "kick", grid: "x...", mute: true }
+    ] }
+    let .Some(data) = score_midi(f) else { assert false; return }
+    assert data[9] == 1 && data[11] == 2 && data[12] == 3 && data[13] == 192
+    assert contains_midi(data.view_of(), [0u8, 144, 64, 64, 131, 96, 128, 64, 0, 0, 144, 64, 127, 131, 96, 128, 64, 0])
+    f.tracks[0].mute = true
+    assert score_midi(f).is_none()
+    f.tracks[1].mute = false
+    let .Some(hit) = score_midi(f) else { assert false; return }
+    assert contains_midi(hit.view_of(), [153u8, 36, 102, 120, 137, 36, 0])
+}
+
+test "Bloodshot frame padding preserves signed starts, contact samples and tails across separate stems" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_layers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = "${dir.path()}/My film"
+        let sheet = spot_example()
+        sheet.start = -37
+        sheet.frames = 88037
+        assert export_shot(sheet, "", folder)
+        assert !export_shot(sheet, "", folder)
+        let project = std.sys.Fs.read_text("$folder/edit.json")?
+        assert project.contains("\"hit2\":30") && project.contains("\"in\":0")
+        let expected = spot_mix(sheet, "")?
+        let out = Vec.filled<f32>(2 * 88800, 0.0)
+        for i in 0..4 {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow("$folder/layer${i+1}.wav", 16777216)?
+            let clip = session.Source.open(raw.view_of())?
+            let offset = (spot_first(sheet.cues[i])? - sheet.start).to_u64() / 800 * 800
+            assert clip.length() % 800 == 0
+            for j in 0..clip.length() {
+                let v = clip.original_at(j)
+                out[(offset+j)*2] += v.left
+                out[(offset+j)*2+1] += v.right
+            }
+        }
+        assert out.slice(0, expected.len()) == expected
+        for i in expected.len()..out.len() { assert out[i] == 0.0 }
+        sheet.cues[0].sound = "Sample"
+        sheet.cues[0].body = "missing.wav"
+        assert !export_shot(sheet, dir.path(), "$folder-bad")
+        assert !std.sys.Fs.exists("$folder-bad")?
+    }
+}
+
+test "MIDI and export controls remain distinct at minimum size" {
+    let l = layout(960.0, 640.0, false)
+    for id in 89..92 { assert shape_hit(l, middle(lab_box(l, id))) == id }
+    assert cue_key(20) == 27 && cue_key(11) == 26 && cue_key(5) == 25
+    let d = cue_model()
+    d.layout = game_layout(d.sheet, GameLayout {})?
+    let before = std.json.encode(d.layout)
+    cue_edit(mut d, 9, false)
+    assert d.layout.paths.len() == 3
+    cue_undo(mut d)
+    assert std.json.encode(d.layout) == before
+}

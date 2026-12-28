@@ -1,0 +1,49 @@
+namespace cinema
+
+@derive(Copy, std.Json)
+pub struct SpectralPeak { pub hz: f64, pub bin: u64, pub rms_dbfs: f32 }
+
+/// Rank local maxima in the centered stereo window. Use log-power parabolic
+/// frequency refinement and include both adjacent bins in the level. This is
+/// a peak neighborhood, not a claim about a resolved source or a harmonic.
+pub fn spectrum_peaks(s: AudioSpectrum, count: u64) -> Vec<SpectralPeak> {
+    let peaks = Vec.new<SpectralPeak>()
+    if s.power.len() < 3 || s.bin_hz <= 0.0 { return peaks }
+    let floor = 1e-12
+    for _ in 0..std.num.min(count, 128u64) {
+        let k = 0u64
+        let best = floor
+        for i in 1..(s.power.len() - 1) {
+            let p = s.power[i].to_f64()
+            if p <= best || s.power[i] < s.power[i - 1] || s.power[i] <= s.power[i + 1] { continue }
+            let available = for other in peaks {
+                if i + 2 >= other.bin && other.bin + 2 >= i { break false }
+            } else { true }
+            if available { best = p; k = i }
+        }
+        if k == 0 { break }
+        let a = s.power[k - 1].to_f64()
+        let c = s.power[k + 1].to_f64()
+        let left = std.f64.ln(std.num.max(a, floor)) - std.f64.ln(best)
+        let right = std.f64.ln(std.num.max(c, floor)) - std.f64.ln(best)
+        let adjust = if left + right < -1e-9 { 0.5 * (left - right) / (left + right) } else { 0.0 }
+        let hz = (k.to_f64() + adjust) * s.bin_hz
+        peaks.push(SpectralPeak { hz, bin: k, rms_dbfs: linear_to_db(std.f64.sqrt(a + best + c)) })
+        floor = std.num.max(floor, best * 1e-8)
+    }
+    peaks
+}
+
+test "analysis isolates the tone in opposite polarity stereo and returns no peaks for silence" {
+    let buf = synthesize_sine_stereo(48000u32, 1.0, 997.0, 0.5)
+    for i in 0..buf.frames() { buf.samples[2 * i + 1] *= -1.0 }
+    let s = AudioSpectrum.new(4096)
+    s.at(buf, ms(150))
+    let result = spectrum_peaks(s, 4)
+    assert result.len() > 0 && (result[0].hz - 997.0).abs() < 0.4
+    assert (result[0].rms_dbfs + 9.03).abs() < 0.1
+    s.at(buf, ms(4000))
+    assert spectrum_peaks(s, 16).len() == 0
+    let silent = Vec.filled<f32>(2048, 0.0)
+    assert onset_alignment(silent, silent, 48000u32, 200.0).is_none()
+}

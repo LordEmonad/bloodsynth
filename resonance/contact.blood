@@ -1,0 +1,103 @@
+/// A repeatable relief field in bipolar plate coordinates. Height has no time
+/// argument. The same point is found again on a return stroke or after a lift.
+namespace resonance
+
+pub const NICK_X: f64 = 0.18
+
+/// Added contact pressure is optional. A plain mouse uses zero and a nominal
+/// strike. A firmer attack can approach full scale without defeating Impact.
+pub fn attack(impact: f64, pressure: f64) -> f64 {
+    let x = normalized(impact, 0.0)
+    x + 0.75 * x * (1.0 - x) * normalized(pressure, 0.0)
+}
+
+/// A smooth groove crossing y = 0. Height and slope vanish at its boundary.
+priv fn nick(x: f64, y: f64) -> f64 {
+    let u = (x - NICK_X) / 0.016
+    let v = y / 0.40
+    let w = std.num.max(0.0, 1.0 - u * u - v * v)
+    -1.65 * w * w * w
+}
+
+// Nonnegative cell IDs are bounded by construction. Mix the index with two
+// fixed 32-bit integer permutations, retaining the same grain on every visit.
+priv fn grain(cell: u64) -> f64 {
+    let h = (cell * 1664525 + 1013904223) & 0xFFFF_FFFFu64
+    h = ((h ^ (h >> 16)) * 2246822519) & 0xFFFF_FFFFu64
+    h = ((h ^ (h >> 13)) * 3266489917) & 0xFFFF_FFFFu64
+    (h & 65535).to_f64() / 32767.5 - 1.0
+}
+
+priv fn ridge(u: f64) -> f64 {
+    let i = u.to_u64()
+    let t = u - i.to_f64()
+    let a = grain(i)
+    a + (grain(i + 1) - a) * t * t * (3.0 - 2.0 * t)
+}
+
+pub fn relief(mode: u64, x: f64, y: f64) -> f64 {
+    let u = coordinate(x)
+    let v = coordinate(y)
+    let a = 0.80 * u + 0.60 * v
+    let b = 0.60 * u - 0.80 * v
+    let offset = if mode == 1 { 900.0 } else if mode == 2 { 1500.0 } else { 300.0 }
+    0.48 * ridge(offset + 29.0 * a) + 0.32 * ridge(offset + 170.0 + 61.0 * b)
+        + 0.20 * ridge(offset + 465.0 + 117.0 * (a - 0.27 * b)) + nick(u, v)
+}
+
+pub fn Body.touch(mut body: Body, x: f64, y: f64, down: bool) {
+    body.press(x, y, down, 0.0)
+}
+
+/// A lift cancels any remaining travel. Repositioning the finger while raised
+/// or changing the pressure at rest never injects a new impact.
+pub fn Body.press(mut body: Body, x: f64, y: f64, down: bool, pressure: f64) {
+    if !down {
+        body.held = false
+        if !body.active { body.pressure = 0.0 }
+        body.load = 0.0
+        body.motion = 0.0
+        return
+    }
+    body.load = normalized(pressure, 0.0)
+    let u = coordinate(x)
+    let v = coordinate(y)
+    if body.held {
+        if body.x == u && body.y == v { return }
+        body.motion = 1.0
+        body.active = true
+    } else {
+        body.scan_x = u
+        body.scan_y = v
+        body.height = relief(body.mode, u, v)
+    }
+    body.x = u
+    body.y = v
+    body.held = true
+    locate(mut body)
+}
+
+/// Integrate along the remaining path once per sample. Bounded spatial steps
+/// prevent a sparse control update from teleporting across a whole groove.
+priv fn friction(mut body: Body) -> f64 {
+    if body.motion == 0.0 { return 0.0 }
+    let dx = body.x - body.scan_x
+    let dy = body.y - body.scan_y
+    let d2 = dx * dx + dy * dy
+    if d2 < 1e-14 {
+        body.scan_x = body.x
+        body.scan_y = body.y
+        body.motion = 0.0
+    } else {
+        let step = body.scan_slew
+        if d2 * step * step > body.max_step * body.max_step {
+            step = body.max_step / std.f64.sqrt(d2)
+        }
+        body.scan_x += dx * step
+        body.scan_y += dy * step
+    }
+    let h = relief(body.mode, body.scan_x, body.scan_y)
+    let delta = h - body.height
+    body.height = h
+    0.070 * delta * body.rig.roughness * (1.0 + 0.60 * body.pressure)
+}

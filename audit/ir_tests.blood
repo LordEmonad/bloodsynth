@@ -1,0 +1,187 @@
+namespace audit
+
+// Reduced compiler-shaped fixtures. No foreign callbacks or platform access.
+priv fn probe_graph(last: str) -> RtGraph {
+    let g = RtGraph {}
+    let checked = "blood$$device_device.checked_render$$test"
+    let span = "blood$$device_device.render_span$$test"
+    let drive = "blood$$resonance_resonance.Body.drive$$test"
+    assert read_shard(mut g, "entry.ll", "define i32 @bloodsynth_live_render() {\n  %r = call fastcc i32 @$checked()\n  ret i32 %r\n}\n")
+    assert read_shard(mut g, "render.ll", "define i32 @$checked() {\n  %s = call fastcc i32 @$span()\n  ret i32 %s\n}\ndefine i32 @$span() {\n  %p = call fastcc i32 @$drive()\n  ret i32 %p\n}\n")
+    assert read_shard(mut g, "plate.ll", "define i32 @$drive() {\n  $last\n  ret i32 0\n}\n")
+    g
+}
+
+priv fn add_control(mut g: RtGraph) {
+    assert read_shard(mut g, "control.ll", "define i32 @bloodsynth_framed_render() {\n  %x = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  call void @__blood_export_enter(ptr %x)\n  %r = call i32 @blood$$device_device.checked_render$$test()\n  call void @__blood_export_leave(ptr %x)\n  ret i32 %r\n}\n")
+}
+
+test "IR follows the signal path through multiple shards and rejects the framed control" {
+    let g = full_probe("%x = call double @llvm.sqrt.f64(double 0.5)")
+    assert !qualify(g).error.is_empty()
+    add_control(mut g)
+    let report = qualify(g)
+    assert report.error.is_empty() && report.reached == 4 && report.edges == 4
+    assert traverse(g, "bloodsynth_framed_render").error.starts_with("framed or TLS entry")
+    assert !traverse(g, "missing_callback").error.is_empty()
+}
+
+test "IR detects hidden allocation effects in a distant DSP body and rejects indirect calls" {
+    let unsafe: Vec<str> = [
+        "%a = call ptr @malloc(i64 4096)",
+        "%buf = alloca i8, i64 %n",
+        "call void @free(ptr null)",
+        "%v = call ptr @llvm.threadlocal.address.p0(ptr @arena)",
+        "call void @__blood_export_enter(ptr null)",
+        "call void @__blood_export_leave(ptr null)",
+        "%v = load ptr, ptr @renamed_tls",
+        "call void @blood$$std.rt.buf_new$$hot()",
+        "%t = tail call i32 %fp(ptr @llvm.sqrt.f64)",
+        "call void %fn()",
+        "call void asm sideeffect \"\", \"\"()",
+        "invoke i32 @unknown() to label %ok unwind label %catch",
+        "%t = call double @unverified_math(double 0.5)"
+    ]
+    for op in unsafe {
+        let g = full_probe(op)
+        add_control(mut g)
+        assert !qualify(g).error.is_empty()
+    }
+}
+
+test "IR resolves preview copies conservatively and refuses missing definitions" {
+    let g = full_probe("call void @helper()")
+    add_control(mut g)
+    assert read_shard(mut g, "preview.ll", "define available_externally void @helper() {\n  ret void\n}\n")
+    assert !qualify(g).error.is_empty()
+    assert read_shard(mut g, "real.ll", "define hidden void @helper() {\n  ret void\n}\n")
+    assert qualify(g).error.is_empty()
+    assert read_shard(mut g, "second.ll", "define available_externally void @helper() {\n  %p = call ptr @calloc(i64 1, i64 8)\n  ret void\n}\n")
+    assert !qualify(g).error.is_empty()
+}
+
+test "IR permits a checked cold terminal edge only immediately before unreachable" {
+    let trap = "define hidden void @__blood_trap_bounds_check() cold noreturn noinline #0 {\n  call void @dprintf()\n  unreachable\n}\n"
+    let safe = full_probe("call void @__blood_trap_bounds_check()\n  unreachable\nok:")
+    add_control(mut safe)
+    assert read_shard(mut safe, "rt.ll", trap)
+    assert qualify(safe).error.is_empty() && qualify(safe).traps == 1
+    let resumes = full_probe("call void @__blood_trap_bounds_check()")
+    add_control(mut resumes)
+    assert read_shard(mut resumes, "rt.ll", trap)
+    assert !qualify(resumes).error.is_empty()
+    let ordinary = full_probe("call void @__blood_trap_bounds_check()\n  unreachable\nok:")
+    add_control(mut ordinary)
+    assert read_shard(mut ordinary, "rt.ll", "define void @__blood_trap_bounds_check() {\n  ret void\n}\n")
+    assert !qualify(ordinary).error.is_empty()
+    let disguised = full_probe("call void @__blood_blame()")
+    add_control(mut disguised)
+    assert !qualify(disguised).error.is_empty()
+}
+
+test "IR permits a cold division trap only immediately before unreachable" {
+    let trap = "define hidden void @__blood_trap_division_by_zero() cold noreturn noinline #0 {\n  call void @dprintf()\n  unreachable\n}\n"
+    let safe = full_probe("call void @__blood_trap_division_by_zero()\n  unreachable\nok:")
+    add_control(mut safe)
+    assert read_shard(mut safe, "rt.ll", trap)
+    assert qualify(safe).error.is_empty() && qualify(safe).traps == 1
+    let resumes = full_probe("call void @__blood_trap_division_by_zero()")
+    add_control(mut resumes)
+    assert read_shard(mut resumes, "rt.ll", trap)
+    assert !qualify(resumes).error.is_empty()
+    let ordinary = full_probe("call void @__blood_trap_division_by_zero()\n  unreachable\nok:")
+    add_control(mut ordinary)
+    assert read_shard(mut ordinary, "rt.ll", "define void @__blood_trap_division_by_zero() {\n  ret void\n}\n")
+    assert !qualify(ordinary).error.is_empty()
+    let disguised = full_probe("call void @__blood_blame()")
+    add_control(mut disguised)
+    assert !qualify(disguised).error.is_empty()
+}
+
+test "IR requires a complete release shard inventory and the actual DSP path" {
+    let parts = Vec.new<IrPart>()
+    parts.push(IrPart { file: "one.ll", bytes: 33 })
+    let header = "schema: b2.seed.ir.v1\nentry: device.main\ntarget: aarch64-apple-darwin\n"
+    let row = "one.ll 33 eeee0000eeee0000eeee0000eeee0000eeee0000eeee0000eeee0000eeee0000\n"
+    let good = "${header}cflags: -O3 -mcpu=apple-m1\n$row"
+    assert manifest_matches(good, parts)
+    assert !manifest_matches("$good$row", parts)
+    assert !manifest_matches("${header}cflags: -O0 -g\n$row", parts)
+    parts.push(IrPart { file: "two.ll", bytes: 12 })
+    assert !manifest_matches(good, parts)
+    let g = RtGraph {}
+    assert read_shard(mut g, "stub.ll", "define i32 @bloodsynth_live_render() {\n  ret i32 0\n}\n")
+    add_control(mut g)
+    assert !qualify(g).error.is_empty()
+    assert !read_shard(mut g, "broken.ll", "define void @lost() {\n")
+}
+
+priv fn probe_extra(mut g: RtGraph, midi: bool, op: str) {
+    let root = if midi { "bloodsynth_midi_input" } else { "bloodsynth_keys_render" }
+    let checked = if midi { "blood$$device_device.midi_checked$$test" } else { "blood$$device_device.keys_checked$$test" }
+    let middle = if midi { "blood$$device_device.midi_byte$$test" } else { "blood$$device_device.key_batch$$test" }
+    let leaf_name = if midi { "blood$$device_device.midi_send$$test" } else { "blood$$resonance_resonance.Synth.frame$$test" }
+    let clock = if midi { "%t = call i64 () @mach_absolute_time()" } else { "" }
+    assert read_shard(mut g, "extra.ll", "define void @$root() {\n call void @$checked()\n ret void\n}\n")
+    assert read_shard(mut g, "extra.ll", "define void @$checked() {\n $clock\n call void @$middle()\n ret void\n}\n")
+    assert read_shard(mut g, "extra.ll", "define void @$middle() {\n call void @$leaf_name()\n ret void\n}\n")
+    assert read_shard(mut g, "extra.ll", "define void @$leaf_name() {\n $op\n ret void\n}\n")
+}
+
+test "IR requires the keyboard and MIDI roots and checks the full returning paths independently" {
+    for midi in [true, false] {
+        let root = if midi { "bloodsynth_midi_input" } else { "bloodsynth_keys_render" }
+        let negative: Vec<str> = ["%p = call ptr @malloc(i64 16)",
+            "%t = call ptr @llvm.threadlocal.address.p0(ptr @tls)",
+            "call void @__blood_export_enter(ptr null)",
+            "%t = call i64 () @mach_absolute_time()"]
+        for op in negative {
+            let g = probe_graph("")
+            add_control(mut g)
+            probe_extra(mut g, !midi, "")
+            assert qualify(g).error.contains(root)
+            probe_extra(mut g, midi, op)
+            assert !qualify(g).error.is_empty()
+        }
+        let duplicate = full_probe("")
+        add_control(mut duplicate)
+        probe_extra(mut duplicate, midi, "")
+        assert qualify(duplicate).error.contains(root)
+        let stub = probe_graph("")
+        add_control(mut stub)
+        probe_extra(mut stub, !midi, "")
+        assert read_shard(mut stub, "wrong.ll", "define void @$root() {\n ret void\n}\n")
+        assert qualify(stub).error.contains("missing required implementation")
+    }
+}
+
+priv fn full_probe(last: str) -> RtGraph {
+    let g = probe_graph(last)
+    probe_extra(mut g, true, "")
+    probe_extra(mut g, false, "")
+    add_transport(mut g, "")
+    g
+}
+
+priv fn add_transport(mut g: RtGraph, op: str) {
+    let root = "bloodsynth_transport_render"
+    let entry = "blood$$device_device.transport_checked$$test"
+    let span = "blood$$device_device.transport_span$$test"
+    let pair = "blood$$device_device.transport_pair$$test"
+    assert read_shard(mut g, "program.ll", "define void @$root() {\n call void @$entry()\n ret void\n}\n")
+    assert read_shard(mut g, "program.ll", "define void @$entry() {\n %t = call i64 @clock_gettime_nsec_np(i32 8)\n call void @$span()\n ret void\n}\n")
+    assert read_shard(mut g, "program.ll", "define void @$span() {\n call void @$pair()\n ret void\n}\n")
+    assert read_shard(mut g, "program.ll", "define void @$pair() {\n $op\n ret void\n}\n")
+}
+
+test "transport IR permits a handler clock but rejects allocation or a clock in its sample loop" {
+    for op in ["%x = call ptr @malloc(i64 32)", "%x = call i64 @clock_gettime_nsec_np(i32 8)"] {
+        let g = probe_graph("")
+        add_control(mut g)
+        probe_extra(mut g, true, "")
+        probe_extra(mut g, false, "")
+        assert qualify(g).error.contains("bloodsynth_transport_render")
+        add_transport(mut g, op)
+        assert !qualify(g).error.is_empty()
+    }
+}

@@ -1,0 +1,169 @@
+/// Original four-frame AVC Baseline fixture, constructed entirely in Blood.
+/// All times are explicit track ticks. No encoder, source footage or soundtrack.
+namespace picture
+
+priv fn sequence_parameters() -> [u8; 11] {
+    [0x67, 0x42, 0xc0, 0x0a, 0xf4, 0x5d, 0x35, 1, 1, 1, 2]
+}
+
+priv fn picture_parameters() -> [u8; 4] { [0x68, 0xce, 0x3c, 0x80] }
+
+priv fn begin_box(mut data: Vec<u8>, kind: str) -> u64 {
+    let at = data.len()
+    data.push_u32_be(0)
+    data.push_str(kind)
+    at
+}
+
+priv fn end_box(mut data: Vec<u8>, at: u64) {
+    let count = data.len() - at
+    for i in 0..4 { data[at + i] = ((count >> ((3 - i) * 8)) & 255).to_u8() }
+}
+
+priv fn words(mut out: Vec<u8>, data: [u32]) {
+    for x in data { out.push_u32_be(x) }
+}
+
+priv fn matrix(mut out: Vec<u8>) {
+    words(mut out, [65536, 0, 0, 0, 65536, 0, 0, 0, 0x40000000])
+}
+
+// 32 × 16, two 4:2:0 I_PCM macroblocks, constant studio-range gray.
+// Alternate idr_pic_id 0 and 1, no deblocking. Each NAL is 776 bytes.
+priv fn idr(mut out: Vec<u8>, gray: u8, odd: bool) {
+    out.push_u32_be(776)
+    out.push(0x65)
+    if odd { out.push_u32_be(0xb8202834) } else { out.push_u32_be(0xb840a0d0) }
+    for i in 0..2 {
+        if i == 1 { out.push_u16_be(0x0d00) }
+        for _ in 0..256 { out.push(gray) }
+        for _ in 0..128 { out.push(128) }
+    }
+    out.push(0x80)
+}
+
+priv fn sample_entry(mut out: Vec<u8>) {
+    let entry = begin_box(mut out, "avc1")
+    words(mut out, [0, 1, 0, 0, 0, 0, 0x00200010, 0x00480000, 0x00480000, 0])
+    out.push_u16_be(1)
+    for _ in 0..32 { out.push(0) }
+    out.push_u32_be(0x0018ffff)
+    let config = begin_box(mut out, "avcC")
+    out.push_u32_be(0x0142c00a)
+    out.push_u16_be(0xffe1)
+    out.push_u16_be(11)
+    for b in sequence_parameters() { out.push(b) }
+    out.push(1)
+    out.push_u16_be(4)
+    for b in picture_parameters() { out.push(b) }
+    end_box(mut out, config)
+    let colr = begin_box(mut out, "colr")
+    out.push_str("nclx")
+    for _ in 0..3 { out.push_u16_be(1) }
+    out.push(0)
+    end_box(mut out, colr)
+    end_box(mut out, entry)
+}
+
+priv fn tables(mut out: Vec<u8>, offset: u32) {
+    let table = begin_box(mut out, "stbl")
+    let desc = begin_box(mut out, "stsd")
+    words(mut out, [0, 1])
+    sample_entry(mut out)
+    end_box(mut out, desc)
+    let time = begin_box(mut out, "stts")
+    words(mut out, [0, 4, 1, 1001, 1, 2002, 1, 1001, 1, 3003])
+    end_box(mut out, time)
+    let chunk = begin_box(mut out, "stsc")
+    words(mut out, [0, 1, 1, 4, 1])
+    end_box(mut out, chunk)
+    let sizes = begin_box(mut out, "stsz")
+    words(mut out, [0, 780, 4])
+    end_box(mut out, sizes)
+    let offsets = begin_box(mut out, "stco")
+    words(mut out, [0, 1, offset])
+    end_box(mut out, offsets)
+    end_box(mut out, table)
+}
+
+priv fn movie_bytes() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4096)
+    let brands = begin_box(mut out, "ftyp")
+    out.push_str("isom")
+    out.push_u32_be(512)
+    out.push_str("isomiso2avc1mp41")
+    end_box(mut out, brands)
+    let media = begin_box(mut out, "mdat")
+    let offset = out.len().to_u32()
+    idr(mut out, 16, false)
+    idr(mut out, 90, true)
+    idr(mut out, 160, false)
+    idr(mut out, 235, true)
+    end_box(mut out, media)
+    let movie = begin_box(mut out, "moov")
+    let mvhd = begin_box(mut out, "mvhd")
+    words(mut out, [0, 0, 0, 30000, 7007, 65536, 0x01000000, 0, 0])
+    matrix(mut out)
+    words(mut out, [0, 0, 0, 0, 0, 0, 2])
+    end_box(mut out, mvhd)
+    let track = begin_box(mut out, "trak")
+    let tkhd = begin_box(mut out, "tkhd")
+    words(mut out, [7, 0, 0, 1, 0, 7007, 0, 0, 0, 0])
+    matrix(mut out)
+    words(mut out, [32 * 65536, 16 * 65536])
+    end_box(mut out, tkhd)
+    let mdia = begin_box(mut out, "mdia")
+    let mdhd = begin_box(mut out, "mdhd")
+    words(mut out, [0, 0, 0, 30000, 7007, 0x55c40000])
+    end_box(mut out, mdhd)
+    let hdlr = begin_box(mut out, "hdlr")
+    words(mut out, [0, 0, 0x76696465, 0, 0, 0])
+    out.push(0)
+    end_box(mut out, hdlr)
+    let info = begin_box(mut out, "minf")
+    let vmhd = begin_box(mut out, "vmhd")
+    words(mut out, [1, 0, 0])
+    end_box(mut out, vmhd)
+    let dinf = begin_box(mut out, "dinf")
+    let dref = begin_box(mut out, "dref")
+    words(mut out, [0, 1])
+    let url = begin_box(mut out, "url ")
+    out.push_u32_be(1)
+    end_box(mut out, url)
+    end_box(mut out, dref)
+    end_box(mut out, dinf)
+    tables(mut out, offset)
+    end_box(mut out, info)
+    end_box(mut out, mdia)
+    end_box(mut out, track)
+    end_box(mut out, movie)
+    out
+}
+
+// One opaque 8-bit grayscale pixel in a single uncompressed DEFLATE block.
+// The scanline is [None filter, gray, alpha]. Its Adler sums fit in u16.
+priv fn still(gray: u8) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(71)
+    let header: [u8; 33] = [
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,
+        0,0,0,1,0,0,0,1,8,4,0,0,0,181,28,12,2
+    ]
+    for b in header { bytes.push(b) }
+    bytes.push_u32_be(14)
+    bytes.push_str("IDAT")
+    bytes.push_u16_be(0x7801)
+    bytes.push(1)
+    bytes.push_u16_le(3)
+    bytes.push_u16_le(65532)
+    bytes.push(0)
+    bytes.push(gray)
+    bytes.push(255)
+    bytes.push_u16_be(258 + gray.to_u16() * 2)
+    bytes.push_u16_be(256 + gray.to_u16())
+    let crc = std.hash.crc32(bytes.view_of()[37..55])
+    bytes.push_u32_be(crc)
+    bytes.push_u32_be(0)
+    bytes.push_str("IEND")
+    bytes.push_u32_be(0xae426082)
+    bytes
+}

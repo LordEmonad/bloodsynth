@@ -1,0 +1,99 @@
+namespace studio
+
+test "K is inert until explicit arming and has a visible, distinct button even at minimum width" {
+    for w in [960.0f64, 1020.0, 1120.0, 1220.0, 1320.0, 1690.0] {
+        let l = layout(w, 640.0, false)
+        let r = key_box(l, .Keep)
+        assert hit_test(l, middle(r).x, middle(r).y) == .Keep
+        assert r.x + r.w < key_box(l, .Compare).x
+        let card = source_card(l)
+        assert card.y >= 0.0 && card.y + card.h < l.h
+        let q = SourceUi { bins: [], total: 0, edit: session.Region { first: 0, end: 0 } }
+        let shelf = Shelf { home: "" }
+        for id in [10u64, 11, 12] {
+            assert keep_hit(card, shelf, .None, q, middle(keep_box(card, id)), false, false) == id
+        }
+        assert keep_hit(card, shelf, .None, q, middle(keep_box(card, 16)), false, false) == 0
+    }
+    let s = initial()
+    assert !s.keeping && !s.armed && !s.sound && !s.pending
+    assert key_input(mut s, 40, true, true, 0, 0.5) && !s.keeping
+    assert key_input(mut s, 40, true, false, 0, 1.0) && s.keeping && !s.sound && !s.armed
+    assert keep_key(53, 0, false) == 12
+    assert keep_key(123, 0, true) == 19 && keep_key(123, 0, false) == 13
+}
+
+test "phrase selection uses both channels and can restore the complete reserved interval" {
+    let samples = Vec.filled<f32>(96000, 0.0)
+    assert phrase(samples.view_of(), 48000).is_none()
+    samples[2 * 48] = 0.8
+    samples[2 * 35000 + 1] = 0.01
+    let .Some(r) = phrase(samples.view_of(), 48000) else { assert false; return }
+    assert r.first > 30000 && r.first < 35000 && r.end == 48000
+    let d = new_draft(device.Keep { generation: 2, first: 177, end: 48177, rate: 48000, pcm: move samples }, 0, "fixture", "Fixture")
+    let .Some(item) = move d else { assert false; return }
+    assert item.clip.state().first == r.first
+    assert item.clip.undo() && item.clip.length() == 48000
+    assert !item.attempted
+}
+
+test "failed commit preserves reservation and exact retry verifies the reopened trimmed predecessor" {
+    provide { std.sys.Host, device.Output } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_retry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shelf = Shelf { home: "${dir.path()}/not-yet/keeps", ready: true }
+        let .Some(take) = device.history_fixture() else { assert false; return }
+        let .Some(d) = new_draft(move take, 0, "reservation", "Pending") else { assert false; return }
+        d.clip.trim(25123, 79513)?
+        assert !draft_commit(mut shelf, mut d)
+        assert shelf.saved == 0 && d.attempted && !d.log.is_empty() && shelf.message.contains("Pending")
+        assert d.clip.state().first == 25123 && d.clip.length() == 54390
+        std.sys.Fs.make_dir_all("${dir.path()}/not-yet")?
+        assert draft_commit(mut shelf, mut d) && shelf.saved == 1
+        assert shelf.message.contains("Verified replay")
+        assert commit_phrase(shelf.home, d)? == 1
+        assert session.recover(shelf.home)?.takes.len() == 1
+        let opened = session.open_keep(shelf.home, 1)?
+        assert opened.keep.start == 25123 && opened.end == 54390
+        assert recall_status(opened) == .Verified
+        opened.keep.start += 1
+        assert recall_status(opened) == .AudioOnly
+        opened.keep.start -= 1
+        opened.wav[opened.wav.len() - 1] = opened.wav[opened.wav.len() - 1] ^ 1u8
+        assert recall_status(opened) == .AudioOnly
+        opened.keep.gap = true
+        assert recall_status(opened) == .Gap
+    }
+}
+
+test "reversible source treatments preview and print deterministically without mutating trim or pan" {
+    let source = session.Source.take(source_fixture(9600))?
+    source.trim(13, 9600)?
+    source.pan(0.24)?
+    let original = source.print_float(0)?
+    let card = source_card(layout(960.0, 640.0, false))
+    let q = source_model(source)
+    for i in 0..7 {
+        let button = source_control(card, 16 + i)
+        assert source_hit(card, q, middle(button)) == 16 + i
+        let .Some(a) = effect_render(source, i) else { assert false; return }
+        let .Some(b) = effect_render(source, i) else { assert false; return }
+        assert a == b
+        let result = session.Source.take(move a)?
+        assert result.frames() > 0 && result.rate() == 48000
+        assert source.print_float(0)? == original
+    }
+    assert effect_render(source, 7).is_none()
+}
+
+test "exercise receipt cannot be exported before a result and distinguishes timeout from success" {
+    let s = initial()
+    lesson_start(mut s, 12.0)
+    s.attempt_id = "0123456789abcdef0123456789abcdef"
+    assert exercise(s, true).is_none()
+    assert lesson_tick(mut s, 72.0)
+    let .Some(done) = exercise(s, true) else { assert false; return }
+    assert done.synthetic && !done.completed && done.elapsed == 60.0 && done.slide_seconds == 0.0
+    lesson_start(mut s, 74.0)
+    assert s.attempt_id.is_empty()
+}

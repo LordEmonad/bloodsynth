@@ -1,0 +1,125 @@
+namespace studio
+
+// AppKit positions are local points measured from the bottom left.
+@derive(Copy)
+priv struct Gesture {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    count: u64 = 0
+    pressure: f64 = 0.0
+    contact: bool = false
+    space: bool = false
+    sliding: bool = false
+}
+
+priv fn distance(g: Gesture) -> f64 {
+    return (g.x * g.x + g.y * g.y).sqrt()
+}
+
+priv fn position(mut g: Gesture, x: f64, y: f64) {
+    let radius = (x * x + y * y).sqrt()
+    let scale = if radius > 1.0 { radius } else { 1.0 }
+    g.x = x / scale
+    g.y = y / scale
+}
+
+priv fn release(mut g: Gesture) {
+    g.contact = false
+    g.pressure = 0.0
+    g.space = false
+    g.sliding = false
+}
+
+priv fn quantized(x: f64) -> f64 {
+    let magnitude = (x.abs() * 10.0 + 0.5).floor() / 10.0
+    if x < 0.0 { -magnitude } else { magnitude }
+}
+
+// An elliptical grid maps the entire rectangle onto the unit disc. The
+// inverse is smooth through the diagonals, so circles stay round near center
+// and a recorded sweep follows the original pointer even at the corners.
+priv fn to_disc(u: f64, v: f64) -> Pair {
+    let x = std.num.clamp(u, -1.0, 1.0)
+    let y = std.num.clamp(v, -1.0, 1.0)
+    Pair { x: x * (1.0 - 0.5 * y * y).sqrt(), y: y * (1.0 - 0.5 * x * x).sqrt() }
+}
+
+priv fn square_axis(x: f64, y: f64) -> f64 {
+    let a = 2.0 + x * x - y * y
+    let b = 2.8284271247461903 * x
+    let t = (std.num.max(0.0, a + b).sqrt() - std.num.max(0.0, a - b).sqrt()) * 0.5
+    std.num.clamp(t, -1.0, 1.0)
+}
+
+priv fn surface_point(l: Layout, x: f64, y: f64) -> Pair {
+    Pair { x: l.cx + reach(l) * square_axis(x, y), y: l.cy + l.r * square_axis(y, x) }
+}
+
+priv fn pointer(mut g: Gesture, l: Layout, kind: u64, px: f64, py: f64, snap: bool) -> bool {
+    let u = (px - l.cx) / reach(l)
+    let v = (py - l.cy) / l.r
+    let p = to_disc(u, v)
+    let x = p.x
+    let y = p.y
+    let hit = u.abs() <= 1.0 && v.abs() <= 1.0
+    if snap { x = quantized(x); y = quantized(y) }
+    if kind == 1 && hit {
+        position(mut g, x, y)
+        g.contact = true
+        g.sliding = false
+        g.count += 1
+        return true
+    }
+    if kind == 6 && g.contact {
+        position(mut g, x, y)
+        g.sliding = true
+        return true
+    }
+    if kind == 2 && g.contact {
+        position(mut g, x, y)
+        g.contact = false
+        g.pressure = 0.0
+        g.sliding = false
+        return true
+    }
+    return false
+}
+
+// Key codes are independent of typed letters. Arrows move the strike target
+// even when Space is up. Repeating Space cannot manufacture extra strikes.
+priv fn keyboard(mut g: Gesture, code: u16, down: bool, repeated: bool) -> bool {
+    if code == 49 {
+        if down && !repeated && !g.space {
+            g.count += 1
+            g.space = true
+        }
+        if !down {
+            g.space = false
+            if !g.contact { g.sliding = false }
+        }
+        return true
+    }
+    if !down { return false }
+    if code == 53 {
+        g = Gesture {}
+        return true
+    }
+    if code < 123 || code > 126 { return false }
+    let dx: f64 = if code == 123 { -0.05 } else if code == 124 { 0.05 } else { 0.0 }
+    let dy: f64 = if code == 125 { -0.05 } else if code == 126 { 0.05 } else { 0.0 }
+    position(mut g, g.x + dx, g.y + dy)
+    g.sliding = g.space || g.contact
+    return true
+}
+
+priv fn caption(g: Gesture) -> str {
+    if g.sliding { return "Sliding" }
+    if g.contact || g.space { return "Contact" }
+    if g.count > 0 { return "Released" }
+    return "Ready"
+}
+
+priv fn percent(n: f64) -> i64 {
+    if n < 0.0 { return -((-n * 100.0 + 0.5).floor().to_i64()) }
+    return (n * 100.0 + 0.5).floor().to_i64()
+}

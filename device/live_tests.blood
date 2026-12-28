@@ -1,0 +1,161 @@
+namespace device
+
+test "live transport starts closed, clamps controls and rejects invalid gestures" {
+    provide { Output } {
+        let h = Live.new()
+        assert !h.active() && h.error() == 0 && h.rate() == 0.0
+        assert !h.pulse(0.0, 0.0, 1.0)
+        h.update(0, 0.3, 0.9, 0.4, -0.8, true)
+        h.damp()
+        h.close()
+        let c = controls(12, -1.0, 2.0, 0.0, 1.8, true)
+        assert unpack(c) == 0.5 && unpack(c >> 12) == 1.0
+        assert unpack(c >> 24) == 0.0 && unpack(c >> 36) == 1.0
+        assert (c >> 62) == 1 && ((c >> 60) & 3) == 2
+        assert safe_sample(std.f32.from_bits(0x7FC00000u32)) == 0.0
+        assert safe_sample(2.0f32) == 0.20f32 && safe_sample(-2.0f32) == -0.20f32
+        assert std.mem.size_of<Voice>() <= BANK - STATE
+        assert std.mem.align_of<resonance.Body>() <= 16
+    }
+}
+
+test "full strike ring keeps release and damp independent and retires stale pulses" {
+    provide { Output, std.Unsafe } {
+        let .Some(ctx) = init_context(48000.0, 128, 2, false) else { assert false }
+        defer Output.release(ctx)
+        let live = Live { context: .Some(ctx) }
+        live.update(1, 0.3, 0.4, 0.0, 0.0, true)
+        assert !live.pulse(std.f64.from_bits(0x7FF8000000000000u64), 0.0, 1.0)
+        for _ in 0..SLOTS { assert live.pulse(0.0, 0.1, 0.8) }
+        assert !live.pulse(0.0, 0.0, 1.0)
+        live.update(1, 0.3, 0.4, 0.0, 0.0, false)
+        assert take_word(ctx.raw(), CONTROL) >> 62 == 0
+        live.damp()
+        live.update(1, 0.3, 0.4, 0.0, 0.0, true)
+        assert take_word(ctx.raw(), CONTROL) >> 62 == 0
+        let v = Voice {}
+        let body = resonance.Body.new(48000.0)
+        gestures(mut v, mut body, ctx.raw())
+        assert take_word(ctx.raw(), RETIRED) == SLOTS
+        for _ in 0..128 { assert body.frame().left == 0.0 }
+        for _ in 0..9 { assert live.pulse(0.4, 0.2, 0.6) }
+        gestures(mut v, mut body, ctx.raw())
+        assert take_word(ctx.raw(), RETIRED) == SLOTS + 8
+        gestures(mut v, mut body, ctx.raw())
+        assert take_word(ctx.raw(), RETIRED) == SLOTS + 9
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn checked_span(ctx: std.ffi.MutPtr<u8>, list: std.ffi.MutPtr<u8>) -> i32 needs { std.Unsafe, Output } {
+    run_live(.Some(ctx), .None, 0, 128, .Some(list))
+}
+
+test "synthetic live host preserves guards, stores ringing state and mutes internally active audio" {
+    provide { Output, std.Unsafe } {
+        for layout in 0..3 {
+            for muted in [false, true] {
+                let channels = if layout == 0 { 1u32 } else { 2u32 }
+                let .Some(ctx) = init_context(44100.0, 128, channels, muted) else { assert false }
+                defer Output.release(ctx)
+                let .Some(list) = Output.allocate(1, 40) else { assert false }
+                defer Output.release(list)
+                let .Some(out) = Output.allocate(260, 4) else { assert false }
+                defer Output.release(out)
+                let samples = std.ffi.MutPtr.from_raw<f32>(out.raw())
+                let length = std.ffi.MutPtr.from_raw<u32>(list.raw())
+                let planes = std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8)
+                let n = if layout == 2 { 2u32 } else { 1u32 }
+                length.write(n)
+                let stride = channels / n
+                planes.write(Plane { channels: stride, bytes: stride * 512, data: out.raw() + 4 })
+                planes.write_at(1, Plane { channels: 1, bytes: 512, data: out.raw() + 524 })
+                let live = Live { context: .Some(ctx) }
+                live.update(layout, 0.53, 0.6, 0.4, 0.2, false)
+                assert live.pulse(0.4, 0.2, 0.75)
+                for block in 0..3 {
+                    if block == 2 { live.damp() }
+                    for i in 0..260 { samples.write_at(i, 7.0f32) }
+                    assert checked_span(ctx, list) == 0
+                    let energized = false
+                    for i in 0..260 {
+                        let valid = if layout == 2 { (i >= 1 && i <= 128) || (i >= 131 && i <= 258) }
+                            else { i >= 1 && i <= 128 * stride.to_u64() }
+                        let s = samples.read_at(i)
+                        if !valid {
+                            assert s == 7.0f32
+                        } else {
+                            assert s.is_finite() && s.abs() <= 0.20f32
+                            if muted || (block == 2 && i >= 98 && i <= 128) { assert s == 0.0f32 }
+                            if s != 0.0f32 { energized = true }
+                        }
+                    }
+                    if block < 2 { assert energized != muted }
+                }
+                assert take_word(ctx.raw(), ENERGIZED) == 1
+                assert take_word(ctx.raw(), ACK) == take_word(ctx.raw(), CUT)
+                assert take_word(ctx.raw(), CALLS) == 3
+                assert live_render(.Some(ctx), .None, .None, 0, 127, .Some(list)) == BAD_LAYOUT
+                assert take_word(ctx.raw(), FAULT) == 1
+            }
+        }
+    }
+}
+
+test "a lift and retouch inside one callback interval never synthesize a connecting scrape" {
+    provide { Output } {
+        let .Some(ctx) = init_context(48000.0, 128, 2, false) else { assert false }
+        defer Output.release(ctx)
+        let h = Live { context: .Some(ctx) }
+        let v = Voice {}
+        let body = resonance.Body.new(48000.0)
+        h.update(0, 0.4, 0.7, -0.6, 0.35, true)
+        gestures(mut v, mut body, ctx.raw())
+        h.update(0, 0.4, 0.7, -0.6, 0.35, false)
+        h.update(0, 0.4, 0.7, 0.75, -0.25, true)
+        gestures(mut v, mut body, ctx.raw())
+        for _ in 0..128 { assert body.frame().left == 0.0 }
+        h.update(0, 0.4, 0.7, 0.43, 0.2, true)
+        gestures(mut v, mut body, ctx.raw())
+        let sound = false
+        for _ in 0..128 {
+            if body.frame().left != 0.0 { sound = true }
+        }
+        assert sound
+    }
+}
+
+test "damp spans tiny buffers, acknowledges only at silence and blocks an old strike on stop" {
+    provide { Output, std.Unsafe } {
+        let .Some(ctx) = init_context(48000.0, 64, 1, false) else { assert false }
+        defer Output.release(ctx)
+        let .Some(list) = Output.allocate(1, 24) else { assert false }
+        defer Output.release(list)
+        let .Some(out) = Output.allocate(64, 4) else { assert false }
+        defer Output.release(out)
+        let base = ctx.raw()
+        std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+        let plane = std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8)
+        plane.write(Plane { channels: 1, bytes: 64, data: out.raw() })
+        let samples = std.ffi.MutPtr.from_raw<f32>(out.raw())
+        let h = Live { context: .Some(ctx) }
+        assert h.pulse(0.25, 0.1, 0.8)
+        assert live_render(.Some(ctx), .None, .None, 0, 16, .Some(list)) == 0
+        assert take_word(base, ENERGIZED) == 1
+        assert h.pulse(-0.3, 0.2, 0.9)
+        h.damp()
+        let cut = take_word(base, CUT)
+        for i in 0..3 {
+            assert live_render(.Some(ctx), .None, .None, 0, 16, .Some(list)) == 0
+            assert (take_word(base, ACK) == cut) == (i == 2)
+        }
+        assert samples.read_at(15) == 0.0f32
+        assert take_word(base, RETIRED) == 2
+        assert h.pulse(0.1, 0.1, 0.75)
+        put_word(base, STOP, 1)
+        for i in 0..16 { samples.write_at(i, 0.55f32) }
+        assert live_render(.Some(ctx), .None, .None, 0, 16, .Some(list)) == 0
+        assert take_word(base, RETIRED) == 2
+        for i in 0..16 { assert samples.read_at(i) == 0.0f32 }
+    }
+}

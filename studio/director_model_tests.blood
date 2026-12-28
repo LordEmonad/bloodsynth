@@ -1,0 +1,192 @@
+namespace studio
+
+priv fn model_wrap(s: str) -> str {
+    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(s)}},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":800}}"
+}
+
+test "Director model configuration requires explicit model, bounded URL and origin-specific credentials" {
+    assert model_config("", "", "example").is_none()
+    assert model_config("audio", "", "").is_none()
+    assert model_config("audio", "", "example").is_some()
+    assert model_config("audio", "http://127.0.0.1:34829/v1/chat/completions", "").is_some()
+    assert model_config("audio", "http://127.0.0.1:34829/v1/chat/completions", "example").is_none()
+    assert model_config("audio", "https://model.example/v1/chat/completions", "test").is_some()
+    for invalid in ["http://model.example/v1/chat/completions", "https://guest@model.example/v1/chat/completions",
+        "https://host/v1/../chat/completions", "https://host/v1/chat/completions?x=1", "https://a b/v1/chat/completions",
+        "https://host:-1/v1/chat/completions", "https://host:70000/v1/chat/completions"] {
+        assert model_config("a", invalid, "example").is_none()
+    }
+    assert model_config("a", "", "bad\nkey").is_none()
+}
+
+test "Director model sends a real peak-aware WAV, hides user file and cue identifiers and supports plain WAV critique" {
+    let frames = 336000u64
+    let data = Vec.filled<f32>(frames * 2, 0.0)
+    data[frames * 2 - 2] = -0.5
+    data[frames * 2 - 1] = 0.25
+    let report = EarReport { frames, peak_frame: frames - 1 }
+    let sheet = spot_example()
+    sheet.frames = frames
+    sheet.cues[1].id = "SECRET-CUE"
+    sheet.cues[1].sound = "Sample"
+    sheet.cues[1].body = "private-recording.wav"
+    let .Some(json) = model_request_body("audio", "review \"this\"", sheet, data.view_of(), report,
+        ["SECRET-CUE"], false, true, 998) else { assert false; return }
+    assert !json.contains("SECRET-CUE") && !json.contains("private-recording.wav") && json.contains("48000")
+    let a = json.split("\"data\":\"")
+    assert a.len() == 2
+    let payload = a[1].split("\"")
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(payload[0]).view_of(), .Standard)?
+    let src = session.Source.take(move decoded)?
+    assert src.frames() == 288000 && src.rate() == 48000 && src.bits() == 16
+    let last = src.sample(287999)
+    assert (last.left + 0.5f32).abs() < 0.0001f32 && (last.right - 0.25f32).abs() < 0.0001f32
+    let .Some(seed) = model_request_body("audio", "new effect", sheet, data.view_of(), report, [], true, false, 999)
+        else { assert false; return }
+    assert seed.contains("Controls []") && !seed.contains("SECRET-CUE") && !seed.contains("private-recording.wav")
+    sheet.cues = []
+    let .Some(plain) = model_request_body("audio", "analyze", sheet, data.view_of(), report, [], false, true, 34)
+        else { assert false; return }
+    assert plain.contains("Controls []")
+    assert model_request_body("audio", "edit", sheet, data.view_of(), report, [], false, false, 34).is_none()
+}
+
+test "Director model replies are ticketed, atomic and unable to replace protected layers or read files" {
+    let sheet = spot_example()
+    let cmd = model_wrap(r#"{"ticket":83,"analysis":"The impact is sharp.","edits":[{"layer":1,"gain_db":-13.25},{"layer":2,"color":0.67}]}"#)
+    let critique = model_parse(cmd, sheet, [], false, true, 83)
+    assert critique.ok && critique.proposal.is_none()
+    assert !model_parse(cmd, sheet, [], false, false, 82).ok
+    assert !model_parse(cmd, sheet, ["landing"], false, false, 83).ok
+    let edit = model_parse(cmd, sheet, [], false, false, 83)
+    assert edit.ok && edit.message == "The impact is sharp."
+    let .Some(result) = edit.proposal else { assert false; return }
+    assert result.cues[0].gain_db == -13.25 && result.cues[1].color == 0.67
+    assert result.cues[1].at.samples()? == sheet.cues[1].at.samples()? && sheet.cues[0].gain_db == -12.0
+    for part in [r#"{"layer":1,"gain_db":0}"#, r#"{"layer":0,"force":0.5}"#, r#"{"layer":1,"pitch":5}"#,
+        r#"{"layer":1,"force":0.1,"body":"hidden.wav"}"#,
+        r#"{"layer":1,"force":0.1,"edge":"extra.wav"}"#, r#"{"layer":3,"offset":2}"#,
+        r#"{"layer":1,"pan":0.5},{"layer":2,"gain_db":-121}"#, r#"{"layer":1,"pan":0.4},{"layer":1,"pan":0.2}"#] {
+        let bad = model_wrap("{\"ticket\":83,\"analysis\":\"test\",\"edits\":[$part]}")
+        assert !model_parse(bad, sheet, [], false, false, 83).ok
+    }
+    let create = r#"{"ticket":11,"analysis":"Air pressure before impact.","frames":96000,"layers":[{"sound":"Riser","offset":24000,"length":12500},{"sound":"Metal","offset":24000,"length":48000}]}"#
+    let built = model_parse(model_wrap(create), sheet, [], true, false, 11)
+    let .Some(proposal) = built.proposal else { assert false; return }
+    assert spot_valid(proposal) && proposal.cues.len() == 2
+    assert !model_parse(model_wrap(create.replace("Metal", "Sample")), sheet, [], true, false, 11).ok
+    assert !model_parse(model_wrap(create.replace("Metal", "Kit impact")), sheet, [], true, false, 11).ok
+    assert !model_parse(model_wrap(create), sheet, [], false, false, 11).ok
+    assert !model_parse(cmd.replace("stop", "length"), sheet, [], false, false, 83).ok
+}
+
+// A loopback peer receives synthetic data only. It confirms that the
+// body arrived intact and sends a scripted response with no credentials.
+priv linear struct ModelServer {
+    listener: std.os.Fd
+    response: str
+    expected: str
+}
+
+priv fn model_serve(move arg: ModelServer) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let ModelServer { listener: fd, response, expected } = move arg
+    defer std.sys.Net.close_quiet(move fd)
+    model_server(fd, response, expected)
+}
+
+priv fn model_server(listener: std.os.Fd, response: str, expected: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..2000 {
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(peer) {
+            defer std.sys.Net.close_quiet(move peer)
+            let request = std.bytes.Bytes.new()
+            let body = std.bytes.of_str(expected)
+            for _ in 0..2000 {
+                if (try std.sys.Net.recv(peer, mut request)) is .Ok(size) {
+                    if size == 0 || request.len() > 8192 + expected.len() { return false }
+                    if std.bytes.ends_with(request.view_of(), body.view_of()) {
+                        let raw = request.to_str() ?? return false
+                        if !raw.starts_with("POST /v1/chat/completions ") || raw.contains("Authorization:") { return false }
+                        std.sys.Net.send(peer, std.bytes.of_str(response).view_of()) ?? return false
+                        return true
+                    }
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn model_exchange(body: str, response: str) -> (bool, str)
+    needs { std.sys.Net, std.sys.Threads, std.sys.Clock, Kit } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    std.sys.Net.set_nonblocking(listener, true) ?? { std.sys.Net.close_quiet(move listener); assert false; return (false,"") }
+    let port = std.sys.Net.local_port(listener) ?? { std.sys.Net.close_quiet(move listener); assert false; return (false,"") }
+    let packet = ModelServer { listener: move listener, response: "HTTP/1.1 $response", expected: body.clone() }
+    let h = match std.sys.Thread.spawn(move packet, std.sys.Thread.Options {}, model_serve) {
+        .Ok(handle) => move handle
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let ModelServer { listener: fd, .. } = move arg
+            std.sys.Net.close_quiet(move fd)
+            assert false
+            return (false, "")
+        }
+    }
+    let (ok, text) = model_post("http://127.0.0.1:$port/v1/chat/completions", "", body, 4.0)
+    let served = h.join()
+    assert served
+    (ok, text)
+}
+
+test "Director model transport reads a local HTTP response and declines redirects and oversized replies" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, Kit } {
+        let excess = "a"
+        for _ in 0..16 { excess = "$excess$excess" }
+        let replies = [
+            "200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            "307 Temporary Redirect\r\nLocation: /blocked\r\nContent-Length: 0\r\n\r\n",
+            "200 OK\r\nContent-Length: 65537\r\n\r\n${excess}a"
+        ]
+        for i in 0..3 {
+            let (ok, text) = model_exchange("{\"fixture\":true}", replies[i])?
+            if i == 0 { assert ok && text == "{}" }
+            if i == 1 { assert !ok && text.contains("Redirect") }
+            if i == 2 { assert !ok && text.contains("64 KiB") }
+        }
+    }
+}
+
+test "Director model synthetic render crosses the Foundation transport and a validated suggestion changes its next print" {
+    provide { std.sys.Host, std.sys.Threads.Live, Kit } {
+        let layer = SpotSound { id: "wood", at: session.Time { ticks: 0, scale: 48000 }, sound: "Wood",
+            length: 12000, gain_db: -6.0 }
+        let start = FoleySheet { frames: 12000, cues: [move layer] }
+        let actual = spot_mix(start, ".")?
+        let .Some(meter) = ear_measure(actual.view_of()) else { assert false; return }
+        let .Some(payload) = model_request_body("audio", "lower the impact", start, actual.view_of(),
+            meter, [], false, false, 123456) else { assert false; return }
+        let response = model_wrap(r#"{"ticket":123456,"analysis":"Try a softer hit.","edits":[{"layer":1,"gain_db":-12.0}]}"#)
+        let (ok, reply) = model_exchange(payload, "200 OK\r\nContent-Type: application/json\r\nContent-Length: ${response.len()}\r\n\r\n$response")?
+        assert ok
+        let accepted = model_parse(reply, start, [], false, false, 123456)
+        let .Some(next) = accepted.proposal else { assert false; return }
+        let revision = spot_mix(next, ".")?
+        let (a, _) = levels(actual)
+        let (b, _) = levels(revision)
+        assert a > 0.0 && b / a > 0.5 && b / a < 0.502
+        let .Some(after) = ear_measure(revision.view_of()) else { assert false; return }
+        assert (meter.peak - after.peak - 6.0).abs() < 0.01
+        let .Some(recheck) = model_request_body("audio", "review the revision", next, revision.view_of(),
+            after, [], false, true, 123457) else { assert false; return }
+        assert recheck.split("\"data\":\"")[1] != payload.split("\"data\":\"")[1]
+        let note = model_wrap(r#"{"ticket":123457,"analysis":"The hit is quieter."}"#)
+        let (heard, review) = model_exchange(recheck, "200 OK\r\nContent-Length: ${note.len()}\r\n\r\n$note")?
+        assert heard
+        let result = model_parse(review, next, [], false, true, 123457)
+        assert result.ok && result.message == "The hit is quieter." && result.proposal.is_none()
+    }
+}

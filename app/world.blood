@@ -1,0 +1,135 @@
+namespace bloodsynth
+
+priv fn world_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  world benchmark   Time prepared one-second voices without a device\n")?
+    std.sys.Stdio.write_out("  world INPUT.wav SCENE NEW.wav   Transform a stereo region at native rate\n")?
+    std.sys.Stdio.write_out("    scrape | roll | stick | tear | break | engine | gear | wind | water | fire | cloud | creature\n")?
+    std.sys.Stdio.write_out("    --trim FIRST END   --reverse   --seed UINT   --protect   --stem detail|bed|mix\n")?
+    std.sys.Stdio.write_out("    --preset 0|1|2 first, then control overrides. --legacy for v1 Mix replay.\n")?
+    std.sys.Stdio.write_out("    Each in 0..1   --motion --grain --color --pitch --breath --voice --answer\n")?
+}
+
+priv fn world_kind(s: str) -> resonance.World fails { UsageFault } {
+    match s {
+        "scrape" => .Scrape
+        "roll" => .Roll
+        "stick" => .Stick
+        "tear" => .Tear
+        "break" => .Break
+        "engine" => .Engine
+        "gear" => .Gear
+        "wind" => .Wind
+        "water" => .Water
+        "fire" => .Fire
+        "cloud" => .Cloud
+        "creature" => .Creature
+        _ => fail .Option
+    }
+}
+
+@derive(std.Json)
+priv struct WorldPrint {
+    scene: str
+    version: u64
+    preset: str
+    stem: str
+    source: str
+    rate: u32
+    selection: session.Region
+    controls: resonance.Shape
+}
+
+priv fn world_command(args: Vec<str>) -> WorldPrint needs { std.sys.Fs }
+    fails { std.sys.IoError, UsageFault, session.PcmError, resonance.WorldError }
+{
+    let kind = world_kind(arg(args, 2)?)?
+    let path = arg(args, 3)?
+    if path.starts_with("--") { fail UsageFault.Option }
+    let s = pcm_read(arg(args, 1)?)?
+    let p = resonance.Shape {}
+    let preset = ""
+    let legacy = false
+    let stem = "mix"
+    let seen = Vec.new<str>()
+    let i: u64 = 4
+    while i < args.len() {
+        let k = args[i]
+        if seen.contains(k) { fail UsageFault.Option }
+        seen.push(k.clone())
+        i += 1
+        if k == "--legacy" { legacy = true; continue }
+        if k == "--preset" {
+            if i != 5 { fail UsageFault.Option }
+            let index = number(args, i)?
+            if index > 2 { fail UsageFault.Option }
+            preset = resonance.world_preset_name(kind, index)
+            p = resonance.world_preset(kind, index)
+            i += 1
+            continue
+        }
+        if k == "--protect" { p.protect = true; continue }
+        if k == "--reverse" { s.reverse()?; continue }
+        if k == "--trim" {
+            s.trim(number(args, i)?, number(args, i + 1)?)?
+            i += 2
+            continue
+        }
+        if k == "--seed" { p.seed = number(args, i)? }
+        else if k == "--stem" { stem = arg(args, i)? }
+        else {
+            let x = std.num.parse_f64(arg(args, i)?) ?? fail UsageFault.Number
+            match k {
+                "--motion" => p.motion = x
+                "--grain" => p.grain = x
+                "--color" => p.color = x
+                "--pitch" => p.pitch = x
+                "--breath" => p.breath = x
+                "--voice" => p.voice = x
+                "--answer" => p.answer = x
+                _ => fail UsageFault.Option
+            }
+        }
+        i += 1
+    }
+    let bus: resonance.WorldStem = match stem {
+        "mix" => .Mix
+        "detail" => .Detail
+        "bed" => .Bed
+        _ => fail UsageFault.Option
+    }
+    if s.length() > resonance.SAMPLE_LIMIT { fail session.PcmError.TooLarge }
+    let samples = Vec.with_capacity<f32>(s.length() * 2)
+    for j in 0..s.length() {
+        let frame = s.sample(j)
+        samples.push(frame.left)
+        samples.push(frame.right)
+    }
+    if legacy && (bus != .Mix || preset != "") { fail UsageFault.Option }
+    let out = if legacy { resonance.world_legacy(samples, s.rate(), kind, p)? }
+        else { resonance.world_stem(samples, s.rate(), kind, p, bus)? }
+    let wav = resonance.stereo_wave(out, s.rate()) catch { _ => fail resonance.WorldError.Source }
+    pcm_save(path, wav.view_of())?
+    WorldPrint { version: if legacy { 1u64 } else { 2u64 }, preset: move preset, scene: args[2].clone(), stem: move stem, source: s.byte_version(), rate: s.rate(),
+        selection: s.state(), controls: move p }
+}
+
+priv fn world_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 || args[1] == "--help" { world_help()?; return 0u8 }
+    if args.len() == 2 && args[1] == "benchmark" {
+        let results = time_worlds() catch { _ => { std.sys.Stdio.eprintln("World render probe failed."); return 1u8 } }
+        std.sys.Stdio.write_out("${std.json.encode_pretty(results)}\n")?
+        return 0u8
+    }
+    let result = world_command(args) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("World file operation failed ($kind). Use a regular input and a new output path.")
+            return 1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("Invalid scene, input or control. Select up to 2880000 stereo frames. See world --help.")
+            return 2u8
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")?
+    0u8
+}

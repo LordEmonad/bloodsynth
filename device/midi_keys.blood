@@ -1,0 +1,187 @@
+/// Optional, independent output-only keyboard. No CoreMIDI or microphone
+/// registration occurs here. One producer owns the control API.
+namespace device
+
+priv const KEY_SLOTS: u64 = 256
+priv const KEY_BANK: u64 = 2560
+priv const KEY_PATCH: u64 = 72
+priv const KEY_APPLIED: u64 = 80
+
+
+pub struct Keyboard {
+    priv context: Option<std.ffi.MutPtr<u8>> = .None
+    priv unit: u64 = 0
+    priv code: i32 = 0
+    priv sent: u64 = 0
+    priv epoch: u64 = 0
+    priv patch_word: u64 = 0
+}
+
+priv fn quant10(v: f64) -> u64 {
+    if !v.is_finite() { return 0 }
+    (std.num.clamp(v, 0.0, 1.0) * 1023.0 + 0.5).to_u64()
+}
+
+priv fn pack_patch(p: resonance.VoicePatch) -> u64 {
+    quant10(p.color) | (quant10(p.motion) << 10) | (quant10(p.drive) << 20) |
+        (quant10(p.blend) << 30) | (quant10(p.release) << 40) | (quant10(p.spread) << 50) |
+        (std.num.min(p.mode, 3u64) << 60)
+}
+
+priv fn field10(bits: u64) -> f64 { (bits & 1023).to_f64() / 1023.0 }
+priv fn unpack_patch(bits: u64) -> resonance.VoicePatch {
+    resonance.VoicePatch { color: field10(bits), motion: field10(bits >> 10), drive: field10(bits >> 20),
+        blend: field10(bits >> 30), release: field10(bits >> 40), spread: field10(bits >> 50), mode: bits >> 60 }
+}
+
+pub fn Keyboard.new() -> Keyboard { Keyboard { patch_word: pack_patch(resonance.VoicePatch {}) } }
+pub fn Keyboard.active(h: Keyboard) -> bool { h.unit != 0 && h.code == 0 }
+pub fn Keyboard.error(h: Keyboard) -> i32 { h.code }
+
+pub fn Keyboard.patch(mut h: Keyboard, p: resonance.VoicePatch) needs { Output } {
+    h.patch_word = pack_patch(p)
+    if h.context is .Some(c) { put_word(c.raw(), KEY_PATCH, h.patch_word) }
+}
+
+pub fn Keyboard.panic(mut h: Keyboard) needs { Output } {
+    let .Some(c) = h.context else { return }
+    h.epoch = (h.epoch + 1) & 0xFFFF_FFFFu64
+    put_word(c.raw(), CUT, (h.epoch << 32) | h.sent)
+}
+
+pub fn Keyboard.midi(mut h: Keyboard, status: u8, a: u8, b: u8) -> bool needs { Output } {
+    let .Some(c) = h.context else { return false }
+    if status == 255 || (status >> 4 == 11 && a == 120) { h.panic(); return true }
+    if status < 128 || status >= 240 || a >= 128 || b >= 128 { return false }
+    let base = c.raw()
+    if take_word(base, FAULT) != 0 { h.code = BAD_LAYOUT; h.close(); return false }
+    if h.sent >= take_word(base, RETIRED) + KEY_SLOTS || h.sent >= 0xFFFF_FFFFu64 {
+        h.panic()
+        return false
+    }
+    let packed = status.to_u64() | (a.to_u64() << 8) | (b.to_u64() << 16)
+    put_word(base, QUEUE + 8 * (h.sent % KEY_SLOTS), packed)
+    h.sent += 1
+    put_word(base, WRITTEN, h.sent)
+    true
+}
+
+pub fn Keyboard.close(mut h: Keyboard) needs { Output } {
+    if h.unit == 0 { return }
+    h.panic()
+    let code = teardown(h.unit, h.context, true, true)
+    h = Keyboard { code: if code == 0 { h.code } else { code }, patch_word: h.patch_word }
+}
+
+pub fn Keyboard.open(mut h: Keyboard) -> bool needs { Output } {
+    if h.unit != 0 { return h.active() }
+    let desc: [u32; 5] = [0x61756F75u32, 0x64656620u32, 0x6170706Cu32, 0u32, 0u32]
+    let .Some(component) = Output.find(.None, desc) else { h.code = -1; return false }
+    let unit = 0u64
+    let status = Output.create(component, mut unit)
+    if status != 0 || unit == 0 { h.code = if status != 0 { status } else { -2 }; return false }
+    let r = Run {}
+    inspect_unit(unit, mut r)
+    let ctx = if r.ready && r.hz >= 32000.0 && r.hz <= 192000.0 {
+        Output.allocate(1, KEY_BANK + std.mem.size_of<resonance.Synth>())
+    } else { Option<std.ffi.MutPtr<u8>>.None }
+    if ctx is .Some(c) {
+        let base = c.raw()
+        put_word(base, CAP, r.cap.to_u64())
+        put_word(base, CHANNELS, r.channels.to_u64())
+        put_word(base, KEY_PATCH, h.patch_word)
+        put_word(base, KEY_APPLIED, std.u64.MAX)
+        let initial = [resonance.Synth.new(r.hz.to_u64())]
+        let _ = Output.seed_keys(base + KEY_BANK, initial, std.mem.size_of<resonance.Synth>())
+        attach(unit, c, Output.key_address().raw(), mut r)
+        if r.started {
+            r.status = await_prime(base, 350_000_000)
+            if r.status == 0 {
+                h = Keyboard { context: ctx, unit, patch_word: h.patch_word }
+                return true
+            }
+        }
+    }
+    let code = teardown(unit, ctx, r.started, r.prepared)
+    h.code = if code != 0 { code } else if r.status != 0 { r.status } else { BAD_LAYOUT }
+    false
+}
+
+priv fn key_batch(mut s: resonance.Synth, base: u64) needs { Output } {
+    let patch = take_word(base, KEY_PATCH)
+    if patch != take_word(base, KEY_APPLIED) {
+        s.patch(unpack_patch(patch))
+        put_word(base, KEY_APPLIED, patch)
+    }
+    let end = take_word(base, WRITTEN)
+    let cut = take_word(base, CUT)
+    let i = take_word(base, RETIRED)
+    if cut != take_word(base, ACK) {
+        s.panic()
+        i = std.num.max(i, cut & 0xFFFF_FFFFu64)
+        put_word(base, ACK, cut)
+    }
+    let limit = std.num.min(end, i + 64)
+    while i < limit {
+        let p = take_word(base, QUEUE + 8 * (i % KEY_SLOTS))
+        s.midi((p & 255).to_u8(), ((p >> 8) & 127).to_u8(), ((p >> 16) & 127).to_u8())
+        i += 1
+    }
+    put_word(base, RETIRED, i)
+}
+
+@c_fn("bloodsynth_keys_render", signal_safe)
+pub fn keys_render(
+    ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    _time: Option<std.ffi.Ptr<u8>>, bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>
+) -> i32 {
+    keys_checked(ctx, flags, bus, frames, data)
+}
+
+@c_fn("bloodsynth_keys_checked")
+pub fn keys_checked(ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    provide { Output, std.Unsafe } {
+        let .Some(c) = ctx else { return BAD_LAYOUT }
+        let base = c.raw()
+        if base == 0 || base % 8 != 0 { return BAD_LAYOUT }
+        let list = if data is .Some(p) { p.raw() } else { 0u64 }
+        if !clear_output(list, frames) || bus != 0 || frames.to_u64() > take_word(base, CAP) {
+            put_word(base, FAULT, 1)
+            return BAD_LAYOUT
+        }
+        let planes = std.ffi.Ptr.from_raw<Plane>(list + 8)
+        let first = planes.read()
+        let n = std.ffi.Ptr.from_raw<u32>(list).read()
+        if n.to_u64() * first.channels.to_u64() != take_word(base, CHANNELS) {
+            put_word(base, FAULT, 1)
+            return BAD_LAYOUT
+        }
+        if take_word(base, STOP) != 0 || take_word(base, FAULT) != 0 { return 0 }
+        let bank = std.ffi.MutPtr.from_raw<resonance.Synth>(base + KEY_BANK)
+        let prime = take_word(base, WARM) != 2
+        let s = bank.read()
+        key_batch(mut s, base)
+        let a = std.ffi.MutPtr.from_raw<f32>(first.data)
+        let b = if n == 2 { std.ffi.MutPtr.from_raw<f32>(planes.read_at(1).data) } else { a }
+        let quiet = true
+        for i in 0..frames.to_u64() {
+            let pair = s.frame()
+            if prime || (pair.left == 0.0 && pair.right == 0.0) { continue }
+            quiet = false
+            let l = safe_sample(pair.left)
+            let r = safe_sample(pair.right)
+            if n == 2 { a.write_at(i, l); b.write_at(i, r) }
+            else if first.channels == 2 { a.write_at(2 * i, l); a.write_at(2 * i + 1, r) }
+            else { a.write_at(i, (l + r) * 0.5f32) }
+        }
+        if flags is .Some(f) {
+            if f.raw() != 0 && f.raw() % 4 == 0 {
+                f.write(if quiet { f.read() | 16u32 } else { f.read() & 0xFFFF_FFEFu32 })
+            }
+        }
+        bank.write(move s)
+        if prime { put_word(base, WARM, 2) }
+        0
+    }
+}

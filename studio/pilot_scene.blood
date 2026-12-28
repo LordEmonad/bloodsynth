@@ -1,0 +1,57 @@
+/// Scene automation is data-only. Absolute picture time uses the same
+/// signed session clock as Cues. No instructions take media filenames.
+namespace studio
+
+priv fn pilot_scene_guide() -> str {
+    let names = Vec.new<str>()
+    for i in 0..SPOT_COUNT { if spot_generated(i) { names.push(spot_name(i)) } }
+    let sounds = std.text.join(names, "|")
+    let s = "Zero-based indexes. Times are integral 48k samples. cue.new replaces sheet, value=duration 128..5760000. cue.add appends. Both name=unique ID, input=exact sound, values=[offset,length,gainDb,pan,pitch,color,force,seed] omit trailing. Riser ends at offset. Sounds $sounds. "
+    s.push("Select cue by index or exact ID in text. cue.copy name=new ID, same optional values. cue.set name=at(relative)|nudge|length(128..1440000)|gain(-96..6)|pan(-1..1)|pitch|color|force(0..1)|seed with value, or name=sound input=sound. cue.link values=[existing body cue index,optional edge cue index]. cue.remove. cue.range value=duration. ")
+    s.push("cue.sync values=[frame,fpsNum,fpsDen] e.g. [24,24000,1001], or values=[guideFrame] input=shape/source. Optional name=all shifts all by selected delta. space.path values=[az,el,meters,endAz,endEl,endMeters,lfe] degrees ±1440,±90 distance .1..1000 lfe 0..1. space.lfe value or space.reset. ")
+    s.push("arrange.set input=shape/source name=duration|contact|extra|head|loop(0/1), value=samples or same frame values for positions. arrange.range values=[in,outExclusive]. arrange.motion values=[time,gain,...] increasing times both 0..1 or [] clears. arrange.load input=project signal name=shape/source, value=extra offset, input=clear removes. ")
+    s.push("mix.route index=0 live input=shape/cues/rack, index=1 voice or 2 music snapshots input=project signal or clear. mix.lane index=0..2 name=gain(-48..12)|pan(-1..1)|send(0..1)|mute|solo(0/1) and value. mix.master name=duck(0..24 dB)|decay(.2..2.8s)|target(-30..-10 LUFS)|ceiling(-6..-.5 dBTP) and value. mix.impulse input=project signal or clear. Snapshots, extra and impulse optional values=[start,length], max 60s/120s/3s.")
+    s
+}
+
+priv fn pilot_scene_integer(x: f64, low: f64, high: f64) -> bool {
+    x.is_finite() && low <= x && x <= high && x == std.f64.round(x)
+}
+
+priv fn pilot_scene_frame(p: PilotStep, m: ShapeMemory) -> Option<i64> {
+    let a = p.values
+    if a.len() == 1 {
+        let .Some(cut) = m.cut else { return .None }
+        if !pilot_scene_integer(a[0],0.0,7199.0) || a[0].to_u64() >= cut.guide.frames.len() { return .None }
+        return .Some(cut.guide.frames[a[0].to_u64()].at)
+    }
+    if a.len() != 3 || !pilot_scene_integer(a[0],-1000000000.0,1000000000.0) ||
+        !pilot_scene_integer(a[1],1.0,1000000.0) || !pilot_scene_integer(a[2],1.0,1000000.0) ||
+        a[1] < a[2] || a[1] > a[2] * 240.0 { return .None }
+    let time = session.Time { ticks: a[0].to_i64() * a[2].to_i64(), scale: a[1].to_u32() }
+    (try time.samples()).ok()
+}
+
+priv fn pilot_scene_clip(doc: LoadedStudio, p: PilotStep, limit: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if p.values.len() != 0 && p.values.len() != 2 { return .None }
+    let b = pilot_audio(doc, p.input) ?? return .None
+    if b.is_empty() || b.len() % 2 != 0 { return .None }
+    let frames = b.len()/2
+    if p.values.is_empty() {
+        if frames > limit { return .None }
+        return .Some(move b)
+    }
+    let a = p.values
+    if !pilot_scene_integer(a[0],0.0,frames.to_f64()) || !pilot_scene_integer(a[1],1.0,limit.to_f64()) ||
+        a[0] + a[1] > frames.to_f64() { return .None }
+    .Some(b.slice(2*a[0].to_u64(), 2*(a[0]+a[1]).to_u64()))
+}
+
+priv fn pilot_scene(mut doc: LoadedStudio, step: PilotStep) -> bool needs { std.sys.Fs } {
+    if !step.value.is_finite() || step.values.len() > 512 { return false }
+    for x in step.values { if !x.is_finite() { return false } }
+    if step.op.starts_with("cue.") || step.op.starts_with("space.") { return pilot_scene_cues(mut doc,step) }
+    if step.op.starts_with("arrange.") { return pilot_scene_arrange(mut doc,step) }
+    if step.op.starts_with("mix.") { return pilot_scene_mix(mut doc,step) }
+    false
+}

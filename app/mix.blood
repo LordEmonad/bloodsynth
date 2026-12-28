@@ -1,0 +1,100 @@
+namespace bloodsynth
+
+priv fn mix_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  mix example                      Three-bus stereo mix template\n  mix meter INPUT.wav              Integrated LUFS, true peak and clips\n  mix check EDIT.json              Render a report without writing audio\n  mix print EDIT.json NEW_DIR [--stems]   Float master, PCM24 and optional aligned buses\n")?
+}
+
+priv fn mix_example() -> MixEdit {
+    MixEdit { length: 240000, clips: [
+        MixRegion { file: "voice.wav", bus: "voice", at: 24000, fade_in_ms: 12.0, fade_out_ms: 50.0 },
+        MixRegion { file: "bed.wav", bus: "music", at: 0, gain_db: -4.0, fade_in_ms: 10.0, fade_out_ms: 10.0 },
+        MixRegion { file: "contact.wav", bus: "foley", at: 96000, gain_db: -2.0 }
+    ], music_gain: [cinema.Fader { at: 0, db: -6.0 }, cinema.Fader { at: 72000, db: 0.0 }],
+        music_duck: cinema.DuckConfig { depth_db: -9.0 }, foley_duck: cinema.DuckConfig { depth_db: -3.0 },
+        foley_send: 0.24, music_send: 0.05 }
+}
+
+priv fn mix_float(dir: str, leaf: str, buffer: audio.Buffer) needs { std.sys.Fs } fails { MixProblem } {
+    let wave = audio.encode_wav_f32(buffer) ?? fail .Format
+    pcm_save(std.path.join(dir, leaf), wave.view_of()) ?? fail .Storage
+}
+
+// Publish the complete sibling only after every file is synced. Preserve any
+// existing destination, including an empty directory, on competing exports.
+priv fn mix_publish(root: str, receipt: str, result: cinema.MixBounce) needs { std.sys.Fs } fails { MixProblem } {
+    if root.is_empty() || root.ends_with("/") || root.contains("\u{0}") || root.len() > 3800 { fail .Usage }
+    if std.sys.Fs.exists(root) ?? fail .Storage { fail .Existing }
+    let parent = std.path.parent(root) ?? "."
+    let (pid, tag) = std.sys.Fs.temp_seed(root)
+    let dir = std.path.join(parent, ".bloodsynth-mix-$pid-$tag")
+    std.sys.Fs.create_dir_mode(dir, 448u32) ?? fail .Storage
+    let staged = true
+    defer { if staged { let _ = try std.sys.Fs.remove_tree(dir) } }
+    mix_float(dir, "master.wav", result.buffer)?
+    let pcm = cinema.encode_wav_i24(result.buffer) ?? fail .Format
+    pcm_save(std.path.join(dir, "master-24.wav"), pcm.view_of()) ?? fail .Storage
+    if result.stems is .Some(stems) {
+        mix_float(dir, "voice.wav", stems.voice)?
+        mix_float(dir, "music.wav", stems.music)?
+        mix_float(dir, "foley.wav", stems.foley)?
+        mix_float(dir, "room.wav", stems.room)?
+    }
+    pcm_save(std.path.join(dir, "report.json"), std.bytes.of_str(receipt)) ?? fail .Storage
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? fail .Storage
+    std.sys.Fs.create_dir_mode(root, 448u32) ?? fail .Existing
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(dir), std.path.OsPath.from_str(root)) catch { _ => {
+        std.sys.Fs.remove(root) ?? fail .Storage
+        fail .Storage
+    } }
+    staged = false
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? fail .Storage
+}
+
+priv fn mix_command(args: Vec<str>) -> str needs { std.sys.Fs } fails { MixProblem } {
+    let n = args.len()
+    if n == 2 && args[1] == "example" { return std.json.encode_pretty(mix_example()) }
+    if n == 3 && args[1] == "meter" {
+        let remaining = 67108864u64
+        let audio_clip = mix_load(args[2], mut remaining)?
+        return std.json.encode_pretty(cinema.analyze_audio(audio_clip, cinema.AudioGateConfig.default()))
+    }
+    let stems = n == 5 && args[4] == "--stems"
+    let write = (n == 4 || stems) && args[1] == "print"
+    if !write && (n != 3 || args[1] != "check") { fail .Usage }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(args[2], 1048576) ?? fail .Manifest
+    let edit = std.json.decode<MixEdit>(raw.to_str() ?? fail .Manifest) ?? fail .Manifest
+    let path = std.sys.Fs.resolve(args[2]) ?? fail .Manifest
+    let dir = std.path.parent(path) ?? fail .Manifest
+    let result = mix_bounce(edit, dir, stems)?
+    let receipt = std.json.encode_pretty(MixReceipt {
+        start: edit.start, length: edit.length, tail: result.buffer.frames() - edit.length, stems,
+        target_lufs: edit.target_lufs, ceiling_dbtp: edit.ceiling_dbtp, report: result.report,
+        within_half_lu: (result.report.audio.integrated_lufs - edit.target_lufs).abs() <= 0.5
+    })
+    if write { mix_publish(args[3], receipt, result)? }
+    receipt
+}
+
+priv fn mix_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 || args[1] == "--help" { mix_help()?; return 0u8 }
+    let report = mix_command(args) catch { err => {
+        let reason = match err {
+            .Manifest => "Use a valid mix example document of at most 1 MiB."
+            .Routing => "Use voice, music or foley and route an active send to any impulse."
+            .Range => "Keep each trimmed region inside the signed programme range."
+            .Format => "Check WAV files, sample rates, permission and relative paths."
+            .Limit => "Use up to 120 seconds and 256 regions."
+            .Fader => "Order gain points by increasing frame offset inside the programme."
+            .Duck => "Check duck timing, depth and threshold."
+            .Reverb => "Check return settings and IR duration up to four seconds."
+            .Master => "Check the loudness target, true-peak ceiling and source levels."
+            .Existing => "Choose an unused destination."
+            .Storage => "Check the destination and available disk space."
+            .Usage => "See mix --help and docs/Mix.md."
+        }
+        std.sys.Stdio.eprintln("Mix rejected ($err). $reason")
+        return 2u8
+    } }
+    std.sys.Stdio.write_out("$report\n")?
+    0u8
+}

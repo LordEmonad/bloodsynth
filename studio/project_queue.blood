@@ -1,0 +1,69 @@
+/// Every render gets an immutable copy. The field window only stages bytes
+/// and launches the same executable. No file work is done on the audio thread.
+namespace studio
+
+priv struct BounceQueue {
+    pending: Vec<str> = []
+    task: Option<Id> = .None
+    running: str = ""
+    root: str = ""
+}
+
+priv fn queue_root(mut q: BounceQueue) -> bool needs { Kit, std.sys.Fs } {
+    let .Some(home) = Kit.path_of(Kit.home_dir(Kit.files(Kit.files_class()))) else { return false }
+    q.root = std.path.join(native_text(home),"Music/Bloodsynth/Bounces")
+    (try std.sys.Fs.make_dir_all(q.root)).is_ok()
+}
+
+priv fn queue_print(mut q: BounceQueue, p: StudioPage) -> str needs { Kit, std.sys.Fs } {
+    if q.pending.len() >= 8 { return "Render queue full. Try again after the next print." }
+    if !queue_root(mut q) || p.history.is_empty() { return "Cannot open Bounces" }
+    let (pid,n) = std.sys.Fs.temp_seed("print")
+    let label = if valid_title(p.title) { p.title.clone() } else { "Session" }
+    let dir = std.path.join(q.root,"$label $pid-$n")
+    std.sys.Fs.create_dir_mode(dir,448u32) ?? return "Cannot create bounce folder"
+    if !shot_save_file("$dir/Project.bloodstudio",p.history[p.at].view_of()) { return "Could not stage render" }
+    q.pending.push(move dir)
+    "Queued    ·    $label"
+}
+
+pub fn studio_bounce_worker(arg: str) -> u8 needs { std.sys.Fs } {
+    if !arg.starts_with("--studio-bounce=") || arg.len() <= 16 { return 2 }
+    let dir = arg[16..arg.len()].clone()
+    if !dir.starts_with("/") || dir.len() > 3800 || dir.contains("\0") || std.path.normalize(dir) != dir { return 2 }
+    if studio_bounce("$dir/Project.bloodstudio","$dir/Prints") { 0u8 } else { 1u8 }
+}
+
+priv fn queue_launch(dir: str) -> Option<Id> needs { Kit } {
+    let .Some(url) = Kit.director_exe(Kit.director_bundle(Kit.director_bundle_class())) else { return .None }
+    let .Some(task) = Kit.object_init(Kit.alloc(Kit.director_task())) else { return .None }
+    Kit.director_url(task,url)
+    Kit.director_args(task,Kit.array_one(Kit.array_class(),text_id("--studio-bounce=$dir")))
+    if !Kit.director_launch(task,.None) { Kit.release(task); return .None }
+    .Some(task)
+}
+
+priv fn queue_tick(mut q: BounceQueue, mut s: Studio) -> bool needs { Kit } {
+    let changed = false
+    if q.task is .Some(task) {
+        if Kit.director_running(task) { return false }
+        let good = Kit.director_status(task) == 0
+        Kit.release(task)
+        q.task = .None
+        s.notice = if good { "Render ready    ·    Studio → Show bounces" } else { "Render failed. Snapshot kept in Bounces." }
+        q.running = ""
+        changed = true
+    }
+    if q.pending.is_empty() { return changed }
+    let dir = q.pending.remove(0) ?? return changed
+    q.task = queue_launch(dir)
+    if q.task.is_none() { s.notice = "Cannot launch render. Snapshot kept in Bounces."; return true }
+    q.running = dir.clone()
+    s.notice = "Rendering in background    ·    ${q.pending.len()} waiting"
+    true
+}
+
+priv fn queue_close(mut q: BounceQueue) needs { Kit } {
+    // An already launched print owns its snapshot and may finish independently.
+    if q.task is .Some(task) { Kit.release(task); q.task = .None }
+}

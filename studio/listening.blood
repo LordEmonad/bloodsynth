@@ -1,0 +1,203 @@
+namespace studio
+
+// Same two impacts for both surfaces. Keep different amounts of leading
+// padding to exercise offset alignment in the actual listening path.
+priv const WINDOW_FRAMES: u64 = 96000
+priv fn stimulus(mode: u64, padding: u64, fit: Option<Fit>, edited: bool) -> Vec<f32> {
+    let body = resonance.Body.new(48000.0)
+    if fit is .Some(f) {
+        body.control(mode, f.tension, f.decay)
+        if edited {
+            body.setup(resonance.Rig { pickup_x: f.pickup_x, pickup_y: f.pickup_y, grip: f.grip,
+                support: f.support, roughness: f.roughness })
+        }
+    } else { body.control(mode, 0.43, 0.52) }
+    let pcm = Vec.filled<f32>(2 * padding, 0.0)
+    for i in 0..WINDOW_FRAMES {
+        if i == 0 { body.strike(-0.45, 0.25, 0.64) }
+        if i == 30720 { body.strike(0.57, -0.2, 0.48) }
+        if fit is .Some(_) {
+            if i >= 36000 && i < 72000 && i % 96 == 0 {
+                let u = (i - 36000).to_f64() / 36000.0
+                body.press(-0.56 + u * 1.28, 0.1, true, 0.64)
+            }
+            if i == 72000 { body.press(0.72, 0.1, false, 0.0) }
+        }
+        let frame = body.frame()
+        let edge = std.num.min(1.0, (WINDOW_FRAMES - 1 - i).to_f64() / 2400.0)
+        let level = (0.25 * edge * edge * (3.0 - 2.0 * edge)).to_f32()
+        pcm.push(frame.left * level)
+        pcm.push(frame.right * level)
+    }
+    pcm
+}
+
+@derive(std.Json)
+priv struct Decision {
+    protocol: str = "bloodsynth/two-strikes/v1"
+    synthetic: bool
+    completed: str
+    result: bench.Record
+}
+
+priv struct Listening {
+    trial: bench.Trial
+    fit: Option<Fit> = .None
+    mode: bench.Mode
+    ordinal: u64
+    heard: u64 = 0
+    completed: str = ""
+    busy: u64 = 0
+    started: f64 = 0.0
+    failed: bool = false
+    result: str = ""
+    reveal: str = ""
+    saved: u64 = 0
+    player: Option<Id> = .None
+}
+
+priv fn comparison(first: u64, mode: bench.Mode, seed: u64, ordinal: u64) -> Listening fails { bench.Error } {
+    let second = (first + 1) % 3
+    let a = stimulus(first, 127, .None, false)
+    let b = stimulus(second, 421, .None, false)
+    let settings = bench.Settings {
+        reference_id: surface_name(first), candidate_id: surface_name(second),
+        reference_start: 127, candidate_start: 421, frames: WINDOW_FRAMES,
+        mode, seed, ordinal, max_rms: 0.06, peak_ceiling: 0.20
+    }
+    let trial = bench.prepare(move settings, a.view_of(), b.view_of())?
+    Listening { trial: move trial, mode, ordinal }
+}
+
+// Float WAV preserves every calibrated sample and the exact common start.
+// Playback is requested exclusively by a Play button or its documented key.
+priv fn audition_wave(mut session: Listening, key: u64) -> Option<Vec<u8>> {
+    if key < 1 || key > 3 || session.busy != 0 || !session.result.is_empty() || session.failed { return .None }
+    let pcm = Vec.filled<f32>(2 * WINDOW_FRAMES, 0.0)
+    let label: bench.Label = if key == 1 { .A } else if key == 2 { .B } else { .X }
+    if !session.trial.audition(label, mut pcm.items.slice_mut(0, 2 * WINDOW_FRAMES)) { return .None }
+    let bytes = (WINDOW_FRAMES * 8).to_u32()
+    let wave = Vec.with_capacity<u8>(44 + WINDOW_FRAMES * 8)
+    wave.push_u32_le(0x46464952)
+    wave.push_u32_le(bytes + 36)
+    wave.push_u32_le(0x45564157)
+    wave.push_u32_le(0x20746d66)
+    wave.push_u32_le(16)
+    wave.push_u16_le(3)
+    wave.push_u16_le(2)
+    wave.push_u32_le(48000)
+    wave.push_u32_le(384000)
+    wave.push_u16_le(8)
+    wave.push_u16_le(32)
+    wave.push_u32_le(0x61746164)
+    wave.push_u32_le(bytes)
+    for x in pcm { wave.push_u32_le(x.to_bits()) }
+    .Some(move wave)
+}
+
+priv fn make_clip(bytes: [u8]) -> Option<Id> needs { Kit } {
+    let .Some(data) = Kit.save_data(Kit.data_class(), bytes, bytes.len()) else { return .None }
+    let .Some(obj) = Kit.clip_data(Kit.alloc(Kit.clip_class()), data) else { return .None }
+    if (Kit.clip_duration(obj) - 2.0).abs() > 0.0001 {
+        Kit.release(obj)
+        return .None
+    }
+    .Some(obj)
+}
+
+priv fn ready_to_vote(q: Listening) -> bool {
+    let required: u64 = if q.mode == .Abx { 7 } else { 3 }
+    q.heard == required && q.busy == 0 && !q.failed && q.result.is_empty()
+}
+
+priv fn heard(mut q: Listening, key: u64) {
+    q.heard |= 1u64 << (key - 1)
+    q.completed.push(if key == 1 { "A" } else if key == 2 { "B" } else { "X" })
+}
+
+priv fn vote(mut q: Listening, choice: bench.Choice, synthetic: bool) -> bool {
+    if !ready_to_vote(q) { return false }
+    let .Some(r) = q.trial.decide(choice) else { return false }
+    let a = if r.reference_is_a { r.reference_id.clone() } else { r.candidate_id.clone() }
+    let b = if r.reference_is_a { r.candidate_id.clone() } else { r.reference_id.clone() }
+    if r.x_is_a is .Some(is_a) {
+        let x = if is_a { "A" } else { "B" }
+        q.reveal = "A   $a      /      B   $b      /      X was $x"
+    } else { q.reveal = "A   $a      /      B   $b      /      Your pick   ${r.choice}" }
+    if q.fit is .Some(fit) {
+        let decision = FitDecision { synthetic, completed: q.completed.clone(), fit, result: move r }
+        q.result = std.json.encode_pretty(decision)
+    } else {
+        let decision = Decision { synthetic, completed: q.completed.clone(), result: move r }
+        q.result = std.json.encode_pretty(decision)
+    }
+    true
+}
+
+/// Silent, scripted end-to-end check. The system decoder opens all five
+/// excerpts but nothing calls play(). Synthetic choices are marked as such.
+priv fn bench_check() -> u8 needs { std.sys.Stdio, Kit } fails { std.sys.IoError } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    std.sys.Stdio.write_out("[\n")?
+    for i in 0..2 {
+        try {
+            let kind: bench.Mode = if i == 0 { .Abx } else { .Preference }
+            let q = comparison(i, kind, 336071, i)?
+            let n: u64 = if i == 0 { 3 } else { 2 }
+            for j in 1..=n {
+                let .Some(wav) = audition_wave(mut q, j) else { return 1 }
+                let .Some(clip) = make_clip(wav.view_of()) else { return 1 }
+                Kit.release(clip)
+                heard(mut q, j)
+            }
+            if !vote(mut q, if i == 0 { .B } else { .Tie }, true) { return 1 }
+            std.sys.Stdio.write_out(q.result)?
+            std.sys.Stdio.write_out(if i == 0 { ",\n" } else { "\n]\n" })?
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("report unavailable"); return 1 }
+            err => { std.sys.Stdio.eprintln(std.text.show(err)); return 1 }
+        }
+    }
+    0
+}
+
+/// Rebuild the two stimuli without touching an audio device. The qualification
+/// reader checks these levels independently of the choice and saved gains.
+pub fn comparison_levels(mode: u64, values: [f64]) -> Option<[f64; 3]> {
+    if mode > 2 || (values.len != 0 && values.len != 7) { return .None }
+    let fit: Option<Fit> = .None
+    if values.len == 7 {
+        for i in 0..7 {
+            let lower = if i == 2 || i == 3 { -1.0 } else { 0.0 }
+            if !values[i].is_finite() || values[i] < lower || values[i] > 1.0 { return .None }
+        }
+        if values[2] == 0.0 && values[3] == 0.0 && values[4] == 0.0 &&
+            values[5] == 0.0 && values[6] == 0.5 { return .None }
+        fit = .Some(Fit { tension: values[0], decay: values[1], pickup_x: values[2],
+            pickup_y: values[3], grip: values[4], support: values[5], roughness: values[6] })
+    }
+    // Measure the original stimuli directly. No trial, player or decision is
+    // created by validation. The stored gain is never an input to this pass.
+    let a = stimulus(mode, 127, fit, false)
+    let other = if fit.is_some() { mode } else { (mode + 1) % 3 }
+    let b = stimulus(other, 421, fit, true)
+    let power_a = 0.0
+    let power_b = 0.0
+    let peak_a = 0.0
+    let peak_b = 0.0
+    let samples = WINDOW_FRAMES * 2
+    for i in 0..samples {
+        let x = a[i + 254].to_f64()
+        let y = b[i + 842].to_f64()
+        power_a += x * x
+        power_b += y * y
+        peak_a = std.num.max(peak_a, x.abs())
+        peak_b = std.num.max(peak_b, y.abs())
+    }
+    let x = std.f64.sqrt(power_a / samples.to_f64())
+    let y = std.f64.sqrt(power_b / samples.to_f64())
+    if x < 1e-8 || y < 1e-8 || !x.is_finite() || !y.is_finite() { return .None }
+    let ceiling = 0.2 / std.num.max(peak_a / x, peak_b / y)
+    .Some([x, y, std.num.min(std.num.min(x, y), std.num.min(0.06, ceiling))])
+}

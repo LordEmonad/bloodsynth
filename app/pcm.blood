@@ -1,0 +1,193 @@
+/// Non-destructive command-line edits. A print is published only under a new name.
+namespace bloodsynth
+
+@derive(Copy, Show)
+priv enum UsageFault { Option, Number, NothingToUndo, NeedPlacement, NativeConflict, NotRegular }
+
+priv fn pcm_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  pcm INPUT.wav           Inspect a linked stereo source and report edits as JSON\n")?
+    std.sys.Stdio.write_out("    --trim FIRST END      Keep [FIRST, END) in original frames\n")?
+    std.sys.Stdio.write_out("    --reverse             Reverse frame order, keeping left and right together\n")?
+    std.sys.Stdio.write_out("    --pan BALANCE         Stereo balance from -1 (left) to +1 (right)\n")?
+    std.sys.Stdio.write_out("    --bypass | --enable   Bypass or restore balance\n")?
+    std.sys.Stdio.write_out("    --undo                Undo the last applied edit, repeat to go back further\n")?
+    std.sys.Stdio.write_out("    --place TICKS SCALE   Align the first nonzero frame at TICKS/SCALE seconds\n")?
+    std.sys.Stdio.write_out("    --origin SAMPLE       Signed 48 kHz start for a placed print, at or before clip start\n")?
+    std.sys.Stdio.write_out("    --tail FRAMES         Append zero frames after the entire source decay\n")?
+    std.sys.Stdio.write_out("    --native              Preserve original encoding and sample bytes without gain\n")?
+    std.sys.Stdio.write_out("    --write NEW.wav       Save a new file, default stereo float32 at source rate\n")?
+}
+
+priv fn pcm_read(path: str) -> session.Source needs { std.sys.Fs }
+    fails { std.sys.IoError, session.PcmError, UsageFault }
+{
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File { fail UsageFault.NotRegular }
+    if info.len > session.PCM_MAX_BYTES { fail session.PcmError.TooLarge }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len)?
+    session.Source.take(move bytes)?
+}
+
+// Use an exclusive sibling and a no-replace link so existing files, aliases
+// of the input and symlinks survive even if a competing writer wins the race.
+priv fn pcm_save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 384u32)?
+    staged.write_all(bytes) catch { err => {
+        std.sys.AtomicFile.abort(move staged)
+        fail err
+    } }
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close(move fd)?
+    if synced is .Err(e) { fail e }
+    std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path))?
+}
+
+priv struct Options {
+    output: Option<str> = .None
+    origin: Option<i64> = .None
+    mark: Option<session.Time> = .None
+    tail: u64 = 0
+    native: bool = false
+}
+
+priv fn arg(args: Vec<str>, i: u64) -> str fails { UsageFault } {
+    if i >= args.len() || args[i].is_empty() { fail .Option }
+    args[i].clone()
+}
+
+priv fn number(args: Vec<str>, i: u64) -> u64 fails { UsageFault } {
+    std.num.parse_u64(arg(args, i)?) ?? fail .Number
+}
+
+priv fn options(mut s: session.Source, args: Vec<str>) -> Options fails { UsageFault, session.PcmError } {
+    let opt = Options {}
+    let i: u64 = 2
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if key == "--reverse" { s.reverse()? }
+        else if key == "--trim" {
+            s.trim(number(args, i)?, number(args, i+1)?)?
+            i += 2
+        } else if key == "--pan" {
+            let pan = std.num.parse_f64(arg(args, i)?) ?? fail UsageFault.Number
+            s.pan(pan)?
+            i += 1
+        } else if key == "--bypass" || key == "--enable" { s.bypass(key == "--bypass")? }
+        else if key == "--undo" {
+            if !s.undo() { fail UsageFault.NothingToUndo }
+        } else if key == "--place" && opt.mark.is_none() {
+            let ticks = std.num.parse_i64(arg(args, i)?) ?? fail UsageFault.Number
+            let scale = number(args, i+1)?
+            if scale == 0 || scale > std.u32.MAX.to_u64() { fail UsageFault.Number }
+            opt.mark = .Some(session.Time { ticks, scale: scale.to_u32() })
+            i += 2
+        } else if key == "--tail" {
+            opt.tail = number(args, i)?
+            if opt.tail > session.PCM_MAX_FRAMES { fail session.PcmError.TooLarge }
+            i += 1
+        } else if key == "--origin" && opt.origin.is_none() {
+            let origin = std.num.parse_i64(arg(args, i)?) ?? fail UsageFault.Number
+            opt.origin = .Some(origin)
+            i += 1
+        } else if key == "--native" { opt.native = true }
+        else if key == "--write" && opt.output.is_none() {
+            let path = arg(args, i)?
+            if path.starts_with("--") { fail UsageFault.Option }
+            opt.output = .Some(move path)
+            i += 1
+        } else { fail UsageFault.Option }
+    }
+    if opt.origin.is_some() && opt.mark.is_none() { fail UsageFault.NeedPlacement }
+    if opt.native && (opt.mark.is_some() || opt.tail != 0) { fail UsageFault.NativeConflict }
+    opt
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AtMark {
+    start: i64
+    attack: i64
+    end: i64
+    origin: i64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Summary {
+    input_hz: u32
+    input_frames: u64
+    input_bits: u16
+    input_float: bool
+    edit: session.Region
+    attack_frame: Option<u64>
+    output_hz: u32
+    native: bool
+    tail: u64
+    placed: Option<AtMark> = .None
+    written: Option<str> = .None
+}
+
+priv fn pcm_command(args: Vec<str>) -> Summary needs { std.sys.Fs }
+    fails { std.sys.IoError, UsageFault, session.PcmError }
+{
+    let s = pcm_read(arg(args, 1)?)?
+    let opt = options(mut s, args)?
+    let result = Summary {
+        input_hz: s.rate(), input_frames: s.frames(), input_bits: s.bits(), input_float: s.floating(),
+        edit: s.state(), attack_frame: s.attack(), output_hz: s.rate(), native: opt.native, tail: opt.tail
+    }
+    if opt.mark is .Some(mark) {
+        let cue = s.place(mark)?
+        let origin = opt.origin ?? std.num.min(0i64, cue.start)
+        if origin > cue.start { fail session.PcmError.BadRange }
+        result.placed = .Some(AtMark { start: cue.start, attack: cue.attack, end: cue.end, origin })
+        result.output_hz = 48000
+        if opt.output is .Some(path) {
+            let out = s.print_at(cue, origin, opt.tail)?
+            pcm_save(path, out.view_of())?
+        }
+    } else {
+        if opt.native && !s.state().bypass && s.state().pan != 0.0 { fail session.PcmError.ActivePan }
+        if opt.output is .Some(path) {
+            let out = if opt.native { s.print_native()? } else { s.print_float(opt.tail)? }
+            pcm_save(path, out.view_of())?
+        }
+    }
+    result.written = move opt.output
+    result
+}
+
+priv fn pcm_rejected(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("PCM command rejected ($reason). See bloodsynth pcm --help.")
+    2u8
+}
+
+priv fn pcm_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 || args[1] == "--help" {
+        pcm_help()?
+        return 0u8
+    }
+    let result = pcm_command(args) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("PCM file operation failed ($kind). Choose a regular input and a new output path.")
+            return 1u8
+        }
+        UsageFault.Option => return pcm_rejected("unknown or missing option"),
+        UsageFault.Number => return pcm_rejected("invalid number or scale"),
+        UsageFault.NothingToUndo => return pcm_rejected("nothing to undo"),
+        UsageFault.NeedPlacement => return pcm_rejected("--origin requires --place"),
+        UsageFault.NativeConflict => return pcm_rejected("--native cannot add a tail or change the clock"),
+        UsageFault.NotRegular => return pcm_rejected("input must be a regular file"),
+        err => {
+            std.sys.Stdio.eprintln("PCM command rejected (${std.text.show(err)}). See bloodsynth pcm --help.")
+            return 2u8
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")?
+    0u8
+}

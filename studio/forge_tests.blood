@@ -1,0 +1,170 @@
+namespace studio
+
+test "Forge bank addresses a thousand uniquely named valid patches and searches by unordered terms" {
+    let names = Vec.new<str>()
+    for i in 0..FORGE_COUNT {
+        let .Some(p) = forge_preset(i) else { assert false; return }
+        assert p.valid() && p.slot == i
+        let name = forge_name(i)
+        assert !names.contains(name)
+        names.push(move name)
+    }
+    assert forge_preset(1000).is_none()
+    assert forge_search("GLASS").len() == 100
+    assert forge_search(" Pulse   choir ").len() == 10
+    let hit = forge_search("sWeep TIDAL Brass")
+    assert hit.len() == 1 && hit[0] == 167
+    let f = forge_model()
+    forge_star(mut f, 167)
+    forge_star(mut f, 489)
+    f.book.starred = true
+    f.book.query = "Brass"
+    forge_filter(mut f, false)
+    assert f.hits.len() == 1
+    forge_step(mut f, false)
+    assert f.book.patch.slot == 167 && !f.requested
+    forge_star(mut f, 167)
+    assert f.hits.is_empty() && f.book.page == 0
+}
+
+test "Forge freehand strokes fill intermediate samples in either direction and editing preserves waveform seams" {
+    let f = forge_model()
+    assert !forge_dirty(f)
+    f.book.lane = 1
+    let initial = forge_snapshot(f)
+    forge_start_edit(mut f)
+    forge_draw(mut f, 1.0, 1.0)
+    forge_draw(mut f, 0.5, 0.0)
+    forge_draw(mut f, 0.75, 0.5)
+    assert f.book.patch.curves[1][0] == 1.0 && f.book.patch.curves[1][40] == 0.25
+    assert f.book.patch.curves[1][56] == 0.75 && f.book.patch.valid()
+    assert forge_dirty(f) && f.undo.len() == 1
+    let edited = forge_snapshot(f)
+    forge_undo(mut f, false)
+    assert initial == forge_snapshot(f) && !forge_dirty(f)
+    forge_undo(mut f, true)
+    assert edited == forge_snapshot(f)
+    for i in 0..40 { forge_transform(mut f, 1 + i % 3); assert f.book.patch.valid() }
+    assert f.undo.len() == 32
+    forge_transform(mut f, 0)
+    assert initial == forge_snapshot(f)
+}
+
+test "Forge document round trip retains custom controls and stars, rejects malformed data and restores pitch" {
+    let f = forge_model()
+    forge_select(mut f, 948)
+    f.book.pin = .Some(f.book.patch.clone())
+    f.book.patch.note = 48
+    f.book.query = "Air"
+    f.book.stars = [111, 948]
+    f.advanced = true
+    for i in 0..8 { forge_set_param(mut f, i, 1.0) }
+    forge_filter(mut f, true)
+    let raw = forge_snapshot(f)
+    let .Some(g) = forge_restore(raw) else { assert false; return }
+    assert forge_snapshot(g) == raw && g.root == 48 && g.undo.is_empty()
+    assert g.book.patch.modulation.divisions == 53 && g.book.patch.modulation.delay_ms == 480
+    f.book.stars.push(111)
+    assert forge_restore(forge_snapshot(f)).is_none()
+    f.book.stars = [1000]
+    assert forge_restore(forge_snapshot(f)).is_none()
+    f.book.stars = []
+    f.book.patch.modulation.reference = 0
+    assert forge_restore(forge_snapshot(f)).is_none()
+    assert forge_decode(std.json.encode(f.book.patch)).is_none()
+    assert forge_render(f.book.patch).is_none()
+    f.book.patch.modulation.reference = 440
+    f.book.patch.curves[0][64] = 1.0
+    assert !f.book.patch.valid()
+    assert forge_decode("{}").is_none() && forge_restore("{}").is_none()
+}
+
+test "Forge modulation targets produce six different edits, dry mix equals bypass and every gate ends at silence" {
+    let f = forge_model()
+    let p = f.book.patch.clone()
+    p.duration_ms = 140
+    p.modulation.bypass = true
+    let .Some(dry) = forge_wav(p) else { assert false; return }
+    p.modulation.bypass = false
+    p.modulation.wet = 0.0
+    let .Some(bypass) = forge_wav(p) else { assert false; return }
+    assert dry == bypass
+    let waves = Vec.new<Vec<u8>>()
+    p.modulation.depth = 1.0
+    for i in 0..6 {
+        p.modulation.target = i
+        let .Some(wav) = forge_wav(p) else { assert false; return }
+        assert dry != wav && !waves.contains(wav)
+        waves.push(move wav)
+    }
+    p.modulation.wet = 1.0
+    p.modulation.delay_ms = 480
+    p.note = 96
+    p.duration_ms = 8000
+    for i in 0..8 { p.macros[i] = 1.0 }
+    let .Some(pcm) = forge_render(p) else { assert false; return }
+    assert pcm.len() == 921600
+    let peak = 0.0f32
+    for v in pcm { assert v.is_finite(); peak = std.num.max(peak, v.abs()) }
+    assert peak < 0.84f32 && peak > 0.1f32
+    assert pcm[0] == 0.0 && pcm[1] == 0.0 && pcm[pcm.len()-1] == 0.0 && pcm[pcm.len()-2] == 0.0
+}
+
+test "Forge microtonal keys keep a reference, advance by the selected octave and clamp both limits" {
+    let f = forge_model()
+    f.book.patch.note = 69
+    f.book.patch.modulation.reference = 432
+    f.book.patch.modulation.divisions = 19
+    assert (forge_hz(f.book.patch) - 432.0).abs() < 0.001
+    forge_keynote(mut f, 18)
+    assert f.requested && (forge_hz(f.book.patch) - 864.0).abs() < 0.001
+    f.book.patch.modulation.divisions = 53
+    forge_keynote(mut f, 18)
+    assert f.book.patch.note == 96
+    forge_keynote(mut f, 17)
+    forge_keynote(mut f, 17)
+    assert f.book.patch.note == 24
+}
+
+test "Forge cycle loading supports anti-phase stereo, periodic excerpts and silence rejection" {
+    for length in [128u64, 8192u64] {
+        let pcm = Vec.new<f32>()
+        for i in 0..length {
+            let x = std.f64.sin(FORGE_TURN * i.to_f64() / 128.0).to_f32()
+            pcm.push(x)
+            pcm.push(-x)
+        }
+        let wav = resonance.stereo_wave(pcm.view_of(), 48000)?
+        let s = session.Source.take(move wav)?
+        let .Some(table) = forge_extract(s) else { assert false; return }
+        assert table.len() == 65 && table[0] == table[64]
+        assert table[16] > 0.94 && table[48] < 0.06
+    }
+    let silent = Vec.filled<f32>(4096, 0.0)
+    let wave = resonance.stereo_wave(silent.view_of(), 48000)?
+    let s = session.Source.take(move wave)?
+    assert forge_extract(s).is_none()
+}
+
+test "Forge controls have distinct targets, keyboard routing and bounded slider drags at minimum geometry" {
+    let l = layout(MIN_W, MIN_H, false)
+    let f = forge_model()
+    for id in 1..89 {
+        let b = forge_area(l, id)
+        if b.w == 0.0 { continue }
+        assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= MIN_W && b.y + b.h <= MIN_H
+        assert forge_hit(l, middle(b)) == id
+    }
+    assert forge_key(3, 0x100000) == 12 && forge_key(3, 0) == 55
+    assert forge_key(6, 0x120000) == 9 && forge_key(49, 0) == 5
+    for n in 0..2 {
+        f.advanced = n == 1
+        for i in 0..8 {
+            f.held = 40+i
+            forge_drag(mut f, l, Pair { x: -100.0, y: 0.0 })
+            assert forge_param(f, f.book.patch, i) == 0.0 && f.book.patch.valid()
+            forge_drag(mut f, l, Pair { x: 5000.0, y: 0.0 })
+            assert forge_param(f, f.book.patch, i) == 1.0 && f.book.patch.valid()
+        }
+    }
+}

@@ -1,0 +1,74 @@
+/// Re-voice a recorded performance with the currently selected electronic
+/// patch. The recording and its raw MIDI timing remain untouched.
+namespace studio
+
+priv fn perform_wave(p: Performance, patch: Patch) -> Option<Vec<u8>> {
+    if p.armed || p.channels == 0 || p.duration > 120000000000 { return .None }
+    let synth = resonance.Synth.new(48000)
+    let state = patch.clone()
+    synth.patch(voice_patch(state.draft))
+    let finish = (p.duration * 48 + 500000) / 1000000
+    let pcm = Vec.with_capacity<f32>(2 * (finish + 432000))
+    let hit = false
+    let release_at = finish
+    let event = 0u64
+    for i in 0..(finish + 432000) {
+        while event < p.events.len() {
+            let e = p.events[event]
+            if (e.stamp_ns * 48 + 500000) / 1000000 > i { break }
+            event += 1
+            if e.status >= 240 { continue }
+            if e.status >> 4 == 11 && map_cc(mut state, 128, e.a, e.b) {
+                synth.patch(voice_patch(state.draft))
+                continue
+            }
+            if e.status >> 4 == 9 && e.b != 0 {
+                hit = true
+                // A final attack rounded onto Stop still needs an audible
+                // excitation before the synthesized all-notes-off.
+                if i == release_at { release_at = finish + 25 }
+            }
+            synth.midi(e.status, e.a, e.b)
+        }
+        if i == release_at {
+            if !hit { return .None }
+            for ch in 0..16 {
+                synth.midi(176u8 + ch.to_u8(), 64, 0)
+                synth.midi(176u8 + ch.to_u8(), 123, 0)
+            }
+        }
+        if i > release_at && i % 64 == 0 && synth.active() == 0 { break }
+        let frame = synth.frame()
+        let gain = std.num.min(1.0, (finish + 431999 - i).to_f32() / 240.0f32)
+        pcm.push(frame.left * gain)
+        pcm.push(frame.right * gain)
+    }
+    (try resonance.stereo_wave(pcm.view_of(), 48000)).ok()
+}
+
+priv fn perform_audio(panel: Id, first: Option<Id>, mut q: Lab, play: bool)
+    needs { Kit, std.sys.Fs, device.Output }
+{
+    let running = q.deck.active()
+    q.deck.close()
+    if play && running { return }
+    if q.p.draft.model < 1 || q.p.draft.model > 4 {
+        q.message = "Choose an electronic voice in Core or enable keys to play the recorded notes."
+        return
+    }
+    let .Some(wav) = perform_wave(q.desks.performance, q.p) else {
+        q.message = "Stop a MIDI take of up to two minutes with at least one note to render audio."
+        return
+    }
+    if play {
+        q.message = if play_print(mut q.deck, move wav, false) { "" } else { "Output unavailable" }
+    } else if first is .Some(event) {
+        q.message = drag_file(panel, event, "Performance", wav.view_of())
+    } else {
+        q.message = match save_wav("Bloodsynth Performance.wav", wav.view_of()) {
+            1 => "Saved performance WAV. Save MIDI separately to keep the editable notes."
+            2 => "Could not save the performance WAV"
+            _ => "Cancelled"
+        }
+    }
+}

@@ -1,0 +1,139 @@
+/// Private macOS arm64 ABI. Every public object is an interface pointer and
+/// its owner pointer, followed by fixed vtables and instance-private storage.
+namespace vst
+
+priv extern service Native {
+    priv fn alloc(n: u64, size: u64) -> u64 = "calloc"
+    priv fn drop(p: u64) = "free"
+    priv fn zero(p: u64, value: i32, size: u64) -> u64 = "memset"
+    priv fn plus(addr: u64, n: u64, order: i32) -> u64 = "__atomic_fetch_add_8"
+    priv fn minus(addr: u64, n: u64, order: i32) -> u64 = "__atomic_fetch_sub_8"
+    priv fn read(addr: u64, order: i32) -> u64 = "__atomic_load_8"
+    priv fn write(addr: u64, bits: u64, order: i32) = "__atomic_store_8"
+}
+
+priv extern service Host {
+    @indirect priv fn refs(f: u64, obj: u64) -> u32
+    @indirect priv fn gesture(f: u64, obj: u64, id: u32) -> i32
+    @indirect priv fn edit(f: u64, obj: u64, id: u32, x: f64) -> i32
+    @indirect priv fn count(f: u64, obj: u64) -> i32
+    @indirect priv fn queue(f: u64, obj: u64, index: i32) -> u64
+    @indirect priv fn event(f: u64, obj: u64, index: i32, buf: u64) -> i32
+    @indirect priv fn point(f: u64, obj: u64, index: i32, mut at: i32, mut value: f64) -> i32
+    @indirect priv fn transfer(f: u64, obj: u64, @ptr mut data: [u64], bytes: i32, mut size: i32) -> i32
+}
+
+priv const REFS: u64 = 528
+priv const KIND: u64 = 536
+priv const RATE: u64 = 544
+priv const BLOCK: u64 = 552
+priv const INITIAL: u64 = 560
+priv const SILENT: u64 = 568
+priv const PLAYING: u64 = 576
+priv const SCRATCH: u64 = 1920
+priv const PARAM: u64 = 640
+priv const BANK: u64 = 2048
+priv const LIMIT: u64 = 65536
+priv const MAX_POINTS: u64 = 8192
+priv fn heads(p: u64) -> u64 { p + BANK + std.mem.size_of<resonance.Synth>() }
+priv fn points(p: u64) -> u64 { heads(p) + LIMIT * 4 }
+
+priv fn word(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn put(p: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(value) }
+priv fn get32(p: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(p).read() }
+priv fn put32(p: u64, value: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(p).write(value) }
+priv fn owner(iface: u64) -> u64 needs { std.Unsafe } { word(iface + 8) }
+priv fn method(obj: u64, slot: u64) -> u64 needs { std.Unsafe } { word(word(obj) + slot * 8) }
+
+priv fn ascii(p: u64, s: str, wide: bool) needs { std.Unsafe } {
+    for i in 0..=s.len() {
+        let b = if i == s.len() { 0u8 } else { s.byte(i) }
+        if wide { std.ffi.MutPtr.from_raw<u16>(p).write_at(i, b.to_u16()) }
+        else { std.ffi.MutPtr.from_raw<u8>(p).write_at(i, b) }
+    }
+}
+
+// FUIDs are byte strings and need not start on word boundaries.
+priv fn uid64(p: u64) -> u64 needs { std.Unsafe } {
+    let bytes = std.ffi.Ptr.from_raw<u8>(p)
+    let a = 0u64
+    for i in 0..8 { a = (a << 8) | bytes.read_at(i).to_u64() }
+    a
+}
+
+priv fn uid(p: u64, a: u64, b: u64) needs { std.Unsafe } {
+    let bytes = std.ffi.MutPtr.from_raw<u8>(p)
+    for i in 0..8 {
+        bytes.write_at(i, ((a >> (56 - 8 * i)) & 255).to_u8())
+        bytes.write_at(i + 8, ((b >> (56 - 8 * i)) & 255).to_u8())
+    }
+}
+
+priv const CLASS: u64 = 0x2B47E8C65D124AB8
+priv const VOICE: u64 = 0x903118A7DD025441
+priv const CONTROLS: u64 = 0x903118A7DD025442
+
+@export("bundleEntry")
+pub fn enter(_bundle: u64) -> bool { true }
+
+@export("bundleExit")
+pub fn leave() -> bool { true }
+
+@export("GetPluginFactory")
+pub fn factory() -> u64 {
+    provide { Native, Vtable, std.Unsafe } { create(0) }
+}
+
+priv fn create(kind: u64) -> u64 needs { Native, Vtable, std.Unsafe } {
+    let p = Native.alloc(1, if kind == 1 { points(0) + MAX_POINTS * 24 } else { BANK })
+    if p == 0 { return 0 }
+    put(p + KIND, kind)
+    put(p + REFS, 1)
+    bind_tables(p, kind)
+    if kind != 0 {
+        for i in 0..PARAMS { set_value(p, i, initial_value(i)) }
+    }
+    p
+}
+
+priv fn find_interface(p: u64, iid: u64) -> u64 needs { std.Unsafe } {
+    let kind = word(p + KIND)
+    let a = uid64(iid)
+    let b = uid64(iid + 8)
+    if a == 0 && b == 0xC000000000000046 { return p }
+    if kind == 3 {
+        if a == 0x5BC32507D06049EA && b == 0xA6151B522B755B29 { return p }
+        return 0
+    }
+    if kind == 0 {
+        if a == 0x7A4D811C52114A1F && b == 0xAED9D2EE0B43BF9F { return p }
+        if a == 0x0007B650F24B4C0B && b == 0xA464EDB9F00B2ABB { return p }
+        return 0
+    }
+    if a == 0x22888DDB156E45AE && b == 0x8358B34808190625 { return p }
+    if kind == 1 {
+        if a == 0xE831FF31F2D54301 && b == 0x928EBBEE25697802 { return p }
+        if a == 0x42043F99B7DA453C && b == 0xA569E79D9AAEC33D { return p + 16 }
+        if a == 0x2A654303EF764E3D && b == 0x95B5FE83730EF6D0 { return p + 32 }
+    } else {
+        if a == 0xDCD7BBE37742448D && b == 0xA874AACC979C759E { return p }
+        if a == 0xDF0FF9F749B74669 && b == 0xB63AB7327ADBF5E5 { return p + 16 }
+    }
+    0
+}
+
+priv fn info(index: i32, dest: u64, extended: bool) -> i32 needs { Native, std.Unsafe } {
+    if dest == 0 || index < 0 || index >= 2 { return 2 }
+    let _ = Native.zero(dest, 0, if extended { 440 } else { 116 })
+    uid(dest, CLASS, if index == 0 { VOICE } else { CONTROLS })
+    put32(dest + 16, 2147483647)
+    ascii(dest + 20, if index == 0 { "Audio Module Class" } else { "Component Controller Class" }, false)
+    ascii(dest + 52, if index == 0 { "Bloodsynth" } else { "Bloodsynth Controls" }, false)
+    if extended {
+        if index == 0 { ascii(dest + 120, "Instrument|Synth", false) }
+        ascii(dest + 248, "Bloodsynth", false)
+        ascii(dest + 312, "0.1.0", false)
+        ascii(dest + 376, "VST 3.8.0", false)
+    }
+    0
+}

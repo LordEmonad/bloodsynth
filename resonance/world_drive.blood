@@ -1,0 +1,87 @@
+namespace resonance
+
+// Both machines share an integer shaft. Combustion timing stays locked to
+// twice per revolution. Tooth wear repeats at the same place on the wheel.
+// Load moves the exhaust and backlash, without moving the indexed defects.
+priv fn machine(mut v: WorldVoice, p: Shape, source: f64) -> Layers {
+    let rate = v.rate
+    let engine_mode = v.kind == .Engine
+    let rpm = 360.0 + 2880.0 * p.motion
+    let edge = v.shaft.tick((rpm * 1000.0).round().to_i64())
+    let shaft = v.shaft.phase()
+    let noise = bipolar(p.seed ^ 201, v.at)
+    let side = bipolar(p.seed ^ 731, v.at)
+    if v.at % 32 == 0 {
+        let t = v.at.to_f64() / rate
+        let size = 0.61 + 0.8 * p.pitch
+        let metal = 0.67 + 0.78 * p.color
+        let drift_load = drift(p.seed ^ 97, t * 2.2)
+        v.field.gust = drift_load * 0.14
+        v.field.pan = drift(p.seed ^ 43, t * 1.3) * 0.15
+        let color = metal * (1.0 + 0.053 * drift_load)
+        tune_bell(mut v.poles[0], rate, 81.0 * size, 0.013)
+        tune_bell(mut v.poles[1], rate, 156.0 * size, 0.007)
+        tune_bell(mut v.poles[2], rate, 336.0 * size, 0.0033)
+        tune_bell(mut v.poles[3], rate, 749.0 * color, 0.0028)
+        tune_bell(mut v.poles[4], rate, 1407.0 * color, 0.0023)
+        tune_bell(mut v.poles[5], rate, 2912.0 * color, 0.0018)
+        tune_bell(mut v.poles[6], rate, 4840.0 * color, 0.00064)
+        tune_bell(mut v.poles[7], rate, 508.0 * size, 0.0041)
+    }
+    let throttle = 0.31 + p.voice * (0.50 + 0.85 * v.field.pressure) + v.field.gust
+    let load = throttle * (1.0 + 0.17 * wave(shaft))
+    let drive = 0.0
+    let knock = 0.0
+    if edge > 0 {
+        v.event += 1
+        let tooth = v.event % (if engine_mode { 4u64 } else { 24u64 })
+        let wear = bipolar(p.seed ^ 321, tooth)
+        if engine_mode {
+            let force = 0.78 + p.grain * (0.24 * noise + 0.51 * wear)
+            drive = load * force
+            knock = drive * (0.15 + 0.5 * p.grain) * (0.62 + 0.4 * side)
+            v.field.burst = drive
+            v.field.next = v.at + ((0.0015 + 0.00043 * wear) * rate).to_u64()
+        } else {
+            let chip = if tooth == 0 { 1.11 * p.grain } else { 0.0 }
+            // An imperfect tooth strikes, lifts and reseats at the back flank.
+            drive = load * (chip + 0.026 * noise)
+            knock = load * (0.081 + 0.056 * p.grain * wear + 0.046 * noise + chip)
+            v.field.burst = knock
+            if tooth == 0 {
+                v.field.next = v.at + ((0.0006 + 0.00028 * side) * rate).to_u64()
+                v.field.stress = chip * load
+            }
+        }
+    }
+    if v.at == v.field.next && v.at > 0 {
+        knock -= if engine_mode { v.field.burst * 0.39 } else { v.field.stress * 0.71 }
+    }
+    v.field.burst = drain(v.field.burst, if engine_mode { 332.0 } else { 1230.0 }, rate)
+    v.air += (noise - v.air) * (if engine_mode { 1920.0 } else { 5720.0 }) / rate
+    v.hiss += (side - v.hiss) * 3610.0 / rate
+    let exhaust = v.air * (0.52 * load + 3.4 * v.field.burst)
+    let induction = (v.air - 0.59 * v.hiss) * (p.breath * load + 0.6 * v.field.burst)
+    let spark = (noise + source * p.voice) * v.field.burst
+    let sub = ring(mut v.poles[0], exhaust, drive * 0.49)
+    let pipe = ring(mut v.poles[1], exhaust, -drive * 0.41)
+    let block = ring(mut v.poles[2], exhaust, drive * 0.34)
+    let intake = ring(mut v.poles[7], induction, -knock * 0.32)
+    let tooth = ring(mut v.poles[3], induction, knock * 0.55)
+    let case = ring(mut v.poles[4], spark, knock * -0.49)
+    let tick = ring(mut v.poles[5], spark, knock * 0.37)
+    let chatter = ring(mut v.poles[6], spark, -knock * 0.22)
+    let turn = wave(shaft)
+    let order = if engine_mode { 2.0 } else { 24.0 }
+    let strain = if engine_mode { p.grain * 0.041 } else { 0.046 + 0.17 * p.grain }
+    let mesh = order * shaft + strain * turn
+    let step = order * rpm / (60.0 * rate)
+    let whine = wave(mesh) + headroom(step * 2.0) * 0.41 * wave(2.0 * mesh + 0.08) +
+        headroom(step * 3.0) * 0.24 * wave(3.0 * mesh)
+    let hum = if engine_mode { 0.33 * whine + 0.17 * turn + 0.13 * wave(shaft * 3.0) }
+        else { 0.14 * whine * (0.93 + 0.37 * turn) + 0.18 * wave(shaft * 3.0) + 0.23 * wave(shaft * 2.0) }
+    let body = sub + pipe + block + load * hum + exhaust * (if engine_mode { 0.47 } else { 0.24 })
+    let clatter = tooth + case + tick + chatter + induction * 0.31 + spark * (0.08 + 0.15 * p.color)
+    let width = v.field.pan * clatter + 0.18 * (case - tick) + 0.11 * induction + 0.077 * p.voice * v.field.side
+    Layers { detail: combine(clatter - width, clatter + width), bed: combine(body + intake, body * 0.99 + intake * 0.57) }
+}

@@ -1,0 +1,230 @@
+namespace engine
+
+test "graph legacy replay digest covers time, nonlinear and room histories" {
+    let x = Vec.new<f32>()
+    for i in 0..8192 {
+        let v = ((i * 653 + i * i) % 1021).to_f32() * 0.0009765625f32 - 0.5f32
+        x.push(v)
+        x.push(if i % 19 == 0 { -0.5f32 } else { v * 0.25f32 })
+    }
+    let g = shape_graph(Shape { frequency: 270.0, mask: 0.7, dynamics: 0.61, drive: 0.72, occlusion: 0.25,
+        pitch: 3.25, stretch: 1.37, room: 0.8 })
+    g.tail = 12000
+    let y = graph_render_legacy(g, x.view_of())?
+    let bytes = Vec.new<u8>()
+    for sample in y { bytes.push_u32_le(sample.to_bits()) }
+    assert std.enc.hex_32(std.hash.blake3(bytes.view_of())) == "0faeab1519107450b1b1d0f8742deb90facf36f69872ad7b7a0398628e87cf15"
+}
+
+test "graph repeated contacts survive compression, extension and short stereo edits exactly once" {
+    let x = Vec.filled<f32>(9000*2, 0.0)
+    for i in [0u64, 2048, 4096, 7104] { x[2*i] = 1.0; x[2*i+1] = -0.25 }
+    for stretch in [0.5f64, 1.25, 2.0] {
+        let y = graph_render(shape_graph(Shape { stretch }), x.view_of())?
+        let count = 0u64
+        for j in 0..(y.len()/2) {
+            assert y[2*j+1] == -0.25f32 * y[2*j]
+            if y[2*j] > 0.001f32 { count += 1 }
+        }
+        assert count == 4
+        for i in [0u64, 2048, 4096, 7104] { assert y[2*(i.to_f64()*stretch).to_u64()] == 1.0 }
+    }
+    let tiny = tone_buffer(2400.0, 256)
+    let y = graph_render(shape_graph(Shape { stretch: 2.0 }), tiny.view_of())?
+    let tail = 0.0
+    for j in 700..1024 { tail += y[j].to_f64().abs() }
+    assert tail > 70.0
+}
+
+priv fn bin_power(pcm: [f32], start: u64, stop: u64, hz: f64) -> f64 {
+    let a = 0.0
+    let b = 0.0
+    for i in start..stop {
+        let phase = 6.283185307179586 * i.to_f64() * hz / 48000.0
+        a += pcm[i*2].to_f64() * std.f64.sin(phase)
+        b += pcm[i*2].to_f64() * std.f64.cos(phase)
+    }
+    let n = (stop - start).to_f64()
+    4.0 * (a*a + b*b) / (n*n)
+}
+
+test "graph exact fractional resampling rejects aliases and retains linked phase" {
+    let x = tone_buffer(1700.0, 16000)
+    let up = pitch_clock(x.view_of(), 7.13)
+    let hz = 1700.0 * std.f64.exp2(7.13 / 12.0)
+    for i in 256..(up.len()/2 - 256) {
+        let reference = 0.5 * std.f64.cos(6.283185307179586 * i.to_f64() * hz / 48000.0)
+        assert (up[2*i].to_f64() - reference).abs() < 0.00001
+        assert up[2*i] == -up[2*i+1]
+    }
+    let high = tone_buffer(17000.0, 6000)
+    let filtered = pitch_clock(high.view_of(), 12.0)
+    for i in 500..5500 { assert filtered[i].abs() < 0.00001f32 }
+}
+
+test "graph low mask isolates bass without changing DC or the opposite channel" {
+    for hz in [80.0f64, 360.0, 720.0, 1000.0, 7000.0] {
+        let x = tone_buffer(hz, 18000)
+        for i in 0..18000 { x[2*i+1] = 0.25 }
+        let y = graph_render(shape_graph(Shape { mask: -1.0, frequency: hz }), x.view_of())?
+        for i in 12800..15000 {
+            assert y[2*i].abs() < 0.00001f32
+            assert (y[2*i+1] - 0.25f32).abs() < 0.00001f32
+        }
+    }
+}
+
+test "graph antiderivative drive reduces folded third harmonic and compressor knee joins smoothly" {
+    let x = tone_buffer(10000.0, 5200)
+    let g = simple_graph(Node { op: .Saturate, unit: .Linear, value: 1.0 })
+    let y = graph_render(g, x.view_of())?
+    let old = graph_render_legacy(g, x.view_of())?
+    let alias = bin_power(y.view_of(), 240, 5040, 18000.0)
+    let before = bin_power(old.view_of(), 240, 5040, 18000.0)
+    assert alias < before * 0.3 && bin_power(y.view_of(), 240, 5040, 10000.0) > 0.3
+    let below = 0.1 * std.f64.pow(10.0, -3.0/20.0)
+    let above = 0.1 * std.f64.pow(10.0, 3.0/20.0)
+    for t in [below, 0.1, above] {
+        let d = 0.000001
+        let left = (reduction(t, 0.1, false) - reduction(t-d, 0.1, false)) / d
+        let right = (reduction(t+d, 0.1, false) - reduction(t, 0.1, false)) / d
+        assert (left-right).abs() < 0.001
+    }
+}
+
+test "graph moving sound uses emitted distance, fractional ear lag and bounded velocity" {
+    let g = simple_graph(Node { op: .Motion, unit: .Metres, value: 34.3, to_metres: 68.6, samples: 48000 })
+    let x = Vec.filled<f32>(70000, 0.0)
+    x[48000] = 1.0
+    let y = graph_render(g, x.view_of())?
+    // The 0.5 s emission is 51.45 m away. It arrives 7,200 samples later.
+    assert (y[62400].to_f64() - 1.0 / 52.45).abs() < 1e-7
+    g.nodes[1].samples = 0
+    g.nodes[1].pan = 0.5
+    g.tail = 5100
+    let ears = graph_render(g, [1.0f32, 1.0f32])?
+    assert ears[9601] > 0.03f32 && ears[9600] == 0.0 && ears[9630] > 0.0
+    g.nodes[1].samples = 200
+    assert (try compile_graph(g)) is .Err(GraphFault { node: 1, issue: .Range })
+}
+
+test "graph stereo diffuse field carries a left impulse into an independent right tail" {
+    let g = simple_graph(Node { op: .Room, unit: .Linear })
+    g.tail = 96000
+    let y = graph_render(g, [1.0f32, 0.0f32])?
+    let ll = 0.0
+    let lr = 0.0
+    let rr = 0.0
+    let decay = 0.0
+    let density = 0u64
+    for i in 8000..28000 {
+        let l = y[2*i].to_f64()
+        let r = y[2*i+1].to_f64()
+        ll += l*l
+        rr += r*r
+        lr += l*r
+        let t = y[2*(i+60000)].to_f64()
+        decay += t*t
+        if l.abs() + r.abs() > 1.0e-7 { density += 1 }
+    }
+    assert ll > 0.00001 && rr > ll*0.2 && rr < ll*5.0
+    assert lr.abs() / (ll*rr).sqrt() < 0.25 && density > 18000
+    assert decay < ll * 0.00005
+}
+
+test "graph return stability accounts for parallel sends, gain and latency through a return" {
+    let g = Graph { output: 4, nodes: [
+        Node { op: .Input }, Node { op: .Delay, unit: .Frames, samples: 83 },
+        Node { op: .Feedback, unit: .Frames, a: 4, samples: 1, value: 0.25 },
+        Node { op: .Gain, unit: .Linear, a: 2, value: 2.0 },
+        Node { op: .Mix, unit: .Linear, a: 1, b: 3 }
+    ] }
+    let y = graph_render(g, [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    assert y[0] == 1.0 && y[2] == 0.5 && y[4] == 0.25
+    g.nodes[2].value = 0.5
+    assert (try compile_graph(g)) is .Err(GraphFault { node: 2, issue: .Unstable })
+    g.nodes[2].value = 0.26
+    g.nodes[3] = Node { op: .Mix, a: 2, b: 2, unit: .Linear, value: 3.0 }
+    assert (try compile_graph(g)) is .Err(GraphFault { node: 2, issue: .Unstable })
+    g.nodes[3].value = 1.0
+    assert (try compile_graph(g)) is .Ok
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn smooth_boundary(mut host: GraphHost, mut ready: GraphChange, input: [f32], mut out: [f32]) -> bool {
+    let at = host.position()
+    (try host.transition(mut ready, at, input, mut out)) is .Ok
+}
+
+test "graph smooth switch ramps without a discontinuity and rejects foreign history without writing" {
+    let g = simple_graph(Node { op: .Gain, unit: .Linear, value: 1.0 })
+    let a = GraphHost.new(g, 2048)?
+    let b = GraphHost.new(g, 2048)?
+    let x = [0.5f32; 258]
+    let y = [0.0f32; 258]
+    assert a.render(x, mut y)
+    x[0] = 0.25
+    assert b.render(x, mut y)
+    x[0] = 0.5
+    g.nodes[1].value = -1.0
+    let change = a.snapshot(7)?.prepare(g)?
+    let alien = b.snapshot(7)?.prepare(g)?
+    assert !smooth_boundary(mut a, mut alien, x, mut y)
+    assert a.position() == 129 && a.generation() == 0 && y[0] == 0.25
+    assert smooth_boundary(mut a, mut change, x, mut y)
+    assert change.retired() && change.position() == 258 && change.generation() == 7
+    assert y[0] == 0.5 && y[128] == 0.0 && y[257] == -0.5
+    for i in 1..129 { assert y[2*i-2] >= y[2*i] && y[2*i-2] - y[2*i] < 0.012f32 }
+}
+
+priv fn worker_graph() -> Graph {
+    shape_graph(Shape { room: 0.8, occlusion: 0.35, drive: 0.66, dynamics: 0.32, mask: -0.73 })
+}
+
+priv fn prepare_graph(move snapshot: GraphSnapshot) -> Option<GraphChange> {
+    (try snapshot.prepare(worker_graph())).ok()
+}
+
+test "graph native worker prepares and reclaims while the live owner catches up and nulls" {
+    provide { std.sys.Threads.Live } {
+        let g = worker_graph()
+        let host = GraphHost.new(g, 17000)?
+        let p = compile_graph(g)?
+        let x = tone_buffer(1440.0, 16200)
+        let y = Vec.filled<f32>(32400, 0.0)
+        let expect = Vec.filled<f32>(32400, 0.0)
+        assert p.block(x.view_of(), mut expect[0..32400])
+        assert host.render(x[0..6400], mut y[0..6400])
+        let snapshot = host.snapshot(1)?
+        let .Ok(handle) = std.sys.Thread.spawn(move snapshot, std.sys.Thread.Options {},
+            { move owned => prepare_graph(move owned) }) else { assert false; return }
+        assert host.render(x[6400..22804], mut y[6400..22804])
+        let .Some(ready) = std.sys.Thread.join(move handle) else { assert false; return }
+        assert !switch_at(mut host, mut ready, 11402)
+        assert host.catch_up(mut ready, 4096)? == 4106
+        assert host.catch_up(mut ready, 4096)? == 10
+        assert smooth_boundary(mut host, mut ready, x[22804..23062], mut y[22804..23062])
+        let .Ok(reclaimer) = std.sys.Thread.spawn(move ready, std.sys.Thread.Options {},
+            { move old => old.retired() }) else { assert false; return }
+        assert host.render(x[23062..32400], mut y[23062..32400])
+        assert std.sys.Thread.join(move reclaimer)
+        for i in 0..32400 { assert y[i].to_bits() == expect[i].to_bits() }
+    }
+}
+
+test "graph coupled return norm includes both gains and excludes one-way room sends" {
+    let g = Graph { output: 3, nodes: [
+        Node { op: .Input },
+        Node { op: .Feedback, unit: .Frames, samples: 4, a: 3, value: 0.75 },
+        Node { op: .Room, unit: .Linear, value: 0.5, a: 1 },
+        Node { op: .Feedback, unit: .Frames, samples: 2, a: 2, value: 0.5 }
+    ] }
+    assert (try compile_graph(g)) is .Err(GraphFault { issue: .Unstable, .. })
+    g.nodes[1].a = 0
+    assert (try compile_graph(g)) is .Ok
+    g.nodes[1].a = 3
+    g.nodes[2] = Node { op: .Gain, unit: .Linear, a: 1, value: 2.0 }
+    assert (try compile_graph(g)) is .Ok
+    g.nodes[2].value = -3.0
+    assert (try compile_graph(g)) is .Err(GraphFault { issue: .Unstable, .. })
+}

@@ -1,0 +1,91 @@
+namespace studio
+
+test "Clock stays armed across focus changes, receives only its source and cannot learn or monitor in the background" {
+    provide { device.Output } {
+        let s = session.Source.take(recipe_input())?
+        let .Some(q) = lab_model(s, patch(1)) else { assert false; return }
+        q.midi = true
+        q.learn = true
+        q.p.controls[0].cc = 11
+        let before = std.json.encode(q.p)
+        q.desks.performance = perform_begin(true, 100)
+        perform_blur(mut q, 120)
+        assert clock_capture(q) && q.desks.performance.waiting && !q.learn
+        let keys = device.Keyboard.new()
+        // An unopened keyboard would signal an overload if the inactive
+        // recorder accidentally sent these events to the live keyboard.
+        q.playing = true
+        q.learn = true
+        assert lab_message(mut q, mut keys, device.MidiEvent { status: 250, stamp_ns: 150, generation: 1 }, false)
+        assert lab_message(mut q, mut keys, device.MidiEvent { status: 145, a: 63, b: 120, stamp_ns: 160, generation: 1 }, false)
+        assert !lab_message(mut q, mut keys, device.MidiEvent { status: 177, a: 11, b: 0, stamp_ns: 170, generation: 1 }, false)
+        assert typed_event(mut q, 0, true, false, 175).is_none()
+        q.monitor_after = 200
+        assert !lab_message(mut q, mut keys, device.MidiEvent { status: 177, a: 12, b: 32, stamp_ns: 190, generation: 1 }, true)
+        assert q.message.is_empty() && q.learn && q.undo.is_empty() && std.json.encode(q.p) == before
+        assert lab_message(mut q, mut keys, device.MidiEvent { status: 252, stamp_ns: 210, generation: 1 }, false)
+        assert !q.desks.performance.armed && q.desks.performance.duration == 60 && q.desks.performance.channels == 3
+        assert perform_midi(q.desks.performance).is_some()
+        q.desks.performance = perform_begin(false, 300)
+        perform_blur(mut q, 320)
+        assert !q.desks.performance.armed && !clock_capture(q)
+        q.desks.performance = perform_begin(true, 400)
+        q.midi = false
+        perform_blur(mut q, 420)
+        assert !q.desks.performance.armed
+    }
+}
+
+test "typing pairs releases to their original octave, ignores unmatched ups and releases held keys before background clock capture" {
+    let s = session.Source.take(recipe_input())?
+    let .Some(q) = lab_model(s, patch(1)) else { assert false; return }
+    q.midi = true
+    q.desks.performance = perform_begin(true, 90)
+    synthetic_channel(mut q.desks.performance, 100, 250)
+    q.p.draft.note = 48
+    assert typed_event(mut q, 0, false, true, 115).is_none()
+    let .Some(down) = typed_event(mut q, 0, true, true, 120) else { assert false; return }
+    assert typed_event(mut q, 0, true, true, 122).is_none()
+    lab_change(mut q, 34)
+    let .Some(up) = typed_event(mut q, 0, false, true, 130) else { assert false; return }
+    assert down.a == 48 && up.a == 48 && up.status == 128 && q.p.draft.note == 60
+    assert typed_event(mut q, 7, true, true, 135).is_some()
+    perform_blur(mut q, 140)
+    let events = q.desks.performance.events
+    assert events.len() == 4 && events[3].status == 128 && events[3].a == 67 && events[3].stamp_ns == 40
+    assert typed_event(mut q, 7, false, true, 150).is_none() && clock_capture(q)
+}
+
+test "fresh arm excludes stale confirmation input and final-frame note still excites the voice" {
+    let p = perform_begin(false, 2000000000)
+    synthetic_channel(mut p, 1000, 145, 64, 120)
+    assert p.events.is_empty()
+    synthetic_channel(mut p, 2000000000, 145, 64, 120)
+    perform_end(mut p, 2000000000)
+    assert p.duration == 0 && p.events[0].stamp_ns == 0
+    let .Some(wav) = perform_wave(p, patch(1)) else { assert false; return }
+    let s = session.Source.take(move wav)?
+    let peak = 0.0f32
+    for i in 0..std.num.min(4096u64, s.frames()) {
+        peak = std.num.max(peak, s.original_at(i).left.abs())
+    }
+    assert peak > 0.00001f32
+    let locked = perform_begin(true, 2000)
+    synthetic_channel(mut locked, 1500, 250)
+    assert locked.waiting
+}
+
+test "Rack drums do not consume melodic channels and channel sixteen uses another MIDI port" {
+    let f = cinema.ScoreFile { schema: 1, frames: 48000, tracks: [] }
+    for i in 0..16 {
+        if i == 1 { f.tracks.push(cinema.ScoreTrack { name: "Kick", instrument: "kick", grid: "x..." }) }
+        f.tracks.push(cinema.ScoreTrack { name: "Part $i", instrument: "bell", notes: [
+            cinema.ScoreNote { at: 0, frames: 4800, midi: 48.0f32 + i.to_f32(), velocity: 1.0 }
+        ] })
+    }
+    let .Some(raw) = score_midi(f) else { assert false; return }
+    assert contains_midi(raw.view_of(), [255u8, 33, 1, 0, 0, 153, 36, 102])
+    assert contains_midi(raw.view_of(), [255u8, 33, 1, 0, 0, 145, 49, 127])
+    assert contains_midi(raw.view_of(), [255u8, 33, 1, 0, 0, 159, 62, 127])
+    assert contains_midi(raw.view_of(), [255u8, 33, 1, 1, 0, 144, 63, 127])
+}

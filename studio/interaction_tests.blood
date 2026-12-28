@@ -1,0 +1,180 @@
+namespace studio
+
+priv fn click_target(mut s: Studio, l: Layout, pt: Pair, now: f64) {
+    assert mouse_input(mut s, l, 1, pt, 1, now)
+    assert mouse_input(mut s, l, 2, pt, 1, now)
+}
+
+priv fn hit_at(l: Layout, r: Rect) -> Hit {
+    let p = middle(r)
+    hit_test(l, p.x, p.y)
+}
+
+test "all controls keep their hit targets in compact, tall and wide windows" {
+    let widths: [f64; 4] = [960.0, 1120.0, 1280.0, 1440.0]
+    let heights: [f64; 4] = [640.0, 780.0, 800.0, 900.0]
+    for w in widths {
+        for h in heights {
+            let l = layout(w, h, false)
+            for key in [Hit.Home, Hit.Play, Hit.Record, Hit.Loop, Hit.Help, Hit.Focus, Hit.Guides, Hit.Undo, Hit.Reset, Hit.Export, Hit.Sound, Hit.Damp] {
+                assert hit_at(l, key_box(l, key)) == key
+            }
+            assert l.cx - reach(l) >= 24.0 && l.cx + reach(l) <= w - 24.0
+            assert l.cy - l.r > l.bottom + 46.0 && l.cy + l.r < l.h - BAR - 46.0
+            assert hit_test(l, l.cx, l.cy) == .Surface
+            assert hit_at(l, track(l)) == .Seek
+            for i in 0..3 {
+                assert hit_at(l, catalog_item(l, i)) == surface_hit(i)
+                assert hit_at(l, pattern_item(l, i)) == pattern_hit(i)
+                assert hit_at(l, axis_track(l, i)) == axis_hit(i)
+            }
+            assert hit_at(l, pattern_item(l, 3)) == .Own
+            assert pattern_item(l, 3).y > FOOT && pattern_item(l, 3).y < l.bottom
+            assert hit_at(l, switch_box(l, 0)) == .Snap && hit_at(l, switch_box(l, 1)) == .Trace
+            for i in 0..2 {
+                let p = dial_center(l, i)
+                let expected: Hit = if i == 0 { .Tension } else { .Decay }
+                assert hit_at(l, comb_box(l, i)) == (if i == 0 { Hit.Size } else { Hit.Trail })
+                assert hit_test(l, p.x, p.y) == expected
+            }
+            let f = layout(w, h, true)
+            assert f.r > l.r && hit_at(f, key_box(f, .Focus)) == .Focus
+            assert hit_test(f, 10.0, 80.0) == .None
+        }
+    }
+}
+
+test "gesture examples stay inside the playing radius and release" {
+    for i in 0..3 {
+        let t = example(i)
+        assert t.duration > 0.0 && !t.points[t.points.len() - 1].down
+        for p in t.points { assert p.x * p.x + p.y * p.y <= 1.0 }
+        for j in 0..=180 {
+            let u = j.to_f64() / 180.0
+            for k in 0..=40 {
+                let f = silk_point(row(0.0, 0.0, 1.0, 1.0), i, 0.3, -0.4, 0.41, 1.0, 0.5, 0.5, u, k.to_f64() / 40.0)
+                assert f.x >= 0.0 && f.x <= 1.0 && f.y > 0.0 && f.y < 1.0
+            }
+        }
+    }
+}
+
+test "record replay and scrub survive switching away from my take" {
+    let l = layout(WIDTH, HEIGHT, false)
+    let s = initial()
+    click_target(mut s, l, middle(key_box(l, .Record)), 2.0)
+    let a = Pair { x: l.cx - reach(l) * 0.5, y: l.cy }
+    let b = Pair { x: l.cx + reach(l) * 0.5, y: l.cy }
+    assert mouse_input(mut s, l, 1, a, 1, 2.5)
+    assert mouse_input(mut s, l, 6, b, 1, 3.5)
+    assert mouse_input(mut s, l, 2, b, 1, 3.75)
+    click_target(mut s, l, middle(key_box(l, .Record)), 4.0)
+    assert s.pattern == 3 && s.take.duration == 2.0
+    click_target(mut s, l, middle(pattern_item(l, 1)), 5.0)
+    assert s.pattern == 1 && has_take(s)
+    click_target(mut s, l, middle(pattern_item(l, 3)), 6.0)
+    assert s.pattern == 3 && s.take.duration == 2.0
+    click_target(mut s, l, middle(key_box(l, .Play)), 7.0)
+    advance(mut s, 7.5)
+    assert visible_gesture(s).x == -0.5 && s.take.playing
+    click_target(mut s, l, middle(track(l)), 8.5)
+    assert !s.take.playing && s.take.head == 1.0
+    assert visible_gesture(s).x == 0.0 && visible_gesture(s).contact
+}
+
+test "undo after recording over a playing take never resumes a stale clock" {
+    let s = initial()
+    record(mut s, 1.0)
+    record(mut s, 3.0)
+    play(mut s, 4.0)
+    record(mut s, 4.5)
+    record(mut s, 9.0)
+    assert s.take.duration == 4.5
+    undo(mut s, 15.0)
+    advance(mut s, 17.0)
+    assert !s.take.playing && s.take.head == 0.0 && s.take.duration == 2.0
+    undo(mut s, 20.0)
+    assert !s.take.playing && s.take.duration == 4.5
+}
+
+test "stray key-up cannot stop playback and looping preserves overshoot" {
+    let s = initial()
+    assert key_input(mut s, 49, true, false, 0, 0.0)
+    assert key_input(mut s, 36, true, false, 0, 0.5)
+    assert key_input(mut s, 49, true, true, 0, 0.6)
+    assert key_input(mut s, 49, false, false, 0, 0.75)
+    assert s.take.playing && !s.g.space && s.g.count == 1
+    act(mut s, .Loop, 1.0)
+    advance(mut s, 18.75)
+    assert s.take.head == 0.25 && s.take.playing
+    assert key_input(mut s, 124, true, false, 0x80000, 18.8)
+    assert !s.take.playing && s.take.head == 0.35
+}
+
+test "focus and help cancel a pending click and never leave a captured control" {
+    let s = initial()
+    let l = layout(WIDTH, HEIGHT, false)
+    let p = middle(key_box(l, .Record))
+    assert mouse_input(mut s, l, 1, p, 1, 1.0)
+    act(mut s, .Help, 1.1)
+    assert s.help && s.captured == .None
+    assert key_input(mut s, 53, true, false, 0, 1.2)
+    assert !mouse_input(mut s, l, 2, p, 1, 1.3)
+    assert !s.take.recording && !s.help
+    let xy = Pair { x: l.cx, y: l.cy }
+    record(mut s, 2.0)
+    assert mouse_input(mut s, l, 1, xy, 1, 2.1)
+    act(mut s, .Focus, 2.2)
+    assert s.focus && !pressed(s.g) && s.captured == .None
+    assert !take_sample(s.take).down
+    lost_focus(mut s, 2.4)
+    assert !s.take.recording
+}
+
+test "queued input keeps its timestamp even after the display clock advanced" {
+    let t = Take {}
+    take_record(mut t, 10.0, 0.0, 0.0, false)
+    take_tick(mut t, 10.5)
+    take_push(mut t, 10.125, 0.5, 0.0, true)
+    take_push(mut t, 10.25, 0.25, 0.5, false)
+    assert t.head == 0.5 && t.points.len() == 3
+    assert t.points[1].at == 0.125 && t.points[2].at == 0.25
+    take_stop(mut t, 11.0)
+    take_seek(mut t, 0.2)
+    assert take_sample(t).down
+}
+
+test "dials clamp and reset, switches toggle, sliders remain inside the disc" {
+    let s = initial()
+    let l = layout(MIN_W, MIN_H, false)
+    let dial = dial_center(l, 0)
+    assert mouse_input(mut s, l, 1, dial, 1, 1.0)
+    assert mouse_input(mut s, l, 2, Pair { x: dial.x, y: dial.y + 220.0 }, 1, 1.1)
+    assert s.v.tension == 1.0
+    assert mouse_input(mut s, l, 1, dial, 2, 1.3)
+    assert s.v.tension == Visual {}.tension
+    click_target(mut s, l, middle(switch_box(l, 0)), 2.0)
+    click_target(mut s, l, middle(switch_box(l, 1)), 2.5)
+    assert s.v.snap && !s.v.trace
+    for i in 0..3 {
+        let b = axis_track(l, i)
+        click_target(mut s, l, Pair { x: b.x + b.w * 0.87, y: middle(b).y }, 3.0)
+        assert distance(s.g) <= 1.00001
+    }
+    assert percent(distance(s.g)) == 90
+    assert key_input(mut s, 30, true, false, 0x20000, 3.2)
+    assert percent(s.v.trail) == 65
+}
+
+test "very short motion uses the same time scale when drawing and seeking" {
+    assert seconds_text(0.75) == "0.75s" && seconds_text(2.025) == "2.025s"
+    assert seconds_text(1.01) == "1.01s" && timestamp(9.10 - 8.0) == "00:01.100"
+    let s = initial()
+    let l = layout(MIN_W, MIN_H, false)
+    record(mut s, 0.0)
+    record(mut s, 0.05)
+    let end = middle(scrub_frame(l, s.take))
+    jump(mut s, 0.0)
+    click_target(mut s, l, end, 1.0)
+    assert (s.take.head - 0.05).abs() <= 0.0001
+}

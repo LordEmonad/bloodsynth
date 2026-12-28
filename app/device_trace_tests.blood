@@ -1,0 +1,28 @@
+namespace bloodsynth
+
+// A replay of the aggregate span for each unit lifetime. The device report
+// records the extremes and sum, so the original order cannot be reconstructed.
+test "the 100 measured client spans retain their engine length after repartitioning" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/device.csv")? }
+    let rows: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("cycle,") || line.is_empty() { continue }
+        let c = line.split(",")
+        assert c.len() == 9
+        let n: [u64; 9] = [0u64; 9]
+        for k in 0..9 { n[k] = std.num.parse_u64(c[k]) ?? std.u64.MAX }
+        rows += 1
+        assert n[0] == rows && n[1] > 0 && n[1] < 1000
+        assert n[3] == 470 && n[4] == 471 && n[5] == 0
+        assert n[2] >= n[1] * n[3] && n[2] <= n[1] * n[4]
+        assert n[7] > 0 && n[8] >= n[7] && n[8] < std.u64.MAX
+        let longer = n[2] - n[1] * n[3]
+        let .Some(clock) = engine.ClientClock.new(44100u32) else { assert false; return }
+        let frames: u64 = 0
+        for i in 0..n[1] {
+            frames += clock.advance(if i < longer { 471u32 } else { 470u32 })
+        }
+        assert frames == n[6] && frames == n[2] * 48000 / 44100
+    }
+    assert rows == 100
+}

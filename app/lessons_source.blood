@@ -1,0 +1,134 @@
+namespace bloodsynth
+
+priv const LESSON_FRAMES: u64 = 120000
+priv const RADIAN: f64 = 0.0001308996938995747
+
+// A compact pressure pulse excites two independently damped body modes.
+// A late, lower right reflection belongs to the room, not the next strike.
+priv fn contact(mut pcm: [f32], at: u64, hz: f64, level: f64, seconds: f64) {
+    let n = std.num.min(LESSON_FRAMES - at, (seconds * 336000.0).to_u64())
+    let loss = std.f64.exp(-1.0 / (48000.0 * seconds))
+    let body = level
+    let fast = level
+    for i in 0..n {
+        let phase = RADIAN * i.to_f64() * hz
+        let direct = body * std.f64.sin(phase) + fast * (0.36 * std.f64.cos(phase * 2.53) + 0.18 * std.f64.sin(phase * 5.73))
+        let j = 2 * (at + i)
+        pcm[j] += direct.to_f32()
+        pcm[j + 1] += (direct * 0.81).to_f32()
+        if j + 749 < pcm.len { pcm[j + 749] += (direct * 0.22).to_f32() }
+        body *= loss
+        fast *= loss * loss * loss * loss
+    }
+}
+
+priv fn window_at(i: u64, start: u64, count: u64) -> f64 {
+    if i < start || i >= start + count { return 0.0 }
+    let x = (i - start).to_f64() / count.to_f64()
+    0.5 - 0.5 * std.f64.cos(6.283185307179586 * x)
+}
+
+priv fn effects_hits(r: LessonRecipe, mut data: [f32]) {
+    if r.lesson == 1 {
+        contact(mut data, 3600, 287.0, 0.24, 0.022)
+        contact(mut data, 3988, 861.0, 0.06, 0.018)
+        contact(mut data, 60576, 181.0, 0.12, 0.015)
+    } else if r.lesson == 3 {
+        contact(mut data, 4800, 1210.0, 0.07, 0.025)
+        for at in [25120u64, 34080u64, 44260u64, 53320u64, 62400u64, 73840u64, 84880u64, 95140u64] {
+            contact(mut data, at, 169.0, 0.14, 0.065)
+            contact(mut data, at + 261, 672.0, 0.055, 0.021)
+        }
+    } else if r.lesson == 4 {
+        for at in [8160u64, 34080u64, r.cue] {
+            let last = at == r.cue
+            contact(mut data, at, if last { 118.0 } else { 94.0 }, if last { r.force * 0.33 } else { 0.33 }, 0.041)
+            contact(mut data, at + 292, 517.0, 0.086, 0.007)
+            contact(mut data, at + (if last { 2688 } else { 4896 }), 159.0, 0.16, 0.031)
+        }
+    } else if r.lesson == 5 {
+        for at in [7200u64, 23400u64, 37200u64, 48600u64, 57600u64, 64200u64, 69600u64, 74160u64, 77880u64] {
+            let speed = at.to_f64() / 84000.0
+            contact(mut data, at, 1440.0, 0.24 - speed * 0.13, 0.009)
+            contact(mut data, at + 276, 802.0, 0.084, 0.013)
+        }
+        contact(mut data, r.cue, 142.0, r.force * 0.46, 0.07)
+        contact(mut data, r.cue + 204, 510.0, r.force * 0.21, 0.036)
+    } else if r.lesson == 6 {
+        contact(mut data, 4500, 619.0, 0.09, 0.013)
+        contact(mut data, 111000, 431.0, 0.075, 0.02)
+    } else if r.lesson == 7 {
+        contact(mut data, 9600, 653.0, 0.146, 0.031)
+        contact(mut data, 11040, 1460.0, 0.094, 0.009)
+        contact(mut data, r.cue, 88.0, r.force * 0.53, 0.119)
+        contact(mut data, r.cue + 39, 194.0, r.force * 0.23, 0.097)
+        contact(mut data, r.cue + 588, 540.0, r.force * 0.19, 0.053)
+    } else if r.lesson == 8 {
+        for at in [3400u64, 9500u64, 17200u64, 28200u64, 44800u64] {
+            contact(mut data, at, 212.0, 0.183, 0.075)
+        }
+    }
+}
+
+priv fn source_texture(r: LessonRecipe, i: u64, hi: f64, low: f64, mut phase: f64) -> f64 {
+    let x = i.to_f64() * RADIAN
+    if r.lesson == 1 {
+        let a = window_at(i, r.cue, 39200)
+        let b = window_at(i, 65800, 34100)
+        let hz = 247.0 + 144.0 * a - 82.0 * b + 17.0 * std.f64.sin(x * 21.0) + 12.0 * hi
+        phase += RADIAN * hz
+        let squeal = std.f64.sin(phase) + 0.29 * std.f64.sin(phase * 3.0) + 0.16 * std.f64.sin(phase * 4.0)
+        return (a + b * 0.68) * r.force * (0.28 * squeal + 0.04 * hi)
+    }
+    if r.lesson == 3 {
+        let motor = std.num.clamp((i.to_f64() - 17000.0) / 16000.0, 0.0, 1.0) *
+            std.num.clamp((107000.0 - i.to_f64()) / 16000.0, 0.0, 1.0)
+        phase += RADIAN * (33.0 + 26.0 * motor)
+        let gull = window_at(i, r.cue, 21000)
+        return motor * (0.083 * std.f64.sin(phase) + 0.026 * std.f64.sin(phase * 3.0) + 0.077 * low) +
+            0.13 * r.force * gull * std.f64.sin(1860.0 * x + 4.3 * std.f64.sin(19.0 * x))
+    }
+    if r.lesson == 4 {
+        let cloth = window_at(i, 57600, 10080) + window_at(i, 29800, 6900) + window_at(i, 1300, 7000)
+        let scuff = window_at(i, r.cue + 2688, 9890)
+        return cloth * (0.087 * low + 0.019 * hi) + scuff * (0.036 * hi + 0.14 * low)
+    }
+    if r.lesson == 5 {
+        let spin = window_at(i, 20000, 64000)
+        return spin * (0.021 * hi + 0.112 * low)
+    }
+    if r.lesson == 6 {
+        let ask = window_at(i, 12500, 34400)
+        let reply = window_at(i, r.cue, 25000)
+        let intake = window_at(i, 53100, 9900)
+        phase += RADIAN * (148.0 + 91.0 * ask + 34.0 * reply + 9.0 * hi)
+        let breath = 0.045 * hi + 0.32 * low
+        return (ask + r.force * reply) * (0.16 * std.f64.sin(phase) + 0.054 * std.f64.sin(phase * 2.0) + breath) +
+            0.46 * intake * breath
+    }
+    if r.lesson == 7 {
+        let swing = window_at(i, 18400, r.cue - 18400)
+        return swing * (0.17 * low + 0.012 * hi + 0.024 * std.f64.sin(x * 461.0 + 3.0 * std.f64.sin(7.0 * x)))
+    }
+    let breath = window_at(i, r.cue, 21100)
+    return breath * r.force * (0.09 * hi + 0.39 * low + 0.041 * std.f64.sin(156.0 * x))
+}
+
+priv fn field_source(r: LessonRecipe) -> Vec<f32> {
+    let out = Vec.filled<f32>(2 * LESSON_FRAMES, 0.0)
+    effects_hits(r, mut out[0..240000])
+    let seed = r.seed
+    let air = 0.0
+    let phase = 0.0
+    for i in 0..LESSON_FRAMES {
+        seed = (seed * 48271) % 2147483647
+        let raw = seed.to_f64() / 1073741824.0 - 1.0
+        air += (raw - air) * 0.085
+        let direct = source_texture(r, i, raw - air, air, mut phase)
+        let bed = 0.012 * air + 0.002 * std.f64.sin(48.0 * i.to_f64() * RADIAN)
+        let fade = std.num.min(1.0, std.num.min(i, LESSON_FRAMES - i - 1).to_f64() / 720.0)
+        out[2 * i] = ((out[2 * i].to_f64() + direct + bed) * fade).to_f32()
+        out[2 * i + 1] = ((out[2 * i + 1].to_f64() + direct * 0.89 + bed + 0.001 * raw) * fade).to_f32()
+    }
+    out
+}

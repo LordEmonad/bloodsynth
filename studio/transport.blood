@@ -1,0 +1,241 @@
+namespace studio
+
+@derive(Copy)
+priv struct Visual {
+    size: f64 = 0.56
+    tension: f64 = 0.43
+    decay: f64 = 0.65
+    trail: f64 = 0.6
+    snap: bool = false
+    trace: bool = true
+    guides: bool = false
+    hover: Hit = .None
+}
+
+priv struct Studio {
+    finger: Finger = Finger {}
+    lesson: Lesson = Lesson {}
+    attempt_id: str = ""
+    g: Gesture = Gesture {}
+    v: Visual = Visual {}
+    mode: u64 = 0
+    pattern: u64 = 0
+    take: Take = Take {}
+    kept: Take = Take {}
+    previous: Take = Take {}
+    looped: bool = false
+    focus: bool = false
+    help: bool = false
+    launcher: bool = false
+    project_label: str = ""
+    tool: u64 = 1
+    tool_down: u64 = 0
+    captured: Hit = .None
+    start_y: f64 = 0.0
+    start_value: f64 = 0.0
+    history: Vec<Knot> = []
+    reduced: bool = false
+    showing_take: bool = false
+    ended_at: f64 = -1.0
+    revision: u64 = 0
+    sound: bool = false
+    exporting: bool = false
+    pcm24: bool = false
+    material: bool = false
+    keeping: bool = false
+    armed: bool = false
+    pending: bool = false
+    dimmed: bool = false
+    directing: bool = false
+    shaping: bool = false
+    destination: u64 = 0
+    sourcing: bool = false
+    rig: resonance.Rig = resonance.Rig {}
+    comparing: bool = false
+    saved: u64 = 0
+    notice: str = ""
+    document: u64 = 0
+    fault: i32 = 0
+    silences: u64 = 0
+    aim_x: f64 = 0.0
+    aim_y: f64 = 0.0
+}
+
+priv fn surface_name(mode: u64) -> str {
+    if mode == 0 { "Bloom" } else if mode == 1 { "Orbit" } else { "Fold" }
+}
+
+priv fn pattern_name(i: u64) -> str {
+    if i == 0 { "Spiral" } else if i == 1 { "Figure eight" } else if i == 2 { "Ripple" } else { "My take" }
+}
+
+// The glyph, the plotted path and playback use one set of gesture equations.
+// Samples describe motion, not synthesized or recorded audio.
+priv fn example_point(i: u64, t: f64) -> Knot {
+    let angle = t * TAU
+    if i == 0 {
+        let r = 0.91 * std.f64.sin(angle * 0.5)
+        return Knot { at: 6.0 * t, x: r * std.f64.cos(angle * 3.5), y: r * std.f64.sin(angle * 3.5), down: t < 1.0 }
+    }
+    if i == 1 {
+        return Knot { at: 4.0 * t, x: 0.81 * std.f64.sin(angle * 2.0), y: 0.53 * std.f64.sin(angle * 4.0), down: t < 1.0 }
+    }
+    let phase = t * 6.0 - (t * 6.0).floor()
+    let r = 0.28 + 0.54 * std.f64.sin(phase * TAU * 0.5)
+    Knot { at: 3.0 * t, x: r * std.f64.cos(angle), y: r * std.f64.sin(angle), down: phase < 0.72 && t < 1.0 }
+}
+
+priv fn example(i: u64) -> Take {
+    let t = Take { name: pattern_name(i) }
+    for j in 0..=480 { t.points.push(example_point(i, j.to_f64() / 480.0)) }
+    t.duration = t.points[480].at
+    t
+}
+
+priv fn initial() -> Studio { Studio { take: example(0) } }
+priv fn pressed(g: Gesture) -> bool { g.contact || g.space }
+priv fn has_take(s: Studio) -> bool { s.pattern == 3 || !s.kept.points.is_empty() }
+
+priv fn visible_gesture(s: Studio) -> Gesture {
+    if !s.showing_take { return s.g }
+    let point = take_sample(s.take)
+    let count: u64 = 0
+    let contact = false
+    for p in s.take.points {
+        if p.at > s.take.head { break }
+        if p.down && !contact { count += 1 }
+        contact = p.down
+    }
+    Gesture { x: point.x, y: point.y, contact: point.down, pressure: point.pressure, sliding: point.down && s.take.playing, count }
+}
+
+priv fn stop_motion(mut s: Studio, now: f64) {
+    take_stop(mut s.take, now)
+    s.showing_take = false
+    s.ended_at = -1.0
+    s.history.clear()
+    release(mut s.g)
+}
+
+priv fn choose(mut s: Studio, i: u64, now: f64) {
+    if s.take.recording || (i == 3 && !has_take(s)) { return }
+    stop_motion(mut s, now)
+    if s.pattern == 3 { s.kept = std.mem.replace(mut s.take, Take {}) }
+    s.take = if i == 3 { std.mem.replace(mut s.kept, Take {}) } else { example(i) }
+    s.pattern = i
+    take_seek(mut s.take, 0.0)
+    s.revision += 1
+}
+
+priv fn record(mut s: Studio, now: f64) {
+    s.saved = 0
+    let stopping = s.take.recording
+    take_stop(mut s.take, now)
+    if !stopping {
+        if s.pattern == 3 { s.previous = std.mem.replace(mut s.take, Take {}) }
+        else if !s.kept.points.is_empty() { s.previous = std.mem.replace(mut s.kept, Take {}) }
+        s.pattern = 3
+        s.showing_take = false
+        s.history.clear()
+        take_record(mut s.take, now, s.g.x, s.g.y, pressed(s.g))
+        s.take.points[0].pressure = s.g.pressure
+    }
+    s.revision += 1
+}
+
+priv fn undo(mut s: Studio, now: f64) {
+    if s.take.recording || s.previous.points.is_empty() { return }
+    if s.pattern != 3 { choose(mut s, 3, now) }
+    stop_motion(mut s, now)
+    let other = std.mem.replace(mut s.previous, Take {})
+    s.previous = std.mem.replace(mut s.take, move other)
+    take_seek(mut s.take, 0.0)
+    s.revision += 1
+}
+
+priv fn play(mut s: Studio, now: f64) {
+    if s.take.recording { record(mut s, now); return }
+    if s.take.playing { take_stop(mut s.take, now); return }
+    release(mut s.g)
+    s.history.clear()
+    take_play(mut s.take, now)
+    s.ended_at = -1.0
+    s.showing_take = true
+}
+
+priv fn jump(mut s: Studio, seconds: f64) {
+    if s.take.recording { return }
+    s.silences += 1
+    release(mut s.g)
+    s.history.clear()
+    take_seek(mut s.take, seconds)
+    s.ended_at = -1.0
+    s.showing_take = true
+}
+
+priv fn advance(mut s: Studio, now: f64) {
+    let was_recording = s.take.recording
+    let running = s.take.playing
+    let replay = running && s.looped
+    take_tick(mut s.take, now)
+    if running && !s.take.playing && !replay { s.ended_at = now }
+    if was_recording && !s.take.recording { s.revision += 1 }
+    if replay && !s.take.playing && s.take.duration > 0.0 {
+        let elapsed = s.take.offset + now - s.take.started
+        let n = (elapsed / s.take.duration).floor()
+        take_seek(mut s.take, elapsed - s.take.duration * n)
+        take_play(mut s.take, now)
+    }
+}
+
+priv fn changed(mut s: Studio, now: f64) {
+    let step = s.lesson.step
+    lesson_input(mut s.lesson, s.g, now)
+    if step != s.lesson.step { s.revision += 1 }
+    if s.take.playing { take_stop(mut s.take, now) }
+    s.showing_take = false
+    let down = pressed(s.g)
+    let was_recording = s.take.recording
+    take_force(mut s.take, now, s.g.x, s.g.y, down, s.g.pressure)
+    if was_recording && !s.take.recording { s.revision += 1 }
+    if s.history.len() >= 1024 { s.history = s.history.slice(512, 1024) }
+    s.history.push(Knot { at: now, x: s.g.x, y: s.g.y, down, pressure: s.g.pressure })
+}
+
+priv fn reset(mut s: Studio, now: f64) {
+    s.silences += 1
+    s.captured = .None
+    s.g = Gesture {}
+    s.saved = 0
+    changed(mut s, now)
+    s.history.clear()
+}
+
+priv fn cancel_capture(mut s: Studio, now: f64) {
+    if s.g.contact { s.g.contact = false; s.g.pressure = 0.0; s.g.sliding = s.g.space; changed(mut s, now) }
+    s.captured = .None
+    s.v.hover = .None
+}
+
+priv fn lost_focus(mut s: Studio, now: f64) {
+    s.launcher = false
+    s.tool_down = 0
+    s.finger.enabled = false
+    s.lesson.moving = false
+    s.silences += 1
+    s.ended_at = -1.0
+    s.history.clear()
+    if pressed(s.g) { release(mut s.g); changed(mut s, now) }
+    s.captured = .None
+    s.v.hover = .None
+    if s.take.recording { record(mut s, now) }
+    if s.take.playing { take_stop(mut s.take, now) }
+}
+
+
+// On natural completion the transport holds its endpoint, but a ringing
+// surface and the last bit of trail can still settle. Scrubbing stays still.
+priv fn visual_head(s: Studio, now: f64) -> f64 {
+    let tail = if s.ended_at >= 0.0 { std.num.max(0.0, now - s.ended_at) } else { 0.0 }
+    s.take.head + tail
+}

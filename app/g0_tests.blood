@@ -1,0 +1,90 @@
+/// Replay recorded evidence without opening Core Audio. A receiver reading
+/// 44,100 client frames/s on this 48,000 hardware route must carry the
+/// fractional 0.4 frame per 512-frame interval across successive callbacks.
+namespace bloodsynth
+
+priv fn recorded(v: str) -> u64 {
+    let n = std.num.parse_u64(v) ?? std.u64.MAX
+    assert n != std.u64.MAX
+    n
+}
+
+priv fn validate_span(data: Vec<str>, offset: u64) {
+    assert data.len() == offset + 28
+    let n = recorded(data[offset + 4])
+    let frames = recorded(data[offset + 5])
+    assert recorded(data[offset]) == 44100 && recorded(data[offset + 1]) == 512
+    assert recorded(data[offset + 2]) == 470 && recorded(data[offset + 3]) == 471
+    assert n > 1 && frames >= n * 470 && frames <= n * 471
+    let observed = frames.to_f64() / n.to_f64()
+    let expected = 512.0 * 44100.0 / 48000.0
+    assert (observed - expected).abs() <= 1.00001 / n.to_f64()
+    assert recorded(data[offset + 6]) > 0 && recorded(data[offset + 7]) >= recorded(data[offset + 6])
+    for i in [11u64, 12u64, 13u64, 14u64, 24u64, 25u64] { assert data[offset + i] == "0" }
+    for i in 20..=23 { assert data[offset + i] == "1" }
+}
+
+test "G0 measured restarts account for every unit and client span" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/muted-restarts.csv")? }
+    let n = 0u64
+    let callbacks = 0u64
+    let frames = 0u64
+    for line in text.lines() {
+        if line.starts_with("cycle,") || line.is_empty() { continue }
+        let c = line.split(",")
+        validate_span(c, 6)
+        n += 1
+        assert recorded(c[0]) == n && c[1] == "true" && c[4] == "0" && c[5] == "true"
+        assert recorded(c[2]) > 0 && recorded(c[3]) > 0
+        assert c[21] == "1" && c[22] == "1" && c[23] == "0" && c[24] == c[25]
+        callbacks += recorded(c[10])
+        frames += recorded(c[11])
+    }
+    assert n == 100 && callbacks == 964 && frames == 453480
+}
+
+test "the stress capture saturates, acknowledges the cut and accepts a fresh contact" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/studio-stress.csv")? }
+    let names: Vec<str> = ["drag", "resize", "seek", "hold", "panic", "recover", "focus"]
+    let n = 0u64
+    let callbacks = 0u64
+    let sent = 0u64
+    let dropped = 0u64
+    let cut = 0u64
+    let elapsed = 0u64
+    for line in text.lines() {
+        if line.starts_with("phase,") || line.is_empty() { continue }
+        let c = line.split(",")
+        validate_span(c, 5)
+        assert c[0] == names[n] && recorded(c[1]) == (n + 1) * 30
+        assert recorded(c[9]) > callbacks
+        callbacks = recorded(c[9])
+        let admitted = recorded(c[20])
+        let retired = recorded(c[21])
+        let rejected = recorded(c[22])
+        let cutoff = recorded(c[23])
+        assert recorded(c[4]) > elapsed && admitted >= sent && retired <= admitted
+        assert recorded(c[3]) == (if n < 2 { 0u64 } else { 10u64 })
+        if n < 4 { assert rejected == 0 }
+        if n == 2 {
+            assert (cutoff >> 32) == 10 && c[23] == c[24]
+            assert (cutoff & 0xFFFF_FFFFu64) <= admitted
+        }
+        if n == 4 {
+            assert rejected > 0 && admitted > sent && admitted - sent + rejected == 256
+        }
+        if n == 4 || n == 6 {
+            assert (cutoff >> 32) == (cut >> 32) + 1
+            assert (cutoff & 0xFFFF_FFFFu64) == admitted && c[23] == c[24] && retired == admitted
+        }
+        if n == 5 { assert admitted > sent && retired > sent && cutoff == cut }
+        if n >= 5 { assert rejected == dropped }
+        if n == 6 { assert c[2] == "31" && admitted == sent }
+        sent = admitted
+        dropped = rejected
+        cut = cutoff
+        elapsed = recorded(c[4])
+        n += 1
+    }
+    assert n == 7
+}

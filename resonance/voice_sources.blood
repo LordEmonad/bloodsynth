@@ -1,0 +1,142 @@
+namespace resonance
+
+/// Two separately bandlimited spectral layers and their tangents. A cubic
+/// phase interpolator preserves waveform slope across all 256 table cells.
+@repr(C)
+@derive(Copy)
+priv struct MorphCell {
+    reed: f32 = 0.0
+    reed_slope: f32 = 0.0
+    air: f32 = 0.0
+    air_slope: f32 = 0.0
+}
+
+priv fn morph_cell(t: f64) -> MorphCell {
+    let w = TURN * t
+    let scale = TURN / 256.0
+    MorphCell {
+        reed: (0.49 * std.f64.sin(2.0 * w) - 0.32 * std.f64.sin(3.0 * w)).to_f32(),
+        reed_slope: (scale * (0.98 * std.f64.cos(2.0 * w) - 0.96 * std.f64.cos(3.0 * w))).to_f32(),
+        air: (0.34 * std.f64.sin(5.0 * w) + 0.16 * std.f64.sin(7.0 * w)).to_f32(),
+        air_slope: (scale * (1.70 * std.f64.cos(5.0 * w) + 1.12 * std.f64.cos(7.0 * w))).to_f32()
+    }
+}
+
+@inline
+priv fn hermite(a: f32, b: f32, m: f32, n: f32, t: f64) -> f64 {
+    let delta = b.to_f64() - a.to_f64()
+    let slope = m.to_f64()
+    let correction = slope + n.to_f64() - 2.0 * delta
+    a.to_f64() + t * (slope + t * (delta - slope + (t - 1.0) * correction))
+}
+
+@inline
+priv fn morph(t: f64, step: f64, index: f64, cells: [MorphCell], scalar: bool) -> f64 {
+    let reed = 4.0 * index * (1.0 - index) * headroom(step * 3.0)
+    let air = index * index * headroom(step * 7.0)
+    if scalar {
+        let w = TURN * t
+        return reed * (0.49 * std.f64.sin(2.0 * w) - 0.32 * std.f64.sin(3.0 * w)) +
+            air * (0.34 * std.f64.sin(5.0 * w) + 0.16 * std.f64.sin(7.0 * w))
+    }
+    let x = t * 256.0
+    let i = std.num.min(x.to_u64(), 255u64)
+    let u = x - i.to_f64()
+    let a = cells[i]
+    let b = cells[i + 1]
+    reed * hermite(a.reed, b.reed, a.reed_slope, b.reed_slope, u) +
+        air * hermite(a.air, b.air, a.air_slope, b.air_slope, u)
+}
+
+// Interpolate neighboring samples in a 512-cell sine table. The sin'' = -sin
+// correction cancels the leading curvature error of linear interpolation.
+@inline
+priv fn basic_sine(table: [f32], t: f64, scalar: bool) -> f64 {
+    if scalar { return std.f64.sin(TURN * t) }
+    let x = t * 512.0
+    let i = std.num.min(511u64, x.to_u64())
+    let u = x - i.to_f64()
+    let a = table[i].to_f64()
+    let b = table[i + 1].to_f64()
+    (a + u * (b - a)) * (1.0 + 0.00007529910584327208 * u * (1.0 - u))
+}
+
+@inline
+priv fn phase_step(x: f64) -> f64 { if x >= 1.0 { x - 1.0 } else { x } }
+
+@inline
+priv fn wrap_mod(x: f64) -> f64 { if x < 0.0 { x + 1.0 } else { phase_step(x) } }
+
+/// A short Fourier sum replaces jump correction in the upper register.
+/// At the crossfade start the highest possible partial is the sixth.
+priv fn upper_saw(t: f64, step: f64, table: [f32], scalar: bool) -> f64 {
+    let first = basic_sine(table, t, scalar)
+    let factor = 2.0 * basic_sine(table, phase_step(t + 0.25), scalar)
+    let sum = first * headroom(step)
+    let previous = 0.0
+    let last = first
+    for i in 2..7 {
+        let h = i.to_f64()
+        let gain = headroom(step * h)
+        if gain == 0.0 { break }
+        let next = factor * last - previous
+        sum += next * gain / h
+        previous = last
+        last = next
+    }
+    -0.6366197723675814 * sum
+}
+
+@inline
+priv fn clean_saw(t: f64, step: f64, table: [f32], scalar: bool) -> f64 {
+    if step <= 0.07 { return ramp(t, step) }
+    let upper = upper_saw(t, step, table, scalar)
+    if step >= 0.10 { return upper }
+    let a = ramp(t, step)
+    a + (upper - a) * ((step - 0.07) / 0.03)
+}
+
+@inline
+priv fn clean_pulse(t: f64, step: f64, duty: f64, table: [f32], scalar: bool) -> f64 {
+    if step <= 0.07 { return pulse_wave(t, step, duty) }
+    clean_saw(wrap_mod(t - duty), step, table, scalar) - clean_saw(t, step, table, scalar)
+}
+
+/// Evaluate a bank of twelve partials in one recurrence. The overtone
+/// envelope favours odd modes at low pressure and even ones with slide.
+priv fn additive(table: [f32], t: f64, step: f64, odd: f64, even: f64, scalar: bool) -> f64 {
+    let fundamental = basic_sine(table, t, scalar)
+    let factor = 2.0 * basic_sine(table, phase_step(t + 0.25), scalar)
+    let previous = 0.0
+    let last = fundamental
+    let sum = fundamental * 0.58
+    for i in 2..13 {
+        let h = i.to_f64()
+        let band = headroom(h * step)
+        if band == 0.0 { break }
+        let next = if scalar { std.f64.sin(TURN * t * h) } else { factor * last - previous }
+        let gain = if i % 2 == 0 { even } else { odd }
+        sum += next * gain * band / h
+        previous = last
+        last = next
+    }
+    sum
+}
+
+/// Four operators. D frequency-modulates B and phase-modulates C. C and B
+/// form a cascade into A. The inner pair fades sooner than the carrier.
+@inline
+priv fn modulation(mut op: Operators, table: [f32], step: f64, depth: f64,
+    color: f64, scalar: bool) -> f64 {
+    let outer = depth * std.num.clamp(1.45 - 16.0 * step, 0.0, 1.0)
+    let inner = outer * std.num.clamp(1.35 - 30.0 * step, 0.0, 1.0)
+    let d = basic_sine(table, op.d, scalar)
+    let c = basic_sine(table, wrap_mod(op.c + 0.13 * inner * d), scalar)
+    let b = basic_sine(table, wrap_mod(op.b + 0.22 * inner * c), scalar)
+    let a = basic_sine(table, wrap_mod(op.a + 0.36 * outer * b), scalar)
+    op.a = phase_step(op.a + step)
+    op.b = phase_step(op.b + step * (2.0 + 0.34 * inner * d))
+    op.c = phase_step(op.c + step * (1.0 + 0.41 * color))
+    op.d = cycle(op.d + step * (3.0 + color))
+    a
+}

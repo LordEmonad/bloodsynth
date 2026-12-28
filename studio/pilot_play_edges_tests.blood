@@ -1,0 +1,65 @@
+namespace studio
+
+test "Director preserves a Night Wing gesture title and rejects unrelated path fields" {
+    provide { std.sys.Host } {
+        let d = play_empty()
+        let step = PilotStep { op: "gesture.path", name: "Claw on the sill",
+            values: [0.0,-0.74,0.08,0.0,70.0,-0.71,0.08,0.3,610.0,0.65,-0.17,0.0] }
+        assert pilot_play(mut d,step)
+        assert d.s.take.name == "Claw on the sill" && d.s.take.points.len() == 3
+        step.input = "forge"
+        assert !pilot_play(mut d,step)
+    }
+}
+
+test "Director rejects out of range project data and can replace, remove and rebuild tracks" {
+    provide { std.sys.Host } {
+        let d = play_empty()
+        for invalid in [
+            PilotStep { op: "rack.use", name: "score" },
+            PilotStep { op: "score.settings", values: [100.0,1000.0,200.0,50.0,0.0] },
+            PilotStep { op: "score.notes", name: "drum", values: [0.0,1.0,64.0,0.8] },
+            PilotStep { op: "score.grid", name: "kick", text: "x", values: [129.0,0.0] },
+            PilotStep { op: "score.grid", name: "ghost", text: "x" },
+            PilotStep { op: "rack.control", name: "pan", value: 1.01 },
+            PilotStep { op: "gesture.path", values: [0.0,0.0,0.0,0.3,200.0,0.0,0.0,0.4] },
+            PilotStep { op: "gesture.controls", values: [0.2,0.1,0.7,1.1] },
+            PilotStep { op: "rig.set", values: [0.0,0.0,-0.1,0.2,0.4] },
+            PilotStep { op: "midi.notes", index: 14, values: [120000.0,5.0,64.0,110.0] }
+        ] {
+            assert !pilot_play(mut d, invalid)
+            assert d.work.desks.rack_state.is_none()
+        }
+        assert pilot_play(mut d, PilotStep { op: "rack.control", name: "tempo", value: 123.0 })
+        assert pilot_play(mut d, PilotStep { op: "score.grid", name: "kick", text: "x.", values: [2.0,0.0] })
+        assert pilot_play(mut d, PilotStep { op: "score.notes", name: "bell", input: "kick", values: [0.0,120.0,70.0,0.9] })
+        assert pilot_play(mut d, PilotStep { op: "score.settings", values: [124.0,500.0,150.0,56.0,1.0] })
+        assert pilot_play(mut d, PilotStep { op: "score.tone", values: [0.4,0.5,0.6,0.7,0.8] })
+        let .Some(r) = d.work.desks.rack_state else { assert false; return }
+        assert r.score.tracks.len() == 1 && r.score.tracks[0].instrument == "bell"
+        assert r.score.frames == 24000 && r.score.tail == 7200 && r.cues == 1
+        assert pilot_play(mut d, PilotStep { op: "score.remove", index: 0 })
+        assert !pilot_play(mut d, PilotStep { op: "rack.use", name: "score" })
+    }
+}
+
+test "Director MIDI pressure and MPE bend survive new voices, Source edits allow successive undo" {
+    provide { std.sys.Host } {
+        let d = play_empty()
+        assert pilot_play(mut d, PilotStep { op: "midi.notes", index: 16, values: [0.0,160.0,74.0,87.0] })
+        assert pilot_play(mut d, PilotStep { op: "midi.pressure", index: 16, values: [10.0,103.0] })
+        assert pilot_play(mut d, PilotStep { op: "midi.bend", index: 16, values: [80.0,16383.0] })
+        let .Some(a) = pilot_midi_render(d) else { assert false; return }
+        d.work.field.patch_json = std.json.encode(patch(3))
+        let .Some(b) = pilot_midi_render(d) else { assert false; return }
+        assert a != b
+        let wav = resonance.stereo_wave(b.view_of(), 48000)?
+        d.audio = .Some(session.Source.take(move wav)?)
+        assert pilot_play(mut d, PilotStep { op: "source.pan", value: 0.7 })
+        assert pilot_play(mut d, PilotStep { op: "source.bypass", value: 1.0 })
+        assert pilot_play(mut d, PilotStep { op: "source.undo" })
+        assert pilot_play(mut d, PilotStep { op: "source.effect", value: 3.0 })
+        let .Some(s) = d.audio else { assert false; return }
+        assert !s.state().bypass && s.state().pan == 0.7 && d.work.effect == 3
+    }
+}

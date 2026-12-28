@@ -1,0 +1,90 @@
+namespace au
+
+priv extern service Host {
+    @indirect fn tempo(fp: u64, user: u64, mut beat: f64, mut bpm: f64) -> i32
+    @indirect fn transport(fp: u64, user: u64, mut playing: u8, changed: u64, pos: u64, looped: u64, start: u64, end: u64) -> i32
+    @indirect fn transport2(fp: u64, user: u64, mut playing: u8, record: u64, changed: u64, pos: u64, looped: u64, start: u64, end: u64) -> i32
+    @indirect fn property(fp: u64, user: u64, unit: u64, id: u32, scope: u32, elem: u32)
+    @indirect fn audio(fp: u64, user: u64, mut flags: u32, stamp: u64, bus: u32, n: u32, list: u64) -> i32
+}
+
+priv fn running(p: u64) -> bool needs { Native, Host } {
+    let user = get(p + HOST)
+    let v2 = get(p + HOST + 32)
+    let v1 = get(p + HOST + 24)
+    let play = 0u8
+    if v2 != 0 { return Host.transport2(v2, user, mut play, 0, 0, 0, 0, 0, 0) == 0 && play != 0 }
+    if v1 != 0 { return Host.transport(v1, user, mut play, 0, 0, 0, 0, 0) == 0 && play != 0 }
+    // Some hosts supply a musical clock alone.
+    true
+}
+
+priv const RENDER_WATCH: u64 = 0x1_0000_0000
+priv const RECORDS: u64 = 28
+
+priv fn hook(p: u64, tag: u64, fp: u64, user: u64, add: bool, any: bool) -> i32 needs { Native } {
+    if fp == 0 { return -50 }
+    let blank = 0u64
+    for i in 0..RECORDS {
+        let s = p + SUBSCRIBERS + i * 24
+        let fn_ptr = get(s)
+        if fn_ptr == 0 && blank == 0 { blank = s }
+        if fn_ptr == fp && get(s + 8) == tag && (any || user == get(s + 16)) {
+            if add { return 0 }
+            put(s, 0)
+        }
+    }
+    if add {
+        if blank == 0 { return -10863 }
+        put(blank + 8, tag)
+        put(blank + 16, user)
+        put(blank, fp)
+    }
+    0
+}
+
+@c_fn("bsau_add")
+pub fn add_listener(p: u64, id: u32, fp: u64, user: u64) -> i32 {
+    provide { Native } { hook(p, id.to_u64(), fp, user, true, false) }
+}
+
+@c_fn("bsau_remove")
+pub fn remove_listener(p: u64, id: u32, fp: u64) -> i32 {
+    provide { Native } { hook(p, id.to_u64(), fp, 0, false, true) }
+}
+
+@c_fn("bsau_drop")
+pub fn drop_listener(p: u64, id: u32, fp: u64, user: u64) -> i32 {
+    provide { Native } { hook(p, id.to_u64(), fp, user, false, false) }
+}
+
+@c_fn("bsau_monitor")
+pub fn add_notify(p: u64, fp: u64, user: u64) -> i32 {
+    provide { Native } { hook(p, RENDER_WATCH, fp, user, true, false) }
+}
+
+@c_fn("bsau_detach")
+pub fn drop_notify(p: u64, fp: u64, user: u64) -> i32 {
+    provide { Native } { hook(p, RENDER_WATCH, fp, user, false, false) }
+}
+
+priv fn notify(p: u64, id: u32, scope: u32, elem: u32) needs { Native, Host } {
+    for i in 0..RECORDS {
+        let s = p + SUBSCRIBERS + i * 24
+        let fp = get(s)
+        if fp != 0 && get(s + 8) == id.to_u64() {
+            Host.property(fp, get(s + 16), get(p + 32), id, scope, elem)
+        }
+    }
+}
+
+priv fn observe(p: u64, flags: u32, stamp: u64, n: u32, list: u64) needs { Native, Host } {
+    for i in 0..RECORDS {
+        let s = p + SUBSCRIBERS + i * 24
+        let fp = get(s)
+        if fp != 0 && get(s + 8) == RENDER_WATCH {
+            let f = flags
+            let _ = Host.audio(fp, get(s + 16), mut f, stamp, 0, n, list)
+        }
+    }
+}

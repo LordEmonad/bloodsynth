@@ -1,0 +1,101 @@
+namespace resonance
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn chord(mut s: Synth, mut out: [f32]) {
+    for i in 0..24 { s.midi(144, (48 + i).to_u8(), 80) }
+    s.render(mut out)
+}
+
+test "MPE isolates member pitch pressure slide, master sustain and legato" {
+    let s = Synth.new(48000)
+    s.tune(442.0)
+    s.midi(145, 69, 100)
+    s.midi(146, 69, 100)
+    s.midi(225, 0, 80)
+    s.midi(209, 127, 0)
+    s.midi(177, 74, 127)
+    for _ in 0..1024 { let _ = s.frame() }
+    assert std.f64.abs(s.tones[0].target * 48000.0 - 884.0) < 0.0001
+    assert std.f64.abs(s.tones[1].target * 48000.0 - 442.0) < 0.0001
+    assert s.ops[0].force > 0.9 && s.ops[1].force == 0.0
+    assert s.tones[0].slide > 0.9 && s.tones[1].slide == 0.5
+    s.legato(true)
+    let phase = s.tones[1].phase
+    s.midi(146, 74, 100)
+    assert s.active() == 2 && s.tones[1].phase == phase && s.tones[1].target > s.tones[1].step
+    s.midi(176, 64, 127)
+    s.midi(145, 69, 0)
+    s.midi(130, 74, 0)
+    assert s.keys[0].sustained && s.keys[1].sustained
+    s.midi(176, 64, 0)
+    assert !s.keys[0].sustained && !s.keys[1].sustained
+    s.patch(VoicePatch { release: 0.0 })
+    for _ in 0..8192 { let _ = s.frame() }
+    assert s.active() == 0
+}
+
+test "24 voices bounded, released lane stolen before held, burst panic exact" {
+    let s = Synth.new(48000)
+    let pcm = [0.0f32; 256]
+    chord(mut s, mut pcm)
+    assert s.active() == 24 && s.stolen() == 0
+    s.midi(128, 54, 0)
+    s.midi(144, 88, 99)
+    assert s.stolen() == 1 && s.keys[6].key == 88
+    for i in 0..512 { s.midi(144, (i % 128).to_u8(), 127) }
+    s.render(mut pcm)
+    assert s.active() == 24 && s.stolen() > 128
+    for x in pcm { assert x.is_finite() && std.f32.abs(x) <= 0.67f32 }
+    s.midi(176, 120, 0)
+    s.render(mut pcm)
+    for x in pcm { assert x == 0.0 }
+}
+
+test "band limited step correction lowers high note residual and prunes foldover" {
+    let raw = 0.0
+    let shaped = 0.0
+    let step = 0.16
+    for i in 0..1024 {
+        let phase = i.to_f64() / 1024.0
+        let ideal = 0.0
+        for h in 1..4 { ideal -= 4.0 * std.f64.sin(h.to_f64() * phase * TURN) / (TURN * h.to_f64()) }
+        let a = phase * 2.0 - 1.0 - ideal
+        let b = ramp(phase, step) - ideal
+        raw += a * a
+        shaped += b * b
+    }
+    assert shaped < raw * 0.6
+    assert headroom(step * 4.0) == 0.0 && headroom(step * 2.0) == 1.0
+}
+
+test "all four modes track reference, intentional drive and source linkage alter output" {
+    let last = 0.0
+    for mode in 0..4 {
+        let p = VoicePatch { mode, color: 0.84, motion: 0.67 }
+        let x = Synth.new(48000)
+        let y = Synth.new(48000)
+        let z = Synth.new(48000)
+        x.patch(p)
+        y.patch(p)
+        z.patch(VoicePatch { mode, color: 0.84, motion: 0.67, drive: 0.9 })
+        y.scalar(true)
+        x.midi(144, 57, 127)
+        y.midi(144, 57, 127)
+        z.midi(144, 57, 127)
+        let energy = 0.0
+        let delta = 0.0
+        for _ in 0..2048 {
+            let a = x.frame().left.to_f64()
+            let b = y.frame().left.to_f64()
+            assert std.f64.abs(a - b) < 0.00001
+            energy += a * a
+            delta += std.f64.abs(a - z.frame().left.to_f64())
+        }
+        assert energy > 0.1 && energy != last && delta > 1.0
+        last = energy
+    }
+    let src = [0.4f32; 256]
+    let .Some(a) = performance(src, 48000, 61, 0.8, 128, VoicePatch {}) else { assert false }
+    let .Some(b) = performance([], 48000, 61, 0.8, 128, VoicePatch {}) else { assert false }
+    assert a[0] > b[0] && a[255] == 0.0 && b[255] == 0.0
+}

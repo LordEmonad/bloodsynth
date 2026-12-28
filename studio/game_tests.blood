@@ -1,0 +1,101 @@
+namespace studio
+
+test "five main speakers maintain unit power through the side and rear arcs, LFE is independent" {
+    let mix = spatial_mix(1441)
+    for i in 0..1441 {
+        spatial_frame(mut mix, i, GamePoint { azimuth: i.to_f64() - 720.0 }, 1.0, 0.25)
+        let sum = 0.0f32
+        for j in 0..6 {
+            let v = mix.sides[6 * i + j]
+            if j == 3 { assert v == 0.25f32 }
+            else { sum += v * v }
+        }
+        assert (sum - 1.0f32).abs() < 0.000001f32
+    }
+    for (degree, channel) in [(-110i64, 4u64), (-30, 0), (0, 2), (30, 1), (110, 5)] {
+        assert mix.sides[6 * (720 + degree).to_u64() + channel] == 1.0f32
+    }
+    spatial_filter(mut mix)
+    assert mix.sides[3] < 0.001f32
+    assert mix.sides[6 * 1440 + 3] > 0.249f32
+    assert mix.sides[6 * 720 + 2] == 1.0f32
+}
+
+test "first-order channels are W Y Z X, positive right is negative Y, distance halves at two meters" {
+    let mix = spatial_mix(3)
+    spatial_frame(mut mix, 0, GamePoint {}, 1.0, 0.0)
+    spatial_frame(mut mix, 1, GamePoint { azimuth: 90.0 }, 1.0, 0.0)
+    spatial_frame(mut mix, 2, GamePoint { elevation: 90.0, meters: 2.0 }, 1.0, 0.0)
+    assert mix.sphere[0] == 1.0f32 && mix.sphere[3] == 1.0f32
+    assert mix.sphere[5] == -1.0f32 && mix.sphere[7].abs() < 0.000001f32
+    assert mix.sphere[8] == 0.5f32 && mix.sphere[10] == 0.5f32
+}
+
+test "extensible wave differentiates side channels and unassigned harmonics, with no dither in silence" {
+    for n in [4u64, 6u64] {
+        let samples = Vec.filled<f32>(n * 47, 0.0)
+        let wav = game_wave(samples.view_of(), n, 1.0)?
+        assert wav.len() == 68 + n * 47 * 3
+        assert std.bytes.load_u32_le(wav.view_of(), 4) == (wav.len() - 8).to_u32()
+        assert std.bytes.load_u16_le(wav.view_of(), 20) == 65534
+        assert std.bytes.load_u16_le(wav.view_of(), 34) == 24
+        assert std.bytes.load_u32_le(wav.view_of(), 40) == (if n == 6 { 1551u32 } else { 0u32 })
+        assert std.bytes.load_u32_le(wav.view_of(), 44) == 1
+        for j in 68..wav.len() { assert wav[j] == 0 }
+    }
+}
+
+test "trimmed preroll preserves the contact and the corresponding portion of the motion" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_game")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let path = "$base/Scene"
+        let at = session.Time { ticks: 0, scale: 48000 }
+        let sheet = FoleySheet { start: -512, frames: 768, cues: [
+            SpotSound { id: "forward", at, sound: "Impact", length: 512 },
+            SpotSound { id: "unsafe../\"#", at, sound: "Riser", length: 1024 }
+        ] }
+        let plan = GameLayout { paths: [GamePath { id: sheet.cues[1].id.clone(),
+            start: GamePoint { azimuth: -180.0 }, end: GamePoint { azimuth: 180.0 } }] }
+        let output = game_export(sheet, base, path, plan)?
+        assert output.events[0].frames == 256 && output.events[0].offset == 512
+        assert output.events[1].frames == 512 && output.events[1].offset == 0
+        assert output.events[1].skipped == 512 && output.events[1].contact == 0
+        assert output.events[1].start.azimuth > 0.0 && output.events[1].start.azimuth < 0.2
+        let text = std.sys.Fs.read_text("$path/Bloodsynth.tscn")?
+        assert !text.contains("unsafe") && text.contains("AudioStreamPlayer3D")
+        let midi = std.sys.Fs.read("$path/Contacts.mid")?
+        assert midi[12] == 93 && midi[13] == 192
+        assert midi[29] == 132 && midi[30] == 0 && midi[31] == 255 && midi[32] == 6
+        assert midi[34] == 49
+        let duplicate = try game_export(sheet, base, path, plan)
+        assert duplicate is .Err(.Exists)
+        assert game_verify(path)?.assets.len() == 8
+        let wav = std.sys.Fs.read("$path/Emitter-1.wav")?
+        wav[50] ^= 1
+        std.sys.Fs.write("$path/Emitter-1.wav", wav)?
+        let damaged = try game_verify(path)
+        assert damaged is .Err(.Source)
+    }
+}
+
+test "bad layouts and broken links leave no partial scene" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_game_fail")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let sheet = spot_example()
+        let layout = game_layout(sheet, GameLayout {})?
+        layout.paths[1].id = "lead"
+        assert (try game_layout(sheet, layout)).is_err()
+        layout.paths[1].id = "landing"
+        layout.paths[1].start.elevation = 91.0
+        assert (try game_layout(sheet, layout)).is_err()
+        sheet.cues[0].sound = "Sample"
+        sheet.cues[0].body = "missing.wav"
+        let result = try game_export(sheet, base, "$base/Test", GameLayout {})
+        assert result is .Err(.Source)
+        assert std.sys.Fs.list(base)?.is_empty()
+    }
+}

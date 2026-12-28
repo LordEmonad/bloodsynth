@@ -1,0 +1,29 @@
+namespace studio
+
+test "outgoing prints survive a cancelled gesture, deduplicate and never overwrite edited media" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_drag")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/Space & ice"
+        let bytes = source_fixture(800)
+        let .Some(a) = drag_path(root, "Cues", "wav", bytes.view_of()) else { assert false; return }
+        assert same_print(a, bytes.view_of())
+        let receipt = print_receipt(a, false)
+        assert receipt.starts_with("File kept in ~/Music/Bloodsynth/Exports/Bloodsynth Cues ")
+        assert receipt.ends_with(".wav")
+        let early = print_receipt(a, true)
+        assert early.starts_with(receipt) && early.ends_with("Released early")
+        let .Some(b) = drag_path(root, "Cues", "wav", bytes.view_of()) else { assert false; return }
+        assert a == b
+        std.sys.write_text(a, "user edit")?
+        let .Some(c) = drag_path(root, "Cues", "wav", bytes.view_of()) else { assert false; return }
+        assert a != c && same_print(c, bytes.view_of())
+        assert std.sys.Fs.read_text(a)? == "user edit"
+        let altered = bytes.clone()
+        altered[altered.len() - 1] = 255
+        if altered[altered.len() - 1] == bytes[bytes.len() - 1] { altered[altered.len() - 1] = 0 }
+        assert !same_print(c, altered.view_of())
+        assert drag_path(root, "bad/path", "wav", bytes.view_of()).is_none()
+        assert drag_path(root, "Cues", "wav", bytes.view_of()[0..0]).is_none()
+    }
+}

@@ -1,0 +1,111 @@
+/// Synthetic IComponentHandler for offscreen and native lifecycle checks.
+namespace vst
+
+priv extern service Feedback {
+    @c_symbol("bsv_fake_retain") priv fn retain() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bsv_fake_release") priv fn release() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bsv_fake_begin") priv fn begin() -> std.ffi.CFn<fn(u64, u32) -> i32>
+    @c_symbol("bsv_fake_edit") priv fn edit() -> std.ffi.CFn<fn(u64, u32, f64) -> i32>
+    @c_symbol("bsv_fake_end") priv fn finish() -> std.ffi.CFn<fn(u64, u32) -> i32>
+}
+
+priv fn fake_handler(h: u64) needs { Feedback, std.Unsafe } {
+    put(h, h + 8)
+    put(h + 16, Feedback.retain().raw())
+    put(h + 24, Feedback.release().raw())
+    put(h + 32, Feedback.begin().raw())
+    put(h + 40, Feedback.edit().raw())
+    put(h + 48, Feedback.finish().raw())
+    put(h + 56, 1)
+    ascii(h + 256, "editor", false)
+    ascii(h + 272, "NSView", false)
+}
+
+@c_fn("bsv_fake_retain")
+pub fn fake_retain(h: u64) -> u32 {
+    provide { std.Unsafe } {
+        put(h + 56, word(h + 56) + 1)
+        word(h + 56).to_u32()
+    }
+}
+
+@c_fn("bsv_fake_release")
+pub fn fake_release(h: u64) -> u32 {
+    provide { std.Unsafe } {
+        put(h + 56, word(h + 56) - 1)
+        word(h + 56).to_u32()
+    }
+}
+
+@c_fn("bsv_fake_begin")
+pub fn fake_begin(h: u64, id: u32) -> i32 {
+    provide { std.Unsafe } {
+        if word(h + 64) != 0 { return 1 }
+        put(h + 64, id.to_u64() + 1)
+        0
+    }
+}
+
+@c_fn("bsv_fake_edit")
+pub fn fake_edit(h: u64, id: u32, x: f64) -> i32 {
+    provide { std.Unsafe } {
+        if word(h + 64) != id.to_u64() + 1 || id >= 9 { return 1 }
+        put(h + 88 + 8 * id.to_u64(), x.to_bits())
+        put(h + 72, word(h + 72) + 1)
+        if word(h + 80) == 0 { 0 } else { change(word(h + 80), id, x) }
+    }
+}
+
+@c_fn("bsv_fake_end")
+pub fn fake_end(h: u64, id: u32) -> i32 {
+    provide { std.Unsafe } {
+        if word(h + 64) != id.to_u64() + 1 { return 1 }
+        put(h + 64, 0)
+        0
+    }
+}
+
+// Run explicitly on the main thread. No DAW session or audio device.
+@c_fn("bsv_gui_check")
+pub fn editor_check() -> bool {
+    provide { Native, Ui, Vtable, Feedback, std.Unsafe } {
+        let pool = Ui.pool()
+        defer Ui.drain(pool)
+        let _ = Ui.shared(Ui.app())
+        let first = Ui.frame(Ui.alloc(Ui.view()), box(0.0, 0.0, WIDTH.to_f64(), HEIGHT.to_f64()))
+        defer Ui.release(first)
+        let second = Ui.frame(Ui.alloc(Ui.view()), box(0.0, 0.0, WIDTH.to_f64(), HEIGHT.to_f64()))
+        defer Ui.release(second)
+        let h = Native.alloc(1, 512)
+        if h == 0 { return false }
+        defer Native.drop(h)
+        fake_handler(h)
+        let c = create(2)
+        if c == 0 || handler(c, h) != 0 || word(h + 56) != 2 { return false }
+        put(h + 80, c)
+        let selector = Ui.selector(c"adjustBloodsynthVST:")
+        for _ in 0..3 {
+            let a = view(c, h + 256)
+            let b = view(c, h + 256)
+            if a == 0 || b == 0 || a == b || word(c + REFS) != 3 { return false }
+            if gui_attached(a, first.raw, h + 272) != 0 || gui_attached(b, second.raw, h + 272) != 0 { return false }
+            let slider = obj(a + WIDGETS + 8)
+            let mirror = obj(b + WIDGETS + 8)
+            let target = obj(a + TARGET)
+            Ui.level(slider, 0.125)
+            if !Ui.send(slider, selector, target) || Ui.read(mirror) != 0.125 { return false }
+            let menu = obj(a + WIDGETS + 72)
+            for j in 0..12 {
+                Ui.select(menu, j + 1)
+                if !Ui.send(menu, selector, target) { return false }
+                let v = resonance.voice_preset(j / 3, j % 3)
+                if word(h + 88) != (v.mode.to_f64() / 3.0).to_bits() || word(h + 96) != v.color.to_bits() { return false }
+                if Ui.selected(obj(b + WIDGETS)) != v.mode || Ui.read(mirror) != v.color { return false }
+            }
+            if change(c, 1, 0.75) != 0 || Ui.read(slider) != 0.75 || Ui.read(mirror) != 0.75 { return false }
+            if gui_removed(a) != 0 || gui_close(a) != 0 || gui_close(b) != 0 { return false }
+            if word(c + FIRST_VIEW) != 0 || word(c + REFS) != 1 { return false }
+        }
+        release(c) == 0 && word(h + 56) == 1 && word(h + 64) == 0 && word(h + 72) == 219
+    }
+}

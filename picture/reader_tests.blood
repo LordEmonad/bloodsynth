@@ -1,0 +1,61 @@
+namespace picture
+
+test "AVAssetReader decodes the four AVC luma planes, cancels and seeks by presentation time" {
+    provide { std.sys.Host, Reader, Media, std.Unsafe } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/read.mp4"
+        let data = movie_bytes()
+        assert data.len() == 3792
+        std.sys.Fs.write(path, data)?
+        let shot = movie_probe(path)?
+        assert shot.frames.len() == 4
+        assert shot.levels[0] == 16 && shot.levels[1] == 90
+        assert shot.levels[2] == 160 && shot.levels[3] == 235
+        assert shot.frames[1] == Frame { at: 1001, duration: 2002 }
+        assert shot.frames[3] == Frame { at: 4004, duration: 3003 }
+        let one = read_movie(path, 4004, Atomic.new(false), 0)?
+        assert one.frames.len() == 1
+        verify_frames(one, 3)?
+    }
+}
+
+test "cancel before opening, reject impossible ranges and refuse a movie with no track" {
+    provide { std.sys.Host, Reader, Media, std.Unsafe } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/empty.mp4"
+        assert (try read_movie(path, 0, Atomic.new(true), 0)) is .Err(.Cancelled)
+        assert (try read_movie(path, -1, Atomic.new(false), 0)) is .Err(.Duration)
+        assert (try read_movie(path, 7007, Atomic.new(false), 0)) is .Err(.Duration)
+        let data = movie_bytes()
+        let header = Vec.new<u8>()
+        for i in 0..32 { header.push(data[i]) }
+        std.sys.Fs.write(path, header)?
+        let broken = try read_movie(path, 0, Atomic.new(false), 0)
+        assert broken is .Err(.Track) || broken is .Err(.Asset)
+    }
+}
+
+test "a valid container with wrong pixels cannot satisfy the decode oracle" {
+    provide { std.sys.Host, Reader, Media, std.Unsafe } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_pixels")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/different.mp4"
+        let data = movie_bytes()
+        // Last luma sample of the second macroblock in the first IDR.
+        data[40 + 4 + 5 + 384 + 2 + 255] = 128
+        std.sys.Fs.write(path, data)?
+        assert (try read_movie(path, 0, Atomic.new(false), 0)) is .Err(.Luma)
+    }
+}
+
+test "time conversion refuses special flags, rounded timestamps, epochs, fractions and overflow" {
+    assert (try ticks(Stamp { value: 1001, scale: 60000 })) is .Err(.Scale)
+    assert ticks(Stamp { value: 1, scale: 30 })? == 1000
+    assert (try ticks(Stamp { value: 0, flags: 0 })) is .Err(.Time)
+    assert (try ticks(Stamp { value: 1, flags: 3 })) is .Err(.Time)
+    assert (try ticks(Stamp { value: 1, epoch: 1 })) is .Err(.Time)
+    assert (try ticks(Stamp { value: 1, scale: 0 })) is .Err(.Time)
+    assert (try ticks(Stamp { value: std.i64.MAX })) is .Err(.Overflow)
+}

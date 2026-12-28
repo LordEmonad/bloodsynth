@@ -1,0 +1,43 @@
+namespace bloodsynth
+
+test "native library maps directory trees, skips duplicates, searches offline and restores an aligned microphone by version" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_lib")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let bank = "$root/bank"
+        let main = "$bank/drags/chair.wav"
+        let room = "$root/room.wav"
+        let index = "$root/index.json"
+        let linked = "$root/both.json"
+        let fixed = "$root/fixed.json"
+        let moved = "$root/moved.wav"
+        let clip = "$root/recovered.wav"
+        std.sys.Fs.make_dir_all("$bank/drags")?
+        let data = input_wave()
+        std.sys.Fs.write(main, data)?
+        std.sys.Fs.write("$bank/drags/copy.WAV", data)?
+        let other = data.clone()
+        other[53] ^= 42
+        std.sys.Fs.write(room, other)?
+        let _ = library_command(["library", "scan", bank.clone(), index.clone(), "set", "local", "--window", "2"])?
+        let loaded = load_library(index)?
+        assert loaded.count() == 2 && loaded.recordings() == 1
+        let _ = library_command(["library", "attach", index.clone(), "0", "room", room.clone(), linked.clone()])?
+        std.sys.Fs.remove(room)?
+        let result = library_command(["library", "search", linked.clone(), main.clone(), "--origin", "set",
+            "--rights", "local", "--weights", "1", "0", "0", "2", "1", "0", "--limit", "1"])?
+        assert result.contains("room.wav") && result.contains("chair.wav")
+        assert library_command(["library", "search", linked.clone(), main.clone(), "--rights", "forbidden"])? == "[]"
+        let absent: Option<str> = try library_command(["library", "print", linked.clone(), "1", "room", clip.clone()])
+        let wrong: Option<str> = try library_command(["library", "relink", linked.clone(), "0", "room", main.clone(), fixed.clone()])
+        assert absent.is_none() && wrong.is_none()
+        assert !std.sys.Fs.exists(fixed)?
+        std.sys.Fs.write(moved, other)?
+        let _ = library_command(["library", "relink", linked.clone(), "0", "room", moved.clone(), fixed.clone()])?
+        let _ = library_command(["library", "print", fixed.clone(), "1", "room", clip.clone()])?
+        let restored = pcm_read(clip)?
+        assert restored.frames() == 1 && restored.sample(0).left == pcm_read(moved)?.sample(2).left
+        assert std.sys.Fs.read(main)? == data
+    }
+}

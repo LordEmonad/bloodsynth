@@ -1,0 +1,156 @@
+/// Shape's Foley and Studio banks. Time, versioning, matched A/B, strokes,
+/// Punch, Keep and Arrange are shared with the original model bank.
+namespace studio
+
+priv fn cinema_name(id: u64, slot: u64) -> str {
+    let names: [str; 3] = match id {
+        17 => ["Steel door", "Vault", "Deep hit"]
+        18 => ["Lead in", "Short lift", "Long rise"]
+        19 => ["Block", "Hollow desk", "Crate"]
+        20 => ["Tumbler", "Vial", "Pane"]
+        21 => ["Rail", "Tool", "Girder"]
+        22 => ["Bike bell", "Silver", "Temple"]
+        23 => ["Mallet", "Padded tap", "Heavy case"]
+        24 => ["Loose bolts", "Keys", "Marbles"]
+        25 => ["Canvas", "Grit", "Long drag"]
+        26 => ["Flyby", "Snap", "Wide air"]
+        27 => ["Catch", "Chain lock", "Deadbolt"]
+        28 => ["Seal", "Punch", "Press"]
+        29 => ["Landing", "Kick", "Sink"]
+        30 => ["Ratchet", "Watch", "Counter"]
+        31 => ["Journal", "Thin page", "Ledger"]
+        32 => ["Switch", "Laptop", "Lever"]
+        33 => ["Bronze", "Rim", "Dark plate"]
+        34 => ["Viola", "Thin bow", "Low cello"]
+        35 => ["Horn", "Bright bell", "Low brass"]
+        36 => ["Chapel", "Head voice", "Low choir"]
+        37 => ["Temple", "Coin", "Bowl"]
+        38 => ["Skin", "Rim hit", "Low drum"]
+        39 => ["Bloom", "Flare", "Undertone"]
+        40 => ["Arc", "Up", "Low glide"]
+        41 => ["Falling", "Wire", "Wide fall"]
+        42 => ["Signal", "Chirp", "Warm cue"]
+        43 => ["At onset", "Small", "Heavy"]
+        44 => ["Forward", "Reverse", "Suspended"]
+        45 => ["Reel", "Cassette", "Worn tape"]
+        46 => ["Warm", "Shimmer", "Deep"]
+        47 => ["Gentle", "Balanced", "Strong"]
+        48 => ["Down 5", "Up 7", "Octave"]
+        49 => ["Close", "Hard wall", "Diffuse"]
+        _ => ["Film -24", "Web -16.5", "Quiet -27"]
+    }
+    names[slot].clone()
+}
+
+priv fn cinema_label(id: u64, i: u64) -> str {
+    let labels: [str; 6] = match id {
+        43 => ["Dynamics", "Drive", "Room", "Pitch", "Pan", "Wet"]
+        44 => ["Scatter", "Scan end", "Window", "Pitch", "Pan", "Wet"]
+        45 => ["Drive", "Flutter", "Warmth", "Wow", "Pan", "Wet"]
+        46 => ["Shimmer", "Rate", "Depth", "Tone", "Pan", "Wet"]
+        47 => ["Strength", "Drive", "Dynamics", "Room", "Pan", "Wet"]
+        48 => ["Dynamics", "Drive", "Room", "Pitch", "Pan", "Wet"]
+        49 => ["Amount", "Drive", "Dynamics", "Room", "Pan", "Wet"]
+        50 => ["Loudness", "Ceiling", "Dynamics", "Drive", "Wall", "Room"]
+        _ => ["Brightness", "Force", "Length", "Pitch", "Pan", "Wet"]
+    }
+    labels[i].clone()
+}
+
+priv fn cinema_preset(mut t: Tone, slot: u64) {
+    let id = t.model
+    t.seed = 811 + id * 47 + slot
+    t.color = if slot == 0 { 0.79 } else if slot == 1 { 0.96 } else { 0.38 }
+    t.motion = if slot == 0 { 0.64 } else if slot == 1 { 0.88 } else { 0.32 }
+    t.tuning = if slot == 0 { 0.50 } else if slot == 1 { 0.75 } else { 0.25 }
+    t.air = 0.5
+    t.blend = 1.0
+    t.grain = if slot == 0 { 0.53 } else if slot == 1 { 0.26 } else { 0.94 }
+    if id >= 34 && id <= 39 { t.grain = 0.77 + 0.1 * slot.to_f64() }
+    if id == 38 { t.tuning = 0.10 + t.tuning * 0.42 }
+    if id == 44 {
+        t.motion = if slot == 0 { 1.0 } else if slot == 1 { 0.0 } else { 0.5 }
+        t.tuning = 0.5
+    }
+    if id == 45 {
+        t.color = 0.26 + slot.to_f64() * 0.29
+        t.tuning = 0.08 + slot.to_f64() * 0.29
+        t.motion = t.tuning * 0.64
+    }
+    if id == 46 { t.blend = 0.48 + 0.16 * slot.to_f64() }
+    if id == 47 || id == 49 { t.color = 0.16 + slot.to_f64() * 0.34 }
+    if id == 48 { t.tuning = if slot == 0 { 7.0 / 24.0 } else if slot == 1 { 19.0 / 24.0 } else { 0.0 } }
+    if id == 50 {
+        t.color = if slot == 0 { 6.0 / 18.0 } else if slot == 1 { 0.75 } else { 3.0 / 18.0 }
+        t.motion = if slot == 1 { 0.70 } else { 0.5 }
+    }
+}
+
+priv fn cinema_channel(mut data: Vec<f32>, t: Tone, channel: u64) -> bool {
+    let n = data.len() / 2
+    let x = Vec.with_capacity<f32>(n)
+    for i in 0..n { x.push(data[2 * i + channel]) }
+    if t.model == 47 {
+        let how: audio.DeclickStrength = if t.color < 0.333 { .Gentle } else if t.color < 0.667 { .Balanced } else { .Strong }
+        if audio.declick(mut x[0..n], 48000, how).is_none() { return false }
+    } else {
+        if n < 2048 { return false }
+        x = audio.phase_vocoder_pitch_shift(x.view_of(), (24.0 * t.tuning - 12.0).to_f32())
+        if x.len() != n { return false }
+    }
+    for i in 0..n { data[2 * i + channel] = x[i] }
+    true
+}
+
+priv fn cinema_process(input: [f32], t: Tone) -> Option<audio.Buffer> {
+    let n = input.len / 2
+    if t.model < 43 {
+        return cinema.effect(t.model - 17, n, cinema.Hit { color: t.color, speed: t.motion,
+            pitch: t.tuning, span: t.grain, pan: t.air, seed: t.seed })
+    }
+    let out = audio.Buffer { sample_rate: 48000, samples: input.to_vec() }
+    if t.model == 43 || t.model == 44 || t.model == 49 {
+        let tr = audio.sfx.Track.new(audio.frame_to_ns(n, 48000), 48000)
+        if t.model == 43 {
+            tr.sample_hit(out, 0, 0.0, 0.0, std.f64.pow(2.0, 2.0 * t.tuning - 1.0))
+        } else if t.model == 44 {
+            let seconds = n.to_f64() / 48000.0
+            tr.grains(out, 0, audio.sfx.GrainScan { from_s: seconds * (1.0 - t.motion),
+                to_s: seconds * t.motion, duration_s: seconds, level_db: -6.0,
+                pitch_st: 24.0 * t.tuning - 12.0, grain_ms: 16.0 + t.grain * 234.0,
+                scatter_ms: t.color * 90.0, spread_cents: t.color * 24.0 })
+        } else {
+            tr.samples = input.to_vec()
+            tr.add_early_reflections(t.color.to_f32())
+        }
+        out = tr.to_buffer()
+    } else if t.model == 45 {
+        let sat = audio.TapeSaturator4x.new()
+        let drift = audio.TapeDrift.new(t.tuning.to_f32(), t.motion.to_f32(), t.seed)
+        drift.process_buffer(mut out)
+        for i in 0..n {
+            let (a, b) = sat.step(out.samples[2 * i], out.samples[2 * i + 1], t.color.to_f32(), t.grain.to_f32())
+            out.samples[2 * i] = a
+            out.samples[2 * i + 1] = b
+        }
+    } else if t.model == 46 {
+        let chorus = audio.EnsembleChorus.new(.Custom, 0.9)
+        chorus.set_params(0.1f32 + 1.5f32 * t.motion.to_f32(), t.grain.to_f32(), 0.9)
+        chorus.set_shimmer(3.0f32 + t.color.to_f32() * 6.0f32, 0.44f32, 1800.0f32 + 12000.0f32 * t.tuning.to_f32())
+        chorus.process_buffer(mut out)
+    } else if t.model == 47 || t.model == 48 {
+        for ch in 0..2 { if !cinema_channel(mut out.samples, t, ch) { return .None } }
+    }
+    if t.model != 50 { cinema.position(mut out.samples[0..input.len], 2.0 * t.air - 1.0, 1.0) }
+    .Some(move out)
+}
+
+priv fn cinema_dry(input: [f32], t: Tone) -> Option<Vec<f32>> {
+    let .Some(out) = cinema_process(input, t) else { return .None }
+    if out.samples.len() != input.len || !out.all_finite() { return .None }
+    if t.model != 50 && t.blend < 1.0 {
+        let wet = t.blend.to_f32()
+        for i in 0..input.len { out.samples[i] = wet * out.samples[i] + (1.0f32 - wet) * input[i] }
+    }
+    .Some(move out.samples)
+}

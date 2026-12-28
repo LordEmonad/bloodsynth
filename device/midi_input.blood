@@ -1,0 +1,305 @@
+/// One opt-in CoreMIDI source per port. The host owns each MIDIPacketList
+/// only until return. Queue copies carry raw host time, not packet pointers.
+namespace device
+
+priv const MIDI_RING: u64 = 512
+priv const MIDI_SIZE: u64 = 128 + 16 * MIDI_RING
+
+@derive(Copy, std.Json)
+pub struct MidiEvent {
+    pub status: u8
+    pub a: u8 = 0
+    pub b: u8 = 0
+    pub stamp_ns: u64
+    pub generation: u64
+}
+
+pub struct MidiInput {
+    priv client: u32 = 0
+    priv port: u32 = 0
+    priv endpoint: u32 = 0
+    priv uid: i32 = 0
+    priv era: u64 = 0
+    priv missed: u64 = 0
+    priv prior: u64 = 0
+    priv transport: bool = false
+    priv num: u64 = 1
+    priv den: u64 = 1
+    priv reset: bool = false
+    priv pending: Vec<ScheduledNote> = []
+    priv ctx: Option<std.ffi.MutPtr<u8>> = .None
+}
+
+pub fn MidiInput.new() -> MidiInput { MidiInput {} }
+pub fn midi_stamp() -> u64 needs { Output } {
+    let ratio = [0u32, 0u32]
+    if Output.timebase(mut ratio) != 0 || ratio[0] == 0 || ratio[1] == 0 { return std.perf.now_ns() }
+    let ticks = Output.host_time()
+    let n = ratio[0].to_u64()
+    let d = ratio[1].to_u64()
+    (ticks / d) * n + (ticks % d) * n / d
+}
+
+pub fn midi_sources() -> u64 needs { Output } { Output.sources() }
+pub fn midi_pause() needs { Output } { let _ = Output.pause(1000u32) }
+pub fn instrument_qos() -> i32 needs { Output } { Output.qos(0x21, 0) }
+pub fn thread_cpu_ns() -> u64 needs { Output } { Output.ticks(16) }
+
+priv fn midi_send(base: u64, ticks: u64, value: u64) needs { Output } {
+    let w = take_word(base, 0)
+    if w >= take_word(base, 64) + MIDI_RING {
+        put_word(base, 8, take_word(base, 8) + 1)
+        return
+    }
+    let offset = 128 + (w % MIDI_RING) * 16
+    put_word(base, offset, ticks)
+    put_word(base, offset + 8, value)
+    put_word(base, 0, w + 1)
+}
+
+priv fn midi_byte(base: u64, ticks: u64, state: u64, byte: u8) -> u64 needs { Output } {
+    if byte == 255 { midi_send(base, ticks, 255); return 0 }
+    if byte >= 248 {
+        if (byte == 248 || byte == 250 || byte == 251 || byte == 252) && take_word(base, 32) == 1 {
+            midi_send(base, ticks, byte.to_u64())
+        }
+        return state
+    }
+    if byte >= 240 { return 0 }
+    if byte >= 128 { return byte.to_u64() }
+    if state == 0 { return 0 }
+    let status = state & 255
+    if status >= 192 && status < 224 {
+        midi_send(base, ticks, status | (byte.to_u64() << 8))
+    } else if state < 256 { return status | (byte.to_u64() << 8) | 65536 }
+    else { midi_send(base, ticks, (state & 65535) | (byte.to_u64() << 16)) }
+    status
+}
+
+@c_fn("bloodsynth_midi_input", signal_safe)
+pub fn midi_input(list: Option<std.ffi.Ptr<u8>>, context: Option<std.ffi.MutPtr<u8>>, _source: Option<std.ffi.Ptr<u8>>) {
+    midi_checked(list, context)
+}
+
+@c_fn("bloodsynth_midi_checked")
+pub fn midi_checked(list: Option<std.ffi.Ptr<u8>>, context: Option<std.ffi.MutPtr<u8>>) {
+    provide { std.Unsafe, Output } {
+        let .Some(p) = list else { return }
+        let .Some(c) = context else { return }
+        let base = c.raw()
+        if base == 0 || base % 8 != 0 || p.raw() == 0 || p.raw() % 4 != 0 || take_word(base, 24) != 0 { return }
+        let count = std.ffi.Ptr.from_raw<u32>(p.raw()).read().to_u64()
+        let state = take_word(base, 16)
+        let at = 4u64
+        for i in 0..count {
+            if i >= 128 || at > 65526 {
+                put_word(base, 8, take_word(base, 8) + 1)
+                state = 0
+                break
+            }
+            // Darwin MIDIPacketList is packed to four bytes. Read the
+            // potentially unaligned 64-bit timestamp as two aligned words.
+            let h = std.ffi.Ptr.from_raw<u32>(p.raw() + at)
+            let stamp = h.read().to_u64() | (h.read_at(1).to_u64() << 32)
+            let n = std.ffi.Ptr.from_raw<u16>(p.raw() + at + 8).read().to_u64()
+            if at + n + 10 > 65536 {
+                put_word(base, 8, take_word(base, 8) + 1)
+                state = 0
+                break
+            }
+            let ticks = if stamp == 0 { Output.host_time() } else { stamp }
+            for j in 0..n { state = midi_byte(base, ticks, state, p.read_at(at + 10 + j)) }
+            at += ((n + 13) / 4) * 4
+        }
+        put_word(base, 16, state)
+    }
+}
+
+priv fn source_uid(endpoint: u32) -> i32 needs { Output } {
+    // CoreMIDI kMIDIPropertyUniqueID
+    let key: [u8; 8] = [117, 110, 105, 113, 117, 101, 73, 68]
+    let .Some(s) = Output.string(.None, key, 8, 0x08000100, 0) else { return 0 }
+    let uid = 0i32
+    let code = Output.midi_uid(endpoint, s, mut uid)
+    Output.drop_string(s)
+    if code == 0 { uid } else { 0 }
+}
+
+priv fn detach_midi(mut m: MidiInput) needs { Output } {
+    if m.ctx is .Some(c) { put_word(c.raw(), 24, 1) }
+    if m.endpoint != 0 { let _ = Output.disconnect(m.port, m.endpoint) }
+    let a = if m.port != 0 { Output.drop_port(m.port) } else { 0i32 }
+    let b = if m.client != 0 { Output.drop_client(m.client) } else { 0i32 }
+    if m.ctx is .Some(c) {
+        m.prior += take_word(c.raw(), 8)
+        if a == 0 && b == 0 { Output.release(c) }
+    }
+    m = MidiInput { transport: m.transport, uid: m.uid, era: m.era, prior: m.prior, reset: true }
+}
+
+/// Opt in separately. A dense clock stream must never displace notes for a
+/// client that only consumes channel voice messages.
+pub fn MidiInput.clock(mut m: MidiInput, on: bool) needs { Output } {
+    m.transport = on
+    if m.ctx is .Some(c) { put_word(c.raw(), 32, if on { 1 } else { 0 }) }
+}
+
+pub fn MidiInput.close(mut m: MidiInput) needs { Output } {
+    detach_midi(mut m)
+    m.uid = 0
+}
+
+priv fn attach_midi(mut m: MidiInput, endpoint: u32) -> bool needs { Output } {
+    let ratio = [0u32, 0u32]
+    if Output.timebase(mut ratio) != 0 || ratio[0] == 0 || ratio[1] == 0 { return false }
+    let label: [u8; 10] = [66, 108, 111, 111, 100, 115, 121, 110, 116, 104]
+    let .Some(c) = Output.allocate(1, MIDI_SIZE) else { return false }
+    let .Some(name) = Output.string(.None, label, 10, 0x08000100, 0) else { Output.release(c); return false }
+    if m.transport { put_word(c.raw(), 32, 1) }
+    m.pending = Vec.with_capacity<ScheduledNote>(MIDI_RING)
+    m.ctx = .Some(c)
+    let client = 0u32
+    let port = 0u32
+    let ok = Output.midi_client(name, .None, .None, mut client) == 0 &&
+        Output.midi_port(client, name, Output.midi_address().raw(), c, mut port) == 0 &&
+        Output.connect(port, endpoint, .None) == 0
+    Output.drop_string(name)
+    m.client = client
+    m.port = port
+    if !ok { detach_midi(mut m); return false }
+    m.endpoint = endpoint
+    m.num = ratio[0].to_u64()
+    m.den = ratio[1].to_u64()
+    m.era += 1
+    true
+}
+
+pub fn MidiInput.open(mut m: MidiInput, index: u64) -> bool needs { Output } {
+    if m.ctx is .Some(_) { m.close() }
+    m.uid = 0
+    if index >= Output.sources() { return false }
+    let endpoint = Output.source(index)
+    if endpoint == 0 { return false }
+    m.uid = source_uid(endpoint)
+    if m.uid == 0 || !attach_midi(mut m, endpoint) { m.uid = 0; return false }
+    true
+}
+
+/// Call periodically on the control thread. An unplug or source change
+/// injects one panic even if a replacement appears before the next poll.
+pub fn MidiInput.refresh(mut m: MidiInput) -> bool needs { Output } {
+    if m.uid == 0 { return false }
+    for i in 0..Output.sources() {
+        let endpoint = Output.source(i)
+        if endpoint == 0 || source_uid(endpoint) != m.uid { continue }
+        if endpoint == m.endpoint { return true }
+        if m.endpoint != 0 { detach_midi(mut m) }
+        return attach_midi(mut m, endpoint)
+    }
+    if m.endpoint != 0 { detach_midi(mut m) }
+    false
+}
+
+pub fn MidiInput.dropped(m: MidiInput) -> u64 needs { Output } {
+    if m.ctx is .Some(c) { m.prior + take_word(c.raw(), 8) } else { m.prior }
+}
+
+/// Control-thread only. A min-heap handles out-of-order packet timestamps
+/// without blocking an earlier deadline behind the first future message.
+@derive(Copy)
+priv struct ScheduledNote {
+    ticks: u64
+    order: u64
+    event: MidiEvent
+}
+
+priv fn earlier(a: ScheduledNote, b: ScheduledNote) -> bool {
+    a.ticks < b.ticks || (a.ticks == b.ticks && a.order < b.order)
+}
+
+priv fn schedule(mut q: Vec<ScheduledNote>, n: ScheduledNote) {
+    let i = q.len()
+    q.push(n)
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !earlier(n, q[up]) { break }
+        q[i] = q[up]
+        i = up
+    }
+    q[i] = n
+}
+
+priv fn ready_note(mut q: Vec<ScheduledNote>, now: u64) -> Option<MidiEvent> {
+    if q.is_empty() || q[0].ticks > now { return .None }
+    let event = q[0].event
+    let last = q.pop() ?? return .None
+    if !q.is_empty() {
+        let i = 0u64
+        while 2 * i + 1 < q.len() {
+            let next = 2 * i + 1
+            if next + 1 < q.len() && earlier(q[next + 1], q[next]) { next += 1 }
+            if !earlier(q[next], last) { break }
+            q[i] = q[next]
+            i = next
+        }
+        q[i] = last
+    }
+    .Some(event)
+}
+
+/// Cancel unread input and scheduled notes on a focus or transport boundary.
+/// A following poll sends panic. Call Keyboard.panic directly for immediate cutoff.
+pub fn MidiInput.discard(mut m: MidiInput) needs { Output } {
+    if m.ctx is .Some(c) {
+        let base = c.raw()
+        m.missed = take_word(base, 8)
+        put_word(base, 64, take_word(base, 0))
+    }
+    m.pending.clear()
+    m.reset = true
+}
+
+priv fn force_reset(mut m: MidiInput) -> Option<MidiEvent> needs { Output } {
+    m.discard()
+    m.reset = false
+    .Some(MidiEvent { status: 255, stamp_ns: std.perf.now_ns(), generation: m.era })
+}
+
+priv fn poll_at(mut m: MidiInput, now: u64) -> Option<MidiEvent> needs { Output } {
+    if m.reset {
+        m.reset = false
+        return .Some(MidiEvent { status: 255, stamp_ns: std.perf.now_ns(), generation: m.era })
+    }
+    let .Some(c) = m.ctx else { return .None }
+    let base = c.raw()
+    if take_word(base, 8) != m.missed { return force_reset(mut m) }
+    let end = take_word(base, 0)
+    let read = take_word(base, 64)
+    for j in read..end {
+        let offset = 128 + (j % MIDI_RING) * 16
+        let t = take_word(base, offset)
+        let value = take_word(base, offset + 8)
+        let status = (value & 255).to_u8()
+        let a = ((value >> 8) & 127).to_u8()
+        let b = ((value >> 16) & 127).to_u8()
+        // System reset and All Sound Off bypass timestamps deliberately.
+        if status == 255 || (status >> 4 == 11 && a == 120) { return force_reset(mut m) }
+        let remainder = ((t % m.den) * m.num) / m.den
+        if t / m.den > (std.u64.MAX - remainder) / m.num || m.pending.len() >= MIDI_RING {
+            m.prior += 1
+            return force_reset(mut m)
+        }
+        let ns = (t / m.den) * m.num + remainder
+        let event = MidiEvent { status, a, b, stamp_ns: ns, generation: m.era }
+        schedule(mut m.pending, ScheduledNote { ticks: t, order: j, event })
+    }
+    if read != end {
+        put_word(base, 64, end)
+        if take_word(base, 8) != m.missed { return force_reset(mut m) }
+    }
+    ready_note(mut m.pending, now)
+}
+
+pub fn MidiInput.poll(mut m: MidiInput) -> Option<MidiEvent> needs { Output } {
+    poll_at(mut m, Output.host_time())
+}

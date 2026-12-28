@@ -1,0 +1,123 @@
+namespace session
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn dry_block(s: Source, cue: Placement, first: i64, mut out: [f32]) -> bool {
+    (try s.render(cue, first, mut out)) is .Ok
+}
+
+test "a signed mark fires at frame 129 over all partitions at three native rates" {
+    for rate in [44100u32, 48000u32, 96000u32] {
+        let s = pairs(rate)?
+        let mark = Time { ticks: -1, scale: 96000 }
+        let cue = s.place(mark)?
+        assert cue.attack == -1
+        let direct: [f32; 520] = [7.0; 520]
+        assert dry_block(s, cue, -130, mut direct)
+        for i in 0..258 { assert direct[i] == 0.0 }
+        assert direct[258] == 0.5 && direct[259] == 0.0
+        for split in 0..261 {
+            let out: [f32; 520] = [1.0; 520]
+            assert dry_block(s, cue, -130, mut out[0..(split * 2)])
+            assert dry_block(s, cue, -130 + split.to_i64(), mut out[(split * 2)..520])
+            for i in 0..520 { assert out[i] == direct[i] }
+        }
+    }
+}
+
+test "Porter timing preserves 576 silent frames and the full decay before the zero handle" {
+    let pcm = Vec.filled<u8>(576 * 4, 0)
+    for i in 0..1000 {
+        pcm.push_u16_le((12000 - 12 * i).to_u16())
+        pcm.push_u16_le((61000 + i).to_u16())
+    }
+    let s = Source.take(raw_wave(48000, 1, 16, pcm.view_of()))?
+    let cue = s.place(Time { ticks: 84084, scale: 24000 })?
+    assert cue.start == 167592 && cue.attack == 168168 && cue.end == 169168
+    let printed = Source.take(s.print_at(cue, 0, 321)?)?
+    assert printed.attack() == .Some(168168) && printed.frames() == 169489
+    for i in 0..s.frames() {
+        let p = printed.sample(167592 + i)
+        assert p.left == s.sample(i).left && p.right == s.sample(i).right
+    }
+    for i in 169168..169489 {
+        assert printed.sample(i).left == 0.0 && printed.sample(i).right == 0.0
+    }
+}
+
+test "silence, stale edits, signed overflow and odd buffers never produce a partial block" {
+    let s = pairs(48000)?
+    let zero = Time { ticks: 0, scale: 1 }
+    let cue = s.place(zero)?
+    assert cue.start == -2 && cue.end == 4
+    assert (try s.print_at(cue, 0, 0)) is .Err(.BadRange)
+    assert (try s.print_at(cue, std.i64.MIN, 0)) is .Err(.TooLarge)
+    assert (try s.print_float(std.u64.MAX)) is .Err(.TooLarge)
+    assert (try s.place(Time { ticks: std.i64.MIN, scale: 48000 })) is .Err(.BadTime)
+    assert (try s.place(Time { ticks: std.i64.MAX, scale: 48000 })) is .Err(.BadTime)
+    let out: [f32; 4] = [1.0; 4]
+    assert (try s.render(cue, std.i64.MAX, mut out)) is .Err(.BadTime)
+    assert (try s.render(cue, 0, mut out[0..3])) is .Err(.OddBlock)
+    s.pan(1.0)?
+    assert s.attack() == .Some(3)
+    assert (try s.render(cue, -2, mut out)) is .Err(.Stale)
+    s.trim(0,3)?
+    assert (try s.place(zero)) is .Err(.Silent)
+    for x in out { assert x == 1.0 }
+    assert s.undo() && s.undo()
+    s.render(cue, 0, mut out)?
+    assert out[0] == 0.5 && out[1] == 0.0 && out[2] == 0.25 && out[3] == -0.5
+}
+
+// The left channel measures passband amplitude and phase. The right probes
+// aliasing above 24 kHz or interpolation quality near the top of the band.
+priv fn spectral_pair(rate: u32) -> Source fails { PcmError } {
+    let pcm = Vec.filled<u8>(11 * 8, 0)
+    for i in 0..(rate.to_u64() / 20) {
+        let t = 6.283185307179586 * i.to_f64() / rate.to_f64()
+        let hz = if rate == 96000 { 24500.0 } else { 17000.0 }
+        pcm.push_u32_le((0.5 * std.f64.cos(12000.0 * t)).to_f32().to_bits())
+        pcm.push_u32_le((0.75 * std.f64.cos(hz * t)).to_f32().to_bits())
+    }
+    Source.take(raw_wave(rate, 3, 32, pcm.view_of()))?
+}
+
+test "bandlimited conversion preserves attack and phase and suppresses ultrasonic aliases" {
+    for hz in [44100u32, 96000u32, 44101u32] {
+        let s = spectral_pair(hz)?
+        let cue = s.place(Time { ticks: -3, scale: 96000 })?
+        assert cue.attack == -2
+        let out = Vec.filled<f32>(4800, 0.0)
+        assert dry_block(s, cue, -2, mut out[0..4800])
+        assert out[0] == 0.5 && out[1] == 0.75
+        for i in 96..2304 {
+            let t = 6.283185307179586 * i.to_f64() / 48000.0
+            assert (out[2 * i].to_f64() - 0.5 * std.f64.cos(12000.0 * t)).abs() < 0.0001
+            let reference = if hz == 96000 { 0.0 } else { 0.75 * std.f64.cos(17000.0 * t) }
+            assert (out[2 * i + 1].to_f64() - reference).abs() < 0.0001
+        }
+    }
+}
+
+test "long reverse and balance renders are bit identical across irregular out-of-order tiles" {
+    for hz in [44100u32, 48000u32, 96000u32, 384000u32, 383999u32, 8000u32] {
+        let s = spectral_pair(hz)?
+        s.trim(12, s.frames() - 2)?
+        s.reverse()?
+        s.pan(0.125)?
+        let cue = s.place(Time { ticks: -7, scale: 1 })?
+        let start = cue.attack - 129
+        let out = Vec.filled<f32>(5200, 1.0)
+        let split = Vec.filled<f32>(5200, -1.0)
+        assert dry_block(s, cue, start, mut out[0..5200])
+        let step: u64 = 0
+        let last: u64 = 2600
+        let widths: [u64; 7] = [1, 47, 128, 129, 503, 2, 257]
+        while last > 0 {
+            let first = last - std.num.min(last, widths[step % 7])
+            assert dry_block(s, cue, start + first.to_i64(), mut split[(2 * first)..(2 * last)])
+            last = first
+            step += 1
+        }
+        for i in 0..5200 { assert out[i].to_bits() == split[i].to_bits() }
+    }
+}

@@ -1,0 +1,205 @@
+/// A dry reference signal for transport tests. Times count signed stereo frames
+/// from the session origin. Held values are diagnostic steps, not speaker output.
+namespace engine
+
+pub const RATE: u64 = 48000
+pub const SOURCES: u64 = 8
+pub const NORMAL_CAPACITY: u64 = 64
+pub const RELEASE_CAPACITY: u64 = 16
+
+@derive(Copy, Eq)
+pub enum Action { Release, Gain, Hit, Hold }
+
+@derive(Copy, Eq)
+pub struct Event {
+    pub at: i64
+    pub action: Action
+    pub value: f32 = 0.0
+    pub source: u64 = 0
+    pub generation: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Admission { Accepted, LateRelease, Late, Invalid, Stale, Muted, Full, EmergencyStop }
+
+pub struct Stats {
+    pub applied: u64 = 0
+    pub late: u64 = 0
+    pub late_releases: u64 = 0
+    pub invalid: u64 = 0
+    pub stale: u64 = 0
+    pub muted: u64 = 0
+    pub full: u64 = 0
+    pub emergencies: u64 = 0
+    pub stops: u64 = 0
+    pub cancelled: u64 = 0
+    pub discontinuities: u64 = 0
+    pub invalid_blocks: u64 = 0
+    pub high_water: u64 = 0
+}
+
+pub struct Driver {
+    priv next: i64
+    priv generation: u64 = 0
+    priv muted: bool = false
+    priv pending: [Event; 80]
+    priv count: u64 = 0
+    priv releases: u64 = 0
+    priv level: [f32; 8]
+    priv gain: [f32; 8]
+    priv stats: Stats
+}
+
+pub fn Driver.new(first: i64) -> Driver {
+    Driver {
+        next: first, pending: [Event { at: 0, action: .Release }; 80],
+        level: [0.0; 8], gain: [1.0; 8], stats: Stats {}
+    }
+}
+
+pub fn Driver.stats(d: Driver) -> view Stats { d.stats }
+pub fn Driver.position(d: Driver) -> i64 { d.next }
+pub fn Driver.generation(d: Driver) -> u64 { d.generation }
+pub fn Driver.muted(d: Driver) -> bool { d.muted }
+pub fn Driver.pending(d: Driver) -> u64 { d.count }
+
+priv fn priority(action: Action) -> u64 {
+    match action { .Release => 0, .Gain => 1, .Hit => 2, .Hold => 2 }
+}
+
+// Descending storage makes the earliest event a constant-time pop. Inserting
+// equal keys before older entries preserves submission order during playback.
+priv fn before(a: Event, b: Event) -> bool {
+    if a.at != b.at { return a.at < b.at }
+    if priority(a.action) != priority(b.action) { return priority(a.action) < priority(b.action) }
+    a.source <= b.source
+}
+
+pub fn Event.valid(e: Event) -> bool {
+    e.source < SOURCES && (e.action == .Release ||
+        (std.f32.is_finite(e.value) && e.value >= -1.0 && e.value <= 1.0))
+}
+
+/// Invalidate all queued input even when every event slot is occupied.
+pub fn Driver.panic(mut d: Driver) {
+    d.stats.stops += 1
+    d.stats.cancelled += d.count
+    d.count = 0
+    d.releases = 0
+    d.muted = true
+    d.level = [0.0; 8]
+    d.gain = [1.0; 8]
+    if d.generation < std.u64.MAX { d.generation += 1 }
+}
+
+/// Only a fresh, explicit acknowledgement may resume after panic. Generation
+/// exhaustion leaves this driver stopped. The owner can prepare a replacement.
+pub fn Driver.restart(mut d: Driver, generation: u64, first: i64) -> bool {
+    if !d.muted || generation != d.generation || generation == std.u64.MAX { return false }
+    d.next = first
+    d.muted = false
+    true
+}
+
+/// Ordinary events never use the release reserve. A release arriving beyond
+/// that reserve forces an immediate global stop rather than a stuck contact.
+pub fn Driver.push(mut d: Driver, event: Event) -> Admission {
+    if event.generation != d.generation {
+        d.stats.stale += 1
+        return .Stale
+    }
+    if d.muted {
+        d.stats.muted += 1
+        return .Muted
+    }
+    if !event.valid() {
+        d.stats.invalid += 1
+        return .Invalid
+    }
+    let e = event
+    let late = e.at < d.next
+    if e.action == .Release {
+        if d.releases == RELEASE_CAPACITY {
+            d.stats.emergencies += 1
+            d.panic()
+            return .EmergencyStop
+        }
+        if late {
+            e.at = d.next
+            d.stats.late_releases += 1
+        }
+        d.releases += 1
+    } else {
+        if late {
+            d.stats.late += 1
+            return .Late
+        }
+        if d.count - d.releases == NORMAL_CAPACITY {
+            d.stats.full += 1
+            return .Full
+        }
+    }
+    let slot = d.count
+    while slot > 0 && before(d.pending[slot - 1], e) {
+        d.pending[slot] = d.pending[slot - 1]
+        slot -= 1
+    }
+    d.pending[slot] = e
+    d.count += 1
+    if d.count > d.stats.high_water { d.stats.high_water = d.count }
+    if late { .LateRelease } else { .Accepted }
+}
+
+priv fn Driver.sample(mut d: Driver, at: i64) -> f32 {
+    let transient: f32 = 0.0
+    while d.count > 0 && d.pending[d.count - 1].at == at {
+        d.count -= 1
+        let e = d.pending[d.count]
+        d.stats.applied += 1
+        match e.action {
+            .Release => {
+                d.releases -= 1
+                d.level[e.source] = 0.0
+            },
+            .Gain => d.gain[e.source] = e.value,
+            .Hit => transient += d.gain[e.source] * e.value,
+            .Hold => d.level[e.source] = e.value,
+        }
+    }
+    let value = transient
+    for i in 0..SOURCES { value += d.level[i] * d.gain[i] }
+    value
+}
+
+/// Fill the half-open interval [first, first + pcm.len / 2). Discontinuities
+/// and malformed spans return false with silent output and unchanged transport.
+pub fn Driver.render(mut d: Driver, first: i64, mut pcm: [f32]) -> bool {
+    let n = pcm.len / 2
+    if first != d.next || pcm.len % 2 != 0 || first > std.i64.MAX - n.to_i64() {
+        if first != d.next { d.stats.discontinuities += 1 } else { d.stats.invalid_blocks += 1 }
+        for sample in mut pcm { sample = 0.0 }
+        return false
+    }
+    for i in 0..n {
+        let v = d.sample(first + i.to_i64())
+        pcm[i * 2] = v
+        pcm[i * 2 + 1] = v
+    }
+    d.next = first + n.to_i64()
+    true
+}
+
+/// Headless smoke test. No audio device, filesystem or heap buffer required.
+pub fn proof() -> bool {
+    let d = Driver.new(0)
+    if d.push(Event { at: 129, action: .Hit, value: 1.0 }) != .Accepted { return false }
+    let a: [f32; 254] = [1.0; 254]
+    let b: [f32; 8] = [1.0; 8]
+    if !d.render(0, mut a) || !d.render(127, mut b) { return false }
+    for v in a { if v != 0.0 { return false } }
+    for i in 0..8 {
+        let wanted: f32 = if i == 4 || i == 5 { 1.0 } else { 0.0 }
+        if b[i] != wanted { return false }
+    }
+    d.position() == 131 && d.stats.applied == 1 && d.count == 0
+}

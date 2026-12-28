@@ -1,0 +1,92 @@
+namespace resonance
+
+priv fn world_probe(n: u64) -> Vec<f32> {
+    let data = Vec.with_capacity<f32>(2 * n)
+    for i in 0..n {
+        let t = i.to_f64() / 48000.0
+        let x = 0.40 * wave(180.0 * t + 130.0 * t * t)
+        data.push(x.to_f32())
+        data.push((-0.8 * x).to_f32())
+    }
+    data
+}
+
+test "a 24-tooth wheel counts 720 edges at 1800 RPM and reverses through a partial turn" {
+    let shaft = Shaft.new(48000, 24)?
+    let count: i64 = 0
+    for _ in 0..48000 { count += shaft.tick(1800000) }
+    assert count == 720 && shaft.phase() == 0.0
+    for _ in 0..12347 { count += shaft.tick(1800000) }
+    assert count == 905
+    for _ in 0..60347 { count += shaft.tick(-1800000) }
+    assert count == 0 && shaft.phase() == 0.0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn live_world(mut v: WorldVoice, data: [f32], p: Shape, mut out: [f32]) {
+    assert v.render(data, p, .Mix, mut out)
+}
+
+test "twelve scenes tolerate physical control sweeps, run without heap traffic and respect arbitrary partitions" {
+    let data = world_probe(12000)
+    let kinds: [World; 12] = [.Scrape, .Roll, .Stick, .Tear, .Break, .Engine, .Gear, .Wind, .Water, .Fire, .Cloud, .Creature]
+    for k in kinds {
+        let plain = world(data, 48000, k, Shape {})?
+        let split = Vec.filled<f32>(24000, 0.0)
+        let changing = Vec.filled<f32>(24000, 0.0)
+        let a = WorldVoice.new(data, 48000, k)?
+        let b = WorldVoice.new(data, 48000, k)?
+        let start: u64 = 0
+        while start < 12000 {
+            let end = std.num.min(12000u64, start + 129)
+            let x = start.to_f64() / 12000.0
+            let p = Shape { motion: x, pitch: x, grain: x, breath: x, color: 1.0 - x, voice: x, answer: x }
+            live_world(mut a, data, Shape {}, mut split.items.slice_mut(2 * start, 2 * end))
+            live_world(mut b, data, p, mut changing.items.slice_mut(2 * start, 2 * end))
+            start = end
+        }
+        assert plain == split && changing != plain
+        let energy = 0.0
+        for s in changing {
+            assert s.is_finite() && s.abs() <= 0.901
+            energy += s.to_f64() * s.to_f64()
+        }
+        assert energy > 0.01
+    }
+}
+
+test "protected fracture and creature prefix survive a different floor, seed, pitch and answer" {
+    let data = world_probe(24000)
+    let a = Shape { protect: true }
+    let b = Shape { protect: true, seed: 87, grain: 0.92, color: 0.07, pitch: 0.24, answer: 0.93 }
+    let dry = world_stem(data, 48000, .Break, a, .Detail)?
+    assert dry == world_stem(data, 48000, .Break, Shape {}, .Detail)?
+    assert dry == world_stem(data, 48000, .Break, b, .Detail)?
+    assert world_stem(data, 48000, .Break, a, .Bed)? != world_stem(data, 48000, .Break, b, .Bed)?
+    let q = world(data, 48000, .Creature, a)?
+    assert q == world(data, 48000, .Creature, Shape {})?
+    let r = world(data, 48000, .Creature, b)?
+    assert q != r
+    for i in 0..24000 { assert q[i].to_bits() == r[i].to_bits() }
+    for p in [Shape { voice: 0.1 }, Shape { breath: 0.0 }, Shape { pitch: 0.1 }, Shape { color: 1.0 }, Shape { motion: 0.95 }] {
+        assert world(data, 48000, .Creature, p)? != world(data, 48000, .Creature, Shape {})?
+    }
+}
+
+test "dominant glide keeps confidence and pitch without octaves while digital silence stays unvoiced" {
+    let v = WorldVoice.new(world_probe(48000), 48000, .Creature)?
+    let errors = Vec.new<f64>()
+    for i in 0..77 {
+        let .Some(g) = v.guide(i * 600) else { assert false; return }
+        let expected = 180.0 + 260.0 * ((i * 600 + 900).to_f64() / 48000.0)
+        let cents = (1200.0 * std.f64.log2(g.hz / expected)).abs()
+        assert g.confidence >= 0.85 && cents < 100.0
+        errors.push(cents)
+    }
+    errors.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    assert errors[38] < 15.0
+    let silent = Vec.filled<f32>(24000, 0.0)
+    let quiet = WorldVoice.new(silent, 48000, .Creature)?
+    assert quiet.tracks[0].confidence == 0.0
+    assert (try world(silent, 48000, .Roll, Shape { grain: std.f64.NAN })).is_err()
+}

@@ -1,0 +1,114 @@
+namespace device
+
+priv const DX_DISARMED: i32 = -701
+priv const DX_DENIED: i32 = -702
+priv const DX_INVALID: i32 = -703
+priv const DX_UNSUPPORTED: i32 = -704
+priv const DX_HOST: i32 = -705
+priv const DX_LOST: i32 = -706
+priv const DX_STALL: i32 = -707
+priv const DX_TEARDOWN: i32 = -708
+priv const DX_STORAGE: i32 = -709
+priv const INPUT: u32 = 0x696E7074 // inpt
+
+/// Frame counts use the device clock unless explicitly named otherwise.
+pub struct DuplexTiming {
+    rate: u32 = 0
+    period: u32 = 0
+    max_slice: u32 = 0
+    input_device: u32 = 0
+    output_device: u32 = 0
+    input_stream: u32 = 0
+    output_stream: u32 = 0
+    input_safety: u32 = 0
+    output_safety: u32 = 0
+    unit_seconds: Option<f64> = .None
+    first_input_sample: Option<f64> = .None
+    first_output_sample: Option<f64> = .None
+}
+
+/// Nominal HAL path budget with one period in each direction. Excludes the
+/// unit's separately reported latency, converter buffering and acoustic path.
+pub fn DuplexTiming.budget48(t: DuplexTiming) -> u64 {
+    if !dx_rate(t.rate) { return 0 }
+    let frames = t.input_device.to_u64() + t.output_device.to_u64() + t.input_stream.to_u64() +
+        t.output_stream.to_u64() + t.input_safety.to_u64() + t.output_safety.to_u64() + 2 * t.period.to_u64()
+    (frames * 48000 + t.rate.to_u64() / 2) / t.rate.to_u64()
+}
+
+pub struct DuplexTake {
+    status: i32
+    timing: DuplexTiming = DuplexTiming {}
+    original: Vec<f32> = []
+    stereo48: Vec<f32> = []
+}
+
+priv fn dx_allowed(armed: bool, consent: i64) -> i32 {
+    if !armed { return DX_DISARMED }
+    if consent != 3 { return DX_DENIED }
+    0
+}
+
+priv fn dx_authorized() -> bool needs { Capture } {
+    let p = Capture.pool()
+    defer Capture.drain(p)
+    let audio = Capture.string(Capture.strings(), c"soun")
+    dx_allowed(true, Capture.consent(Capture.media(), audio)) == 0
+}
+
+priv fn dx_request(frames48: u32, playback: [f32]) -> bool {
+    if frames48 == 0 || frames48 > 192000 || (playback.len() != 0 && playback.len() != 2 * frames48.to_u64()) { return false }
+    for sample in playback {
+        if !sample.is_finite() || sample.abs() > 1.0 { return false }
+    }
+    true
+}
+
+priv fn dx_storage(unit: u64, cap: u32, length: u64, play: [f32]) -> Option<std.ffi.MutPtr<u8>> needs { Output } {
+    if length == 0 || length > DX_MAX || cap == 0 || cap > LIMIT || (play.len() != 0 && play.len() != length * 2) { return .None }
+    let words = DX_TAKE / 8 + 2 * length
+    let .Some(ctx) = Output.allocate(words, 8) else { return .None }
+    let base = ctx.raw()
+    for i in 0..words { put_word(base, i * 8, 0) }
+    put_word(base, DX_UNIT, unit)
+    put_word(base, DX_CAP, cap.to_u64())
+    put_word(base, DX_LENGTH, length)
+    put_word(base, DX_IN_STAMP, 0x7ff8000000000000)
+    put_word(base, DX_OUT_STAMP, 0x7ff8000000000000)
+    for i in 0..(play.len() / 2) {
+        let l = std.num.clamp(play[i * 2], -0.20f32, 0.20f32)
+        let r = std.num.clamp(play[i * 2 + 1], -0.20f32, 0.20f32)
+        put_word(base, DX_TAKE + (length + i) * 8, l.to_bits().to_u64() | (r.to_bits().to_u64() << 32))
+    }
+    .Some(ctx)
+}
+
+priv fn dx_release(ctx: std.ffi.MutPtr<u8>, length: u64) needs { Output } {
+    for i in 0..(DX_TAKE / 8 + 2 * length) { put_word(ctx.raw(), i * 8, 0) }
+    Output.release(ctx)
+}
+
+priv fn dx_time(base: u64, field: u64) -> Option<f64> needs { Output } {
+    let stamp = std.f64.from_bits(take_word(base, field))
+    if stamp.is_finite() { .Some(stamp) } else { .None }
+}
+
+priv fn dx_result(base: u64, move timing: DuplexTiming, frames48: u32) -> DuplexTake needs { Output } {
+    let length = host_frames(frames48, timing.rate)
+    if take_word(base, DX_ARMED) != 0 || take_word(base, DX_ERROR) != 0 ||
+        take_word(base, DX_LENGTH) != length || take_word(base, DX_INPUT) != length ||
+        take_word(base, DX_OUTPUT) != length { return DuplexTake { status: DX_HOST } }
+    timing.first_input_sample = dx_time(base, DX_IN_STAMP)
+    timing.first_output_sample = dx_time(base, DX_OUT_STAMP)
+    let original = Vec.filled<f32>(length * 2, 0.0)
+    for i in 0..length {
+        let bits = take_word(base, DX_TAKE + i * 8)
+        original[i * 2] = std.f32.from_bits((bits & 0xFFFFFFFF).to_u32())
+        original[i * 2 + 1] = std.f32.from_bits((bits >> 32).to_u32())
+    }
+    let stereo48 = dx_convert(original.view_of(), timing.rate, 48000, frames48.to_u64())
+    for sample in stereo48 {
+        if !sample.is_finite() { return DuplexTake { status: DX_HOST } }
+    }
+    DuplexTake { status: 0, timing: move timing, original: move original, stereo48: move stereo48 }
+}

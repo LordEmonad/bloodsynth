@@ -1,0 +1,95 @@
+namespace studio
+
+priv fn timbre_forge_set(mut p: ForgePatch, s: PilotStep) -> bool {
+    let n = s.name
+    let v = s.value
+    if n == "lfo_target" {
+        if !timbre_args(s, "nt") { return false }
+        p.modulation.target = timbre_index(s.text, ["scan","pitch","filter","gain","pan","phase"]) ?? return false
+        return true
+    }
+    if !timbre_args(s, "nv") { return false }
+    if timbre_index(n, ["tone","drive","width","phase","noise","echo","space","pitch_depth"]) is .Some(i) { p.macros[i] = v }
+    else if n == "note" && timbre_integer(v, 24.0, 96.0) { p.note = v.to_u64() }
+    else if n == "length_ms" && timbre_integer(v, 100.0, 8000.0) { p.duration_ms = v.to_u64() }
+    else if n == "a4" && timbre_integer(v, 400.0, 480.0) { p.modulation.reference = v.to_u64() }
+    else if n == "edo" && timbre_integer(v, 12.0, 53.0) { p.modulation.divisions = v.to_u64() }
+    else if n == "cents" && timbre_integer(v, -100.0, 100.0) { p.modulation.cents = v.to_i64() }
+    else if n == "lfo_hz" && v >= 0.1 && v <= 18.0 { p.modulation.rate = (v * 10.0).round().to_u64() }
+    else if n == "lfo_depth" { p.modulation.depth = v }
+    else if n == "delay_ms" && timbre_integer(v, 0.0, 480.0) { p.modulation.delay_ms = v.to_u64() }
+    else if n == "wet" { p.modulation.wet = v }
+    else if n == "bypass" && timbre_integer(v, 0.0, 1.0) { p.modulation.bypass = v == 1.0 }
+    else { return false }
+    true
+}
+
+// Preserve explicit endpoints. Open oscillator strokes get an extra segment
+// back to their first value, rather than a discontinuity at the loop seam.
+priv fn timbre_curve(points: Vec<f64>, wave: bool) -> Option<Vec<f64>> {
+    let n = points.len()
+    if n < 2 || n > 65 { return .None }
+    for x in points { if !unit_dial(x) { return .None } }
+    let segments = if wave && points[0] != points[n-1] { n } else { n-1 }
+    let out = Vec.with_capacity<f64>(65)
+    for i in 0..64 {
+        let j = (i * segments) / 64
+        let fraction = ((i * segments) % 64).to_f64() / 64.0
+        out.push(dna_lerp(points[j], points[(j+1)%n], fraction))
+    }
+    out.push(if wave { points[0] } else { points[n-1] })
+    .Some(move out)
+}
+
+priv fn timbre_cycle(samples: [f32]) -> Option<Vec<f64>> {
+    if samples.len < 32 || samples.len % 2 != 0 { return .None }
+    let wave = resonance.stereo_wave(samples[0..std.num.min(samples.len,192000u64)], 48000) ?? return .None
+    let source = session.Source.take(move wave) ?? return .None
+    forge_extract(source)
+}
+
+priv fn timbre_forge_commit(mut doc: LoadedStudio, move f: Forge) -> bool {
+    if !f.book.patch.valid() { return false }
+    f.comparing = false
+    f.requested = false
+    f.playing = false
+    f.last = 65
+    forge_filter(mut f, true)
+    doc.work.desks.forge = .Some(move f)
+    true
+}
+
+priv fn timbre_forge(mut doc: LoadedStudio, s: PilotStep) -> bool needs { std.sys.Fs } {
+    let f = doc.work.desks.forge.clone() ?? forge_model()
+    if s.op == "forge.preset" && timbre_args(s, "k") {
+        if s.index == 0 || s.index > FORGE_COUNT { return false }
+        let p = forge_preset(s.index-1) ?? return false
+        forge_load(mut f, move p)
+    } else if s.op == "forge.pin" && timbre_args(s, "") {
+        f.book.pin = .Some(f.book.patch.clone())
+    } else if s.op == "forge.recall" && timbre_args(s, "") {
+        let p = f.book.pin.clone() ?? return false
+        forge_start_edit(mut f)
+        f.book.patch = move p
+    } else if s.op == "forge.set" {
+        forge_start_edit(mut f)
+        if !timbre_forge_set(mut f.book.patch, s) { return false }
+    } else {
+        let lane = timbre_index(s.name, ["wave_a","wave_b","scan","pitch","filter","volume"]) ?? return false
+        f.book.lane = lane
+        if s.op == "forge.draw" && timbre_args(s, "na") {
+            let curve = timbre_curve(s.values, lane < 2) ?? return false
+            forge_start_edit(mut f)
+            f.book.patch.curves[lane] = move curve
+        } else if s.op == "forge.cycle" && timbre_args(s, "nia") && lane < 2 {
+            let pcm = pilot_scene_clip(doc,s,6000000) ?? return false
+            let curve = timbre_cycle(pcm.view_of()) ?? return false
+            forge_start_edit(mut f)
+            f.book.patch.curves[lane] = move curve
+        } else if s.op == "forge.transform" && timbre_args(s, "nt") {
+            let id = timbre_index(s.text, ["reset","invert","reverse","smooth"]) ?? return false
+            forge_transform(mut f, id)
+        } else { return false }
+    }
+    timbre_forge_commit(mut doc, move f)
+}

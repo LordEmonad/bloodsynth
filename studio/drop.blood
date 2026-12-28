@@ -1,0 +1,59 @@
+namespace studio
+
+priv fn native_text(v: Id) -> str needs { Kit } {
+    let .Some(raw) = Kit.utf8(v) else { return "" }
+    raw.to_str() ?? ""
+}
+
+priv fn local_take(url: Id) -> bool needs { Kit } {
+    if !Kit.is_file(url) { return false }
+    if Kit.host_of(url) is .Some(h) {
+        let host = native_text(h)
+        if !host.is_empty() && host != "localhost" { return false }
+    }
+    let .Some(ext) = Kit.extension_of(url) else { return false }
+    native_text(ext) == "bloodtake"
+}
+
+priv fn drop_url(sender: Id) -> Option<Id> needs { Kit } {
+    let .Some(value) = Kit.read_type(Kit.dragging_board(sender), text_id("public.file-url")) else { return .None }
+    let .Some(url) = Kit.from_url(Kit.url_class(), value) else { return .None }
+    if local_take(url) { return .Some(url) }
+    .None
+}
+
+// The drag destination retains just the pending URL. File IO runs in the
+// normal event loop, outside AppKit's potentially nested drag callbacks.
+@c_fn("bloodsynth_enter")
+pub fn drop_enter(view: Id, sel: Id, sender: Id) -> u64 {
+    provide { Kit } {
+        if drop_url(sender) is .Some(_) { return 1 }
+        return 0
+    }
+}
+
+@c_fn("bloodsynth_prepare")
+pub fn drop_prepare(view: Id, sel: Id, sender: Id) -> bool {
+    provide { Kit } { return drop_url(sender) is .Some(_) }
+}
+
+@c_fn("bloodsynth_drop")
+pub fn drop_accept(view: Id, sel: Id, sender: Id) -> bool {
+    provide { Kit } {
+        let .Some(url) = drop_url(sender) else { return false }
+        Kit.attach(view, Kit.selector(c"bloodsynthPendingFile"), .Some(url), 1)
+        return true
+    }
+}
+
+priv fn drop_class() -> Id needs { Kit } {
+    if Kit.existing_class(c"BloodsynthDropField") is .Some(t) { return t }
+    let .Some(k) = Kit.new_class(Kit.image_view_class(), c"BloodsynthDropField", 0) else { return Kit.image_view_class() }
+    assert Kit.install_enter(k, Kit.selector(c"draggingEntered:"), Kit.enter_imp(), c"Q@:@")
+    assert Kit.install_enter(k, Kit.selector(c"draggingUpdated:"), Kit.enter_imp(), c"Q@:@")
+    assert Kit.install_drop(k, Kit.selector(c"prepareForDragOperation:"), Kit.prepare_imp(), c"B@:@")
+    assert Kit.install_drop(k, Kit.selector(c"performDragOperation:"), Kit.drop_imp(), c"B@:@")
+    register_finger(k)
+    Kit.register(k)
+    k
+}

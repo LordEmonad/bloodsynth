@@ -1,0 +1,155 @@
+namespace studio
+
+priv fn orbit_key(code: u16, ending: bool) -> u64 {
+    match code {
+        53 => 1
+        31 => 2
+        1 => 3
+        5 => 4
+        6 => 5
+        126 => 6
+        125 => 7
+        123 => 8
+        124 => 9
+        48 => if ending { 8 } else { 9 }
+        49 => 15
+        _ => 0
+    }
+}
+
+priv fn orbit_read(path: str, mut s: SpatialDesk, mut d: CueDesk) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) ?? return false
+    let layout = std.json.decode<GameLayout>(bytes.to_str() ?? return false) ?? return false
+    let plan = game_layout(d.sheet, layout) ?? return false
+    orbit_remember(mut s, mut d)
+    d.spatial_saved = std.json.encode(layout)
+    d.layout = move layout
+    s.plan = move plan
+    true
+}
+
+priv fn orbit_file(id: u64, mut s: SpatialDesk, mut d: CueDesk) needs { Kit, std.sys.Fs } {
+    s.motion = false
+    if id == 2 {
+        let .Some(path) = shot_path(false) else { return }
+        s.message = if orbit_read(path, mut s, mut d) { "Layout loaded. Undo restores the previous motion." }
+            else { "Choose layout JSON with matching layer IDs." }
+        return
+    }
+    if id == 3 {
+        s.message = match save_wav("Layout.json", std.json.encode_pretty(s.plan)) {
+            1 => { d.spatial_saved = std.json.encode(d.layout); "Spatial layout saved." }
+            2 => "Could not write layout."
+            _ => "Cancelled"
+        }
+        return
+    }
+    let .Some(panel) = Kit.save_panel(Kit.save_panel_class()) else { s.message = "Folder picker unavailable."; return }
+    Kit.save_name(panel, text_id("Bloodsynth Game"))
+    if Kit.save_modal(panel) != 1 { return }
+    let .Some(url) = Kit.save_url(panel) else { return }
+    if !Kit.is_file(url) { s.message = "Choose a new local folder."; return }
+    let .Some(name) = Kit.path_of(url) else { return }
+    let result = try game_export(d.sheet, d.root, native_text(name), d.layout)
+    s.message = match result {
+        .Ok(m) => {
+            d.spatial_saved = std.json.encode(d.layout)
+            "Exported ${m.events.len()} emitters, Godot, stereo, 5.1 and AmbiX."
+        }
+        .Err(.Exists) => "That folder already exists. Choose a new name."
+        .Err(.Source) => "Check your linked recordings and try again."
+        _ => "Could not write. Check the location and free space."
+    }
+}
+
+priv fn orbit_press(l: Layout, pos: Pair, hit: u64, mut s: SpatialDesk, mut d: CueDesk) {
+    s.held = hit
+    s.message = ""
+    s.changed = false
+    if hit != 15 { s.motion = false }
+    if hit == 16 {
+        s.range = orbit_range(s.plan.paths[d.selected])
+        let near = orbit_near(orbit_box(l, 16), pos, s.plan.paths[d.selected])
+        if near == 1 || near == 2 { s.ending = near == 2 }
+        if near != 0 { return }
+    }
+    if hit == 16 || (hit >= 20 && hit <= 23) { orbit_drag(l, pos, mut s, mut d) }
+}
+
+priv fn spatial_window(app: Id, win: Id, mut d: CueDesk) -> bool needs { Kit, std.sys.Fs } {
+    let .Ok(plan) = try game_layout(d.sheet, d.layout) else { d.message = "Check cues and linked motion."; return true }
+    let s = SpatialDesk { plan }
+    let panel = plane(Kit.content(win), "Space. Up and down select layers. Tab switches A and B. Drag in the field. S saves motion, O opens a layout, G exports, Escape returns to Cues.")
+    defer Kit.detach(panel)
+    defer Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let clock = Kit.process(Kit.process_class())
+    let w = -1.0
+    let h = -1.0
+    let dirty = true
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        if w != l.w || h != l.h || !Kit.key_window(win) {
+            if s.held != 0 || s.motion || w != l.w || h != l.h { dirty = true }
+            s.held = 0
+            s.motion = false
+        }
+        if s.motion {
+            let span = std.num.clamp(d.sheet.cues[d.selected].length.to_f64() / 48000.0, 1.0, 8.0)
+            s.phase = std.num.clamp((Kit.uptime(clock) - s.began) / span, 0.0, 1.0)
+            if s.phase >= 1.0 { s.motion = false; s.ending = true }
+            dirty = true
+        }
+        if dirty {
+            orbit_paint(panel, l, d, s)
+            Kit.update(app)
+            dirty = false
+            w = l.w
+            h = l.h
+        }
+        let delay = if s.motion { 0.024 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), delay), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        let id = 0u64
+        if typ == 10 {
+            id = orbit_key(Kit.key(e), s.ending)
+            if s.held != 0 || (Kit.repeat_key(e) && id != 6 && id != 7) { continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let pos = Kit.location(e)
+            if !pos.x.is_finite() || !pos.y.is_finite() { continue }
+            let hit = orbit_hit(l, pos)
+            if hit != s.hover {
+                s.hover = hit
+                dirty = true
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hit == 16 { Kit.cross(k) } else if hit >= 20 && hit <= 23 { Kit.horizontal(k) }
+                    else if hit > 0 { Kit.hand(k) } else { Kit.arrow(k) })
+            }
+            if typ == 5 { continue }
+            if typ == 1 {
+                if hit == 0 { Kit.dispatch(app, e); continue }
+                orbit_press(l, pos, hit, mut s, mut d)
+            } else if typ == 6 && (s.held == 16 || (s.held >= 20 && s.held <= 23)) {
+                orbit_drag(l, pos, mut s, mut d)
+            } else if typ == 2 {
+                if s.held == hit && hit != 16 && (hit < 20 || hit >= 30) { id = hit }
+                s.held = 0
+            }
+            dirty = true
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        if id == 1 { return true }
+        if id >= 2 && id <= 4 { orbit_file(id, mut s, mut d) }
+        else if id == 15 {
+            s.message = ""
+            s.motion = !s.motion
+            s.began = Kit.uptime(clock)
+        } else { orbit_action(mut s, mut d, id) }
+        dirty = true
+    }
+    false
+}

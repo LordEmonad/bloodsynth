@@ -1,0 +1,103 @@
+namespace bundle
+
+test "packaged help preserves examples, web links and local guides, and names source-only files" {
+    let raw = "Try [A](../app/a.blood) and [B](../README.md). [Guide](Start.md) [Web](https://example.com) [Example](../fixtures/Director/PressureGlass.json) [é](../vst/b.blood)."
+    let body = local_help(raw)
+    assert !body.contains("](../app") && !body.contains("](../README") && body.contains("app/a.blood")
+    assert body.contains("[Guide](Start.md)") && body.contains("[Web](https://example.com)")
+    assert body.contains("[Example](../fixtures/Director/PressureGlass.json)") && body.contains("é (source")
+    assert local_help("Unclosed [") == "Unclosed ["
+    assert local_help("A [b](../nested") == "A [b](../nested"
+}
+
+test "manifest keeps the bundle identifier and points to the generated icon" {
+    let xml = manifest()
+    assert xml.contains("<key>CFBundleIdentifier</key><string>local.bloodsynth.studio</string>")
+    assert xml.contains("<key>CFBundleVersion</key><string>13</string>")
+    assert xml.contains("<key>CFBundleShortVersionString</key><string>0.1.0</string>")
+    assert xml.contains("<key>CFBundleIconFile</key><string>Bloodsynth.icns</string>")
+}
+
+test "Fold is a floating red disc with a single transparent wave at every Dock size" {
+    for side in [16u64, 32, 64, 128, 256, 512, 1024] {
+        let px = raster(side)
+        assert px.len() == 4 * side * side
+        let mid = side / 2
+        let step = side / 8
+        // A square backing would be visible diagonally outside the circle.
+        assert px[4 * (step * side + step) + 3] == 0
+        assert px[4 * (mid * side + mid) + 3] == 0
+        assert px[4 * ((mid - step) * side + mid - step) + 3] < 16
+        assert px[4 * ((mid + step - 1) * side + mid + step - 1) + 3] < 16
+        for y in [step, side - step - 1] {
+            let i = 4 * (y * side + mid)
+            assert px[i] == 255 && px[i+1] == 50 && px[i+2] == 40 && px[i+3] == 255
+        }
+        // The wave is single-valued in x. A vertical scan crosses it once.
+        for x in (mid - step)..(mid + step) {
+            let spans = 0u64
+            let on = false
+            for y in 0..side {
+                let j = 4 * (y * side + x)
+                let lobe = px[j+3] > 127
+                if lobe && !on { spans += 1 }
+                on = lobe
+                if px[j+3] > 0 {
+                    assert px[j] == 255 && px[j+1] == 50 && px[j+2] == 40
+                }
+            }
+            assert spans == 2
+        }
+    }
+}
+
+test "ICNS covers all five point sizes at both scales and carries a valid PNG stream" {
+    let dock = png(1024)
+    let bytes = app_icon(dock.view_of())
+    let kinds: Vec<str> = ["is32", "s8mk", "il32", "l8mk", "ic11", "ic12", "ic07", "ic08", "ic13", "ic09", "ic14", "ic10"]
+    let sizes: [u64; 12] = [16, 16, 32, 32, 32, 64, 128, 256, 256, 512, 512, 1024]
+    assert std.bytes.load_u32_be(bytes, 0) == 0x69636E73u32
+    assert std.bytes.load_u32_be(bytes, 4).to_u64() == bytes.len()
+    let pos = 8u64
+    for i in 0..kinds.len() {
+        for k in 0..4 { assert bytes[pos + k] == kinds[i].byte(k) }
+        let len = std.bytes.load_u32_be(bytes, pos + 4).to_u64()
+        let s = sizes[i]
+        assert len > 8 && pos + len <= bytes.len()
+        if i < 4 {
+            if i % 2 == 0 {
+                assert len == 8 + 3 * s * (s + 1)
+                assert bytes[pos + 8].to_u64() == s - 1
+            } else {
+                assert len == 8 + s * s
+                let mask = bytes[pos + 8..pos + len]
+                assert mask[0] == 0 && mask[(s * s + s) / 2] == 0
+                assert mask[s * (s / 8) + s / 2] == 255
+            }
+        } else {
+            let image = bytes[pos + 8..pos + len]
+            if s == 1024 { assert image == dock.view_of() }
+            assert std.bytes.load_u32_be(image, 0) == 0x89504E47u32
+            assert std.bytes.load_u32_be(image, 16).to_u64() == s
+            assert std.bytes.load_u32_be(image, 20).to_u64() == s
+            assert image[24] == 8 && image[25] == 6
+            let off = 8u64
+            let data = false
+            while off < image.len() {
+                let count = std.bytes.load_u32_be(image, off).to_u64()
+                let end = off + 8 + count
+                assert end + 4 <= image.len()
+                assert std.hash.crc32(image[off + 4..end]) == std.bytes.load_u32_be(image, end)
+                if std.bytes.load_u32_be(image, off + 4) == 0x49444154u32 {
+                    let rows = std.compress.deflate.inflate_into_exact(image[off + 8..end], s * (1 + 4 * s), 65_536)?
+                    for y in 0..s { assert rows[y * (1 + 4 * s)] == 1 }
+                    data = true
+                }
+                off = end + 4
+            }
+            assert data && off == image.len()
+        }
+        pos += len
+    }
+    assert pos == bytes.len()
+}

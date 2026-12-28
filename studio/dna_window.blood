@@ -1,0 +1,267 @@
+namespace studio
+
+priv fn dna_key(code: u16) -> u64 {
+    match code {
+        53 => 1
+        31 => 2
+        1 => 3
+        14 => 4
+        49 => 6
+        37 => 7
+        6 => 8
+        0 => 11
+        11 => 12
+        18 => 21
+        19 => 22
+        48 => 50
+        123 => 51
+        124 => 52
+        _ => 0
+    }
+}
+
+priv fn dna_pick(wav: bool) -> Option<str> needs { Kit } {
+    let .Some(panel) = Kit.open_panel(Kit.open_class()) else { return .None }
+    Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id(if wav { "wav" } else { "json" })))
+    if Kit.save_modal(panel) != 1 { return .None }
+    let .Some(url) = Kit.save_url(panel) else { return .None }
+    if !Kit.is_file(url) { return .None }
+    let .Some(path) = Kit.path_of(url) else { return .None }
+    .Some(native_text(path))
+}
+
+priv fn dna_import(mut d: DnaDesk, move profile: DnaProfile, right: bool) {
+    dna_remember(mut d)
+    if d.demo && !right {
+        let _ = dna_install(mut d, DnaPatch { a: move profile }, false)
+        return
+    }
+    let .Some(p) = std.mem.replace(mut d.patch, Option<DnaPatch>.None) else {
+        let _ = dna_install(mut d, DnaPatch { a: move profile }, false)
+        return
+    }
+    if right {
+        if p.b.is_none() { p.controls.morph = 0.5 }
+        p.b = .Some(move profile)
+    } else { p.a = move profile }
+    let _ = dna_install(mut d, move p, false)
+}
+
+priv fn dna_files(mut d: DnaDesk, id: u64) needs { Kit, std.sys.Fs } {
+    if id == 5 || id == 2 {
+        let patch = if id == 5 { dna_example() } else { dna_read(dna_pick(false) ?? return) }
+        let .Some(p) = move patch else { d.message = "Could not open this patch. Current sound preserved."; return }
+        dna_remember(mut d)
+        let _ = dna_install(mut d, move p, true)
+        d.demo = id == 5
+        return
+    }
+    if id == 21 || id == 22 {
+        let path = dna_pick(true) ?? return
+        let .Some(profile) = dna_from_wav(path) else {
+            d.message = "Use a non-silent mono or stereo WAV, 8–192 kHz and 10 ms to 30 seconds."
+            return
+        }
+        dna_import(mut d, move profile, id == 22)
+        return
+    }
+    if id == 3 {
+        let text = dna_snapshot(d)
+        d.message = match save_wav("Sound DNA.json", text) {
+            1 => { d.clean = dna_hash(d); d.unsaved = false; "Patch saved with both the analysis and synthesis controls." }
+            2 => "Could not write the patch."
+            _ => "Cancelled"
+        }
+    } else {
+        let .Some(wave) = dna_wav(d) else { d.message = "Could not encode audio."; return }
+        d.message = match save_wav("Sound DNA.wav", wave.view_of()) {
+            1 => "Synthesized stereo WAV saved."
+            2 => "Could not write audio."
+            _ => "Cancelled"
+        }
+    }
+}
+
+priv fn dna_control_value(d: DnaDesk, id: u64) -> f64 {
+    let .Some(p) = d.patch else { return 0.0 }
+    dna_fraction(p.controls, id)
+}
+
+priv fn dna_has_b(d: DnaDesk) -> bool {
+    let .Some(p) = d.patch else { return false }
+    p.b.is_some()
+}
+
+priv fn dna_action(mut d: DnaDesk, id: u64, fine: bool) {
+    if id == 50 { d.focus = (d.focus + (if fine { 7u64 } else { 1u64 })) % 8; return }
+    if id == 8 { dna_undo(mut d); return }
+    if id == 11 || id == 12 { d.focus = 0 }
+    if (id == 13 || ((id == 11 || id == 12 || id == 51 || id == 52) && d.focus == 0)) && !dna_has_b(d) {
+        d.message = "Load B to morph two profiles."
+        return
+    }
+    dna_remember(mut d)
+    if id == 9 || id == 10 || id == 13 {
+        let .Some(p) = std.mem.replace(mut d.patch, Option<DnaPatch>.None) else { return }
+        if id == 9 { p.controls = DnaControls { morph: if p.b.is_some() { 0.5 } else { 0.0 } } }
+        if id == 10 { p.controls.seed = (p.controls.seed % 999999) + 1 }
+        if id == 13 {
+            if std.mem.replace(mut p.b, Option<DnaProfile>.None) is .Some(b) {
+                let prior = std.mem.replace(mut p.a, move b)
+                p.b = .Some(move prior)
+                p.controls.morph = 1.0 - p.controls.morph
+            }
+        }
+        let _ = dna_install(mut d, move p, false)
+        return
+    }
+    let unit: f64 = if d.focus == 5 { 1.0 / 48.0 } else if fine { 0.005 } else { 0.025 }
+    let target = if id == 11 { 0.0 } else if id == 12 { 1.0 }
+        else { dna_control_value(d, d.focus) + (if id == 51 { -unit } else { unit }) }
+    dna_change(mut d, d.focus, target)
+    dna_commit(mut d)
+}
+
+priv fn dna_submit(d: DnaDesk, mut deck: device.Transport) -> bool needs { device.Output } {
+    let pcm = d.pcm.clone()
+    for x in mut pcm { x *= 0.25f32 }
+    if deck.active() { return deck.replace_print(pcm.view_of(), !d.looped) }
+    deck.play_editable(pcm.view_of(), d.looped)
+}
+
+priv fn dna_release(mut d: DnaDesk) {
+    if d.held >= 30 && d.held < 38 {
+        if d.start_value != dna_control_value(d, d.focus) { dna_commit(mut d) }
+        else { let _ = d.undo.pop() ?? "" }
+    }
+    d.held = 0
+}
+
+priv fn dna_window(app: Id, win: Id, mut d: DnaDesk) -> bool needs { Kit, std.sys.Fs, device.Output } {
+    if d.patch.is_none() {
+        let .Some(p) = dna_example() else { return true }
+        if !dna_install(mut d, move p, true) { return true }
+        d.demo = true
+    }
+    let panel = export_plane(Kit.content(win), "Sound DNA. One and two load WAVs. Tab selects controls, arrows adjust. Space plays. L loops. S saves a patch. E exports. Escape returns.")
+    defer Kit.detach(panel)
+    defer Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let watch = DeckWatch {}
+    let deck = device.Transport.new()
+    defer {
+        deck.close()
+        d.playing = false
+        dna_release(mut d)
+        d.pending = false
+        d.cursor = 0
+        d.hover = 0
+    }
+    let width = -1.0
+    let height = -1.0
+    let dirty = true
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        let active = Kit.key_window(win)
+        if !active || width != l.w || height != l.h {
+            if width != l.w || height != l.h || d.held != 0 { dirty = true }
+            dna_release(mut d)
+        }
+        if d.playing && active && d.pending && !deck.pending() {
+            watch = DeckWatch {}
+            d.pending = false
+            if !dna_submit(d, mut deck) { deck.close(); d.playing = false; d.message = "Preview unavailable." }
+            dirty = true
+        }
+        if d.playing {
+            let t = deck.progress()
+            if deck.pending() || d.pending { t.position = 0 }
+            d.cursor = std.num.min(t.position, d.pcm.len() / 2)
+            if !active || deck_done(mut watch, t, Kit.uptime(clock)) {
+                deck.close()
+                d.playing = false
+                d.pending = false
+                if active && (t.position < t.length || t.error != 0) { d.message = "Audio device stopped." }
+            }
+            dirty = true
+        }
+        if dirty {
+            dna_paint(panel, l, d)
+            Kit.update(app)
+            dirty = false
+            width = l.w
+            height = l.h
+        }
+        let wait = if d.playing { 0.03 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), wait), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        let id = 0u64
+        let fine = false
+        if typ == 10 {
+            id = dna_key(Kit.key(e))
+            if d.held != 0 || (Kit.repeat_key(e) && id < 51) || !active { continue }
+            fine = (Kit.modifiers(e) & 0x20000) != 0
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let pos = Kit.location(e)
+            if !pos.x.is_finite() || !pos.y.is_finite() { continue }
+            let hit = dna_hit(l, pos)
+            if export_event(panel, e, typ, hit, d.held, 4) is .Some(first) {
+                d.held = 0
+                dirty = true
+                d.message = drag_print(panel, first, "Sound DNA", dna_wav(d))
+                continue
+            }
+            if hit != d.hover {
+                dirty = true
+                d.hover = hit
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hit >= 30 { Kit.horizontal(k) } else if hit > 0 { Kit.hand(k) } else { Kit.arrow(k) })
+            }
+            if typ == 5 { continue }
+            if typ == 1 {
+                if hit == 0 { Kit.dispatch(app, e); continue }
+                if hit == 30 && !dna_has_b(d) { d.message = "Load B to morph two profiles."; dirty = true; continue }
+                d.held = hit
+                if hit >= 30 {
+                    d.focus = hit - 30
+                    d.start_value = dna_control_value(d, d.focus)
+                    dna_remember(mut d)
+                }
+            }
+            if d.held >= 30 {
+                let b = dna_box(l, d.held)
+                let amount = if typ == 1 && Kit.clicks(e) == 2 { dna_fraction(DnaControls {}, d.focus) }
+                    else { (pos.x - b.x) / b.w }
+                if typ != 2 { dna_change(mut d, d.focus, amount) }
+                if typ == 2 { dna_release(mut d) }
+                dirty = true
+                continue
+            }
+            if typ == 2 {
+                if d.held == hit && active { id = hit }
+                d.held = 0
+            }
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        dirty = true
+        d.message = ""
+        if id == 1 { return true }
+        if id == 6 {
+            if d.playing { deck.close(); d.playing = false; d.pending = false }
+            else {
+                watch = DeckWatch {}
+                d.cursor = 0
+                d.playing = dna_submit(d, mut deck)
+                if !d.playing { d.message = "Unable to start preview." }
+            }
+        } else if id == 7 { d.looped = !d.looped; deck.repeat(d.looped) }
+        else if id <= 5 || id == 21 || id == 22 { dna_files(mut d, id) }
+        else { dna_action(mut d, id, fine) }
+    }
+    false
+}

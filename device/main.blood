@@ -1,0 +1,68 @@
+namespace device
+
+/// Zero requests discovery only. Never open an audio unit for malformed options.
+priv fn cycles(args: [str]) -> Option<u64> {
+    if args.len() == 0 { return .Some(0u64) }
+    if args[0] != "--silence" { return .None }
+    if args.len() == 1 { return .Some(1u64) }
+    if args.len() != 3 || args[1] != "--cycles" { return .None }
+    let count = std.num.parse_u64(args[2]) ?? 0u64
+    if count < 1 || count > 10 { return .None }
+    .Some(count)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, Hardware } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--armed-wired-loopback" {
+            let id = std.num.parse_u64(args[1]) ?? 0u64
+            if id == 0 || id > 0xFFFFFFFF { return 2 }
+            provide { Output, Capture } { return wired_check(id.to_u32())? }
+        }
+        if args.len() == 1 && args[0] == "--armed-duplex-check" {
+            provide { Output, Capture } { return armed_check()? }
+        }
+        if args.len() == 1 && args[0] == "--rack-check" {
+            provide { Output } { return rack_check()? }
+        }
+        if args.len() == 1 && args[0] == "--transport-check" {
+            provide { Output } { return transport_check()? }
+        }
+        if args.len() == 1 && args[0] == "--history-fixture" {
+            provide { Output } { return fixture_check()? }
+        }
+        if args.len() == 1 && args[0] == "--history-soak" {
+            provide { Output } { return history_soak()? }
+        }
+        if args.len() == 1 && args[0] == "--history-check" {
+            provide { Output } { return history_check()? }
+        }
+        if args.len() == 1 && args[0] == "--cold-threads" {
+            provide { Output, std.Unsafe } { return cold_threads()? }
+        }
+        if args.len() == 1 && args[0] == "--framed-control" {
+            provide { Output } { return muted_control()? }
+        }
+        if args.len() == 1 && args[0] == "--matrix" { return matrix()? }
+        if args.len() == 2 && args[0] == "--restarts" {
+            provide { Output } { return restarts(std.num.parse_u64(args[1]) ?? 0u64)? }
+        }
+        if args.len() == 1 && args[0] == "--muted-instrument" {
+            provide { Output } { return muted_proof()? }
+        }
+        let .Some(count) = cycles(args) else {
+            std.sys.Stdio.write_out("Usage: device [--armed-duplex-check | --armed-wired-loopback DEVICE_ID | --matrix | --rack-check | --transport-check | --history-fixture | --history-check | --history-soak | --cold-threads | --framed-control | --silence [--cycles 1..10] | --muted-instrument | --restarts 1..100]\n")?
+            return 2u8
+        }
+        let status = report()?
+        if status != 0 || count == 0 { return status }
+        provide { Output, std.Unsafe } {
+            for i in 0..count {
+                std.sys.Stdio.write_out("Output-only silence cycle ${i + 1} of $count\n")?
+                let result = silence()?
+                if result != 0 { return result }
+            }
+        }
+        0u8
+    }
+}

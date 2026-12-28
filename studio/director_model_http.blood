@@ -1,0 +1,150 @@
+/// Foundation connection delegate. This per-request observer and a distinct
+/// run-loop mode keep editor events out of a blocking worker call. Foundation
+/// validates HTTPS trust. Refuse redirects before resending any POST.
+namespace studio
+
+priv const MODEL_REPLY_LIMIT: u64 = 65536
+
+priv fn model_mark(observer: Id, status: str) needs { Kit } {
+    let key = Kit.selector(c"bloodsynthModelState")
+    if Kit.attached(observer, key).is_none() {
+        Kit.attach(observer, key, .Some(text_id(status)), 1)
+    }
+}
+
+priv fn model_stop(observer: Id, c: Id, status: str) needs { Kit } {
+    model_mark(observer, status)
+    Kit.model_cancel(c)
+}
+
+@c_fn("bloodsynth_model_redirect")
+pub fn model_redirect(observer: Id, sel: Id, c: Id, req: Id, redirect: Option<Id>) -> Option<Id> {
+    if redirect.is_none() { return .Some(req) }
+    provide { Kit } { model_mark(observer, "Redirect refused. Check the exact model endpoint.") }
+    .None
+}
+
+@c_fn("bloodsynth_model_reject_credentials")
+pub fn model_credentials(observer: Id, sel: Id, c: Id) -> bool { false }
+
+@c_fn("bloodsynth_model_reject_cache")
+pub fn model_cache(observer: Id, sel: Id, c: Id, proposed: Id) -> Option<Id> { .None }
+
+@c_fn("bloodsynth_model_header")
+pub fn model_header(observer: Id, sel: Id, c: Id, response: Id) {
+    provide { Kit } {
+        let status = Kit.model_status(response)
+        if status != 200 {
+            let note = match status {
+                401 => "Sign-in failed. Check the model key."
+                403 => "Model access denied."
+                429 => "Model rate or usage limit reached."
+                _ => "Audio model request failed (HTTP $status)."
+            }
+            model_stop(observer, c, note)
+            return
+        }
+        if Kit.model_expected(response) > MODEL_REPLY_LIMIT.to_i64() {
+            model_stop(observer, c, "Model reply exceeded 64 KiB.")
+            return
+        }
+        let key = Kit.selector(c"bloodsynthModelBytes")
+        if Kit.attached(observer, key).is_some() {
+            model_stop(observer, c, "Multiple HTTP responses refused.")
+            return
+        }
+        let .Some(data) = Kit.object_init(Kit.alloc(Kit.model_buffer_class())) else {
+            model_stop(observer, c, "No room for model reply.")
+            return
+        }
+        Kit.attach(observer, key, .Some(data), 1)
+        Kit.release(data)
+    }
+}
+
+@c_fn("bloodsynth_model_chunk")
+pub fn model_chunk(observer: Id, sel: Id, c: Id, bytes: Id) {
+    provide { Kit } {
+        let .Some(data) = Kit.attached(observer, Kit.selector(c"bloodsynthModelBytes")) else {
+            model_stop(observer, c, "Unexpected model data.")
+            return
+        }
+        if Kit.length(bytes) > MODEL_REPLY_LIMIT - Kit.length(data) {
+            model_stop(observer, c, "Model reply exceeded 64 KiB.")
+            return
+        }
+        Kit.model_append(data, bytes)
+    }
+}
+
+@c_fn("bloodsynth_model_error")
+pub fn model_error(observer: Id, sel: Id, c: Id, error: Id) {
+    provide { Kit } { model_mark(observer, "Audio model unavailable. Check the connection and endpoint.") }
+}
+
+@c_fn("bloodsynth_model_done")
+pub fn model_done(observer: Id, sel: Id, c: Id) {
+    provide { Kit } { model_mark(observer, "ok") }
+}
+
+priv fn model_delegate() -> Option<Id> needs { Kit } {
+    if Kit.existing_class(c"BloodsynthAudioReply") is .Some(k) { return .Some(k) }
+    let .Some(k) = Kit.new_class(Kit.object_class(), c"BloodsynthAudioReply", 0) else { return .None }
+    if !Kit.model_bind_redirect(k, Kit.selector(c"connection:willSendRequest:redirectResponse:"), Kit.model_redirect_imp(), c"@@:@@@") ||
+        !Kit.install_drop(k, Kit.selector(c"connectionShouldUseCredentialStorage:"), Kit.model_credentials_imp(), c"B@:@") ||
+        !Kit.model_bind_cache(k, Kit.selector(c"connection:willCacheResponse:"), Kit.model_cache_imp(), c"@@:@@") ||
+        !Kit.model_bind_header(k, Kit.selector(c"connection:didReceiveResponse:"), Kit.model_header_imp(), c"v@:@@") ||
+        !Kit.model_bind_header(k, Kit.selector(c"connection:didReceiveData:"), Kit.model_chunk_imp(), c"v@:@@") ||
+        !Kit.model_bind_header(k, Kit.selector(c"connection:didFailWithError:"), Kit.model_error_imp(), c"v@:@@") ||
+        !Kit.install_touch(k, Kit.selector(c"connectionDidFinishLoading:"), Kit.model_done_imp(), c"v@:@") { return .None }
+    Kit.register(k)
+    .Some(k)
+}
+
+priv fn model_post(url: str, key: str, json: str, timeout: f64) -> (bool, str) needs { Kit } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let .Some(address) = Kit.from_url(Kit.url_class(), text_id(url)) else { return (false, "Invalid model endpoint.") }
+    let .Some(request) = Kit.model_request(Kit.model_request_class(), address, 1, timeout) else { return (false, "Invalid model request.") }
+    let bytes = std.bytes.of_str(json)
+    let .Some(data) = Kit.save_data(Kit.data_class(), bytes.view_of(), bytes.len()) else { return (false, "Audio not encoded.") }
+    Kit.model_verb(request, text_id("POST"))
+    Kit.model_cookies(request, false)
+    Kit.model_header(request, text_id("application/json"), text_id("Content-Type"))
+    Kit.model_header(request, text_id("application/json"), text_id("Accept"))
+    Kit.model_header(request, text_id("no-store"), text_id("Cache-Control"))
+    if !key.is_empty() { Kit.model_header(request, text_id("Bearer $key"), text_id("Authorization")) }
+    Kit.model_body(request, data)
+    let .Some(cls) = model_delegate() else { return (false, "Audio transport unavailable.") }
+    let .Some(observer) = Kit.object_init(Kit.alloc(cls)) else { return (false, "Audio observer unavailable.") }
+    defer Kit.release(observer)
+    let .Some(job) = Kit.model_connection(Kit.alloc(Kit.model_connection_class()), request, observer, false) else {
+        return (false, "Audio connection unavailable.")
+    }
+    defer Kit.release(job)
+    let worker = Kit.model_loop(Kit.model_loop_class())
+    let mode = text_id("BloodsynthAudioRequest")
+    let clock = Kit.process(Kit.process_class())
+    let deadline = Kit.uptime(clock) + timeout
+    Kit.model_schedule(job, worker, mode)
+    Kit.model_start(job)
+    defer Kit.model_cancel(job)
+    let signal = Kit.selector(c"bloodsynthModelState")
+    while Kit.attached(observer, signal).is_none() {
+        let wait = deadline - Kit.uptime(clock)
+        if wait <= 0.0 { return (false, "Audio model timed out.") }
+        let tick = Kit.pool()
+        let _ = Kit.model_run(worker, mode, Kit.after(Kit.date_class(), std.num.min(wait, 0.10)))
+        Kit.drain(tick)
+    }
+    let .Some(status) = Kit.attached(observer, signal) else { return (false, "Missing response status.") }
+    let text = native_text(status)
+    if text != "ok" { return (false, text) }
+    let .Some(response) = Kit.attached(observer, Kit.selector(c"bloodsynthModelBytes")) else { return (false, "Missing model response.") }
+    let n = Kit.length(response)
+    if n == 0 || n > MODEL_REPLY_LIMIT { return (false, "Invalid model response length.") }
+    let result = Vec.filled<u8>(n, 0)
+    Kit.copy_bytes(response, mut result.items.slice_mut(0, n), n)
+    let decoded = result.to_str() ?? return (false, "Invalid model response encoding.")
+    (true, decoded)
+}

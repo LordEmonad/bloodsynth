@@ -1,0 +1,166 @@
+namespace clap
+
+priv extern service Mock {
+    @c_symbol("bsclap_n") priv fn len() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bsclap_e") priv fn event() -> std.ffi.CFn<fn(u64, u32) -> u64>
+    @c_symbol("bsclap_io") priv fn io() -> std.ffi.CFn<fn(u64, u64, u64) -> i64>
+}
+
+@c_fn("bsclap_n")
+pub fn mock_count(_list: u64) -> u32 { 2 }
+
+@c_fn("bsclap_e")
+pub fn mock_event(list: u64, i: u32) -> u64 { list + 24 + i.to_u64() * 64 }
+
+@c_fn("bsclap_io")
+pub fn mock_io(stream: u64, data: u64, bytes: u64) -> i64 {
+    provide { std.Unsafe } {
+        if bytes < 8 || bytes > 80 { return -1i64 }
+        let block = stream + 32 + 80 - bytes
+        if word(stream) == 0 { put(block, word(data)) }
+        else { put(data, word(block)) }
+        8
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budgeted(p: u64, b: u64) -> i32 needs { Native, Host, std.Unsafe } { render(p, b) }
+
+priv fn measure(offset: u64) -> bool needs { std.Unsafe } {
+    let data = std.ffi.Ptr.from_raw<f32>(offset)
+    let total = 0.0
+    for i in 0..512 {
+        let x = data.read_at(i).to_f64()
+        if (i < 32 || i >= 480) && x != 0.0 { return false }
+        total += x.abs()
+    }
+    total > 0.1 && total < 512.0 && word(offset - 8) == 43 && word(offset + 2048) == 81
+}
+
+test "CLAP timestamped MIDI and automation use guarded planar outputs without allocation" {
+    provide { Native, Mock, std.Unsafe } {
+        let b = Native.alloc(1, 8192)
+        assert b != 0
+        defer Native.drop(b)
+        let host = b + 512
+        put32(host, 1)
+        text_at(host + 96, PLUGIN_ID)
+        let p = cb_create(host + 128, host, host + 96)
+        assert p != 0 && cb_initialize(p)
+        defer cb_destroy(p)
+        put32(b + 8, 512)
+        put32(b + 44, 1)
+        put(b + 32, b + 64)
+        put32(b + 80, 2)
+        put(b + 64, b + 96)
+        put(b + 96, b + 1024)
+        put(b + 104, b + 4096)
+        put(b + 48, b + 128)
+        put(b + 136, Mock.len().raw())
+        put(b + 144, Mock.event().raw())
+        let midi = b + 152
+        put32(midi, 24)
+        put32(midi + 4, 32)
+        put16(midi + 10, 10)
+        put16(midi + 18, 0x4591)
+        put16(midi + 20, 120)
+        let gain = midi + 64
+        put32(gain, 56)
+        put32(gain + 4, 480)
+        put16(gain + 10, 5)
+        put32(gain + 16, 6)
+        for hz in [8000.0f64, 44100.0, 48000.0, 192000.0, 384000.0] {
+            set_value(p, 6, 1.0)
+            assert cb_activate(p, hz, 1, 512) && cb_start(p)
+            for offset in [1024u64, 4096] {
+                put(b + offset - 8, 43)
+                put(b + offset + 2048, 81)
+            }
+            provide { Host } { assert budgeted(p, b) == 1 }
+            assert Native.read(p + VALUES + 48, 2) == 0
+            for offset in [1024u64, 4096] {
+                assert measure(b + offset)
+            }
+            cb_stop(p)
+            cb_deactivate(p)
+        }
+    }
+}
+
+test "CLAP transport stop flushes resampling history at the exact event frame" {
+    provide { Native, Mock, std.Unsafe } {
+        let b = Native.alloc(1,8192)
+        assert b != 0
+        defer Native.drop(b)
+        let host = b+512
+        put32(host,1)
+        text_at(host+96,PLUGIN_ID)
+        let p = cb_create(host+128,host,host+96)
+        assert p != 0 && cb_initialize(p)
+        defer cb_destroy(p)
+        put32(b+8,512)
+        put(b+16,b+384)
+        put32(b+400,16)
+        put32(b+44,1)
+        put(b+32,b+64)
+        put32(b+80,2)
+        put(b+64,b+96)
+        put(b+96,b+1024)
+        put(b+104,b+4096)
+        put(b+48,b+128)
+        put(b+136,Mock.len().raw())
+        put(b+144,Mock.event().raw())
+        let midi = b+152
+        put32(midi,24)
+        put16(midi+10,10)
+        put16(midi+18,0x4591)
+        put16(midi+20,120)
+        let stop = midi+64
+        put32(stop,104)
+        put32(stop+4,397)
+        put16(stop+10,9)
+        for hz in [8000.0f64,22050.0,48000.0,384000.0,768000.0] {
+            assert cb_activate(p,hz,1,512) && cb_start(p)
+            provide { Host } { assert budgeted(p,b) == 1 }
+            for offset in [1024u64,4096] {
+                let data = std.ffi.Ptr.from_raw<f32>(b+offset)
+                let energy = 0.0
+                for i in 0..397 { energy += data.read_at(i).abs().to_f64() }
+                assert energy > 0.01
+                for i in 397..512 { assert data.read_at(i) == 0.0 }
+            }
+            cb_stop(p)
+            cb_deactivate(p)
+        }
+    }
+}
+
+test "CLAP partial streams restore complete valid state and reject malformed values atomically" {
+    provide { Native, Mock, std.Unsafe } {
+        let b = Native.alloc(1, 2048)
+        assert b != 0
+        defer Native.drop(b)
+        let stream = b + 1024
+        put(stream + 8, Mock.io().raw())
+        set_value(b, 0, 3.0)
+        assert cb_save(b, stream)
+        put(stream, 1)
+        set_value(b, 0, 2.0)
+        assert cb_load(b, stream) && Native.read(b + VALUES, 2) == 3.0f64.to_bits()
+        put(stream + 104, (0.5f64).to_bits())
+        set_value(b, 0, 1.0)
+        assert !cb_load(b, stream) && Native.read(b + VALUES, 2) == 1.0f64.to_bits()
+    }
+}
+
+test "CLAP descriptor remains deterministic and data only" {
+    let bytes = descriptor()
+    assert bytes.len() == 1488
+    assert std.enc.hex_32(std.hash.blake3(bytes.view_of())) == "df44ac0ad566688f07b03c9032735773d6667cf1e45d05f8f3c2d5b31a20295d"
+}
+
+// The debug runner links all exported callbacks, even unreachable ones.
+// It never constructs a Mach-O bundle. Provide its unresolved descriptor
+// name only for the test binary. No test invokes the module entry points.
+@c_fn("clap_entry")
+pub fn test_placeholder() -> u64 { 0 }

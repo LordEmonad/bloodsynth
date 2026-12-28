@@ -1,0 +1,194 @@
+/// History has exactly one producer (the render thread) and one control owner.
+namespace device
+
+priv const REQUEST: u64 = 360
+priv const CAPTURED: u64 = 368
+priv const SLAB: u64 = 376
+priv const HEAD: u64 = 384
+priv const GAP_COUNT: u64 = 392
+priv const EVENT_GAPS: u64 = 400
+priv const RECENT: u64 = 408
+priv const MONITOR: u64 = 416
+priv const SLOT_COUNT: u64 = 424
+priv const DURATION: u64 = 432
+priv const LATEST: u64 = 440
+priv const PAGE: u64 = 1024
+priv const STRIDE: u64 = 14336
+priv const INDEX: u64 = 16
+priv const COUNT: u64 = 24
+priv const OVER: u64 = 32
+priv const STATE_V: u64 = 64
+priv const STATE_B: u64 = 128
+priv const CHANGES: u64 = 2048
+priv const PCM_DATA: u64 = 6144
+priv const WORDS: u64 = 15
+priv const QUOTA: u64 = 32
+
+pub struct History {
+    pub armed: bool = false
+    pub rate: u64 = 0
+    pub generation: u64 = 0
+    pub first: u64 = 0
+    pub end: u64 = 0
+    pub capacity: u64 = 0
+    pub gaps: u64 = 0
+    pub event_gaps: u64 = 0
+    pub last_strike: u64 = std.u64.MAX
+    pub bytes: u64 = 0
+    pub page_frames: u64 = PAGE
+    pub checkpoint_bytes: u64 = 976
+}
+
+pub struct Keep {
+    pub generation: u64
+    pub rate: u64
+    pub first: u64
+    pub end: u64
+    pub events: u64 = 0
+    pub pcm: Vec<f32> = []
+    pub log: Vec<u8> = []
+}
+
+priv fn install_history(mut live: Live, base: u64, capacity: u64) -> bool needs { Output } {
+    if capacity == 0 || capacity > 192000 * 60 || STATE_B + resonance.CHECKPOINT_WORDS * 8 > CHANGES { return false }
+    if take_word(base, SLAB) == 0 {
+        let slots = (capacity + PAGE - 1) / PAGE + 2
+        let bytes = slots * STRIDE
+        let .Some(p) = Output.allocate(1, bytes) else { return false }
+        // First touch every backing page on the caller before publication.
+        let at = 0u64
+        while at < bytes {
+            put_word(p.raw(), at, 0)
+            at += 4096
+        }
+        live.pages = .Some(p)
+        put_word(base, SLOT_COUNT, slots)
+        put_word(base, DURATION, capacity)
+        put_word(base, SLAB, p.raw())
+    }
+    if take_word(base, REQUEST) == 0 {
+        let token = std.num.max(std.perf.now_ns(), take_word(base, LATEST) + 1)
+        put_word(base, LATEST, token)
+        put_word(base, REQUEST, token)
+    }
+    true
+}
+
+pub fn Live.arm_history(mut live: Live) -> bool needs { Output } {
+    let .Some(c) = live.context else { return false }
+    let base = c.raw()
+    take_word(base, FAULT) == 0 && take_word(base, STOP) == 0 &&
+        install_history(mut live, base, take_word(base, HZ) * 60)
+}
+
+pub fn Live.disarm_history(live: Live) needs { Output } {
+    if live.context is .Some(c) { put_word(c.raw(), REQUEST, 0) }
+}
+
+pub fn Live.history(live: Live) -> History needs { Output } {
+    let .Some(c) = live.context else { return History {} }
+    let b = c.raw()
+    let token = take_word(b, REQUEST)
+    if token == 0 { return History {} }
+    let h = History { armed: true, generation: token, rate: take_word(b, HZ),
+        capacity: take_word(b, DURATION), bytes: take_word(b, SLOT_COUNT) * STRIDE }
+    if take_word(b, CAPTURED) == token {
+        h.end = take_word(b, HEAD)
+        if h.end > h.capacity { h.first = h.end - h.capacity }
+        h.gaps = take_word(b, GAP_COUNT)
+        h.event_gaps = take_word(b, EVENT_GAPS)
+        let strike = take_word(b, RECENT)
+        if strike >= h.first && strike < h.end { h.last_strike = strike }
+    }
+    h
+}
+
+priv fn release_history(mut live: Live) needs { Output } {
+    if live.pages is .Some(p) { Output.release(p) }
+    live.pages = .None
+}
+
+@derive(Copy)
+priv struct Writing {
+    token: u64 = 0
+    start: u64 = 0
+    page: u64 = 0
+    slab: u64 = 0
+    slots: u64 = 0
+}
+
+priv fn begin_capture(b: u64) -> Writing needs { Output } {
+    let token = take_word(b, REQUEST)
+    if token == 0 { return Writing {} }
+    if take_word(b, CAPTURED) != token {
+        put_word(b, HEAD, 0)
+        put_word(b, GAP_COUNT, 0)
+        put_word(b, EVENT_GAPS, 0)
+        put_word(b, RECENT, std.u64.MAX)
+        put_word(b, CAPTURED, token)
+    }
+    Writing { token, start: take_word(b, HEAD), slab: take_word(b, SLAB), slots: take_word(b, SLOT_COUNT) }
+}
+
+priv fn open_page(mut w: Writing, at: u64, v: Voice, body: resonance.Body) needs { Output } {
+    let id = at / PAGE
+    let page = w.slab + (id % w.slots) * STRIDE
+    if at % PAGE == 0 {
+        put_word(page, 0, 0)
+        put_word(page, INDEX, id)
+        put_word(page, COUNT, 0)
+        put_word(page, OVER, 0)
+        put_word(page, STATE_V, v.seen)
+        put_word(page, STATE_V+8, v.last)
+        put_word(page, STATE_V+16, pair(v.left, v.right))
+        put_word(page, STATE_V+24, v.fade)
+        put_word(page, STATE_V+32, v.rig)
+        put_word(page, STATE_V+40, v.pressure)
+        let words: [u64; 116] = [0; 116]
+        body.snapshot_words(mut words)
+        for i in 0..resonance.CHECKPOINT_WORDS { put_word(page, STATE_B + 8 * i, words[i]) }
+        put_word(page, 0, w.token)
+    }
+    w.page = page
+}
+
+priv fn pair(l: f32, r: f32) -> u64 { l.to_bits().to_u64() | (r.to_bits().to_u64() << 32) }
+priv fn low_sample(word: u64) -> f32 { std.f32.from_bits((word & 0xFFFF_FFFFu64).to_u32()) }
+priv fn high_sample(word: u64) -> f32 { std.f32.from_bits((word >> 32).to_u32()) }
+
+priv fn record_change(w: Writing, b: u64, event: [u64]) needs { Output } {
+    if event[6] > 0 { put_word(b, RECENT, w.start) }
+    if w.page == 0 { return }
+    let count = take_word(w.page, COUNT)
+    if count == QUOTA {
+        if take_word(w.page, OVER) == 0 {
+            put_word(w.page, OVER, w.start + 1)
+            put_word(b, EVENT_GAPS, take_word(b, EVENT_GAPS) + 1)
+        }
+        return
+    }
+    let dest = w.page + CHANGES + count * WORDS * 8
+    for i in 0..WORDS { put_word(dest, i * 8, event[i]) }
+    put_word(w.page, COUNT, count + 1)
+}
+
+@derive(Copy)
+pub enum Monitor { Normal, Dim, Solo, DimSolo }
+
+/// Separate the program bus from monitor-only dim, solo and cue samples.
+/// The monitor inputs are bipolar block samples, with conservative trims.
+pub fn Live.monitor(live: Live, mode: Monitor, preview: f32, guide: f32) needs { Output } {
+    let .Some(c) = live.context else { return }
+    let flags = match mode { .Normal => 0u64, .Dim => 1u64, .Solo => 2u64, .DimSolo => 3u64 }
+    let a = if preview.is_finite() { preview } else { 0.0f32 }
+    let b = if guide.is_finite() { guide } else { 0.0f32 }
+    put_word(c.raw(), MONITOR, flags | (position(a.to_f64(), b.to_f64()) << 2))
+}
+
+priv fn monitor_level(sample: f32, word: u64) -> f32 {
+    if word == 0 { return sample }
+    let retained = if word & 2 != 0 { 0.0f32 } else { sample }
+    let gain = if word & 1 != 0 { 0.125f32 } else { 1.0f32 }
+    let send = (unpack(word >> 2) + unpack(word >> 14) - 1.0).to_f32() * 0.10f32
+    std.num.clamp((retained + send) * gain, -0.20f32, 0.20f32)
+}

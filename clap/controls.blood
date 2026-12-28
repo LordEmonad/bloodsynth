@@ -1,0 +1,132 @@
+namespace clap
+
+priv fn max_value(i: u64) -> f64 { if i == 0 { 3.0 } else { 1.0 } }
+priv fn valid(i: u64, x: f64) -> bool {
+    i < 9 && x.is_finite() && x >= 0.0 && x <= max_value(i) &&
+        ((i != 0 && i != 8) || std.f64.floor(x) == x)
+}
+
+priv fn default_value(i: u64) -> f64 {
+    let x = [0.0f64, 0.61, 0.64, 0.48, 0.37, 0.24, 0.85, 0.0, 0.0]
+    x[i]
+}
+
+priv fn value(p: u64, i: u64) -> f64 needs { Native } {
+    std.f64.from_bits(Native.read(p + VALUES + 8 * i, 2))
+}
+
+priv fn set_value(p: u64, i: u64, x: f64) needs { Native } {
+    Native.write(p + VALUES + 8 * i, x.to_bits(), 3)
+}
+
+priv fn param_name(i: u64) -> str {
+    let names = ["Engine", "Color", "Motion", "Drive", "Release", "Spread", "Output", "Beat pulse", "Bypass"]
+    names[i].clone()
+}
+
+priv fn info(i: u64, out: u64) -> bool needs { Native, std.Unsafe } {
+    if i >= 9 || out == 0 { return false }
+    let _ = Native.clear(out, 0, 1320)
+    put32(out, i.to_u32())
+    put32(out + 4, if i == 0 { 65569 } else if i == 8 { 49 } else { 32 })
+    text_at(out + 16, param_name(i))
+    put(out + 1304, max_value(i).to_bits())
+    put(out + 1312, default_value(i).to_bits())
+    true
+}
+
+priv fn formatted(i: u64, x: f64) -> str {
+    if i == 0 {
+        return match x.to_u64() {
+            0 => "Subtractive"
+            1 => "Wavetable"
+            2 => "Additive"
+            _ => "FM / PM"
+        }
+    }
+    if i == 8 { return if x == 1.0 { "Bypassed" } else { "Active" } }
+    let n = (10000.0 * x + 0.5).to_u64()
+    let digits = if n % 100 < 10 { "0" } else { "" }
+    "${n / 100}.$digits${n % 100} %"
+}
+
+priv fn parse(i: u64, src: u64, out: u64) -> bool needs { std.Unsafe } {
+    if i >= 9 || src == 0 || out == 0 { return false }
+    if i == 0 || i == 8 {
+        for j in 0..=max_value(i).to_u64() {
+            if address(src, formatted(i, j.to_f64())) { put(out, j.to_f64().to_bits()); return true }
+        }
+    }
+    let text = std.bytes.Bytes.new()
+    let percent = false
+    for j in 0..64 {
+        let b = std.ffi.Ptr.from_raw<u8>(src).read_at(j)
+        if b == 0 { break }
+        if b == 37 { percent = true; break }
+        text.push_byte(b)
+    }
+    let s = text.to_str() ?? return false
+    let raw = std.num.parse_f64(s.trim()) ?? return false
+    let x = if percent { raw / 100.0 } else { raw }
+    if !valid(i, x) { return false }
+    put(out, x.to_bits())
+    true
+}
+
+priv fn transfer(p: u64, stream: u64, reading: bool) -> bool needs { Host, Native, std.Unsafe } {
+    if stream == 0 || word(stream + 8) == 0 { return false }
+    let buf = Native.alloc(1, 80)
+    if buf == 0 { return false }
+    defer Native.drop(buf)
+    let tag = 0x4253594E434C5001u64
+    if !reading {
+        put(buf, tag)
+        for i in 0..9 { put(buf + 8 + 8 * i, value(p, i).to_bits()) }
+    }
+    let done = 0u64
+    while done < 80 {
+        let n = Host.stream(word(stream + 8), stream, buf + done, 80 - done)
+        if n <= 0 || n.to_u64() > 80 - done { return false }
+        done += n.to_u64()
+    }
+    if reading {
+        if word(buf) != tag { return false }
+        for i in 0..9 {
+            if !valid(i, std.f64.from_bits(word(buf + 8 + 8 * i))) { return false }
+        }
+        for i in 0..9 {
+            set_value(p, i, std.f64.from_bits(word(buf + 8 + 8 * i)))
+            Native.write(p + EDITS + 8 * i, 0, 3)
+        }
+        let host = word(p + HOST)
+        let params = host_params(host)
+        if params != 0 && word(params) != 0 { Host.rescan(word(params), host, 1) }
+        sync_editor(p)
+    }
+    true
+}
+
+priv fn host_params(host: u64) -> u64 needs { Host, std.Unsafe } {
+    if host == 0 || word(host + 56) == 0 { return 0 }
+    Host.extension(word(host + 56), host, c"clap.params")
+}
+
+priv fn note_port(i: u32, input: bool, out: u64) -> bool needs { Native, std.Unsafe } {
+    if i != 0 || !input || out == 0 { return false }
+    let _ = Native.clear(out, 0, 268)
+    put32(out + 4, 6)
+    put32(out + 8, 2)
+    text_at(out + 12, "MIDI / MPE")
+    true
+}
+
+priv fn audio_port(p: u64, i: u32, input: bool, out: u64) -> bool needs { Native, std.Unsafe } {
+    if i != 0 || input || out == 0 { return false }
+    let _ = Native.clear(out, 0, 288)
+    text_at(out + 4, "Stereo")
+    put32(out + 260, 3)
+    put32(out + 264, 2)
+    put(out + 272, p + 1000)
+    put32(out + 280, 0xFFFFFFFF)
+    true
+}

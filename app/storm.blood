@@ -1,0 +1,68 @@
+namespace bloodsynth
+
+@derive(std.Json)
+priv struct StormReport {
+    protocol: str = "bloodsynth/storm/v1"
+    scope: str = "synthetic offline event and clock simulation"
+    thermal_soak: bool = false
+    physical_io: bool = false
+    long_file_written: bool = false
+    seed: u64
+    period: u64
+    pressure: StormPressure
+    repeated_exactly: bool
+    simulated_seconds: u64
+    rates: Vec<ClockEvidence>
+    picture_boundaries: u64
+    midnight: Vec<session.DeliverySpan>
+    negative_preroll: Vec<session.DeliverySpan>
+    malformed_rejected: bool
+}
+
+priv fn storm_run(period: u64) -> Option<StormReport> {
+    if period != 64 && period != 128 { return .None }
+    let seed = 293771u64
+    let deck = storm_deck(seed)
+    let original = [0u32; 512]
+    let repeat = [0u32; 512]
+    let .Some(a) = storm_burst(deck.view_of(), period, mut original) else { return .None }
+    let replay = storm_deck(seed)
+    let .Some(b) = storm_burst(replay.view_of(), period, mut repeat) else { return .None }
+    if a != b || original != repeat || deck != replay || !storm_rejections() { return .None }
+    let rates = Vec.new<ClockEvidence>()
+    for hz in [44100u32, 47999u32, 48000u32, 96000u32] {
+        let .Some(counts) = storm_rate(hz, STORM_SECONDS, period) else { return .None }
+        rates.push(counts)
+    }
+    let picture = 0u64
+    for hz in [24000u32, 30000u32, 60000u32] {
+        let .Some(n) = storm_picture(hz) else { return .None }
+        picture += n
+    }
+    let .Some(midnight) = storm_segments(0, session.DELIVERY_DAY - 240000001, STORM_SECONDS * engine.RATE) else { return .None }
+    let .Some(preroll) = storm_segments(-1, 0, 2) else { return .None }
+    if midnight.len() != 5 || midnight[2].day != 1 || midnight[2].reference != 0 ||
+        preroll.len() != 2 || preroll[0].day != -1 || preroll[0].reference != session.DELIVERY_DAY - 1 ||
+        preroll[1].day != 0 || preroll[1].reference != 0 { return .None }
+    .Some(StormReport { period, seed, pressure: move a, repeated_exactly: true, simulated_seconds: STORM_SECONDS,
+        rates: move rates, picture_boundaries: picture, midnight: move midnight,
+        negative_preroll: move preroll, malformed_rejected: true })
+}
+
+priv fn storm_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  storm [64|128]         Offline event and four-hour clock simulation\n")?
+}
+
+priv fn storm_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 1 || args.len() > 2 || (args.len() == 2 && args[1] != "64" && args[1] != "128") {
+        storm_help()?
+        return if args.len() == 2 && args[1] == "--help" { 0u8 } else { 2u8 }
+    }
+    let period = if args.len() == 2 && args[1] == "64" { 64u64 } else { 128u64 }
+    let .Some(report) = storm_run(period) else {
+        std.sys.Stdio.eprintln("Storm simulation failed. Check the pressure, malformed input and boundary tests.")
+        return 1u8
+    }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n")?
+    0u8
+}

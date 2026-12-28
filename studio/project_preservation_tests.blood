@@ -1,0 +1,116 @@
+namespace studio
+
+test "Project bad checkpoints never discard a redo branch, overwrite recovery or commit invalid mixer state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","project-recovery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let book = StudioBook { recovery: tmp.path().clone() }
+        let s = initial()
+        let w = Workspace {}
+        let source = Option<session.Source>.None
+        assert project_checkpoint(mut book,mut s,w,source)
+        s.mode = 1
+        assert project_checkpoint(mut book,mut s,w,source)
+        assert project_move(mut book,0,0,mut s,mut w,mut source)
+        let image = book.pages[0].history[1].clone()
+        let version = book.pages[0].serial
+        let path = std.path.join(tmp.path(),"Studio ${book.pages[0].tag} v1.bloodstudio")
+        assert same_print(path,image.view_of())
+        w.desks.session_mix = .Some(MixDesk { selected: 3 })
+        assert !project_checkpoint(mut book,mut s,w,source)
+        assert book.pages[0].at == 0 && book.pages[0].history.len() == 2 && book.pages[0].serial == version
+        assert same_print(path,image.view_of()) && book.pages[0].history[1] == image
+        assert project_move(mut book,0,1,mut s,mut w,mut source) && s.mode == 1
+    }
+}
+
+priv fn project_test_sample(root: str) -> CueDesk {
+    let c = cue_model()
+    c.root = root.clone()
+    c.sheet.cues[1].sound = "Sample"
+    c.sheet.cues[1].body = "strike.wav"
+    c
+}
+
+test "Project embeds distinct same-name cues and earlier Director review media across folders and renders both after originals disappear" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bsproject-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let first = "$base/First"
+        let second = "$base/Second"
+        std.sys.Fs.create_dir_mode(first,448u32)?
+        std.sys.Fs.create_dir_mode(second,448u32)?
+        let a = recipe_input()
+        let b = spot_mix(spot_example(),".")?
+        let second_wave = resonance.stereo_wave(b.view_of(),48000)?
+        assert shot_save_file("$first/strike.wav",a.view_of())
+        assert shot_save_file("$second/strike.wav",second_wave.view_of())
+        let desk = project_test_sample(first)
+        let old = project_test_sample(second)
+        let live = cue_wav(desk) ?? []
+        let take = spot_mix(old.sheet,second)?
+        assert !live.is_empty()
+        let room = DirectorRoom { root: second.clone() }
+        review_receive(mut room, Directed { sheet: old.sheet.clone(), samples: take.clone(), original: [],
+            info: DirectionReport { title: "Old", message: "", action: "create" } })
+        let w = Workspace {}
+        w.desks.session_cues = .Some(move desk)
+        w.desks.direction = .Some(move room)
+        let .Some(image) = project_bytes(initial(),w,.None) else { assert false; return }
+        assert shot_save_file("$base/Safe.bloodstudio",image.view_of())
+        std.sys.Fs.remove_tree(first)?
+        std.sys.Fs.remove_tree(second)?
+        let .Some(reopened) = project_decode(image.view_of(),"$base/Media") else { assert false; return }
+        let .Some(c) = reopened.work.desks.session_cues else { assert false; return }
+        let .Some(r) = reopened.work.desks.direction else { assert false; return }
+        assert c.root == r.root && same_print("${c.root}/strike.wav",a.view_of())
+        let ref = r.takes[0].print.sheet
+        assert ref.cues[1].body != "strike.wav" && spot_mix(ref,r.root)? == take
+        let .Some(next) = project_bytes(reopened.s,reopened.work,reopened.audio) else { assert false; return }
+        assert next == image
+        assert studio_bounce("$base/Safe.bloodstudio","$base/Prints")
+        assert same_print("$base/Prints/Cues.wav",live.view_of())
+        assert game_verify("$base/Prints/Game")?.events.len() == 4
+        assert !studio_bounce("$base/Safe.bloodstudio","$base/Prints")
+        assert same_print("$base/Prints/Cues.wav",live.view_of()) && same_print("$base/Safe.bloodstudio",image.view_of())
+    }
+}
+
+test "Project recovers from a changed extraction without clobbering it and rejects unverified media before writing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bsproject-repair")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let w = Workspace {}
+        let sample = recipe_input()
+        assert shot_save_file("$base/strike.wav",sample.view_of())
+        w.desks.session_cues = .Some(project_test_sample(base))
+        let .Some(bytes) = project_bytes(initial(),w,.None) else { assert false; return }
+        let folder = "$base/Media"
+        let .Some(doc) = project_decode(bytes.view_of(),folder) else { assert false; return }
+        let .Some(c) = doc.work.desks.session_cues else { assert false; return }
+        let existing = "${c.root}/strike.wav"
+        let keep: Vec<u8> = [11u8,22,33,44,55]
+        std.sys.Fs.write(existing,keep)?
+        let .Some(fresh) = project_decode(bytes.view_of(),folder) else { assert false; return }
+        let .Some(saved) = fresh.work.desks.session_cues else { assert false; return }
+        assert saved.root != c.root && same_print(existing,keep.view_of())
+        assert same_print("${saved.root}/strike.wav",sample.view_of())
+        let .Some(reuse) = project_decode(bytes.view_of(),folder) else { assert false; return }
+        let .Some(next) = reuse.work.desks.session_cues else { assert false; return }
+        assert next.root == saved.root && same_print(existing,keep.view_of())
+        let bad = Vec.new<u8>()
+        assert project_put(mut bad,sample.view_of())
+        bad.push(12)
+        let offset = 0u64
+        assert !project_unmedia(mut w.desks,["strike.wav"],bad.view_of(),mut offset,"$base/invalid","case")
+        assert !(std.sys.Fs.exists("$base/invalid")?)
+        for unsafe in ["../strike.wav","...","x:y.wav","bad\tname.wav","bad\u{7f}.wav","hidden\\x.wav"] {
+            let sheet = spot_example()
+            sheet.cues[0].body = unsafe.clone()
+            let names = Vec.new<str>()
+            assert !project_leaves(sheet,mut names)
+        }
+    }
+}

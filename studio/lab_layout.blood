@@ -1,0 +1,202 @@
+namespace studio
+
+priv struct Desks {
+    project_ai: bool = false
+    forge: Option<Forge> = .None
+    performance: Performance = Performance {}
+    direction: Option<DirectorRoom> = .None
+    session_cues: Option<CueDesk> = .None
+    session_mix: Option<MixDesk> = .None
+    rack_state: Option<RackDesk> = .None
+}
+
+priv struct Lab {
+    desks: Desks = Desks {}
+    session_cut: Option<Cut> = .None
+    p: Patch
+    baseline: str = ""
+    input: Vec<f32>
+    bands: Vec<f64>
+    trace: Vec<f64>
+    deck: device.Transport
+    listen: SourceUi
+    undo: Vec<str> = []
+    frozen: Option<Vec<u8>> = .None
+    bank: u64 = 0
+    fx_focus: bool = false
+    fx_slot: u64 = 0
+    shortcuts: bool = false
+    select: u64 = 0
+    hover: u64 = 0
+    held: u64 = 0
+    anchor: f64 = 0.0
+    paint: bool = false
+    learn: bool = false
+    editing: bool = false
+    matched: bool = true
+    midi: bool = false
+    port: u64 = 0
+    playing: bool = false
+    // Key-down owns the pitch until key-up, even across a transpose.
+    typed: [u8; 13] = [128u8; 13]
+    typed_recorded: [bool; 13] = [false; 13]
+    monitor_after: u64 = 0
+    request_state: str = ""
+    message: str = ""
+    label: str = ""
+    mode: u64 = 0
+}
+
+priv fn lab_model(s: session.Source, move p: Patch) -> Option<Lab> {
+    let .Some(input) = lab_input(s) else { return .None }
+    let bands = resonance.overview(input.view_of())
+    let trace = Vec.filled<f64>(760, 0.0)
+    let frames = input.len() / 2
+    let peak = 0.0
+    for j in 0..760 {
+        let first = frames * j / 760
+        let end = std.num.max(first + 1, frames * (j + 1) / 760)
+        for k in first..end {
+            let a = std.num.max(input[k * 2].abs(), input[k * 2 + 1].abs()).to_f64()
+            trace[j] = std.num.max(a, trace[j])
+        }
+        peak = std.num.max(peak, trace[j])
+    }
+    if peak > 0.0 { for i in 0..760 { trace[i] = std.f64.sqrt(trace[i] / peak) } }
+    let label = if s.link_path.is_empty() { "GESTURE" } else { "SOURCE" }
+    let bank = p.draft.model / 17
+    .Some(Lab { bank, deck: device.Transport.new(), p: move p, bands: move bands, trace: move trace, input: move input, listen: source_model(s),
+        label: "$label    /    $frames FR    /    48 kHz" })
+}
+
+priv fn lab_remember(mut q: Lab) {
+    let state = std.json.encode(q.p)
+    if q.undo.is_empty() || q.undo[q.undo.len() - 1] != state {
+        if q.undo.len() == 32 { let _ = q.undo.remove(0) ?? return }
+        q.undo.push(move state)
+    }
+    q.message = ""
+    q.frozen = .None
+}
+
+priv fn lab_revert(mut q: Lab) {
+    let raw = q.undo.pop() ?? return
+    if load_patch(raw) is .Some(p) {
+        q.p = move p
+        q.frozen = .None
+        q.learn = false
+        q.bank = q.p.draft.model / 17
+        q.message = "Previous patch restored"
+    }
+}
+
+// Authoritative hit regions. Origin is at the lower left in AppKit points.
+priv fn lab_box(l: Layout, id: u64) -> Rect {
+    let top = l.h - 79.0
+    let x = 191.0
+    let width = l.w - 463.0
+    let right = l.w - 233.0
+    let step = (top - 118.0) / 18.5
+    let row_h = (top - 339.0) / 6.0
+    let wave_h = (top - 278.0) * 0.31
+    if id >= 84 && id <= 88 {
+        let w = std.num.min(82.0, (l.w - 649.0) / 5.0)
+        return row(166.0 + (id - 84).to_f64() * w, l.h - 69.0, w - 6.0, 24.0)
+    }
+    if id >= 81 && id <= 83 {
+        return row(11.0 + 52.0 * (id - 81).to_f64(), l.h - 69.0, 48.0, 24.0)
+    }
+    if id >= 100 && id < 117 {
+        let i = id - 100
+        let gap = if i == 0 { 0.0 } else if i <= 4 { 0.5 } else if i <= 9 { 1.0 } else { 1.5 }
+        return row(15.0, top - 19.0 - step * (i.to_f64() + 1.0 + gap), 143.0, step - 1.5)
+    }
+    if id >= 70 && id < 73 {
+        let w = (width - 303.0) / 3.0
+        return row(x + 84.0 + w * (id - 70).to_f64(), top - 38.0, w - 5.0, 26.0)
+    }
+    if id >= 40 && id < 46 { return row(right, top - 37.0 - (id - 39).to_f64() * row_h, 211.0, row_h - 1.0) }
+    if id >= 46 && id < 52 {
+        let w = (width + 6.0) / 6.0
+        return row(x + (id - 46).to_f64() * w, 100.0, w - 6.0, 65.0)
+    }
+    if id >= 60 && id < 65 {
+        let w = (width + 8.0) / 5.0
+        return row(x + (id - 60).to_f64() * w, 178.0, w - 8.0, 31.0)
+    }
+    match id {
+        1 => row(l.w - 86.0, l.h - 58.0, 64.0, 32.0)
+        2 => row(l.w - 177.0, l.h - 58.0, 82.0, 32.0)
+        3 => row(l.w - 251.0, l.h - 58.0, 65.0, 32.0)
+        4 => row(l.w - 322.0, l.h - 58.0, 62.0, 32.0)
+        5 => row(l.w - 395.0, l.h - 58.0, 64.0, 32.0)
+        6 => row(l.w - 474.0, l.h - 58.0, 70.0, 32.0)
+        7 => row(20.0, 37.0, 74.0, 35.0)
+        8 => row(101.0, 37.0, 82.0, 35.0)
+        9 => row(190.0, 37.0, 78.0, 35.0)
+        10 => row(276.0, 37.0, 72.0, 35.0)
+        11 => row(369.0, 37.0, 62.0, 35.0)
+        12 => row(438.0, 37.0, 62.0, 35.0)
+        13 => row(507.0, 37.0, 81.0, 35.0)
+        14 => row(595.0, 37.0, 70.0, 35.0)
+        15 => row(l.w - 229.0, 37.0, 95.0, 35.0)
+        16 => row(l.w - 126.0, 37.0, 104.0, 35.0)
+        17 => row(x, top - 46.0 - wave_h, width, wave_h)
+        18 => row(x, 225.0, width, top - 278.0 - wave_h)
+        19 => row(x + width - 67.0, top - 38.0, 67.0, 26.0)
+        20 => row(x + width - 140.0, top - 38.0, 65.0, 26.0)
+        21 => row(x + width - 215.0, top - 38.0, 67.0, 26.0)
+        22 => row(right, 222.0, 75.0, 29.0)
+        23 => row(right + 82.0, 222.0, 62.0, 29.0)
+        24 => row(right + 151.0, 222.0, 60.0, 29.0)
+        25 => row(right, 188.0, 99.0, 25.0)
+        26 => row(right + 112.0, 188.0, 99.0, 25.0)
+        27 => row(right, 125.0, 102.0, 34.0)
+        28 => row(right + 109.0, 125.0, 102.0, 34.0)
+        29 => row(right, 266.0, 211.0, 22.0)
+        89 => row(right, 90.0, 62.0, 28.0)
+        90 => row(right + 68.0, 90.0, 67.0, 28.0)
+        91 => row(right + 141.0, 90.0, 70.0, 28.0)
+        30 => row(x, top - 38.0, 78.0, 26.0)
+        _ => row(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn shape_hit(l: Layout, p: Pair) -> u64 {
+    for i in 1..117 {
+        if inside(lab_box(l, i), p.x, p.y) { return i }
+    }
+    0
+}
+
+priv fn lab_drag(mut q: Lab, l: Layout, pt: Pair, start: bool) {
+    let id = q.held
+    let b = lab_box(l, id)
+    let x = std.num.clamp((pt.x - b.x) / b.w, 0.0, 1.0)
+    let y = std.num.clamp((pt.y - b.y) / b.h, 0.0, 1.0)
+    if id == 17 {
+        if q.paint {
+            if start { q.p.stroke = [] }
+            let n = q.p.stroke.len()
+            if n < 256 && (n == 0 || x > q.p.stroke[n - 1].at) { q.p.stroke.push(Stroke { at: x, gain: y }) }
+        } else {
+            if start { q.anchor = x }
+            if x != q.anchor {
+                q.p.punch = true
+                q.p.first = std.num.min(x, q.anchor)
+                q.p.end = std.num.max(x, q.anchor)
+            }
+        }
+    } else if id == 18 {
+        q.p.draft.fx.frequency = std.num.clamp(80.0 * std.f64.exp(y * std.f64.ln(200.0)), 80.0, 16000.0)
+        q.p.draft.fx.mask = 2.0 * x - 1.0
+        q.p.draft.bypass &= 30
+    } else if id == 25 { q.p.controls[q.select].low = x }
+    else if id == 26 { q.p.controls[q.select].high = x }
+    else if id >= 40 && id < 52 {
+        q.fx_focus = id >= 46
+        if id < 46 { q.select = id - 40 } else { q.fx_slot = id - 46 }
+        let index = parameter(q)
+        set_dial(mut q.p.draft, index, x)
+    }
+}

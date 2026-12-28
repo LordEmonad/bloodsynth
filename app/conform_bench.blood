@@ -1,0 +1,286 @@
+/// Reproducible Picture scene. All sources and display buffers live in
+/// private memory. No audio device, video decoder or window is started.
+namespace bloodsynth
+
+priv const LUMA_PIXELS: u64 = 1920 * 1080
+
+priv struct PictureLoad {
+    launch: [u64; 24] = [0; 24]
+    objects: Vec<resonance.Body> = []
+    pcm: Vec<f32>
+    window: Vec<f32>
+    close_room: engine.SignalPlan
+    distant_room: engine.SignalPlan
+    history: Vec<f32>
+    cursor: u64 = 0
+    pictures: picture.Guide
+    presenter: picture.GuideClock
+    backing: Vec<u8>
+    display: Vec<u8>
+    staged: u64 = 0
+    sent: u64 = 0
+    scratch: [f32; 256] = [0.0f32; 256]
+    shown: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct PictureStats {
+    scene: str = "Picture"
+    mode: str = "offline synthetic, RAM streams, 1080p luma handoff, modeled presentation deadlines"
+    rate: u64 = 48000
+    seconds: u64
+    period: u64
+    deadline_ns: u64
+    frames: u64 = 0
+    blocks: u64 = 0
+    dry_sources: u64 = 24
+    props: u64 = 8
+    modes_per_prop: u64 = 32
+    stereo_streams: u64 = 4
+    grains: u64 = 128
+    rooms: u64 = 2
+    history_seconds: u64 = 60
+    guide_height: u64 = 1080
+    available_pictures: u64 = 0
+    presented: u64 = 0
+    dropped: u64 = 0
+    max_offset: i64 = 0
+    serial_presented: u64 = 0
+    serial_dropped: u64 = 0
+    reserve_frames: u64 = engine.RESERVE
+    low_frames: u64 = 0
+    missing_frames: u64 = 0
+    drained_frames: u64 = 0
+    drained_energy: f64 = 0.0
+    checksum: u64 = 0
+    strikes: u64 = 0
+    wall_ns: u64 = 0
+    thread_ns: u64 = 0
+    guide_ns: u64 = 0
+    worst_wall_ns: u64 = 0
+    worst_thread_ns: u64 = 0
+    late_wall: u64 = 0
+    late_thread: u64 = 0
+    required_lead_frames: u64 = 0
+    mean_cpu_headroom: f64 = 0.0
+    worst_cpu_headroom: f64 = 0.0
+    heap_allocs: u64 = 0
+    buffer_copies: u64 = 0
+    peak: f64 = 0.0
+    peak_headroom_db: f64 = 0.0
+    rms: f64 = 0.0
+}
+
+priv fn load_picture(seconds: u64) -> PictureLoad fails { engine.GraphFault, session.ConformError } {
+    let near = engine.shape_graph(engine.Shape { frequency: 1800.0, mask: -0.25, room: 0.25, dynamics: 0.35 })
+    let far = engine.shape_graph(engine.Shape { frequency: 5500.0, mask: -0.5, room: 0.62, occlusion: 0.3 })
+    let p = PictureLoad {
+        pcm: Vec.filled<f32>(28 * 2 * LOOP_FRAMES, 0.0), window: Vec.filled<f32>(1024, 0.0),
+        close_room: engine.compile_graph(near)?, distant_room: engine.compile_graph(far)?,
+        history: Vec.filled<f32>(2 * KEEP_FRAMES, 0.0), pictures: picture.Guide {},
+        presenter: picture.GuideClock.new(), backing: Vec.filled<u8>(LUMA_PIXELS, 0),
+        display: Vec.filled<u8>(10 * LUMA_PIXELS, 0)
+    }
+    for i in 0..16 {
+        let body = resonance.Body.new(48000.0)
+        body.control(i % 3, 0.17 + i.to_f64() * 0.04, 0.39 + (i % 5).to_f64() * 0.11)
+        body.setup(resonance.Rig { pickup_x: if i % 2 == 0 { 0.35 } else { -0.25 }, support: 0.25 })
+        p.objects.push(move body)
+    }
+    for i in 0..24 {
+        let spot = session.Spot { id: "dry-$i", kind: .Sequence, file: "memory", rights: "synthetic",
+            length: LOOP_FRAMES, time: session.Time { ticks: (i * 131).to_i64(), scale: 48000 } }
+        p.launch[i] = session.resolve_picture([], spot)?.start.to_u64()
+    }
+    // Reproducible, low-level broadband challenges. All lanes differ.
+    for i in 0..p.pcm.len() {
+        let raw = (std.rand.splitmix_word(0x57414c4c, i) & 65535).to_f32()
+        p.pcm[i] = (raw - 32768.0f32) * 0.0000004f32
+    }
+    for i in 0..1024 { p.window[i] = ((1.0 - std.f64.cos(i.to_f64() * 6.283185307179586 / 1024.0)) / 48.0).to_f32() }
+    for i in 0..LUMA_PIXELS { p.backing[i] = ((i * 37 + i / 1920) % 251).to_u8() }
+    // Alternating 33 1/3 and 50 ms exposures. A 24-frame cycle is one second.
+    for i in 0..(24 * seconds) {
+        let at = i / 2 * 4000 + i % 2 * 1600
+        let end = at + (if i % 2 == 0 { 1600u64 } else { 2400u64 })
+        let pts = session.Time { ticks: at.to_i64(), scale: 48000 }
+        p.pictures.frames.push(picture.GuideFrame { at: at.to_i64(), end: end.to_i64(), pts, pixels: [] })
+    }
+    move p
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn picture_block(mut p: PictureLoad, n: u64, mut stats: PictureStats) -> bool {
+    let near = [0.0f32; 256]
+    let far = [0.0f32; 256]
+    let a = [0.0f32; 256]
+    let b = [0.0f32; 256]
+    let size = n * 2
+    // Two independent 64-lane clouds share the Instrument scheduler.
+    let stride = 2 * LOOP_FRAMES
+    cloud(p.pcm[0..stride], p.pcm[stride..(2 * stride)], p.window.view_of(), p.cursor, mut near[0..size])
+    cloud(p.pcm[(2 * stride)..(3 * stride)], p.pcm[(3 * stride)..(4 * stride)],
+        p.window.view_of(), p.cursor + 219, mut far[0..size])
+    for lane in 0..28 {
+        let start = if lane < 24 { p.launch[lane] } else { 0u64 }
+        for i in 0..n {
+            let now = p.cursor + i
+            if now < start { continue }
+            let k = lane * stride + 2 * ((now - start) % LOOP_FRAMES)
+            if lane < 24 {
+                near[2 * i] += p.pcm[k]
+                near[2 * i + 1] += p.pcm[k + 1]
+            } else {
+                far[2 * i] += p.pcm[k]
+                far[2 * i + 1] += p.pcm[k + 1]
+            }
+        }
+    }
+    for lane in 0..16 {
+        for i in 0..n {
+            if (p.cursor + i) % 24000 == (lane / 2) * 3001 {
+                p.objects[lane].strike(-0.24, 0.41, 0.33)
+                stats.strikes += 1
+            }
+            let v = p.objects[lane].frame()
+            if lane % 2 == 0 {
+                near[i * 2] += v.left * 0.16f32
+                near[i * 2 + 1] += v.right * 0.16f32
+            } else {
+                far[i * 2] += v.left * 0.16f32
+                far[i * 2 + 1] += v.right * 0.16f32
+            }
+        }
+    }
+    if !p.close_room.block(near[0..size], mut a[0..size]) ||
+        !p.distant_room.block(far[0..size], mut b[0..size]) { return false }
+    for i in 0..size {
+        let v = (a[i] + b[i]) * 0.5f32
+        if !v.is_finite() { return false }
+        p.scratch[i] = v
+        p.history[(p.cursor * 2 + i) % (KEEP_FRAMES * 2)] = v
+        stats.peak = std.num.max(stats.peak, v.to_f64().abs())
+        stats.rms += v.to_f64() * v.to_f64()
+    }
+    p.cursor += n
+    true
+}
+
+// Only a new exposure copies a synthetic full-HD luma plane. Feed actual
+// elapsed work into a serial audio-first model rather than skipping audio.
+priv fn picture_offer(mut p: PictureLoad, when: i64, mut stats: PictureStats) {
+    let tick = p.presenter.present(p.pictures, when)
+    let .Some(i) = tick.frame else { return }
+    if p.shown == .Some(i) { return }
+    p.shown = tick.frame
+    stats.presented += 1
+    stats.max_offset = std.num.max(stats.max_offset, tick.offset)
+}
+
+// A 256 ms reserve spans at most eight complete 33⅓ ms exposures and
+// the two ends. Stage each plane once, retire against consumer time.
+priv fn picture_stage(mut p: PictureLoad) -> bool {
+    let i = p.staged
+    if i >= p.pictures.frames.len() || p.pictures.frames[i].at >= p.cursor.to_i64() { return true }
+    if i - p.sent >= 10 { return false }
+    p.display.copy_from_slice(i % 10 * LUMA_PIXELS, p.backing.view_of(), 0, LUMA_PIXELS)
+    p.staged += 1
+    true
+}
+
+priv fn picture_retire(mut p: PictureLoad, through: u64, mut stats: PictureStats) {
+    while p.sent < p.staged {
+        let i = p.sent
+        let frame = p.pictures.frames[i]
+        if frame.at >= through.to_i64() { return }
+        let due = ((frame.at.to_u64() + stats.period - 1) / stats.period) * stats.period
+        let at = std.num.max(due, stats.drained_frames)
+        if at >= through { return }
+        if at < frame.end.to_u64() {
+            let offset = i % 10 * LUMA_PIXELS
+            for row in 0..1080 { stats.checksum += p.display[offset + row * 1920 + (i % 1920)].to_u64() }
+            stats.presented += 1
+            stats.max_offset = std.num.max(stats.max_offset, at.to_i64() - frame.at)
+        }
+        p.sent += 1
+    }
+}
+
+priv fn picture_workload(seconds: u64, period: u64) -> Option<PictureStats> needs { device.Output } {
+    if seconds < 1 || seconds > 1800 || (period != 64 && period != 128) { return .None }
+    let scene: Option<PictureLoad> = try load_picture(seconds)
+    let .Some(p) = move scene else { return .None }
+    let deadline = period * 1000000000 / 48000
+    let report = PictureStats { seconds, period, deadline_ns: deadline, available_pictures: 24 * seconds }
+    let serial = PictureStats { seconds, period, deadline_ns: deadline }
+    let queue = engine.Schedule.new(period)
+    let _ = device.instrument_qos()
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let debt: u64 = 0
+    let worst: u64 = 0
+    let begin = std.perf.now_ns()
+    let origin = begin
+    while p.cursor < seconds * 48000 {
+        let wall = std.perf.now_ns()
+        let cpu = device.thread_cpu_ns()
+        if !picture_block(mut p, period, mut report) { return .None }
+        let used = device.thread_cpu_ns() - cpu
+        let finish = std.perf.now_ns()
+        let elapsed = finish - wall
+        report.blocks += 1
+        report.thread_ns += used
+        report.worst_wall_ns = std.num.max(report.worst_wall_ns, elapsed)
+        report.worst_thread_ns = std.num.max(report.worst_thread_ns, used)
+        if used > deadline { report.late_thread += 1 }
+        if elapsed > deadline { report.late_wall += 1 }
+        let nominal = (p.cursor - period) * 1000000000 / 48000
+        let ready = nominal + debt + elapsed
+        let position = ready * 48000 / 1000000000
+        picture_offer(mut p, position.to_i64(), mut serial)
+        if !picture_stage(mut p) { return .None }
+        let handoff = std.perf.now_ns()
+        let guide = handoff - finish
+        if !queue.offer(p.scratch[0..(period * 2)], handoff - origin) { return .None }
+        origin = handoff
+        picture_retire(mut p, queue.drained + queue.missing, mut report)
+        report.drained_frames = queue.drained + queue.missing
+        report.guide_ns += guide
+        let done = ready + guide
+        let next = p.cursor * 1000000000 / 48000
+        debt = done - std.num.min(next, done)
+        worst = std.num.max(worst, debt)
+    }
+    let _ = queue.finish()
+    picture_retire(mut p, queue.drained + queue.missing, mut report)
+    report.drained_frames = queue.drained
+    report.drained_energy = queue.energy
+    report.low_frames = queue.low
+    report.missing_frames = queue.missing
+    report.serial_presented = serial.presented
+    report.serial_dropped = report.available_pictures - serial.presented
+    report.wall_ns = std.perf.now_ns() - begin
+    report.heap_allocs = std.perf.heap_allocs() - allocs
+    report.buffer_copies = std.perf.buffer_copies() - copies
+    report.frames = p.cursor
+    report.dropped = report.available_pictures - report.presented
+    report.required_lead_frames = (worst * 48000 + 999999999) / 1000000000
+    report.mean_cpu_headroom = 1.0 - report.thread_ns.to_f64() / (seconds * 1000000000).to_f64()
+    report.worst_cpu_headroom = 1.0 - report.worst_thread_ns.to_f64() / deadline.to_f64()
+    report.rms = (report.rms / (p.cursor * 2).to_f64()).sqrt()
+    if report.peak <= 0.0 || report.peak >= 1.0 || report.thread_ns == 0 { return .None }
+    report.peak_headroom_db = -20.0 * std.f64.log10(report.peak)
+    .Some(move report)
+}
+
+priv fn conform_bench(args: Vec<str>) -> u8 needs { device.Output, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() > 4 { return 2u8 }
+    let seconds = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 0u64 } else { 1u64 }
+    let period = if args.len() == 4 { std.num.parse_u64(args[3]) ?? 0u64 } else { 128u64 }
+    let .Some(stats) = picture_workload(seconds, period) else {
+        std.sys.Stdio.eprintln("Picture workload rejected. Use 1–1800 seconds and 64 or 128 frames.")
+        return 2u8
+    }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(stats)}\n")?
+    if stats.heap_allocs == 0 && stats.buffer_copies == 0 && stats.missing_frames == 0 && stats.dropped == 0 { 0u8 } else { 1u8 }
+}

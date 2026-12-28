@@ -1,0 +1,78 @@
+namespace session
+
+priv const HISTORY_LINE: str = "A=PCM,F=48000,W=24,M=stereo,T=Bloodsynth\r\n"
+
+priv fn bwf_length() -> u64 { 654 + HISTORY_LINE.len() + HISTORY_LINE.len() % 2 }
+
+priv fn delivery_name(index: u64, channel: u64, bwf: bool) -> str {
+    let bus = if channel == 0 { "master" } else if channel == 1 { "dry" } else { "room" }
+    let suffix = if bwf { "-bwf" } else { "" }
+    "$bus-${index + 1}$suffix.wav"
+}
+
+priv fn fixed_text(mut out: Vec<u8>, text: str, size: u64) {
+    for i in 0..size { out.push(if i < text.len() { text.byte(i) } else { 0u8 }) }
+}
+
+// BWF v2, 602 fixed bytes and the coding history. Use the UTC creation
+// timestamp separately from the cue-based first sample since midnight.
+priv fn delivery_header(span: DeliverySpan, bwf: bool, leaf: str, created: str, request: str) -> Vec<u8> {
+    let head = if bwf { bwf_length() } else { 58u64 }
+    let stride = if bwf { 6u64 } else { 8u64 }
+    let size = span.length * stride
+    let out = Vec.with_capacity<u8>(head)
+    out.push_str("RIFF")
+    out.push_u32_le((head - 8 + size).to_u32())
+    out.push_str("WAVE")
+    if bwf {
+        out.push_str("bext")
+        out.push_u32_le((602 + HISTORY_LINE.len()).to_u32())
+        fixed_text(mut out, "$leaf / day ${span.day} / project frame ${span.start}", 256)
+        fixed_text(mut out, "Bloodsynth", 32)
+        fixed_text(mut out, keep_hash("$request/$leaf"), 32)
+        for i in 0..10 { out.push(created.byte(i)) }
+        for i in 11..19 { out.push(created.byte(i)) }
+        out.push_u64_le(span.reference)
+        out.push_u16_le(2)
+        for _ in 0..64 { out.push(0) }
+        for _ in 0..5 { out.push_u16_le(32767) }
+        for _ in 0..180 { out.push(0) }
+        out.push_str(HISTORY_LINE)
+        if HISTORY_LINE.len() % 2 != 0 { out.push(0) }
+    }
+    out.push_str("fmt ")
+    out.push_u32_le(if bwf { 16u32 } else { 18u32 })
+    out.push_u16_le(if bwf { 1u16 } else { 3u16 })
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le((48000 * stride).to_u32())
+    out.push_u16_le(stride.to_u16())
+    out.push_u16_le(if bwf { 24u16 } else { 32u16 })
+    if !bwf {
+        out.push_u16_le(0)
+        out.push_str("fact")
+        out.push_u32_le(4)
+        out.push_u32_le(span.length.to_u32())
+    }
+    out.push_str("data")
+    out.push_u32_le(size.to_u32())
+    out
+}
+
+// Counter-derived triangular dither makes arbitrary output splits reproducible.
+@overflow(wrap)
+priv fn triangular(index: u64, bus: u64) -> f64 {
+    let x = index + (bus + 1) * 0x9e3779b97f4a7c15u64
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebu64
+    x ^= x >> 31
+    ((x >> 32).to_f64() - (x & 4294967295).to_f64()) / 4294967296.0
+}
+
+priv fn pcm_word(x: f32, index: u64, bus: u64) -> u32 fails { DeliveryError } {
+    if x == 0.0 { return 0u32 }
+    if !x.is_finite() || x > 0.9999998807907104f32 || x < -1.0f32 { fail .Clipping }
+    let y = (x.to_f64() * 8388608.0 + triangular(index, bus)).round()
+    let signed = std.num.clamp(y, -8388608.0, 8388607.0)
+    (if signed < 0.0 { signed + 16777216.0 } else { signed }).to_u32()
+}

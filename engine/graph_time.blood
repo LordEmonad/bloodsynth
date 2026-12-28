@@ -1,0 +1,119 @@
+namespace engine
+
+pub const GRAPH_FRAMES: u64 = 12000000
+
+// Waveform similarity is measured jointly. A single splice applies to both
+// microphones. Search around the absolute source clock to avoid cumulative drift.
+priv fn splice(input: [f32], out: [f32], at: u64, ideal: u64, overlap: u64) -> u64 {
+    let n = input.len / 2
+    let last = n - std.num.min(768u64, out.len / 2 - at)
+    let begin = ideal - std.num.min(ideal, 128u64)
+    let end = std.num.min(ideal + 128, last)
+    let best = ideal
+    let high = -2.0
+    for pos in begin..=end {
+        let xy = 0.0
+        let xx = 0.0
+        let yy = 0.0
+        let j: u64 = 0
+        while j < overlap {
+            for c in 0..2 {
+                let x = input[2 * (pos + j) + c].to_f64()
+                let y = out[2 * (at + j) + c].to_f64()
+                xy += x * y
+                xx += x * x
+                yy += y * y
+            }
+            j += 4
+        }
+        let penalty = (pos.to_f64() - ideal.to_f64()).abs() * 0.00001
+        let score = 2.0 * xy / (xx + yy + 1.0e-30) - penalty
+        if score > high { high = score; best = pos }
+    }
+    best
+}
+
+priv fn stretch_audio(input: [f32], target: u64) -> Vec<f32> {
+    let n = input.len / 2
+    let out = Vec.filled<f32>(2 * target, 0.0)
+    let attack = std.num.min(n, std.num.min(target, 768u64))
+    for i in 0..(2 * attack) { out[i] = input[i] }
+    if n <= 768 || target <= 768 { return out }
+    let at: u64 = 512
+    while at < target {
+        let overlap = std.num.min(256u64, target - at)
+        let ideal = std.num.min(n - std.num.min(768u64, target - at), (at * n + target / 2) / target)
+        let source = splice(input, out.view_of(), at, ideal, overlap)
+        let span = std.num.min(768u64, std.num.min(target - at, n - source))
+        for j in 0..span {
+            let f = if j >= overlap { 1.0 } else { j.to_f64() / overlap.to_f64() }
+            let mix = f * f * (3.0 - 2.0 * f)
+            for c in 0..2 {
+                let i = 2 * (at + j) + c
+                let v = input[2 * (source + j) + c].to_f64()
+                out[i] = ((1.0 - mix) * out[i].to_f64() + mix * v).to_f32()
+            }
+        }
+        at += 512
+    }
+    out
+}
+
+priv fn pitch_audio(input: [f32], semitones: f64) -> Vec<f32> fails { GraphFault } {
+    let rate = std.f64.round(48000.0 * std.f64.exp2(semitones / 12.0)).to_u32()
+    let .Some(filter) = RateBank.offline(rate) else { fail problem(0, .Range) }
+    let frames = (input.len / 2 * 48000 + rate.to_u64() - 1) / rate.to_u64()
+    let out = Vec.filled<f32>(2 * frames, 0.0)
+    out[0] = input[0]
+    out[1] = input[1]
+    for i in 1..frames {
+        let frame = filter.frame(input, 0, i)
+        out[i * 2] = frame.left
+        out[i * 2 + 1] = frame.right
+    }
+    out
+}
+
+priv fn print_graph(mut plan: SignalPlan, input: [f32], tail: u64) -> Vec<f32> {
+    let count = input.len / 2 + tail
+    let latency = plan.latency_frames
+    let out = Vec.filled<f32>(2 * count, 0.0)
+    for i in 0..(count + latency) {
+        let x = if i < input.len / 2 { Stereo { l: input[2 * i].to_f64(), r: input[2 * i + 1].to_f64() } }
+            else { Stereo {} }
+        let y = graph_tick(mut plan, x)
+        if i >= latency {
+            out[(i - latency) * 2] = rate_float(y.l)
+            out[(i - latency) * 2 + 1] = rate_float(y.r)
+        }
+    }
+    out
+}
+
+/// Offline retiming precedes the causal graph. Compensate only algorithmic
+/// latency, leaving propagation and user-selected room handles in the file.
+pub fn graph_render(g: Graph, pcm: [f32]) -> Vec<f32> fails { GraphFault } {
+    render_version(g, pcm, false)?
+}
+
+/// Shape generation 1 replay only. Keep the historic arithmetic and splice choices.
+pub fn graph_render_legacy(g: Graph, pcm: [f32]) -> Vec<f32> fails { GraphFault } {
+    render_version(g, pcm, true)?
+}
+
+priv fn render_version(g: Graph, pcm: [f32], legacy: bool) -> Vec<f32> fails { GraphFault } {
+    let plan = compile_version(g, legacy)?
+    if pcm.len == 0 || pcm.len > GRAPH_FRAMES * 2 || pcm.len % 2 != 0 { fail problem(0, .Input) }
+    if !valid_stereo(pcm) { fail problem(0, .Nonfinite) }
+    let target = std.num.max(1u64, std.f64.round((pcm.len / 2).to_f64() * g.stretch).to_u64())
+    if target + g.tail > GRAPH_FRAMES { fail problem(0, .Budget) }
+    if g.pitch != 0.0 {
+        let pitched = if legacy { pitch_audio(pcm, g.pitch)? } else { pitch_clock(pcm, g.pitch) }
+        if pitched.len() == 2 * target { return print_graph(mut plan, pitched.view_of(), g.tail) }
+        let transformed = if legacy { stretch_audio(pitched.view_of(), target) } else { retime(pitched.view_of(), target) }
+        return print_graph(mut plan, transformed.view_of(), g.tail)
+    }
+    if target == pcm.len / 2 { return print_graph(mut plan, pcm, g.tail) }
+    let transformed = if legacy { stretch_audio(pcm, target) } else { retime(pcm, target) }
+    print_graph(mut plan, transformed.view_of(), g.tail)
+}

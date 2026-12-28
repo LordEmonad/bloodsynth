@@ -1,0 +1,159 @@
+/// AppKit owns the drag. The file must survive the drag, quitting the app,
+/// and hosts which link to a URL instead of importing a copy.
+namespace studio
+
+@c_fn("bloodsynth_drag_mask")
+pub fn outbound_mask(_v: Id, _sel: Id, _session: Id, _context: i64) -> u64 { 1 }
+
+priv fn outbound_class() -> Id needs { Kit } {
+    if Kit.existing_class(c"BloodsynthPrintView") is .Some(k) { return k }
+    let .Some(k) = Kit.new_class(Kit.image_view_class(), c"BloodsynthPrintView", 0) else { return Kit.image_view_class() }
+    let sel = Kit.selector(c"draggingSession:sourceOperationMaskForDraggingContext:")
+    assert Kit.install_mask(k, sel, Kit.drag_mask_imp(), c"Q@:@q")
+    if Kit.protocol_named(c"NSDraggingSource") is .Some(p) { let _ = Kit.adopt(k, p) }
+    Kit.register(k)
+    k
+}
+
+priv fn export_plane(parent: Id, name: str) -> Id needs { Kit } {
+    plane_of(parent, "$name Click export to save or drag it into another application.", outbound_class())
+}
+
+// The custom event loop consumes button presses itself. On return from
+// another app, let the window become key before the next loop checks focus.
+priv fn export_focus(event: Id) needs { Kit } {
+    let .Some(win) = Kit.event_window(event) else { return }
+    if Kit.key_window(win) { return }
+    let app = Kit.app(Kit.app_class())
+    Kit.front(win, app)
+    Kit.activate(app)
+}
+
+priv fn clear_preparing(panel: Id) needs { Kit } {
+    let key = Kit.selector(c"bloodsynthPreparingPrint")
+    if Kit.attached(panel, key) is .Some(v) {
+        Kit.detach(v)
+        Kit.attach(panel, key, .None, 1)
+    }
+}
+
+// Rendering starts in the caller immediately after the threshold. Paint
+// this before returning, since a long render can span several UI frames.
+priv fn show_preparing(panel: Id, at: Pair) needs { Kit } {
+    let bounds = Kit.view_bounds(panel)
+    if bounds.w < 320.0 || bounds.h < 160.0 { return }
+    let x = std.num.clamp(at.x - 129.0, 12.0, bounds.w - 270.0)
+    let y = if at.y > bounds.h * 0.5 { at.y - 74.0 } else { at.y + 34.0 }
+    let b = row(x, y, 258.0, 40.0)
+    let v = plane(panel, "Preparing file. Keep holding to drag.")
+    let image = layer_at(b)
+    let c = context()
+    tile(c, b, 10.0, 0x1c1c23)
+    outline(c, inset(b, 0.75), 9.5, WARM, 1.5)
+    words("Preparing file…  Keep holding to drag", middle(b).x, middle(b).y, 12.5, 0.28, PAPER, false, 1)
+    complete(image, v, b)
+    Kit.attach(panel, Kit.selector(c"bloodsynthPreparingPrint"), .Some(v), 1)
+    Kit.draw_now(panel)
+}
+
+// Each modal loop drains its pool between events. Retain the original down
+// event only on an export hit so AppKit can compute the correct image offset.
+priv fn export_event(panel: Id, event: Id, typ: u64, hit: u64, held: u64, id: u64) -> Option<Id> needs { Kit } {
+    let key = Kit.selector(c"bloodsynthExportDown")
+    if typ == 1 && hit != 0 { export_focus(event) }
+    if typ == 1 || typ == 2 || held == 0 { clear_preparing(panel) }
+    if typ == 1 || typ == 2 {
+        Kit.attach(panel, key, if typ == 1 && hit == id { .Some(event) } else { .None }, 1)
+    }
+    if typ != 6 || held != id { return .None }
+    let .Some(first) = Kit.attached(panel, key) else { return .None }
+    let a = Kit.location(first)
+    let b = Kit.location(event)
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    if dx * dx + dy * dy < 25.0 { return .None }
+    show_preparing(panel, a)
+    .Some(first)
+}
+
+priv fn same_print(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let copy = std.sys.Fs.read_regular_bounded_nofollow(path, bytes.len) ?? return false
+    if copy.len() != bytes.len { return false }
+    std.bytes.eq(bytes, copy.view_of())
+}
+
+priv fn drag_path(root: str, label: str, ext: str, bytes: [u8]) -> Option<str> needs { std.sys.Fs } {
+    if !root.starts_with("/") || bytes.len == 0 || label.contains("/") || (ext != "wav" && ext != "mid") { return .None }
+    if (try std.sys.Fs.make_dir_all(root)).is_err() { return .None }
+    let digest = std.enc.hex_32(std.hash.blake3(bytes))
+    for i in 0..4 {
+        let token = digest[i * 12..i * 12 + 12]
+        let path = std.path.join(root, "Bloodsynth $label $token.$ext")
+        if same_print(path, bytes) || shot_save_file(path, bytes) { return .Some(move path) }
+    }
+    .None
+}
+
+priv fn make_drag_item(url: Id, at: Pair, label: str, ext: str) -> Option<Id> needs { Kit } {
+    let .Some(item) = Kit.drag_init(Kit.alloc(Kit.drag_item_class()), url) else { return .None }
+    let b = row(0.0, 0.0, 184.0, 50.0)
+    let image = layer_at(b)
+    let c = context()
+    tile(c, b, 12.0, 0x1c1c23)
+    outline(c, inset(b, 0.75), 11.5, WARM, 1.5)
+    for i in 0..9 {
+        let h = [5.0f64, 14.0, 21.0, 9.0, 30.0, 17.0, 7.0, 12.0, 4.0][i]
+        tile(c, row(13.0 + 4.0 * i.to_f64(), 25.0 - h * 0.5, 2.5, h), 1.2, WARM)
+    }
+    title(label, 61.0, 32.5, 13.5, PAPER)
+    mono(if ext == "mid" { "MIDI   /   FILE" } else { "STEREO   /   WAV" }, 61.0, 16.0, 10.0, MINT, 0)
+    Kit.unfocus(image)
+    Kit.drag_frame(item, row(at.x - 28.0, at.y - 25.0, b.w, b.h), image)
+    Kit.release(image)
+    .Some(item)
+}
+
+// Never consume a queued release. The normal loop needs it to retire the
+// gesture. A late render still creates a usable file even after mouse-up.
+priv fn released_during_print(first: Id) -> bool needs { Kit } {
+    let .Some(win) = Kit.event_window(first) else { return false }
+    let app = Kit.app(Kit.app_class())
+    let deadline = Kit.after(Kit.date_class(), 0.0)
+    let left_up = 1u64 << 2
+    let .Some(up) = Kit.next(app, left_up, deadline, text_id("kCFRunLoopDefaultMode"), false) else { return false }
+    if Kit.stamp(up) < Kit.stamp(first) { return false }
+    let .Some(source) = Kit.event_window(up) else { return true }
+    source.raw == win.raw
+}
+
+priv fn print_receipt(path: str, early: bool) -> str {
+    let name = std.path.file_name(path) ?? "the export"
+    if early { return "File kept in ~/Music/Bloodsynth/Exports/$name   ·   Released early" }
+    "File kept in ~/Music/Bloodsynth/Exports/$name"
+}
+
+priv fn drag_file(panel: Id, first: Id, label: str, bytes: [u8], ext: str = "wav") -> str needs { Kit, std.sys.Fs } {
+    defer Kit.attach(panel, Kit.selector(c"bloodsynthExportDown"), .None, 1)
+    defer clear_preparing(panel)
+    if bytes.len == 0 { return "No print available. Check the source and layer settings." }
+    let .Some(home) = Kit.path_of(Kit.home_dir(Kit.files(Kit.files_class()))) else { return "Home folder unavailable" }
+    let root = std.path.join(native_text(home), "Music/Bloodsynth/Exports")
+    let .Some(path) = drag_path(root, label, ext, bytes) else { return "Cannot write to ~/Music/Bloodsynth/Exports" }
+    clear_preparing(panel)
+    if released_during_print(first) { return print_receipt(path, true) }
+    let url = Kit.location_url(Kit.url_class(), text_id(path))
+    let .Some(item) = make_drag_item(url, Kit.location(first), label, ext) else { return "Drag unavailable. Click to save." }
+    defer Kit.release(item)
+    let session = Kit.begin_drag(panel, Kit.array_one(Kit.array_class(), item), first, panel)
+    if session.is_none() { return "Drag unavailable. Click to save." }
+    print_receipt(path, false)
+}
+
+priv fn drag_print(panel: Id, first: Id, label: str, move print: Option<Vec<u8>>) -> str needs { Kit, std.sys.Fs } {
+    let .Some(wav) = move print else {
+        clear_preparing(panel)
+        Kit.attach(panel, Kit.selector(c"bloodsynthExportDown"), .None, 1)
+        return "Could not render. Check the source and layer settings."
+    }
+    drag_file(panel, first, label, wav.view_of())
+}

@@ -1,0 +1,280 @@
+/// Proposals are immutable observations. Only an accepted transaction can
+/// create a placement, and a recut previews every affected occurrence first.
+namespace session
+
+@derive(Copy, Eq, std.Json)
+pub enum EvidenceKind { Shot, Track, Transient, Native }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Evidence {
+    pub id: str
+    pub revision: u64
+    pub source: str
+    pub detector: str
+    pub kind: EvidenceKind
+    pub time: Time
+    pub shutter: u64 = 0
+    pub uncertainty: u64 = 0
+    pub strength: u64 = 0
+    pub x: u64 = 0
+    pub y: u64 = 0
+}
+
+/// The producer assigns stable contact IDs across shutter samples. Preserve
+/// the lowest numbered sample, never merge distinct simultaneous contacts.
+pub fn fold_evidence(raw: Vec<Evidence>) -> Vec<Evidence> fails { ConformError } {
+    if raw.len() > 4096 { fail .Limits }
+    let out = Vec.new<Evidence>()
+    for e in raw {
+        if !valid_id(e.id) || !valid_id(e.source) || !valid_id(e.detector) || e.revision == 0 { fail .Evidence }
+        let _ = e.time.samples() ?? fail .Clock
+        let matched = for i in 0..out.len() {
+            let a = out[i]
+            if a.id != e.id || a.revision != e.revision { continue }
+            if a.source != e.source || a.detector != e.detector || a.kind != e.kind { fail .Duplicate }
+            if a != e && (a.kind != .Native || a.shutter == e.shutter) { fail .Duplicate }
+            if e.shutter < a.shutter { out[i] = e.clone() }
+            break true
+        } else { false }
+        if !matched { out.push(e.clone()) }
+    }
+    out
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Verdict { Accept, Correct, Reject }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Review {
+    pub id: str
+    pub revision: u64
+    pub verdict: Verdict
+    pub correction: Option<Time> = .None
+    pub spot: Option<Spot> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Relink {
+    pub id: str
+    pub cut: str
+    pub crossing: u64 = 0
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ConformRequest {
+    pub request_id: str
+    pub expected: u64
+    pub cuts: Option<Vec<Cut>> = .None
+    pub links: Vec<Relink> = []
+    pub reviews: Vec<Review> = []
+    pub undo: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Conform {
+    pub schema: u32 = 1
+    pub cuts: Vec<Cut>
+    pub spots: Vec<Spot>
+    pub evidence: Vec<Evidence> = []
+    pub archive: Vec<Evidence> = []
+    pub history: Vec<ConformRequest> = []
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Movement { Same, Moved, Protected, Orphan, Ambiguous, Added }
+
+@derive(std.Json)
+pub struct CueChange {
+    pub id: str
+    pub status: Movement
+    pub before: Option<ResolvedSpot>
+    pub after: Option<ResolvedSpot>
+    pub candidates: Vec<Crossing>
+}
+
+@derive(std.Json)
+pub struct Preview {
+    pub revision: u64
+    pub blocked: bool = false
+    pub retry: bool = false
+    pub changes: Vec<CueChange> = []
+}
+
+priv struct Timeline {
+    cuts: Vec<Cut>
+    spots: Vec<Spot>
+    positions: Vec<ResolvedSpot> = []
+    reviewed: Vec<Review> = []
+}
+
+priv fn start_timeline(book: Conform) -> Timeline fails { ConformError } {
+    if book.schema != 1 || book.spots.len() > 4096 || book.history.len() > 512 { fail .Limits }
+    validate_cuts(book.cuts)?
+    let state = Timeline { cuts: book.cuts.clone(), spots: book.spots.clone() }
+    for i in 0..state.spots.len() {
+        let s = state.spots[i]
+        for j in 0..i { if state.spots[j].id == s.id { fail .Duplicate } }
+        state.positions.push(resolve_spot(s, choices(state.cuts, s)?)?)
+    }
+    state
+}
+
+priv fn review_evidence(mut state: Timeline, events: Vec<Evidence>, review: Review, newest: bool,
+    mut report: Preview) fails { ConformError }
+{
+    for old in state.reviewed {
+        if old.id == review.id && old.revision == review.revision { fail .AlreadyReviewed }
+    }
+    let hit: Option<Time> = .None
+    for e in events {
+        if e.id != review.id { continue }
+        if newest && e.revision > review.revision { fail .Stale }
+        if e.revision == review.revision { hit = .Some(e.time) }
+    }
+    let .Some(when) = hit else { fail .Evidence }
+    if (review.verdict == .Correct) != review.correction.is_some() ||
+        (review.verdict == .Reject) == review.spot.is_some() { fail .Invalid }
+    state.reviewed.push(review.clone())
+    let .Some(template) = review.spot else { return }
+    let s = template.clone()
+    if s.kind != .Sequence || s.crossing != 0 || state.spots.len() >= 4096 { fail .Invalid }
+    for previous in state.spots { if previous.id == s.id { fail .Duplicate } }
+    s.time = review.correction ?? when
+    let hits = choices(state.cuts, s)?
+    let after = resolve_spot(s, hits)?
+    report.changes.push(CueChange { id: s.id.clone(), status: .Added, before: .None, after: .Some(after), candidates: move hits })
+    state.positions.push(after)
+    state.spots.push(move s)
+}
+
+priv fn recut(mut state: Timeline, events: Vec<Evidence>, req: ConformRequest, newest: bool)
+    -> Preview fails { ConformError }
+{
+    if req.cuts.is_none() && req.links.is_empty() && req.reviews.is_empty() { fail .Invalid }
+    if req.links.len() > 4096 || req.reviews.len() > 4096 { fail .Limits }
+    if req.cuts is .Some(cuts) {
+        validate_cuts(cuts)?
+        state.cuts = cuts.clone()
+    }
+    let report = Preview { revision: req.expected + 1 }
+    for i in 0..req.links.len() {
+        let link = req.links[i]
+        for j in 0..i { if req.links[j].id == link.id { fail .Duplicate } }
+        let at = for j in 0..state.spots.len() { if state.spots[j].id == link.id { break j } } else { fail .Missing }
+        if state.spots[at].protected || state.spots[at].kind == .Sequence { fail .Blocked }
+        state.spots[at].cut = link.cut.clone()
+        state.spots[at].crossing = link.crossing
+    }
+    for i in 0..state.spots.len() {
+        let s = state.spots[i]
+        let candidates = choices(state.cuts, s)?
+        let old = state.positions[i]
+        let after: Option<ResolvedSpot> = .None
+        let status = Movement.Same
+        if s.protected {
+            status = .Protected
+            after = .Some(old)
+        } else {
+            let result = try resolve_spot(s, candidates)
+            match result {
+                .Ok(pos) => {
+                    state.positions[i] = pos
+                    after = .Some(pos)
+                    if pos != old { status = .Moved }
+                }
+                .Err(.Missing) => { report.blocked = true; status = .Orphan }
+                .Err(.Ambiguous) => { report.blocked = true; status = .Ambiguous }
+                .Err(err) => fail err
+            }
+        }
+        report.changes.push(CueChange { id: s.id.clone(), status, before: .Some(old), after, candidates: move candidates })
+    }
+    for r in req.reviews { review_evidence(mut state, events, r, newest, mut report)? }
+    report
+}
+
+priv fn valid_undo(r: ConformRequest) -> bool {
+    r.cuts.is_none() && r.links.is_empty() && r.reviews.is_empty()
+}
+
+priv fn timeline(book: Conform, pop: bool) -> Timeline fails { ConformError } {
+    let state = start_timeline(book)?
+    let events = fold_evidence(book.archive)?
+    let active = Vec.new<u64>()
+    for i in 0..book.history.len() {
+        let row = book.history[i]
+        if row.expected != i || !valid_id(row.request_id) { fail .Invalid }
+        for j in 0..i { if book.history[j].request_id == row.request_id { fail .Duplicate } }
+        if row.undo {
+            if !valid_undo(row) { fail .Invalid }
+            let _ = active.pop() ?? fail .NothingToUndo
+        } else { active.push(i) }
+    }
+    if pop { let _ = active.pop() ?? fail .NothingToUndo }
+    for i in active {
+        let result = recut(mut state, events, book.history[i], false)?
+        if result.blocked { fail .Blocked }
+    }
+    move state
+}
+
+pub fn Conform.preview(book: Conform, req: ConformRequest) -> Preview fails { ConformError } {
+    let state = timeline(book, false)?
+    if !valid_id(req.request_id) { fail .Invalid }
+    for prior in book.history {
+        if prior.request_id != req.request_id { continue }
+        if prior != req { fail .Reused }
+        return Preview { revision: prior.expected + 1, retry: true }
+    }
+    if req.expected != book.history.len() { fail .Stale }
+    if req.expected >= 512 { fail .Limits }
+    if req.undo {
+        if !valid_undo(req) { fail .Invalid }
+        let _ = timeline(book, true)?
+        return Preview { revision: req.expected + 1 }
+    }
+    recut(mut state, fold_evidence(book.evidence)?, req, true)?
+}
+
+pub fn Conform.commit(mut book: Conform, req: ConformRequest) -> u64 fails { ConformError } {
+    let result = book.preview(req)?
+    if result.blocked { fail .Blocked }
+    if !result.retry {
+        let archive = book.archive.clone()
+        if !req.reviews.is_empty() {
+            let events = fold_evidence(book.evidence)?
+            for decision in req.reviews {
+                for e in events {
+                    if decision.id == e.id && decision.revision == e.revision {
+                        for old in archive {
+                            if old.id == e.id && old.revision == e.revision && old != e { fail .Evidence }
+                        }
+                        archive.push(e.clone())
+                    }
+                }
+            }
+            book.archive = fold_evidence(archive)?
+        }
+        book.history.push(req.clone())
+    }
+    result.revision
+}
+
+pub fn Conform.delivery(book: Conform, start: i64, length: u64) -> Delivery fails { ConformError } {
+    let state = timeline(book, false)?
+    let clips = Vec.with_capacity<DeliveryClip>(state.spots.len())
+    for i in 0..state.spots.len() {
+        let s = state.spots[i]
+        let p = state.positions[i]
+        clips.push(DeliveryClip { at: p.start, first: s.first, length: p.length, tail: p.tail,
+            file: s.file.clone(), rights: s.rights.clone(), version: s.version.clone(), bus: s.bus.clone() })
+    }
+    let d = Delivery { start, length, clips: move clips }
+    let _ = d.spans() ?? fail .Invalid
+    move d
+}

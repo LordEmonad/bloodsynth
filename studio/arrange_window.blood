@@ -1,0 +1,270 @@
+namespace studio
+
+priv fn shot_path(save: bool) -> Option<str> needs { Kit } {
+    let picker = if save { Kit.save_panel(Kit.save_panel_class()) } else { Kit.open_panel(Kit.open_class()) }
+    let .Some(panel) = picker else { return .None }
+    if save { Kit.save_name(panel, text_id("Bloodsynth Shot")) }
+    if Kit.save_modal(panel) != 1 { return .None }
+    let .Some(url) = Kit.save_url(panel) else { return .None }
+    if !Kit.is_file(url) { return .None }
+    let .Some(path) = Kit.path_of(url) else { return .None }
+    .Some(native_text(path))
+}
+
+priv fn shot_key(code: u16) -> u64 {
+    match code {
+        53 => 1
+        0 => 2
+        5 => 3
+        49 => 4
+        37 => 5
+        34 => 6
+        31 => 7
+        3 => 8
+        46 => 9
+        8 => 10
+        15 => 11
+        6 => 12
+        51 => 13
+        14 => 18
+        2 => 19
+        123 => 20
+        124 => 21
+        115 => 22
+        125 => 23
+        126 => 24
+        1 => 25
+        _ => 0
+    }
+}
+
+priv fn shot_drag(mut a: Cut, l: Layout, p: Pair, begin: bool) {
+    let b = shot_button(l, a.held)
+    let x = std.num.clamp((p.x - b.x) / b.w, 0.0, 1.0)
+    let t = std.num.min(a.total - 1, (a.total.to_f64() * x).to_u64())
+    if a.held == 14 { a.at = t; a.clock.seek(); shot_update(mut a); return }
+    a.saved = ""
+    if a.held == 16 { a.cue = t }
+    if a.held == 17 { a.extra_cue = t }
+    if a.held == 15 {
+        if begin { a.motion = [] }
+        if t < a.cue || t >= a.cue + a.dry.len() / 2 { return }
+        let at = (t - a.cue).to_f64() / (a.dry.len() / 2).to_f64()
+        let gain = std.num.clamp((p.y - b.y - 6.0) / 44.0, 0.0, 1.0)
+        let n = a.motion.len()
+        if n < 256 && (n == 0 || a.motion[n - 1].at < at) { a.motion.push(Stroke { at, gain }) }
+    }
+}
+
+priv fn shot_edit(mut a: Cut, id: u64) {
+    if id == 5 { a.looping = !a.looping }
+    if id == 6 && a.at < a.end { a.start = a.at }
+    if id == 7 && a.at >= a.start { a.end = a.at + 1 }
+    if id == 8 { a.start = 0; a.end = a.total }
+    if id == 9 { a.cue = a.at; a.saved = "" }
+    if id == 11 { a.rights = !a.rights }
+    if id == 12 { a.motion = []; a.saved = "" }
+    if id == 13 { a.extra = []; a.saved = "" }
+    if id == 20 && a.at > 0 { a.at -= 1 }
+    if id == 21 && a.at + 1 < a.total { a.at += 1 }
+    if id == 22 { a.at = a.start }
+    if id == 23 || id == 24 {
+        if a.guide.frames.is_empty() {
+            if id == 23 { a.at = std.num.min(a.at + 2000, a.total - 1) }
+            else { a.at -= std.num.min(a.at, 2000u64) }
+        } else if a.guide.step(a.at.to_i64(), id == 23) is .Some(pts) {
+            a.at = std.num.min(std.num.max(0i64, pts).to_u64(), a.total - 1)
+        }
+    }
+    if id == 25 { a.extra_cue = a.at; a.saved = "" }
+    if id != 5 && id != 9 { a.clock.seek() }
+    shot_update(mut a)
+}
+
+priv fn shot_play(mut a: Cut, mut deck: device.Transport, delivered: bool) needs { device.Output, std.sys.Fs } {
+    deck.close()
+    if delivered && a.saved.is_empty() { a.message = "Collect the current edit first"; return }
+    let wav = if delivered { (try session.delivery_excerpt(a.saved, "master", a.start, a.end - a.start)).ok() }
+        else { shot_print(a, a.start, a.end) }
+    let .Some(bytes) = move wav else { a.message = "Unable to read this mix"; return }
+    a.at = a.start
+    a.clock.begin(a.guide, a.start.to_i64())
+    a.delivered = delivered
+    a.playing = play_print(mut deck, move bytes, a.looping)
+    a.message = if !a.playing { "Unable to play" } else if delivered { "Playing verified master" } else { "Playing selected range" }
+    shot_update(mut a)
+}
+
+priv fn shot_confirm() -> bool needs { Kit } {
+    let .Some(alert) = Kit.object_init(Kit.alloc(Kit.alert_class())) else { return false }
+    defer Kit.release(alert)
+    Kit.alert_message(alert, text_id("Confirm that you have permission to include the selected audio, source and patch in this project. The picture guide stays outside the collection."))
+    let _ = Kit.alert_button(alert, text_id("Cancel"))
+    let _ = Kit.alert_button(alert, text_id("I have permission"))
+    Kit.save_modal(alert) == 1001
+}
+
+priv fn arrange_window(app: Id, win: Id, mut q: Lab) -> bool
+    needs { Kit, device.Output, std.sys.Fs, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
+{
+    let cached = std.mem.replace(mut q.session_cut, Option<Cut>.None)
+    if cached is .Some(old) {
+        if old.patch_key != std.json.encode(q.p) {
+            let .Some(next) = arrange_mix(q.input.view_of(), q.p) else {
+                q.session_cut = .Some(move old)
+                q.message = "Use a shorter shot. Maximum 120 seconds including tail."
+                return true
+            }
+            old.dry = move next.dry
+            old.room = move next.room
+            old.patch_key = move next.patch_key
+            old.saved = ""
+            old.message = "Sound updated. The shot duration and placements are unchanged."
+        }
+        old.playing = false
+        old.held = 0
+        let run = shot_window(app, win, mut q, mut old)
+        q.session_cut = .Some(move old)
+        return run
+    }
+    let .Some(a) = arrange_mix(q.input.view_of(), q.p) else { q.message = "Use a shorter shot. Maximum 120 seconds including tail."; return true }
+    let run = shot_window(app, win, mut q, mut a)
+    q.session_cut = .Some(move a)
+    run
+}
+
+priv fn shot_window(app: Id, win: Id, mut q: Lab, mut a: Cut) -> bool
+    needs { Kit, device.Output, std.sys.Fs, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
+{
+    let panel = export_plane(Kit.content(win), "Arrange. G opens a guide. M marks a contact. A adds a sound. Space plays. I and O set the range. L loops. E exports. Escape goes back.")
+    defer Kit.detach(panel)
+    let watch = DeckWatch {}
+    let wraps = 0u64
+    defer q.deck.close()
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let width = -1.0
+    let height = -1.0
+    let dirty = true
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        let active = Kit.key_window(win)
+        if !active || width != l.w || height != l.h { a.held = 0 }
+        if a.playing {
+            let t = q.deck.progress()
+            if t.wraps > wraps {
+                a.clock.wrap(a.guide, a.start.to_i64(), a.end.to_i64(), t.wraps - wraps)
+                wraps = t.wraps
+            }
+            a.at = a.start + std.num.min(a.end - a.start - 1, t.position)
+            if !active || deck_done(mut watch, t, Kit.uptime(clock)) {
+                q.deck.close()
+                a.playing = false
+                a.message = if active && (t.position < t.length || t.error != 0) { "Audio device stopped" } else { "" }
+            }
+            shot_update(mut a)
+            dirty = true
+        }
+        if dirty || l.w != width || l.h != height {
+            shot_paint(panel, l, mut a)
+            Kit.update(app)
+            width = l.w
+            height = l.h
+            dirty = false
+        }
+        let delay = if a.playing { 0.012 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), delay), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        let id = 0u64
+        if typ == 10 {
+            id = shot_key(Kit.key(e))
+            if Kit.repeat_key(e) && (id < 20 || id > 24) { continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let pt = Kit.location(e)
+            if !pt.x.is_finite() || !pt.y.is_finite() { continue }
+            let hit = cut_hit(l, pt)
+            if export_event(panel, e, typ, hit, a.held, 18) is .Some(first) {
+                a.held = 0
+                a.hover = 0
+                dirty = true
+                a.message = drag_print(panel, first, "Arrangement", shot_print(a, 0, a.total))
+                continue
+            }
+            if hit != a.hover { a.hover = hit; dirty = true }
+            if typ == 5 { continue }
+            if typ == 1 {
+                a.held = hit
+                if hit == 0 { Kit.dispatch(app, e); continue }
+            }
+            let drag = a.held >= 14 && a.held <= 17
+            if drag {
+                q.deck.close()
+                a.playing = false
+                a.message = ""
+                shot_drag(mut a, l, pt, typ == 1)
+                dirty = true
+            }
+            if typ == 2 {
+                if !drag && hit == a.held { id = hit }
+                a.held = 0
+            }
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        if id == 1 { return true }
+        dirty = true
+        a.message = ""
+        let was = a.playing
+        if id != 5 && id != 9 {
+            q.deck.close()
+            a.playing = false
+        }
+        if id == 4 || id == 19 {
+            if !was {
+                watch = DeckWatch {}
+                wraps = 0
+                shot_play(mut a, mut q.deck, id == 19)
+            }
+        } else if id == 2 {
+            if source_pick() is .Some(s) {
+                if lab_input(s) is .Some(data) {
+                    a.extra = move data
+                    a.extra_cue = a.at
+                    a.saved = ""
+                    a.rights = false
+                } else { a.message = "Offscreen source must be at most 60 seconds" }
+            }
+        } else if id == 3 {
+            if shot_path(false) is .Some(path) { shot_guide(mut a, path) }
+        } else if id == 10 {
+            if !a.rights { a.message = "Confirm media rights before collecting"; continue }
+            if shot_path(true) is .Some(path) {
+                let parent = std.path.parent(path) ?? "/"
+                let .Some(disk) = Kit.disk_stats(Kit.files(Kit.files_class()), text_id(parent), .None) else {
+                    a.message = "Cannot determine free space"
+                    continue
+                }
+                let free = Kit.free_bytes(disk)
+                a.message = shot_collect(a, q.p, q.input.view_of(), path, free)
+                if a.message.is_empty() {
+                    a.saved = std.path.join(path, "Delivery")
+                    a.message = "Verified master, stems and editable project. Play delivery auditions the master."
+                }
+            }
+        } else if id == 11 && !a.rights {
+            a.rights = shot_confirm()
+        } else if id == 18 {
+            if shot_print(a, 0, a.total) is .Some(wav) {
+                let result = save_wav("Mix.wav", wav.view_of())
+                a.message = match result { 1 => "Full mix saved", 2 => "Write failed", _ => "Cancelled" }
+            }
+        } else {
+            shot_edit(mut a, id)
+            if id == 5 && a.playing { q.deck.repeat(a.looping) }
+        }
+    }
+    false
+}

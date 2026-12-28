@@ -1,0 +1,210 @@
+/// Callback-owned state follows the atomic mailbox. No control thread reads it.
+namespace device
+
+@repr(C)
+@derive(Copy)
+priv struct Voice {
+    seen: u64 = 0
+    last: u64 = std.u64.MAX
+    left: f32 = 0.0
+    right: f32 = 0.0
+    fade: u64 = 0
+    rig: u64 = std.u64.MAX
+    pressure: u64 = std.u64.MAX
+}
+
+priv fn unpack(field: u64) -> f64 { (field & 4095u64).to_f64() / 4094.0 }
+
+/// Capture exactly the batch consumed at this boundary. The producer cannot
+/// recycle any strike slot until the complete batch has been copied.
+priv fn effective(v: Voice, base: u64, at: u64, mut event: [u64]) -> bool needs { Output } {
+    let end = take_word(base, WRITTEN)
+    let cut = take_word(base, CUT)
+    let i = take_word(base, RETIRED)
+    if cut != v.seen { i = std.num.max(i, cut & 0xFFFF_FFFFu64) }
+    event[0] = at
+    event[1] = cut
+    event[2] = take_word(base, CONTROL)
+    event[3] = take_word(base, SHAPE)
+    event[4] = take_word(base, PRESSURE)
+    event[5] = i
+    let limit = std.num.min(end, i + 8)
+    let count = 0u64
+    while i < limit {
+        event[7 + count] = take_word(base, QUEUE + (i % SLOTS) * 8)
+        i += 1
+        count += 1
+    }
+    event[6] = count
+    put_word(base, RETIRED, i)
+    cut != v.seen || event[2] != v.last || event[3] != v.rig || event[4] != v.pressure || event[6] > 0
+}
+
+priv fn apply_effective(mut v: Voice, mut body: resonance.Body, event: [u64]) {
+    if event[1] != v.seen {
+        v.seen = event[1]
+        body.clear()
+        v.fade = 48
+        v.last = std.u64.MAX
+    }
+    let c = event[2]
+    if event[3] != v.rig {
+        body.setup(decode_rig(event[3]))
+        v.rig = event[3]
+    }
+    if c != v.last || v.pressure != event[4] {
+        if ((c ^ v.last) & (4095u64 << 48)) != 0 { body.touch(0.0, 0.0, false) }
+        body.control((c >> 60) & 3, unpack(c >> 24), unpack(c >> 36))
+        body.press(unpack(c) * 2.0 - 1.0, unpack(c >> 12) * 2.0 - 1.0, (c >> 62) != 0, unpack(event[4]))
+        v.pressure = event[4]
+        v.last = c
+    }
+    for j in 0..event[6] {
+        let p = event[7 + j]
+        body.strike(unpack(p) * 2.0 - 1.0, unpack(p >> 12) * 2.0 - 1.0, unpack(p >> 24))
+    }
+}
+
+priv fn begin_span(mut v: Voice, mut body: resonance.Body, base: u64) -> Writing needs { Output } {
+    let w = begin_capture(base)
+    if w.token != 0 { open_page(mut w, w.start, v, body) }
+    let event: [u64; 15] = [0; 15]
+    if effective(v, base, w.start, mut event) {
+        if w.token != 0 { record_change(w, base, event) }
+        apply_effective(mut v, mut body, event)
+    }
+    w
+}
+
+priv fn gestures(mut v: Voice, mut body: resonance.Body, base: u64) needs { Output } {
+    let _ = begin_span(mut v, mut body, base)
+}
+
+priv fn safe_sample(x: f32) -> f32 {
+    if !x.is_finite() { return 0.0f32 }
+    std.num.clamp(x * 0.25f32, -0.20f32, 0.20f32)
+}
+
+priv fn program(mut v: Voice, mut body: resonance.Body) {
+    let sample = body.frame()
+    let l = safe_sample(sample.left)
+    let r = safe_sample(sample.right)
+    if v.fade > 0 {
+        let k = (v.fade - 1).to_f32() / v.fade.to_f32()
+        l = l * (1.0f32 - k) + k * v.left
+        r = r * (1.0f32 - k) + k * v.right
+        v.fade -= 1
+    }
+    v.left = l
+    v.right = r
+}
+
+priv fn capture_frame(mut w: Writing, mut v: Voice, mut body: resonance.Body, j: u64) needs { Output } {
+    let at = w.start + j
+    if w.token != 0 && j != 0 && at % PAGE == 0 { open_page(mut w, at, v, body) }
+    program(mut v, mut body)
+    if w.token != 0 { put_word(w.page, PCM_DATA + (at % PAGE) * 8, pair(v.left, v.right)) }
+}
+
+priv fn render_span(mut v: Voice, mut body: resonance.Body, list: u64, frames: u32, muted: bool,
+    mut w: Writing, monitor: u64) -> bool needs { std.Unsafe, Output } {
+    let planar = std.ffi.Ptr.from_raw<u32>(list).read() == 2
+    let planes = std.ffi.Ptr.from_raw<Plane>(list + 8)
+    let first = planes.read()
+    let other = if planar { planes.read_at(1) } else { first }
+    let a = std.ffi.MutPtr.from_raw<f32>(first.data)
+    let b = std.ffi.MutPtr.from_raw<f32>(other.data)
+    let energy = false
+    for j in 0..frames.to_u64() {
+        capture_frame(mut w, mut v, mut body, j)
+        if muted {
+            if v.left != 0.0f32 || v.right != 0.0f32 { energy = true }
+            continue
+        }
+        let l = monitor_level(v.left, monitor)
+        let r = monitor_level(v.right, monitor)
+        if l != 0.0f32 || r != 0.0f32 { energy = true }
+        if planar {
+            a.write_at(j, l)
+            b.write_at(j, r)
+        } else if first.channels == 2 {
+            a.write_at(j * 2, l)
+            a.write_at(j * 2 + 1, r)
+        } else {
+            a.write_at(j, 0.5f32 * (l + r))
+        }
+    }
+    energy
+}
+
+/// Bare Core Audio entry. There is no Blood arena, provider stack, budget or
+/// thread local state here. The direct Blood call below uses the statically
+/// bound capabilities in the checked implementation, never its C wrapper.
+/// The caller is a serial HAL render thread. Do not use this as a signal handler.
+@c_fn("bloodsynth_live_render", signal_safe)
+pub fn live_render(
+    ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    time: Option<std.ffi.Ptr<u8>>, bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    checked_render(ctx, flags, time, bus, frames, data)
+}
+
+/// Same DSP, pointers and validation. Its ordinary C entry is a positive
+/// control for the allocation probe. Only register it with immutable mute.
+@c_fn("bloodsynth_framed_render")
+pub fn checked_render(
+    ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    _time: Option<std.ffi.Ptr<u8>>, bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    provide { std.Unsafe, Output } {
+        run_live(ctx, flags, bus, frames, data)
+    }
+}
+
+priv fn run_live(
+    ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 needs { std.Unsafe, Output } {
+    let .Some(c) = ctx else { return BAD_LAYOUT }
+    let base = c.raw()
+    if base == 0 || base % 8 != 0 { return BAD_LAYOUT }
+    let list = if data is .Some(p) { p.raw() } else { 0u64 }
+    if !clear_output(list, frames) {
+        if take_word(base, REQUEST) != 0 { put_word(base, GAP_COUNT, take_word(base, GAP_COUNT) + 1) }
+        put_word(base, FAULT, 1)
+        return BAD_LAYOUT
+    }
+    let n = std.ffi.Ptr.from_raw<u32>(list).read().to_u64()
+    let channels = std.ffi.Ptr.from_raw<Plane>(list + 8).read().channels.to_u64()
+    if bus != 0 || frames.to_u64() > take_word(base, CAP) || n * channels != take_word(base, CHANNELS) {
+        if take_word(base, REQUEST) != 0 { put_word(base, GAP_COUNT, take_word(base, GAP_COUNT) + 1) }
+        put_word(base, FAULT, 1)
+        return BAD_LAYOUT
+    }
+    if take_word(base, STOP) != 0 || take_word(base, FAULT) != 0 { return 0 }
+    let slot = std.ffi.MutPtr.from_raw<Voice>(base + STATE)
+    let calls = take_word(base, CALLS)
+    let v = if calls == 0 { Voice {} } else { slot.read() }
+    let bank = std.ffi.MutPtr.from_raw<resonance.Body>(base + BANK)
+    let body = if calls == 0 {
+        resonance.Body.new(take_word(base, HZ).to_f64())
+    } else { bank.read() }
+    let writing = begin_span(mut v, mut body, base)
+    let prime = calls == 0 && take_word(base, WARM) == 1
+    let muted = prime || take_word(base, MUTED) != 0
+    let active = render_span(mut v, mut body, list, frames, muted, mut writing, take_word(base, MONITOR))
+    if writing.token != 0 { put_word(base, HEAD, writing.start + frames.to_u64()) }
+    if active { put_word(base, ENERGIZED, 1) }
+    if muted { put_word(base, QUIET, if !active && (v.last >> 62) == 0 { 1 } else { 0 }) }
+    if flags is .Some(f) {
+        if f.raw() != 0 && f.raw() % 4 == 0 {
+            f.write(if muted || !active { f.read() | 16u32 } else { f.read() & 0xFFFF_FFEFu32 })
+        }
+    }
+    if v.fade == 0 && v.seen != 0 { put_word(base, ACK, v.seen) }
+    slot.write(move v)
+    bank.write(move body)
+    if calls < std.u64.MAX { put_word(base, CALLS, calls + 1) }
+    if prime { put_word(base, WARM, 2) }
+    0
+}

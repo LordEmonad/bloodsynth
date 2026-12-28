@@ -1,0 +1,51 @@
+namespace bloodsynth
+
+test "conform CLI carries preview, idempotent commit, undo and a separate stereo guide into delivery" {
+    provide { std.sys.Host, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "conform")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = "${dir.path()}/project.json"
+        let request = "${dir.path()}/request.json"
+        let wav = "${dir.path()}/clip.wav"
+        std.sys.Fs.write(wav, input_wave())?
+        let raw = conform_media(["conform", "audio", wav.clone(), "guide", "1"])?
+        let events = std.json.decode<Vec<session.Evidence>>(raw)?
+        assert events.len() == 1 && events[0].kind == .Transient && events[0].time.samples()? == 1
+        let original = std.json.decode<session.Conform>(conform_edit(["conform", "example"])?)?
+        original.spots[0].rights = "owned"
+        original.spots[0].file = wav
+        original.spots[0].lead = 1
+        original.spots[0].length = 3
+        std.sys.write_text(project, std.json.encode(original))?
+        std.sys.write_text(request, conform_edit(["conform", "request"])?)?
+        let rows = conform_edit(["conform", "preview", project.clone(), request.clone()])?
+        assert std.json.decode<session.Preview>(rows)?.changes[0].status == .Moved
+        let commit: Vec<str> = ["conform", "commit", project.clone(), request.clone()]
+        let output = conform_edit(commit)?
+        std.sys.write_text(project, output)?
+        assert conform_edit(commit)? == output
+        let plan = std.json.decode<session.Delivery>(conform_edit(["conform", "delivery", project.clone(), "0", "120000"])?)?
+        assert plan.clips[0].at == 48048 * 2 + 2002 - 240 - 1
+        let back = conform_edit(["conform", "undo", project.clone(), "revert", "1"])?
+        let b = std.json.decode<session.Conform>(back)?
+        assert b.delivery(0, 120000)?.clips[0].at == 1761
+    }
+}
+
+test "conform Picture load runs both periods with identical linked audio and counts skipped exposures" {
+    provide { device.Output } {
+        assert picture_workload(0, 64).is_none() && picture_workload(1, 127).is_none()
+        let .Some(a) = picture_workload(1, 128) else { assert false; return }
+        let .Some(b) = picture_workload(1, 64) else { assert false; return }
+        assert a.frames == 48000 && a.blocks == 375 && b.blocks == 750
+        assert a.presented + a.dropped == 24 && b.presented + b.dropped == 24
+        assert a.strikes == 32 && a.strikes == b.strikes
+        assert a.peak == b.peak && a.rms == b.rms && a.rms > 0.001
+        assert a.heap_allocs == 0 && a.buffer_copies == 0 && b.heap_allocs == 0 && b.buffer_copies == 0
+        let p = load_picture(1)?
+        let t = PictureStats { seconds: 1, period: 128, deadline_ns: 2666666 }
+        picture_offer(mut p, 0, mut t)
+        picture_offer(mut p, 4037, mut t)
+        assert t.presented == 2 && p.presenter.dropped == 1 && t.max_offset == 37
+    }
+}

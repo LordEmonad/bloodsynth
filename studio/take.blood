@@ -1,0 +1,136 @@
+/// One silent gesture Take, owned by the studio event loop. Only input events
+/// add points. Display ticks advance time without changing the recorded path.
+namespace studio
+
+priv const TAKE_MAX_SECONDS: f64 = 30.0
+priv const TAKE_MAX_POINTS: u64 = 8192
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Knot {
+    priv at: f64
+    priv x: f64
+    priv y: f64
+    priv down: bool
+    priv pressure: f64 = 0.0
+}
+
+priv struct Take {
+    priv name: str = "My take"
+    priv unsaved: bool = false
+    priv points: Vec<Knot> = []
+    priv duration: f64 = 0.0
+    priv head: f64 = 0.0
+    priv recording: bool = false
+    priv playing: bool = false
+    priv started: f64 = 0.0
+    priv offset: f64 = 0.0
+}
+
+priv fn take_clear(mut t: Take) { t = Take {} }
+
+priv fn take_axis(value: f64, previous: f64) -> f64 {
+    if !value.is_finite() { return previous }
+    std.num.clamp(value, -1.0, 1.0)
+}
+
+priv fn take_record(mut t: Take, now: f64, x: f64, y: f64, down: bool) {
+    if !now.is_finite() { return }
+    t = Take { started: now, recording: true, unsaved: true }
+    t.points.push(Knot { at: 0.0, x: take_axis(x, 0.0), y: take_axis(y, 0.0), down })
+}
+
+// Reserve one terminal point even under a flood of pointer events. Ending
+// while pressed releases at the exact end without moving the contact.
+priv fn take_finish(mut t: Take) {
+    let last = t.points[t.points.len() - 1]
+    if last.at < t.duration || last.down {
+        t.points.push(Knot { at: t.duration, x: last.x, y: last.y, down: false })
+    }
+    t.recording = false
+}
+
+priv fn take_tick(mut t: Take, now: f64) {
+    if (!t.recording && !t.playing) || !now.is_finite() { return }
+    // Recompute from the transport start so frame rate cannot accumulate drift.
+    let position = t.offset + (now - t.started)
+    if position <= t.head { return }
+    if t.recording {
+        t.head = std.num.min(position, TAKE_MAX_SECONDS)
+        t.duration = t.head
+        if t.duration == TAKE_MAX_SECONDS { take_finish(mut t) }
+    } else {
+        t.head = std.num.min(position, t.duration)
+        if t.head == t.duration { t.playing = false }
+    }
+}
+
+priv fn take_push(mut t: Take, now: f64, x: f64, y: f64, down: bool) {
+    take_force(mut t, now, x, y, down, 0.0)
+}
+
+priv fn take_force(mut t: Take, now: f64, x: f64, y: f64, down: bool, pressure: f64) {
+    if !t.recording { return }
+    // A bad timestamp cannot move the head or create a new contact. Still
+    // accept a release there, so losing the pointer cannot leave it stuck.
+    // A paint tick can run ahead of a queued NSEvent. Its original event
+    // time still belongs in the path if it follows the preceding input.
+    let last = t.points[t.points.len() - 1]
+    let stale = !now.is_finite() || now - t.started < last.at
+    if stale && down { return }
+    if !stale { take_tick(mut t, now) }
+    if !t.recording { return }
+    let stamp = if stale { t.head } else { now - t.started }
+    let px = take_axis(x, last.x)
+    let py = take_axis(y, last.y)
+    if last.at == stamp && last.x == px && last.y == py && last.down == down && last.pressure == pressure { return }
+    t.points.push(Knot { at: stamp, x: px, y: py, down, pressure })
+    if t.points.len() == TAKE_MAX_POINTS - 1 { take_finish(mut t) }
+}
+
+priv fn take_stop(mut t: Take, now: f64) {
+    take_tick(mut t, now)
+    if t.recording { take_finish(mut t) }
+    t.playing = false
+}
+
+priv fn take_play(mut t: Take, now: f64) {
+    if !now.is_finite() || t.playing { return }
+    if t.recording { take_stop(mut t, now) }
+    if t.duration <= 0.0 { return }
+    if t.head >= t.duration { t.head = 0.0 }
+    t.started = now
+    t.offset = t.head
+    t.playing = true
+}
+
+priv fn take_seek(mut t: Take, seconds: f64) {
+    if t.recording || !seconds.is_finite() { return }
+    t.playing = false
+    t.head = std.num.clamp(seconds, 0.0, t.duration)
+}
+
+/// Rightmost point at or before the head. Equal timestamps preserve input
+/// order. Interpolate within a stroke and hold still across a lift or press.
+priv fn take_sample(t: Take) -> Knot {
+    if t.points.is_empty() { return Knot { at: 0.0, x: 0.0, y: 0.0, down: false } }
+    let lo: u64 = 0
+    let hi = t.points.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.points[mid].at <= t.head { lo = mid + 1 } else { hi = mid }
+    }
+    let left = t.points[lo - 1]
+    if left.down && lo < t.points.len() && t.points[lo].down {
+        let right = t.points[lo]
+        let u = (t.head - left.at) / (right.at - left.at)
+        return Knot {
+            at: t.head,
+            x: left.x + (right.x - left.x) * u,
+            y: left.y + (right.y - left.y) * u,
+            pressure: left.pressure + (right.pressure - left.pressure) * u,
+            down: true
+        }
+    }
+    Knot { at: t.head, ..left }
+}

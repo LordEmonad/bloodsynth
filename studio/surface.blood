@@ -1,0 +1,87 @@
+namespace studio
+
+// Slow the mechanical oscillations to visible rates. The field borrows the
+// modal frequencies, spatial weights and time constants from the instrument.
+// Never sample, lock or wait on the render thread for a UI frame.
+@derive(Copy)
+priv struct Response {
+    wave: f64 = 0.0
+    energy: f64 = 0.0
+    flash: f64 = 0.0
+}
+
+priv fn ring_time(s: Studio) -> f64 {
+    std.num.min(5.0, resonance.fitted_lifetime(s.mode, 0, s.v.decay, s.rig) * 4.8)
+}
+
+priv fn response(s: Studio, points: [Knot], head: f64) -> Response {
+    if s.reduced || points.is_empty() { return Response {} }
+    let window = ring_time(s)
+    let amp = 0.0
+    let phase = 0.0
+    let flash = 0.0
+    let n: u64 = 0
+    let slide = 0.0
+    let i = points.len
+    while i > 0 && n < 5 {
+        i -= 1
+        let p = points[i]
+        let age = head - p.at
+        if age < 0.0 { continue }
+        if age > window { break }
+        if !p.down { continue }
+        if i > 0 && points[i - 1].down {
+            if age < 0.16 {
+                let q = points[i - 1]
+                let distance = (p.x - q.x).abs() + (p.y - q.y).abs()
+                slide += distance * (1.0 - age / 0.16)
+            }
+            continue
+        }
+        if n == 0 {
+            phase = age * resonance.fitted_frequency(s.mode, 0, s.v.tension, s.rig) / 150.0
+            flash = std.num.max(0.0, 1.0 - 3.0 * age)
+        }
+        n += 1
+        let scale = (0.2 + 0.8 * resonance.attack(s.v.size, p.pressure)) * std.num.min(1.0, (window - age) / 0.14)
+        for k in 0..resonance.PARTIALS {
+            let weight = resonance.coupling(s.mode, k, p.x, p.y).abs()
+            let hz = resonance.fitted_frequency(s.mode, k, s.v.tension, s.rig)
+            let envelope = std.f64.exp(-age / resonance.fitted_lifetime(s.mode, k, s.v.decay, s.rig))
+            amp += scale * envelope * (0.08 + weight) * (1.0 + 0.35 * std.f64.cos(TAU * hz * age / 420.0))
+        }
+    }
+    Response { wave: phase, energy: std.num.min(1.0, 0.21 * amp + 1.35 * slide), flash }
+}
+
+priv fn dust(c: Id, b: Rect, s: Studio, g: Gesture, r: Response) needs { Kit } {
+    let hot = accent(s.mode)
+    let seed: u64 = 78219
+    for i in 0..845 {
+        seed = (seed * 48271) % 2147483647
+        let u = (seed % 16384).to_f64() / 16384.0
+        let v = (seed / 16384).to_f64() / 131072.0
+        let p = silk_point(b, s.mode, g.x, g.y, r.wave, r.energy, s.v.tension, s.v.decay, u, v)
+        seed = (seed * 48271) % 2147483647
+        let d = (seed % 8192).to_f64() / 4096.0 - 1.0
+        let y = p.y + b.h * d * d * d * (0.24 + 0.085 * r.energy)
+        let fade = std.num.clamp(6.0 * std.num.min(y - b.y, b.y + b.h - y) / b.h, 0.0, 1.0)
+        let size = if i % 27 == 0 { 0.97 } else if i % 5 == 0 { 0.66 } else { 0.45 }
+        dye(c, if i % 3 == 0 { PAPER } else { hot }, fade * (0.16 + 0.58 * v))
+        Kit.disc(c, bounds(p.x, y, size))
+    }
+}
+
+priv fn field(l: Layout, s: Studio, g: Gesture, r: Response, mut cloth_cache: SilkCache) needs { Kit } {
+    let c = context()
+    let b = cloth(l)
+    silk(c, b, s.mode, g.x, g.y, r.wave, r.energy, s.v.tension, s.v.decay, mut cloth_cache)
+    dust(c, b, s, g, r)
+    for i in 0..=24 {
+        let y = b.y + b.h * i.to_f64() / 24.0
+        let d: f64 = if i % 6 == 0 { 11.0 } else { 4.0 }
+        pen(c, SUB, 1.0, if i % 6 == 0 { 0.50 } else { 0.24 })
+        segment(c, 16.0, y, 16.0 + d, y)
+        segment(c, l.w - 16.0, y, l.w - 16.0 - d, y)
+    }
+}

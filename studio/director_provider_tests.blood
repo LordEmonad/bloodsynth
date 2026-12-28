@@ -1,0 +1,129 @@
+namespace studio
+
+priv const MOCK_ACCOUNTS: str = r#"[{"id":"openai","connections":[{"type":"credential","method":"oauth","label":"hidden"}]},{"id":"claude-agent","connections":[{"type":"credential","method":"external"}]},{"id":"fortytwo","connections":[{"type":"credential","method":"key"}]}]"#
+priv const MOCK_MODELS: str = "openai/gpt-6.2-sol\nopenai/gpt-6.3-astra\nclaude-agent/opus\nclaude-agent/sonnet\nfortytwo/qwen/qwen4-35b-a3b\nfortytwo/fortytwo/laser-blue\nfortytwo/qwen/qwen4-35b-a3b\nopenai/gpt-x --file"
+
+test "Director account presets use fixed login methods and exact executable launch names" {
+    assert account_login("chatgpt") == ["auth", "login", "openai", "--method", "chatgpt-token-sharing", "--standalone"]
+    assert account_login("claude") == ["auth", "login", "claude-agent", "--method", "claude-login", "--standalone"]
+    assert account_login("fortytwo") == ["auth", "login", "fortytwo", "--method", "key", "--standalone"]
+    assert account_login("chatgpt --file").is_empty()
+    assert account_document("/private/tmp/bloodsynth-ai-43-655/Bloodsynth-fortytwo.command") == "fortytwo"
+    for path in ["/private/tmp/Bloodsynth-fortytwo.command", "/private/tmp/bloodsynth-ai-abc/other.command",
+        "/private/tmp/bloodsynth-ai-abc/sub/Bloodsynth-claude.command", "/Applications/Bloodsynth.app/Contents/MacOS/Bloodsynth"] {
+        assert account_document(path).is_empty()
+    }
+}
+
+test "Director account discovery pins a model for each provider, disallows implicit changes and drops account labels" {
+    let list = account_rows(MOCK_ACCOUNTS, MOCK_MODELS)
+    assert list.note.is_empty() && list.rows.len() == 3 && !std.json.encode(list).contains("hidden")
+    assert account_route(list, "chatgpt", "").model == "openai/gpt-6.3-astra"
+    assert account_route(list, "claude", "").model == "claude-agent/sonnet"
+    assert account_route(list, "fortytwo", "").model == "fortytwo/fortytwo/laser-blue"
+    assert account_route(list, "claude", "claude-agent/opus").model == "claude-agent/opus"
+    assert account_find(list, "fortytwo").models.len() == 2
+    assert !account_route(list, "fortytwo", "openai/gpt-6.3-astra").issue.is_empty()
+    assert !account_route(list, "claude", "claude-agent/removed").issue.is_empty()
+    for s in ["openai/gpt-echo --model", "openai/gpt-../a", "openai/gpt-1\n", "openai/gpt-2/--x", "openai/gpt-x-pro", "openai/other"] {
+        assert !account_model("chatgpt", s)
+    }
+    assert !account_rows("not json", MOCK_MODELS).note.is_empty()
+}
+
+test "Director ChatGPT refuses mixed, invalid, missing and non-subscription logins without fallback" {
+    for auth in [r#"[]"#, r#"[{"id":"openai","connections":[{"type":"credential","method":"key"}]}]"#,
+        r#"[{"id":"openai","connections":[{"type":"credential","method":"oauth"},{"type":"credential","method":"key"}]}]"#,
+        r#"[{"id":"openai","connections":[{"type":"credential","method":"oauth","status":{"status":"needs_auth"}}]}]"#,
+        r#"[{"id":"openai","connections":[{"type":"env","name":"OPENAI_API_KEY"}]}]"#] {
+        assert !account_route(account_rows(auth, MOCK_MODELS), "chatgpt", "").issue.is_empty()
+    }
+    assert !account_route(account_rows(MOCK_ACCOUNTS, "openai/gpt-restricted-pro"), "chatgpt", "").issue.is_empty()
+    assert !account_route(account_rows("[]", MOCK_MODELS), "fortytwo", "").issue.is_empty()
+}
+
+test "Director text prompt exposes measured controls, no path, WAV data, account secrets or layer IDs" {
+    let sheet = spot_example()
+    sheet.cues[0].id = "test-cue-name"
+    sheet.cues[0].sound = "Sample"
+    sheet.cues[0].body = "private.wav"
+    let report = EarReport { frames: sheet.frames, lufs: -23.5 }
+    let .Some(prompt) = account_prompt("Wider", sheet, report, ["test-cue-name"], false, false, 33, 0) else { assert false; return }
+    assert prompt.contains("Ticket 33") && prompt.contains("-23.5") && prompt.contains("Selected layer 1")
+    assert prompt.contains("\"locked\":true") && prompt.contains("measurements only")
+    for s in ["private.wav", "test-cue-name", "input_audio", "Listen to the stereo WAV", "apiKey"] { assert !prompt.contains(s) }
+    let policy = account_policy("fortytwo/fortytwo/laser-blue")
+    assert policy.contains("\"model\":\"fortytwo/fortytwo/laser-blue\"") && policy.contains("\"effect\":\"deny\"")
+    assert !account_policy("claude-agent/sonnet").contains("fortytwo")
+    provide { std.sys.Host } {
+        let env = account_env("openai/gpt-fixture")
+        for pair in env {
+            for key in ["OPENAI_API_KEY=", "BLOODSYNTH_DIRECTOR_KEY=", "ANTHROPIC_API_KEY=", "OPENCODE_SERVER=", "FORTYTWO_API_KEY="] {
+                assert !pair.starts_with(key)
+            }
+        }
+    }
+}
+
+test "Director validates event stream and binds provider edits to the current print and lock state" {
+    let first = r#"{"type":"text","part":{"text":"{\"ticket\":11,\"analysis\":\"Less bass\","}}"#
+    let last = r#"{"type":"text","part":{"text":"\"edits\":[{\"layer\":2,\"gain_db\":-10}]}"}}"#
+    let events = "$first\n$last\n"
+    let .Some(reply) = account_events(events) else { assert false; return }
+    let sheet = spot_example()
+    let edit = model_validate(reply, sheet, [], false, false, 11)
+    let .Some(next) = edit.proposal else { assert false; return }
+    assert edit.ok && next.cues[1].gain_db == -10.0 && sheet.cues[1].gain_db == -4.0
+    assert !model_validate(reply, sheet, ["landing"], false, false, 11).ok
+    assert !model_validate(reply, sheet, [], false, false, 10).ok
+    for bad in [r#"{"type":"tool_call"}"#, r#"{"type":"error"}"#, "invalid",
+        r#"{"type":"step_finish","part":{"reason":"length"}}"#] {
+        assert account_events("$events$bad").is_none()
+    }
+    provide { std.sys.Host } {
+        let a = spot_mix(sheet, ".")?
+        let b = spot_mix(next, ".")?
+        assert a != b
+    }
+}
+
+test "Director picker selects only connected accounts, preserves local actions and distinguishes audio from text" {
+    let d = DirectorRoom { provider: "Off" }
+    for l in [layout(MIN_W, MIN_H, false), layout(WIDTH, HEIGHT, false)] {
+        for i in 1..12 { assert picker_hit(l, middle(picker_box(l, i))) == i }
+    }
+    let c = cue_model()
+    d.picker.open = true
+    picker_select(mut d.picker, 3)
+    assert !picker_use(mut d) && !d.remote
+    d.picker.accounts = account_rows(MOCK_ACCOUNTS, MOCK_MODELS)
+    assert picker_use(mut d) && d.remote
+    let send = review_request(d, c, "Create a flyby", true)
+    assert send.provider == "fortytwo" && send.selection == "fortytwo/fortytwo/laser-blue" && !send.model
+    let quick = review_request(d, c, "Listen", false)
+    assert quick.provider.is_empty() && quick.selection.is_empty() && !quick.model
+    picker_select(mut d.picker, 4)
+    assert !picker_use(mut d)
+    d.provider = "Audio fixture"
+    assert picker_use(mut d)
+    let wav = review_request(d, c, "Listen", true)
+    assert wav.provider.is_empty() && wav.model
+    picker_select(mut d.picker, 0)
+    assert picker_use(mut d) && !d.remote
+}
+
+test "Director can ask for a new design beyond the local vocabulary without treating revisions as new" {
+    let r = Direction { brief: "Design a twisting aurora", provider: "fortytwo", sheet: spot_example() }
+    assert director_plan(r.sheet, 0, r.brief, 41).action == "unknown"
+    assert direct_unknown_action(r) == "create"
+    r.locks = [r.sheet.cues[0].id.clone()]
+    assert direct_unknown_action(r) == "edit"
+    r.locks = []
+    r.mode = "edit"
+    assert direct_unknown_action(r) == "edit"
+    r.mode = "auto"
+    for text in ["Give the selected layer a new character", "Make a new layer", "Rework the texture", "Keep the attack and design a new tail"] {
+        r.brief = text.clone()
+        assert direct_unknown_action(r) == "edit"
+    }
+}

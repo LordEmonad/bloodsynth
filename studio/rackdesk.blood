@@ -1,0 +1,205 @@
+namespace studio
+
+// Scratch and imported scores have separate lifetimes. A session remembers both.
+priv struct RackDesk {
+    voice: u64 = 4
+    pitch: u64 = 42
+    intensity: f64 = 0.8
+    length_ms: u64 = 880
+    tempo: u64 = 112
+    pan: f64 = 0.0
+    room: f64 = 0.18
+    steps: Vec<u64>
+    loaded: bool = false
+    score: cinema.ScoreFile
+    track: u64 = 0
+    wav: Vec<u8> = []
+    trace: Vec<f64> = []
+    frames: u64 = 0
+    cues: u64 = 0
+    peak: f64 = 0.0
+    playing: bool = false
+    replace_pending: bool = false
+    looped: bool = false
+    cursor: u64 = 0
+    held: u64 = 0
+    hover: u64 = 0
+    message: str = ""
+}
+
+priv fn rackdesk_model() -> RackDesk {
+    let steps = Vec.filled(16, 0u64)
+    steps[0] = 2
+    let d = RackDesk { steps, score: cinema.ScoreFile { schema: 1, frames: 0, tracks: [] } }
+    rackdesk_render(mut d)
+    move d
+}
+
+priv fn rackdesk_names() -> Vec<str> {
+    ["Bowed strings", "Brass", "Choir", "Bowed bronze", "Cinema drum", "Kick", "Closed hat", "Open hat",
+        "Rim", "Clap", "Sub bass", "Reese", "FM glass", "Plucked string", "Wood", "Metal", "Bell",
+        "Membrane", "Glass strike", "Pulse", "Triangle", "Noise", "Metallic noise"]
+}
+
+priv fn rackdesk_index(s: str) -> u64 {
+    let names = cinema.score_instruments()
+    for j in 0..names.len() { if names[j] == s { return j } }
+    0
+}
+
+priv fn rackdesk_sketch(d: RackDesk) -> cinema.ScoreFile {
+    let name = rackdesk_names()[d.voice].clone()
+    let instrument = cinema.score_instruments()[d.voice].clone()
+    let notes = Vec.new<cinema.ScoreNote>()
+    let duration = d.length_ms * 48
+    let end = 0u64
+    for i in 0..16 {
+        if d.steps[i] == 0 { continue }
+        let at = (720000 * i + d.tempo / 2) / d.tempo
+        let velocity = d.intensity * (if d.steps[i] == 1 { 0.45 } else { 1.0 })
+        notes.push(cinema.ScoreNote { at, frames: duration, velocity: velocity.to_f32(), midi: d.pitch.to_f32() })
+        end = at + duration
+    }
+    let tail = if d.room > 0.0 { 36000u64 } else { 7200u64 }
+    let bar = (720000 * 16 + d.tempo / 2) / d.tempo
+    let frames = if notes.len() > 1 || d.steps[0] == 0 { std.num.max(end, bar) } else { end }
+    cinema.ScoreFile { schema: 1, frames, tail, bpm: d.tempo.to_f64(), tracks: [cinema.ScoreTrack {
+        name, instrument, notes: move notes, pan: d.pan.to_f32(), send: d.room.to_f32()
+    }] }
+}
+
+priv fn rackdesk_print(f: cinema.ScoreFile) -> Option<audio.Buffer> {
+    let mix = f.render() ?? return .None
+    .Some(move mix.master)
+}
+
+priv fn rackdesk_retrigger(d: RackDesk) -> bool {
+    !d.loaded && d.cues == 1 && d.steps[0] != 0
+}
+
+priv fn rackdesk_render(mut d: RackDesk) {
+    // A newer edit can supersede one that the audio thread has yet to accept.
+    // Selection-only actions never enter here and leave the cursor alone.
+    d.replace_pending = d.playing
+    d.message = ""
+    d.trace = []
+    d.frames = 0
+    d.peak = 0.0
+    d.cursor = 0
+    d.wav = []
+    d.cues = 0
+    let result = Option<audio.Buffer>.None
+    if d.loaded {
+        let plan = d.score.validate() ?? return
+        d.cues = plan.cues
+        result = rackdesk_print(d.score)
+    } else {
+        let f = rackdesk_sketch(d)
+        d.cues = f.tracks[0].notes.len()
+        if d.cues == 0 { d.message = "Add a step to render"; return }
+        result = rackdesk_print(f)
+    }
+    let .Some(b) = move result else { d.message = "Cannot render this score"; return }
+    let .Ok(wav) = try audio.encode_wav_f32(b) else { d.message = "WAV encoding failed"; return }
+    d.wav = move wav
+    d.frames = b.frames()
+    let bins = std.num.min(1100u64, d.frames)
+    d.trace = Vec.filled(bins, 0.0f64)
+    for j in 0..bins {
+        let peak = 0.0f32
+        for k in (j * d.frames / bins)..((j + 1) * d.frames / bins) {
+            peak = std.num.max(peak, std.num.max(b.samples[k*2].abs(), b.samples[k*2 + 1].abs()))
+        }
+        d.trace[j] = peak.to_f64()
+        d.peak = std.num.max(d.peak, d.trace[j])
+    }
+    if d.peak > 0.0 {
+        for i in 0..bins { d.trace[i] = std.f64.sqrt(d.trace[i] / d.peak) }
+    }
+    if d.peak > 1.0 { d.message = "Over full scale. Float export preserves peaks." }
+    if d.frames > device.PROGRAM_LIMIT { d.message = "Over 129 s. Export WAV or shorten the score." }
+}
+
+priv fn rackdesk_data(d: RackDesk) -> str {
+    if d.loaded { std.json.encode(d.score) } else { std.json.encode_pretty(rackdesk_sketch(d)) }
+}
+
+priv fn rackdesk_decode(path: str) -> Option<cinema.ScoreFile> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.len == 0 || info.len > 1048576 { return .None }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len) ?? return .None
+    let f = std.json.decode<cinema.ScoreFile>(bytes.to_str() ?? return .None) ?? return .None
+    let _ = f.validate() ?? return .None
+    .Some(move f)
+}
+
+priv fn rackdesk_fraction(d: RackDesk, k: u64) -> f64 {
+    if d.loaded {
+        let t = d.score.tracks[d.track]
+        return match k {
+            0 => (t.level_db.to_f64() + 96.0) / 108.0
+            1 => (t.pan.to_f64() + 1.0) / 2.0
+            2 => t.send.to_f64()
+            3 => t.tight.to_f64()
+            4 => t.bright.to_f64()
+            _ => t.grit.to_f64()
+        }
+    }
+    match k {
+        0 => (d.pitch.to_f64() - 24.0) / 72.0
+        1 => (d.intensity - 0.01) / 0.99
+        2 => (d.length_ms.to_f64() - 50.0) / 2950.0
+        3 => (d.tempo.to_f64() - 45.0) / 195.0
+        4 => (d.pan + 1.0) / 2.0
+        _ => d.room
+    }
+}
+
+priv fn rackdesk_change(mut d: RackDesk, k: u64, x: f64) {
+    let v = std.num.clamp(x, 0.0, 1.0)
+    if d.loaded {
+        match k {
+            0 => { d.score.tracks[d.track].level_db = (v * 108.0 - 96.0).to_f32() }
+            1 => { d.score.tracks[d.track].pan = (v * 2.0 - 1.0).to_f32() }
+            2 => { d.score.tracks[d.track].send = v.to_f32() }
+            3 => { d.score.tracks[d.track].tight = v.to_f32() }
+            4 => { d.score.tracks[d.track].bright = v.to_f32() }
+            _ => { d.score.tracks[d.track].grit = v.to_f32() }
+        }
+    } else {
+        match k {
+            0 => { d.pitch = 24 + (v * 72.0 + 0.5).to_u64() }
+            1 => { d.intensity = 0.01 + v * 0.99 }
+            2 => { d.length_ms = 50 + (v * 2950.0 + 0.5).to_u64() }
+            3 => { d.tempo = 45 + (v * 195.0 + 0.5).to_u64() }
+            4 => { d.pan = v * 2.0 - 1.0 }
+            _ => { d.room = v }
+        }
+    }
+}
+
+priv fn rackdesk_action(mut d: RackDesk, id: u64) {
+    if id == 7 || id == 8 {
+        if id == 8 && d.score.tracks.is_empty() { d.message = "Open a score JSON first"; return }
+        d.loaded = id == 8
+    } else if id >= 20 && id < 44 {
+        if d.loaded {
+            if id - 20 < d.score.tracks.len() { d.track = id - 20; d.message = "" }
+            return
+        }
+        if id >= 43 { return }
+        d.voice = id - 20
+    } else if d.loaded {
+        if id == 9 { d.score.tracks[d.track].mute = !d.score.tracks[d.track].mute }
+        else if id == 10 { d.score.tracks[d.track].solo = !d.score.tracks[d.track].solo }
+        else { return }
+    } else if id >= 60 && id < 76 {
+        let j = id - 60
+        d.steps[j] = (d.steps[j] + 2) % 3
+    } else if id == 9 { d.steps = Vec.filled(16, 0u64) }
+    else if id == 10 { d.steps = Vec.filled(16, 0u64); d.steps[0] = 2 }
+    else { return }
+    rackdesk_render(mut d)
+}

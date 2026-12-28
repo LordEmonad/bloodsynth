@@ -1,0 +1,163 @@
+namespace studio
+
+priv fn cue_rect(l: Layout, id: u64) -> Rect {
+    let x = l.w - 264.0
+    let w = x - 202.0
+    if id >= 30 && id < 37 {
+        let h = (l.h - 272.0) / 7.0
+        return row(24.0, l.h - 153.0 - (id - 29).to_f64() * h, x - 46.0, h - 5.0)
+    }
+    if id >= 40 && id < 46 {
+        let h = (l.h - 277.0) / 6.0
+        return row(x + 23.0, l.h - 185.0 - h * (id - 39).to_f64(), 218.0, h - 3.0)
+    }
+    match id {
+        1 => row(l.w - 90.0, l.h - 58.0, 66.0, 32.0)
+        2 => row(l.w - 394.0, l.h - 58.0, 80.0, 32.0)
+        3 => row(l.w - 307.0, l.h - 58.0, 100.0, 32.0)
+        4 => row(l.w - 200.0, l.h - 58.0, 103.0, 32.0)
+        5 => row(25.0, 36.0, 99.0, 36.0)
+        6 => row(132.0, 36.0, 75.0, 36.0)
+        7 => row(180.0, l.h - 144.0, w, 42.0)
+        8 => row(216.0, 36.0, 83.0, 36.0)
+        9 => row(306.0, 36.0, 74.0, 36.0)
+        10 => row(x + 23.0, l.h - 172.0, 104.0, 31.0)
+        11 => row(x + 137.0, l.h - 172.0, 104.0, 31.0)
+        15 => row(387.0, 36.0, 64.0, 36.0)
+        16 => row(458.0, 36.0, 32.0, 36.0)
+        17 => row(497.0, 36.0, 32.0, 36.0)
+        21 => row(l.w - 97.0, 36.0, 73.0, 36.0)
+        23 => row(l.w - 548.0, l.h - 58.0, 70.0, 32.0)
+        24 => row(l.w - 471.0, l.h - 58.0, 70.0, 32.0)
+        27 => row(l.w - 424.0, 36.0, 52.0, 36.0)
+        25 => row(l.w - 365.0, 36.0, 83.0, 36.0)
+        26 => row(l.w - 275.0, 36.0, 91.0, 36.0)
+        22 => row(l.w - 177.0, 36.0, 73.0, 36.0)
+        _ => row(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn cue_hit(l: Layout, point: Pair) -> u64 {
+    for i in 1..46 {
+        let b = cue_rect(l, i)
+        if b.w > 0.0 && inside(b, point.x, point.y) { return i }
+    }
+    0
+}
+
+priv fn cue_label(id: u64, playing: bool) -> str {
+    match id {
+        1 => "Back"
+        23 => "+ WAV"
+        24 => "+ Edge"
+        2 => "Load"
+        3 => "Save cues"
+        4 => "⠿  WAV  ↗"
+        5 => if playing { "Stop" } else { "▶    Play" }
+        6 => "Loop"
+        8 => "+  Add hit"
+        9 => "Remove"
+        10 => "‹  Previous"
+        11 => "Next  ›"
+        15 => "Undo"
+        16 => "↑"
+        17 => "↓"
+        21 => "+ 1 sec"
+        22 => "− 1 sec"
+        27 => "3D"
+        25 => "Game · 5.1"
+        26 => "Bloodshot"
+        _ => ""
+    }
+}
+
+priv fn cue_paint(panel: Id, l: Layout, d: CueDesk, playing: bool) needs { Kit } {
+    let area = row(0.0, 0.0, l.w, l.h)
+    let image = layer_at(area)
+    let c = context()
+    let ruler = cue_rect(l, 7)
+    let sheet = d.sheet
+    let scale = ruler.w / sheet.frames.to_f64()
+    let page = d.selected / 7 * 7
+    let x = l.w - 264.0
+    box(c, area, CANVAS)
+    box(c, row(x, 90.0, 264.0, l.h - 169.0), 0x17171c)
+    for y in [90.0f64, l.h - 80.0] { box(c, row(0.0, y, l.w, 1.0), EDGE) }
+    editorial("Cues", 80.0, l.h - 43.0, 36.0)
+    mono("FOLEY   /   ${sheet.cues.len()} LAYERS   /   48 kHz", 163.0, l.h - 33.0, 11.0, WARM, 0)
+    type_in("Origin ${sheet.start}     ·     ${sheet.frames} frames", 163.0, l.h - 54.0, 12.0, SUB)
+    for id in 1..28 {
+        let name = cue_label(id, playing)
+        if name.is_empty() { continue }
+        let b = cue_rect(l, id)
+        let hot = id == 4 || id == 5
+        tile(c, b, 7.0, if hot { WARM } else if id == 6 && d.cycle { 0x674232 }
+            else if id == d.hover { 0x38383f } else { 0x28282d })
+        words(name, middle(b).x, middle(b).y, 12.5, 0.31, if hot { CANVAS } else if id == 25 || id == 26 || id == 27 { MINT } else { PAPER }, false, 1)
+    }
+    mono("LAYER   ${d.selected + 1} / ${sheet.cues.len()}", 30.0, ruler.y + 18.0, 10.5, WARM, 0)
+    for tick in 0..9 {
+        let px = ruler.x + tick.to_f64() * ruler.w / 8.0
+        let secs = tick.to_f64() * sheet.frames.to_f64() / 384000.0
+        if tick % 2 == 0 { mono(seconds_text(secs), px, ruler.y + 20.0, 10.0, SUB, 1) }
+        box(c, row(px, 110.0, 1.0, ruler.y - 104.0), EDGE)
+    }
+    for i in 0..7 {
+        let b = cue_rect(l, 30 + i)
+        let index = page + i
+        if index >= sheet.cues.len() { continue }
+        let cue = sheet.cues[index]
+        let selected = index == d.selected
+        let mid = middle(b).y
+        let first = spot_first(cue) ?? sheet.start
+        let tag = if selected { WARM } else { MINT }
+        tile(c, row(b.x, b.y, 139.0, b.h), 6.0, if selected { 0x472922 } else { 0x1c1c22 })
+        words(cue.sound, b.x + 12.0, mid + 8.0, 13.0, 0.33, if selected { WARM } else { PAPER }, false, 0)
+        mono("${short_number(cue.gain_db)} dB", b.x + 12.0, mid - 9.0, 10.0, SUB, 0)
+        let a = ruler.x + scale * std.num.max(0i64, first - sheet.start).to_f64()
+        let z = ruler.x + scale * std.num.min(sheet.frames.to_i64(), first - sheet.start + cue.length.to_i64()).to_f64()
+        let width = std.num.max(1.0, z - a)
+        let edge = if cue.sound == "Riser" { z - 1.0 } else { a }
+        let h = std.num.min(50.0, b.h - 6.0)
+        tile(c, row(a, mid - h * 0.5, width, h), std.num.min(5.0, width * 0.4), if selected { 0x543329 } else { 0x1b3333 })
+        box(c, row(edge, mid - h * 0.5, 2.0, h), tag)
+        if width > 86.0 {
+            let at = cue.at.samples() ?? 0i64
+            mono("${at} smp", a + 10.0, mid, 10.5, tag, 0)
+        }
+    }
+    let head = ruler.x + scale * d.head.to_f64()
+    box(c, row(head, 107.0, 1.0, ruler.y - 107.0), PAPER)
+    dot(c, head, ruler.y, 3.0, PAPER)
+    let hit = sheet.cues[d.selected]
+    title(hit.sound, x + 24.0, l.h - 112.0, 20.0, PAPER)
+    mono("${d.selected + 1}", l.w - 24.0, l.h - 112.0, 11.0, WARM, 2)
+    let labels = ["Gain", "Pan", "Pitch", "Brightness", "Force", "Length"]
+    for i in 0..6 {
+        let b = cue_rect(l, 40 + i)
+        let u = cue_param(hit, i)
+        let value = if i == 0 { "${short_number(hit.gain_db)} dB" }
+            else if i == 1 { "${short_number(hit.pan * 100.0)}" }
+            else if i == 5 { "${short_number(hit.length.to_f64() / 48.0)} ms" } else { pct(u) }
+        let tint = if d.focus == i { WARM } else { MINT }
+        let y = b.y + 9.0
+        type_in(labels[i], b.x, b.y + b.h * 0.65, 13.0, PAPER)
+        mono(value, b.x + b.w, b.y + b.h * 0.65, 11.0, tint, 2)
+        box(c, row(b.x, y, b.w, 2.0), EDGE)
+        box(c, row(b.x, y, b.w * u, 2.0), tint)
+        dot(c, b.x + b.w * u, y + 1.0, 3.4, tint)
+    }
+    let hint = if d.hover == 4 { "Drag WAV to a DAW or Finder    ·    Click to save the full stereo mix" }
+        else if d.hover == 27 { "3    Place layers in space and draw their movement from start to finish" }
+        else if d.hover == 25 { "G    Export mono emitters, stereo, surround, AmbiX and MIDI contacts to a new folder" }
+        else if d.hover == 26 { "B    Send every layer and impact marker to a new 60 fps Bloodshot project" }
+        else if !d.message.is_empty() { d.message.clone() }
+        else if !hit.body.is_empty() && hit.body.len() + hit.edge.len() < 70 {
+            if hit.edge.is_empty() { "Body    /    ${hit.body}     ·     + Edge layers a second WAV from this folder" }
+            else { "Body    /    ${hit.body}         Edge    /    ${hit.edge}" }
+        }
+        else { "Drag a cue    ·    Click ruler to set insertion point    ·    A adds    ·    [ ] sound    ·    ← → move    ·    Shift for one sample    ·    Tab then − / + adjusts" }
+    type_in(hint, 25.0, 15.0, 11.5, SUB)
+    complete(image, panel, area)
+    Kit.accessible_value(panel, text_id("Cues. ${hit.sound}. Layer ${d.selected + 1} of ${sheet.cues.len()}. ${labels[d.focus]}. $hint"))
+}

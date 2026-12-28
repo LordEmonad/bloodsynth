@@ -1,0 +1,229 @@
+/// Project-level Director transactions. Edits are applied to a private
+/// restoration of the current project. Only a reviewed candidate may replace it.
+namespace studio
+
+priv const PILOT_TRACKS: [str; 12] = ["gesture","source","shape","rack","midi","forge","dna","cues","take","mix","arrange","finish"]
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PilotMemo {
+    brief: str
+    note: str
+    listen: str
+    steps: Vec<PilotStep>
+    level: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PilotOption {
+    note: str = ""
+    listen: str
+    steps: Vec<PilotStep>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PilotPlan {
+    ticket: u64 = 0
+    note: str = ""
+    listen: str
+    steps: Vec<PilotStep>
+    alternatives: Vec<PilotOption> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PilotRequest {
+    brief: str
+    focus: str = "gesture"
+    locks: Vec<str> = []
+    provider: str = ""
+    model: str = ""
+    recipe: str = ""
+    share_history: bool = false
+    variants: bool = false
+}
+
+@derive(std.Json)
+priv struct PilotChoice {
+    note: str
+    listen: str
+    steps: Vec<PilotStep>
+    after: EarReport
+}
+
+@derive(std.Json)
+priv struct PilotReport {
+    issue: str = ""
+    before: EarReport = EarReport {}
+    choices: Vec<PilotChoice> = []
+    rejected: Vec<str> = []
+}
+
+priv fn pilot_track(name: str) -> bool {
+    for key in PILOT_TRACKS { if name == key { return true } }
+    false
+}
+
+priv fn pilot_heavy(op: str) -> bool {
+    op.starts_with("director.") || op == "cue.print" || op == "cue.start_print" || op == "forge.cycle" ||
+        op == "dna.analyze" || op == "mix.route" || op == "mix.impulse" || op == "arrange.load" || op == "finish.input"
+}
+
+priv fn pilot_steps_ok(steps: Vec<PilotStep>) -> bool {
+    if steps.len() > 96 { return false }
+    for s in steps {
+        if s.op.is_empty() || s.op.len() > 40 || s.input.len() > 128 || s.name.len() > 128 || s.text.len() > 3000 ||
+            s.index > 1000000000 || !s.value.is_finite() || s.value.abs() > 1.0e10 || s.values.len() > 512 ||
+            s.op.contains("\0") || s.input.contains("\0") || s.name.contains("\0") || s.text.contains("\0") { return false }
+        for v in s.values { if !v.is_finite() || v.abs() > 1.0e10 { return false } }
+    }
+    true
+}
+
+priv fn pilot_history_ok(history: Vec<PilotMemo>) -> bool {
+    if history.len() > 8 { return false }
+    for h in history {
+        if h.brief.len() > 3000 || h.note.len() > 1024 || !pilot_track(h.listen) || !h.level.is_finite() ||
+            !pilot_steps_ok(h.steps) || h.brief.contains("\0") || h.note.contains("\0") { return false }
+    }
+    true
+}
+
+priv fn pilot_desk(op: str) -> str {
+    if op.starts_with("director.") || op.starts_with("cue.") || op.starts_with("space.") { return "cues" }
+    if op.starts_with("rig.") { return "gesture" }
+    if op.starts_with("score.") { return "rack" }
+    for t in PILOT_TRACKS { if op.starts_with("$t.") { return t.clone() } }
+    ""
+}
+
+priv fn pilot_shaped(pcm: Vec<f32>, memory: ShapeMemory, input: str) -> Option<Vec<f32>> {
+    let p = load_patch(memory.patch_json) ?? patch(9)
+    if input.ends_with("shape") { return shape_render(pcm.view_of(),p,.Draft) }
+    let .Some(edit) = memory.cut else { return .None }
+    let cut = arrange_mix(pcm.view_of(),p) ?? return .None
+    cut.total = edit.total
+    cut.cue = edit.cue
+    cut.extra_cue = edit.extra_cue
+    cut.extra = edit.extra.clone()
+    cut.motion = edit.motion.clone()
+    let wave = shot_print(cut,0,cut.total) ?? return .None
+    let b = audio.decode_wav(wave.view_of()) ?? return .None
+    .Some(move b.samples)
+}
+
+priv fn pilot_audio(doc: LoadedStudio, input: str) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if input == "source" && doc.work.effect != 0 {
+        let .Some(src) = doc.audio else { return .None }
+        let wave = effect_render(src,doc.work.effect) ?? return .None
+        let f = session.Source.take(move wave) ?? return .None
+        return lab_input(f)
+    }
+    if input == "midi" { return pilot_midi_render(doc) }
+    if input == "mix" { return pilot_mix_render(doc) }
+    if input == "take" {
+        let .Some(d) = doc.work.desks.direction else { return .None }
+        if d.selected >= d.takes.len() { return .None }
+        return .Some(d.takes[d.selected].print.samples.clone())
+    }
+    if input == "shape" || input == "arrange" || input == "source_shape" || input == "source_arrange" {
+        let src = input.starts_with("source_")
+        let pcm = finish_source(doc.s,doc.work,doc.audio,if src { 5u64 } else { 0u64 }) ?? return .None
+        if src { return pilot_shaped(pcm,doc.work.source,input) }
+        return pilot_shaped(pcm,doc.work.field,input)
+    }
+    if input == "finish" {
+        let .Some(f) = doc.work.finish else { return .None }
+        let pcm = finish_source(doc.s,doc.work,doc.audio,f.input) ?? return .None
+        return finish_render(pcm.view_of(),f)
+    }
+    let i = match input {
+        "gesture" => 0u64, "rack" => 1, "forge" => 2, "dna" => 3, "cues" => 4, "source" => 5, _ => return .None
+    }
+    finish_source(doc.s,doc.work,doc.audio,i)
+}
+
+priv fn pilot_sheet(doc: LoadedStudio) -> FoleySheet {
+    if doc.work.desks.session_cues is .Some(c) { return c.sheet.clone() }
+    spot_example()
+}
+
+priv fn pilot_guard(doc: LoadedStudio, before: FoleySheet, locks: Vec<str>) -> bool {
+    if !direct_protected(before,pilot_sheet(doc),locks) { return false }
+    if doc.work.desks.session_cues is .Some(c) {
+        if !spot_valid(c.sheet) || c.selected >= c.sheet.cues.len() { return false }
+    }
+    true
+}
+
+// A print becomes a content-addressed attachment in worker scratch storage.
+// Never derive an OS path from a model reply, title, or layer ID.
+priv fn pilot_print(mut doc: LoadedStudio, s: PilotStep, dir: str) -> bool needs { std.sys.Fs } {
+    if !timbre_args(s,"niva") { return false }
+    if s.value < 0.0 || s.value > 5759872.0 || s.value.floor() != s.value || s.values.len() > 2 || dir.is_empty() { return false }
+    let pcm = pilot_audio(doc,s.input) ?? return false
+    let n = pcm.len()/2
+    if n < 128 || n > 1440000 { return false }
+    let wav = resonance.stereo_wave(pcm.view_of(),48000) ?? return false
+    let hash = std.enc.hex_32(std.hash.blake3(wav.view_of()))
+    let name = "Layer-$hash.wav"
+    let desk = std.mem.replace(mut doc.work.desks.session_cues,Option<CueDesk>.None) ?? cue_model()
+    let folder = if desk.root.starts_with("$dir/") { desk.root.clone() } else { "$dir/Media" }
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return false }
+    let path = std.path.join(folder,name)
+    if !same_print(path,wav.view_of()) && !shot_save_file(path,wav.view_of()) { return false }
+    desk.root = folder.clone()
+    if std.mem.replace(mut doc.work.desks.direction,Option<DirectorRoom>.None) is .Some(old) {
+        let room = move old
+        room.root = folder.clone()
+        doc.work.desks.direction = .Some(move room)
+    }
+    let start = s.value.to_u64()
+    let id = if s.name.is_empty() { "print-${desk.sheet.cues.len()}" } else { s.name.clone() }
+    let c = SpotSound { id, at: session.Time { ticks: desk.sheet.start+start.to_i64(), scale: 48000 },
+        sound: "Sample", body: name, color: 1.0, pitch: 0.5, force: 0.7, length: n,
+        gain_db: if s.values.is_empty() { -6.0 } else { s.values[0] },
+        pan: if s.values.len() > 1 { s.values[1] } else { 0.0 } }
+    if s.op == "cue.start_print" { desk.sheet.cues = []; desk.sheet.frames = 0; desk.layout = GameLayout {}; desk.head = 0 }
+    desk.sheet.frames = std.num.max(desk.sheet.frames,start+n)
+    desk.selected = desk.sheet.cues.len()
+    desk.sheet.cues.push(move c)
+    if !spot_valid(desk.sheet) { return false }
+    retain_layout(mut desk)
+    doc.work.desks.session_cues = .Some(move desk)
+    true
+}
+
+priv fn pilot_direct(mut doc: LoadedStudio, s: PilotStep) -> bool needs { Kit, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !timbre_args(s,if s.op == "director.refine" { "" } else { "t" }) { return false }
+    let c = std.mem.replace(mut doc.work.desks.session_cues,Option<CueDesk>.None) ?? cue_model()
+    let d = std.mem.replace(mut doc.work.desks.direction,Option<DirectorRoom>.None) ?? DirectorRoom {}
+    let words = if s.op == "director.refine" { "Refine" } else { s.text.clone() }
+    if words.is_empty() || (s.op != "director.refine" && s.op != "director.scene") { return false }
+    let r = Direction { brief: words.clone(), sheet: c.sheet.clone(), root: c.root.clone(), selected: c.selected,
+        seed: d.seed, locks: d.locks.clone(), reference: d.reference, mode: if s.op == "director.refine" { "refine" } else { "auto" } }
+    let result = direct(r)
+    if result.samples.is_empty() || result.info.action == "critique" { return false }
+    d.source = std.json.encode(c.sheet)
+    d.root = c.root.clone()
+    d.request = words.clone()
+    d.prompt = words.clone()
+    review_receive(mut d,move result)
+    if !review_commit(mut d,mut c) { return false }
+    doc.work.desks.session_cues = .Some(move c)
+    doc.work.desks.direction = .Some(move d)
+    true
+}
+
+priv fn pilot_step(mut doc: LoadedStudio, s: PilotStep, dir: str) -> bool needs { Kit, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if s.op == "cue.print" || s.op == "cue.start_print" { return pilot_print(mut doc,s,dir) }
+    if s.op.starts_with("director.") { return pilot_direct(mut doc,s) }
+    match pilot_desk(s.op) {
+        "forge" | "dna" | "finish" | "shape" => pilot_timbre(mut doc,s)
+        "cues" | "mix" | "arrange" => pilot_scene(mut doc,s)
+        "rack" | "midi" | "gesture" | "source" => pilot_play(mut doc,s)
+        _ => false
+    }
+}

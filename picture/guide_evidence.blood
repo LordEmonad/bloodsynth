@@ -1,0 +1,125 @@
+/// Deterministic review candidates. Detection never edits an arrangement.
+namespace picture
+
+@derive(Copy, std.Json)
+pub struct Target { pub x: u64, pub y: u64, pub line: u64 }
+
+priv fn change(a: GuideFrame, b: GuideFrame) -> u64 {
+    let hist: [i64; 16] = [0; 16]
+    let pixels = 0i64
+    for i in 0..(GW * GH) {
+        let x = a.pixels[i].to_i64()
+        let y = b.pixels[i].to_i64()
+        hist[(x / 16).to_u64()] += 1
+        hist[(y / 16).to_u64()] -= 1
+        pixels += (x - y).abs()
+    }
+    let score = 0i64
+    for bin in hist { score += bin.abs() }
+    let area = GW * GH
+    std.num.min(score.to_u64() * 500 / area, pixels.to_u64() * 10 / area)
+}
+
+priv fn patch_error(a: GuideFrame, b: GuideFrame, x: u64, y: u64, u: u64, v: u64) -> u64 {
+    let error = 0i64
+    for dy in 0..7 {
+        let left = GW * (y + dy - 3) + x - 3
+        let right = GW * (v + dy - 3) + u - 3
+        for dx in 0..7 {
+            error += (a.pixels[left + dx].to_i64() - b.pixels[right + dx].to_i64()).abs()
+        }
+    }
+    error.to_u64()
+}
+
+priv fn patch_next(a: GuideFrame, b: GuideFrame, p: Target) -> Option<Target> {
+    if p.x < 8 || p.x >= GW - 8 || p.y < 8 || p.y >= GH - 8 { return .None }
+    let best = 99999u64
+    let second = best
+    let at = p
+    for y in (p.y - 5)..=(p.y + 5) {
+        for x in (p.x - 5)..=(p.x + 5) {
+            let score = patch_error(a, b, p.x, p.y, x, y)
+            if score < best {
+                second = best
+                best = score
+                at.x = x
+                at.y = y
+            } else if score < second { second = score }
+        }
+    }
+    if best > 49 * 24 || second - best < 49 { return .None }
+    .Some(at)
+}
+
+/// The optional textured patch starts on the first proxy picture. Stop
+/// tracking on a cut, gap, weak match, boundary or failed reverse check.
+pub fn Guide.evidence(g: Guide, source: str, revision: u64, target: Option<Target>, cancel: Atomic<bool>)
+    -> Vec<session.Evidence> fails { Error }
+{
+    let out = Vec.new<session.Evidence>()
+    if source.trim().is_empty() || source.len() > 128 || revision == 0 { fail .Metadata }
+    let track = target
+    if track is .Some(p) && (p.x >= GW || p.y >= GH || p.line >= GH) { fail .Raster }
+    for i in 0..g.frames.len() {
+        if cancel.load(.Acquire) { fail .Cancelled }
+        let b = g.frames[i]
+        if b.pixels.len() != GW * GH || b.end <= b.at { fail .Raster }
+        if i == 0 { continue }
+        let a = g.frames[i - 1]
+        if a.end != b.at { track = .None; continue }
+        let distance = change(a, b)
+        let uncertainty = (b.end.checked_sub(b.at) ?? fail .Overflow).to_u64()
+        if distance > 320 {
+            track = .None
+            // Suppress an isolated exposure that immediately returns, and
+            // suppress the corresponding return edge as well.
+            if i + 1 < g.frames.len() {
+                let c = g.frames[i + 1]
+                if c.pixels.len() != GW * GH { fail .Raster }
+                if c.at == b.end && change(a, c) < 100 { continue }
+            }
+            if i >= 2 && g.frames[i - 2].end == a.at && change(g.frames[i - 2], b) < 100 { continue }
+            out.push(session.Evidence { id: "shot-$i", revision, source: source.clone(), detector: "luma-histogram-1",
+                kind: .Shot, time: b.pts, uncertainty, strength: distance })
+        } else if track is .Some(p) {
+            let .Some(q) = patch_next(a, b, p) else { track = .None; continue }
+            let .Some(back) = patch_next(b, a, q) else { track = .None; continue }
+            if back.x != p.x || back.y != p.y { track = .None; continue }
+            track = .Some(q)
+            if (p.y < p.line && q.y >= p.line) || (p.y > p.line && q.y <= p.line) {
+                out.push(session.Evidence { id: "line-$i", revision, source: source.clone(), detector: "patch-7x7-1",
+                    kind: .Track, time: b.pts, uncertainty, x: q.x, y: q.y, strength: (q.y.to_i64() - p.y.to_i64()).abs().to_u64() })
+            }
+        }
+        if out.len() > 4096 { fail .Limit }
+    }
+    out
+}
+
+/// Detect abrupt rises against a decaying peak. Report the native sample
+/// coordinate and keep a 60 ms refractory interval per stereo pair.
+pub fn guide_audio(s: session.Source, source: str, revision: u64, cancel: Atomic<bool>)
+    -> Vec<session.Evidence> fails { Error }
+{
+    if source.trim().is_empty() || source.len() > 128 || revision == 0 { fail .Metadata }
+    let out = Vec.new<session.Evidence>()
+    let envelope = 0.0
+    let until = 0u64
+    let rate = s.rate()
+    let decay = std.f64.exp(-1.0 / (rate.to_f64() * 0.025))
+    for i in 0..s.length() {
+        if i % 128 == 0 && cancel.load(.Acquire) { fail .Cancelled }
+        let v = s.sample(i)
+        let peak = std.num.max(v.left.abs(), v.right.abs()).to_f64()
+        if peak > 0.01 && peak > envelope * 2.0 && i >= until {
+            if out.len() >= 4096 { fail .Limit }
+            out.push(session.Evidence { id: "attack-$i", revision, source: source.clone(), detector: "stereo-rise-1",
+                kind: .Transient, time: session.Time { ticks: i.to_i64(), scale: rate },
+                uncertainty: 1, strength: (std.num.min(1.0, peak) * 1000.0).to_u64() })
+            until = i + rate.to_u64() * 60 / 1000
+        }
+        envelope = std.num.max(peak, envelope * decay)
+    }
+    out
+}

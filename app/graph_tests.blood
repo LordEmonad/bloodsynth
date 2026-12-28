@@ -1,0 +1,29 @@
+namespace bloodsynth
+
+test "graph CLI reads the public document and protects the source and previous print" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_graph")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = "${dir.path()}/source.wav"
+        let output = "${dir.path()}/result.wav"
+        let file = "${dir.path()}/graph.json"
+        let raw = input_wave()
+        std.sys.Fs.write(input, raw)?
+        let g = engine.shape_graph(engine.Shape {})
+        std.sys.write_text(file, std.json.encode_pretty(g))?
+        assert run_graph(["graph", "check", file.clone()])?.starts_with("Valid")
+        let args: Vec<str> = ["graph", "render", file.clone(), input.clone(), output.clone()]
+        assert run_graph(args)?.starts_with("Printed 3")
+        let printed = pcm_read(output)?
+        assert printed.rate() == 48000 && printed.frames() == 3 && printed.floating()
+        assert printed.sample(1).left == 0.25 && printed.sample(2).right == -0.25
+        let rejected: Option<str> = try run_graph(args)
+        assert rejected.is_none() && std.sys.Fs.read(input)? == raw
+        std.sys.write_text(file, std.json.encode(graph_example()))?
+        assert run_graph(["graph", "check", file.clone()])?.starts_with("Valid")
+        g.nodes[1].a = 1
+        std.sys.write_text(file, std.json.encode(g))?
+        let bad: Option<str> = try run_graph(args)
+        assert bad.is_none() && std.sys.Fs.read(input)? == raw
+    }
+}

@@ -1,0 +1,98 @@
+namespace resonance
+
+priv fn event(at: f64, x: f64, down: bool) -> Motion {
+    Motion { at, x, y: 0.0, down }
+}
+
+priv fn unpack24(wave: [u8], at: u64) -> i64 {
+    let word = wave[at].to_i64() + 256 * wave[at+1].to_i64() + 65536 * wave[at+2].to_i64()
+    if word >= 8388608 { word - 16777216 } else { word }
+}
+
+priv fn verify_sample(wave: [u8], frame: u64, s: Stereo) {
+    let start = 44 + 6 * frame
+    assert unpack24(wave, start) == std.f64.round(s.left.to_f64() * 2097152.0).to_i64()
+    assert unpack24(wave, start + 3) == std.f64.round(s.right.to_f64() * 2097152.0).to_i64()
+}
+
+test "WAVE writes canonical RIFF PCM24 stereo, signed nonzero samples and a silent endpoint" {
+    let take = [event(0.0, 0.0, true)]
+    let .Some(wav) = print_wav(take, 0.0, 0, 0.5, 0.0, 1.0) else { assert false; return }
+    let data = wav.view_of()
+    assert std.bytes.load_u32_le(data, 0) == 0x46464952
+    assert std.bytes.load_u32_le(data, 4).to_u64() == data.len - 8
+    assert std.bytes.load_u32_le(data, 8) == 0x45564157
+    assert std.bytes.load_u32_le(data, 12) == 0x20746d66
+    assert std.bytes.load_u32_le(data, 16) == 16
+    assert std.bytes.load_u16_le(data, 20) == 1 && std.bytes.load_u16_le(data, 22) == 2
+    assert std.bytes.load_u32_le(data, 24) == 48000 && std.bytes.load_u32_le(data, 28) == 288000
+    assert std.bytes.load_u16_le(data, 32) == 6 && std.bytes.load_u16_le(data, 34) == 24
+    assert std.bytes.load_u32_le(data, 36) == 0x61746164
+    assert std.bytes.load_u32_le(data, 40).to_u64() == data.len - 44
+    assert data.len > 44 + 6 * 20000 && data.len < 44 + 6 * 48000
+    let positive = false
+    let negative = false
+    for i in 0..1000 {
+        let v = unpack24(data, 44 + 6 * i)
+        if v > 1000 { positive = true }
+        if v < -1000 { negative = true }
+    }
+    assert positive && negative
+    for i in (data.len - 6)..data.len { assert data[i] == 0 }
+}
+
+test "WAVE matches direct live frames at every edge, through lifts and end release" {
+    let take = [event(1.5 / 48000.0, -0.5, true), event(6.0 / 48000.0, 0.5, true),
+        event(9.0 / 48000.0, -0.9, false), event(12.0 / 48000.0, 0.1, true),
+        event(12.0 / 48000.0, 0.1, false), event(12.0 / 48000.0, -0.1, true)]
+    let .Some(wave) = print_wav(take, 0.005, 2, 0.5, 0.0, 0.8) else { assert false; return }
+    let body = Body.new(48000.0)
+    body.control(2, 0.5, 0.0)
+    for i in 0..1200 {
+        if i == 2 { body.strike(-0.5, 0.0, 0.8) }
+        if i >= 2 && i <= 6 { body.touch(-0.5 + (i-2).to_f64() * 0.25, 0.0, true) }
+        if i == 9 { body.touch(-0.9, 0.0, false) }
+        if i == 12 {
+            body.strike(0.1, 0.0, 0.8)
+            body.touch(0.1, 0.0, true)
+            body.touch(0.1, 0.0, false)
+            body.strike(-0.1, 0.0, 0.8)
+            body.touch(-0.1, 0.0, true)
+        }
+        if i == 240 { body.touch(-0.1, 0.0, false) }
+        verify_sample(wave.view_of(), i, body.frame())
+    }
+}
+
+test "WAVE repeats byte for byte and explicit end release equals automatic release" {
+    let a = [event(0.0, -0.5, true), event(0.025, 0.5, true)]
+    let b = [a[0], a[1], event(0.025, 0.5, false)]
+    let .Some(first) = print_wav(a, 0.025, 1, 0.65, 0.0, 0.86) else { assert false; return }
+    let .Some(second) = print_wav(b, 0.025, 1, 0.65, 0.0, 0.86) else { assert false; return }
+    assert first.len() == second.len()
+    for i in 0..first.len() { assert first[i] == second[i] }
+}
+
+test "WAVE rejects malformed gestures before rendering" {
+    let none: [Motion; 0] = []
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    let p = event(0.25, 0.5, true)
+    let too_many: [Motion; 8193] = [p; 8193]
+    assert print_wav(none, 1.0, 0, 0.0, 0.0, 0.0) is .None
+    assert print_wav(too_many, 1.0, 0, 0.0, 0.0, 1.0) is .None
+    assert print_wav([event(0.0, 0.0, false)], 1.0, 0, 0.0, 0.0, 1.0) is .None
+    assert print_wav([p], 30.1, 0, 0.0, 0.0, 1.0) is .None
+    assert print_wav([p], 0.2, 0, 0.0, 0.0, 1.0) is .None
+    assert print_wav([p, event(0.2, 0.0, false)], 1.0, 0, 0.0, 0.0, 1.0) is .None
+    assert print_wav([event(0.0, nan, true)], 1.0, 0, 0.0, 0.0, 1.0) is .None
+    assert print_wav([event(0.0, -1.01, true)], 1.0, 0, 0.0, 0.0, 1.0) is .None
+    assert print_wav([p], 1.0, 0, nan, 0.0, 1.0) is .None
+}
+
+test "WAVE renders a full thirty second slide and limits a fresh end strike to six seconds" {
+    let path = [event(0.0, -1.0, true), event(30.0, 1.0, true),
+        event(30.0, 1.0, false), event(30.0, 0.0, true)]
+    let .Some(out) = print_wav(path, 30.0, 1, 0.5, 1.0, 1.0) else { assert false; return }
+    assert out.len() == 10368044
+    for i in (out.len() - 6)..out.len() { assert out[i] == 0 }
+}

@@ -1,0 +1,224 @@
+/// Build tool and local AudioToolbox host. No HAL, registration outside the
+/// process, DAW, or installation in a user's Library is involved.
+namespace au
+
+priv fn manifest() -> str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.bloodsynth.instrument.au</string>
+<key>NSPrincipalClass</key><string>BloodsynthAUViewFactory11</string>
+<key>CFBundleName</key><string>Bloodsynth</string>
+<key>CFBundleExecutable</key><string>Bloodsynth</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>AudioComponents</key><array><dict>
+<key>name</key><string>Bloodsynth: Bloodsynth</string>
+<key>description</key><string>Bloodsynth expressive instrument</string>
+<key>factoryFunction</key><string>BloodsynthAUFactory</string>
+<key>type</key><string>aumu</string>
+<key>subtype</key><string>Bsyn</string>
+<key>manufacturer</key><string>Blda</string>
+<key>version</key><integer>256</integer>
+<key>sandboxSafe</key><true/>
+<key>tags</key><array><string>Synthesizer</string></array>
+</dict></array></dict></plist>"#
+}
+
+priv fn assemble() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = "target/Bloodsynth.component/Contents"
+    std.sys.Fs.make_dir_all("$target/MacOS")?
+    let n = std.sys.Fs.copy_file_with("target/au.dylib", "$target/MacOS/Bloodsynth", std.sys.CopyOptions {})?
+    assert n > 0
+    let own = "$target/Resources/Licenses/Bloodsynth"
+    std.sys.Fs.make_dir_all(own)?
+    assert std.sys.Fs.copy_file_with("LICENSE", "$own/LICENSE", std.sys.CopyOptions {})? > 0
+    let notices = "$target/Resources/Licenses/Blood"
+    std.sys.Fs.make_dir_all(notices)?
+    for name in ["LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"] {
+        let size = std.sys.Fs.copy_file_with("docs/licenses/blood/$name", "$notices/$name", std.sys.CopyOptions {})?
+        assert size > 0
+    }
+    std.sys.write_text("$target/Info.plist", manifest())?
+}
+
+priv extern service Probe {
+    fn url(allocator: u64, @ptr path: [u8], len: i64, dir: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation"
+    fn bundle(allocator: u64, url: u64) -> u64 = "CFBundleCreate"
+    fn entry(bundle: u64, name: u64) -> u64 = "CFBundleGetFunctionPointerForName"
+    fn register(@ptr desc: [u32], name: u64, version: u32, factory: u64) -> u64 = "AudioComponentRegister"
+    fn create(component: u64, mut audio_unit: u64) -> i32 = "AudioComponentInstanceNew"
+    fn dispose(unit: u64) -> i32 = "AudioComponentInstanceDispose"
+    fn start(unit: u64) -> i32 = "AudioUnitInitialize"
+    fn stop(unit: u64) -> i32 = "AudioUnitUninitialize"
+    fn reset(unit: u64, scope: u32, elem: u32) -> i32 = "AudioUnitReset"
+    fn info(unit: u64, id: u32, scope: u32, elem: u32, mut bytes: u32, mut writable: u8) -> i32 = "AudioUnitGetPropertyInfo"
+    fn get(unit: u64, id: u32, scope: u32, elem: u32, @ptr mut out: [u64], mut bytes: u32) -> i32 = "AudioUnitGetProperty"
+    fn set(unit: u64, id: u32, scope: u32, elem: u32, @ptr data: [u64], bytes: u32) -> i32 = "AudioUnitSetProperty"
+    fn param(unit: u64, id: u32, scope: u32, elem: u32, value: f32, offset: u32) -> i32 = "AudioUnitSetParameter"
+    fn value(unit: u64, id: u32, scope: u32, elem: u32, mut value: f32) -> i32 = "AudioUnitGetParameter"
+    fn schedule(unit: u64, @ptr events: [u32], n: u32) -> i32 = "AudioUnitScheduleParameters"
+    fn send(unit: u64, status: u32, a: u32, b: u32, offset: u32) -> i32 = "MusicDeviceMIDIEvent"
+    fn draw(unit: u64, mut flags: u32, @ptr time: [u64], bus: u32, n: u32, @ptr mut list: [u64]) -> i32 = "AudioUnitRender"
+    fn create_thread(mut thread: u64, options: u64, callback: u64, unit: u64) -> i32 = "pthread_create"
+    fn join_thread(thread: u64, mut result: u64) -> i32 = "pthread_join"
+    @c_symbol("bsau_test_thread") fn thread_ptr() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bsau_test_tempo") fn tempo_ptr() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+}
+
+@c_fn("bsau_test_tempo")
+pub fn test_tempo(beat_bits: u64, beat: u64, bpm: u64) -> i32 {
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<f64>(beat).write(std.f64.from_bits(beat_bits))
+        std.ffi.MutPtr.from_raw<f64>(bpm).write(120.0)
+        0
+    }
+}
+
+priv fn scan(unit: u64, start: u64, frames: u32, first: u64, planar: bool) -> f64 needs { Probe, std.Unsafe } {
+    let stamp = [start.to_f64().to_bits(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 1u64]
+    let flags = 0u32
+    let list = if planar { [2u64, 1u64, 0u64, 1u64, 0u64] } else { [1u64, 2u64, 0u64, 0u64, 0u64] }
+    assert Probe.draw(unit, mut flags, stamp, 0, frames, mut list) == 0
+    assert list[2] != 0 && (!planar || list[4] != 0)
+    let stride = if planar { 1u64 } else { 2u64 }
+    assert list[1] >> 32 == stride * 4 * frames.to_u64()
+    let a = std.ffi.Ptr.from_raw<f32>(list[2])
+    let b = std.ffi.Ptr.from_raw<f32>(if planar { list[4] } else { list[2] + 4 })
+    let energy = 0.0
+    for i in 0..frames.to_u64() {
+        let l = a.read_at(i * stride)
+        let r = b.read_at(i * stride)
+        assert l.is_finite() && r.is_finite() && l.abs() <= 1.0 && r.abs() <= 1.0
+        if i < first { assert l == 0.0 && r == 0.0 }
+        energy += l.abs().to_f64() + r.abs().to_f64()
+    }
+    assert ((flags & 16) != 0) == (energy == 0.0)
+    energy
+}
+
+/// Exercise the library on a fresh host thread, separate from instance setup.
+/// The test intentionally leaves the process's hardware outputs unopened.
+@c_fn("bsau_test_thread")
+pub fn test_thread(unit: u64) -> u64 {
+    provide { Probe, std.Unsafe } {
+        let energy = scan(unit, 640, 128, 8, true)
+        if energy > 0.0 { 1u64 } else { 0u64 }
+    }
+}
+
+priv fn host_test(component: u64, rate: u64, planar: bool, depth: f32) -> f64 needs { Probe, std.Unsafe, CF, Presets } {
+    let u = 0u64
+    assert Probe.create(component, mut u) == 0 && u != 0
+    defer { assert Probe.dispose(u) == 0 }
+    let n = 0u32
+    let writable = 0u8
+    assert Probe.info(u, 8, 2, 0, mut n, mut writable) == 0 && n == 40 && writable == 1
+    let format = [0u64; 5]
+    assert Probe.get(u, 8, 2, 0, mut format, mut n) == 0
+    format[0] = rate.to_f64().to_bits()
+    if !planar {
+        format[1] = (9u64 << 32) | 0x6c70636d
+        format[2] = (1u64 << 32) | 8
+        format[3] = (2u64 << 32) | 8
+    }
+    assert Probe.set(u, 8, 2, 0, format, 40) == 0
+    let callbacks = [0.5f64.to_bits(), Probe.tempo_ptr().raw(), 0u64, 0u64, 0u64]
+    assert Probe.set(u, 27, 0, 0, callbacks, 40) == 0
+    for i in 0..8 {
+        let data = [0u64; 13]
+        n = 104
+        assert Probe.get(u, 4, 0, i.to_u32(), mut data, mut n) == 0 && data[0] != 0 && data[12] == 0xC0000000
+    }
+    let list = [0u64]
+    n = 8
+    assert Probe.get(u, 24, 0, 0, mut list, mut n) == 0 && list[0] != 0
+    assert Presets.count(list[0]) == 12
+    let preset = [0u64; 2]
+    for i in 0..12 {
+        let record = std.ffi.Ptr.from_raw<u64>(Presets.record(list[0], i.to_i64()))
+        assert record.read() == i && record.read_at(1) != 0
+        assert Probe.set(u, 36, 0, 0, [i, record.read_at(1)], 16) == 0
+        n = 16
+        assert Probe.get(u, 36, 0, 0, mut preset, mut n) == 0 && preset[0] == i && preset[1] != 0
+        CF.release(preset[1])
+    }
+    CF.release(list[0])
+    assert Probe.set(u, 36, 0, 0, [0u64, 0u64], 16) == 0
+    assert Probe.param(u, 7, 0, 0, depth, 0) == 0
+    let state = [0u64]
+    n = 8
+    assert Probe.get(u, 0, 0, 0, mut state, mut n) == 0 && state[0] != 0
+    assert Probe.param(u, 7, 0, 0, 0.25, 0) == 0
+    assert Probe.set(u, 0, 0, 0, state, 8) == 0
+    CF.release(state[0])
+    let v = 0.0f32
+    assert Probe.value(u, 7, 0, 0, mut v) == 0 && v == depth
+    assert Probe.start(u) == 0
+    assert scan(u, 0, 64, 64, planar) == 0.0
+    assert Probe.send(u, 0x91, 60, 104, 81) == 0
+    assert Probe.send(u, 0xd1, 80, 0, 83) == 0
+    assert Probe.send(u, 0xb1, 74, 112, 84) == 0
+    assert Probe.send(u, 0xe1, 0, 65, 86) == 0
+    assert scan(u, 64, 64, 64, planar) == 0.0
+    assert Probe.schedule(u, [0u32, 0u32, 2u32, 1u32, 31u32, 0.6f32.to_bits(), 0u32, 0u32], 1) == 0
+    let energy = scan(u, 128, 256, 17, planar)
+    assert energy > 0.0
+    assert Probe.send(u, 0x81, 60, 0, 0) == 0
+    assert scan(u, 384, 128, 0, planar) > 0.0
+    assert Probe.reset(u, 0, 0) == 0
+    assert scan(u, 512, 128, 128, planar) == 0.0
+    if planar {
+        assert Probe.send(u, 0x91, 62, 97, 8) == 0
+        let thread = 0u64
+        let result = 0u64
+        assert Probe.create_thread(mut thread, 0, Probe.thread_ptr().raw(), u) == 0
+        assert Probe.join_thread(thread, mut result) == 0 && result == 1
+    }
+    assert Probe.stop(u) == 0
+    energy
+}
+
+priv fn verify_plugin(editor: bool) needs { Probe, std.Unsafe, CF, Presets, std.sys.Stdio, Ui, Listener, Native } fails { std.sys.IoError } {
+    let path = "./target/Bloodsynth.component"
+    let url = Probe.url(0, std.bytes.of_str(path), path.len().to_i64(), 1)
+    assert url != 0
+    defer CF.release(url)
+    let bundle = Probe.bundle(0, url)
+    assert bundle != 0
+    defer CF.release(bundle)
+    let factory_name = CF.key(0, c"BloodsynthAUFactory", 0x08000100)
+    assert factory_name != 0
+    defer CF.release(factory_name)
+    let entry = Probe.entry(bundle, factory_name)
+    assert entry != 0
+    let name = CF.key(0, c"Bloodsynth: Bloodsynth", 0x08000100)
+    assert name != 0
+    defer CF.release(name)
+    let component = Probe.register([0x61756d75u32, 0x4273796eu32, 0x426c6461u32, 2u32, 0u32], name, 10, entry)
+    assert component != 0
+    std.sys.Stdio.write_out("AudioToolbox registered aumu Bsyn Blda inside this process.\n")?
+    if editor {
+        check_editor(component)?
+        return
+    }
+    for hz in [44100u64, 48000u64, 96000u64] {
+        let dry = host_test(component, hz, true, 0.0)
+        let synced = host_test(component, hz, true, 1.0)
+        let stereo = host_test(component, hz, false, 0.0)
+        assert dry == stereo && synced < dry * 0.01
+        std.sys.Stdio.write_out("$hz Hz passed. Stereo absolute sample sum $dry, sync trough $synced.\n")?
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, Probe, CF, Presets, std.Unsafe, Ui, Listener, Native } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--bundle" { assemble()?; return 0u8 }
+        if args.len() == 1 && args[0] == "--check" { verify_plugin(false)?; return 0u8 }
+        if args.len() == 1 && args[0] == "--editor" { verify_plugin(true)?; return 0u8 }
+        std.sys.Stdio.eprintln("Usage: target/au-host --bundle | --check | --editor")
+        2u8
+    }
+}

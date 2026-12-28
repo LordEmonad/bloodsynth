@@ -1,0 +1,56 @@
+namespace picture
+
+test "ImageIO materializes an embedded PNG" {
+    provide { Media } {
+        let bytes = still(90)
+        let frame = png(bytes.view_of())?
+        assert frame.level == 90
+        assert frame.size == Size { width: 1, height: 1 }
+    }
+}
+
+test "CoreMedia parses H.264 Baseline SPS and PPS without a movie decoder" {
+    provide { Media } {
+        let video = format_probe()?
+        assert video.size == Size { width: 32, height: 16 }
+        assert video.transfer_709
+    }
+}
+
+test "time ordered PNG lookup retains decode ordinals and reports an explicit gap" {
+    provide { Media } {
+        let seq = sequence_probe(Atomic.new(false))?
+        assert seq.index.len() == 3 && seq.index.gaps() == 1
+        assert seq.index.at(3003) == .Some(Exposure { start: 3003, end: 5005, decode: 1 })
+        assert seq.size == Size { width: 1, height: 1 }
+        assert (try sequence_probe(Atomic.new(true))) is .Err(.Cancelled)
+    }
+}
+
+test "reject packet count mismatch, malformed signatures and oversized PNG before decoding" {
+    provide { Media } {
+        let images = Vec.new<Vec<u8>>()
+        let frame = [Frame { at: 0, duration: 1 }]
+        assert (try png_sequence(1, frame, images.view_of(), Atomic.new(false), 0)) is .Err(.InvalidImage)
+        let bytes = still(0)
+        bytes[16] = 1
+        assert (try png(bytes.view_of())) is .Err(.Limit)
+        bytes[0] = 0
+        assert (try png(bytes.view_of())) is .Err(.InvalidImage)
+        let bad: [u8; 8] = [0; 8]
+        assert (try h264(bad, bad)) is .Err(.InvalidVideo)
+    }
+}
+
+test "mid-sequence cancellation wins before the next malformed PNG" {
+    provide { Media } {
+        let images = Vec.new<Vec<u8>>()
+        images.push(still(16))
+        images.push(Vec.new<u8>())
+        let frames = [Frame { at: 0, duration: 1 }, Frame { at: 1, duration: 1 }]
+        let cancel = Atomic.new(false)
+        assert (try png_sequence(30, frames, images.view_of(), cancel, 1)) is .Err(.Cancelled)
+        assert cancel.load(.Acquire)
+        assert (try png_sequence(30, frames, images.view_of(), Atomic.new(false), 0)) is .Err(.InvalidImage)
+    }
+}

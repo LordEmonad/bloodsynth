@@ -1,0 +1,184 @@
+namespace session
+
+priv fn delivery_scene(path: str) -> Delivery {
+    Delivery {
+        start: -1, length: 7, head: 3, tail: 4, segment: 3, bwf: true,
+        clips: [
+            DeliveryClip { file: path.clone(), rights: "owned", at: 0, first: 2, length: 2, tail: 1, latency: 2 },
+            DeliveryClip { file: path.clone(), rights: "owned", bus: "room", at: 0, first: 2, length: 3, gain: 0.5 }
+        ]
+    }
+}
+
+test "signed compensated dry, room, master, handles, tail and deliberate silence survive BWF midnight splits and collection" {
+    provide { std.sys.Host } {
+        let base = scratch_archive()?
+        let path = "$base/original.wav"
+        let root = "$base/print"
+        let wav = pairs(48000)?.print_native()?
+        std.sys.Fs.write(path, wav)?
+        let d = delivery_scene(path)
+        let pre = check_delivery(d, true)?
+        assert pre.assets == 1 && pre.frames == 14 && pre.source_bytes == wav.len()
+        let r = deliver(d, root, true)?
+        assert r.frames == 14 && r.spans.len() == 6 && r.files.len() == 36
+        assert r.spans[0].reference == 4147199996 && r.spans[0].day == -1
+        assert r.spans[1].length == 1 && r.spans[2].start == 0 && r.spans[2].reference == 0
+        let bytes: u64 = 0
+        for file in r.files { bytes += file.bytes }
+        assert bytes == pre.audio_bytes
+        let first = std.sys.Fs.read("$root/master-1-bwf.wav")?
+        assert first.len() == bwf_length() + 18
+        assert std.bytes.load_u32_le(first.view_of(), 4).to_u64() == first.len() - 8
+        assert std.bytes.load_u32_le(first.view_of(), 12) == 0x74786562
+        assert std.bytes.load_u64_le(first.view_of(), 358) == 4147199996
+        assert std.bytes.load_u16_le(first.view_of(), 366) == 2
+        assert std.bytes.load_u16_le(first.view_of(), 432) == 32767
+        assert std.bytes.load_u24_le(first.view_of(), bwf_length()) == 0
+        let reopened = Source.open(first.view_of())?
+        assert reopened.rate() == 48000 && reopened.bits() == 24 && reopened.frames() == 3
+        assert (reopened.sample(2).left - 0.5f32).abs() < 0.0000002
+        let dry = Source.take(delivery_excerpt(root, "dry", 0, 14)?)?
+        let room = Source.take(delivery_excerpt(root, "room", 0, 14)?)?
+        let mix = Source.take(delivery_excerpt(root, "master", 0, 14)?)?
+        assert dry.attack() == .Some(2) && room.attack() == .Some(4)
+        assert mix.sample(4).left == 0.375 && mix.sample(4).right == -0.25
+        assert mix.sample(6).left == 0.0625 && mix.sample(6).right == -0.125
+        for i in 0..14 {
+            let s = mix.sample(i)
+            assert s.left == dry.sample(i).left + room.sample(i).left
+            assert s.right == dry.sample(i).right + room.sample(i).right
+            if i < 2 || i > 6 { assert s.left == 0.0 && s.right == 0.0 }
+        }
+        assert (try delivery_excerpt(root, "dry", 13, 2)) is .Err(.Range)
+        assert deliver(d, root, true)?.request == r.request
+        d.clips[0].gain = 0.6
+        assert (try deliver(d, root, true)) is .Err(.Exists)
+        std.sys.Fs.remove(path)?
+        assert verify_delivery(root)?.request == r.request
+        let timeline = std.json.decode<Delivery>(std.sys.Fs.read_text("$root/timeline.json")?)?
+        assert timeline.clips[0].file == timeline.clips[1].file && timeline.clips[0].file.starts_with("source-")
+        assert std.sys.Fs.read(std.path.join(root, timeline.clips[0].file))? == wav
+        let broken = std.sys.Fs.read("$root/room-2.wav")?
+        broken[58] ^= 1
+        std.sys.Fs.write("$root/room-2.wav", broken)?
+        assert (try verify_delivery(root)) is .Err(.Corrupt)
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "four hour synthetic sparse reassembly covers all signed spans and exact boundary samples without a huge file" {
+    provide { std.sys.Host } {
+        let base = scratch_archive()?
+        let path = "$base/tick.wav"
+        std.sys.Fs.write(path, pairs(48000)?.print_native()?)?
+        let duration = 4 * DELIVERY_HOUR
+        let d = Delivery { start: -23, length: duration, clips: [] }
+        let spans = d.spans()?
+        assert spans.len() == 5 && spans[0].length == 23 && spans[4].length == DELIVERY_HOUR - 23
+        for i in 1..spans.len() {
+            d.clips.push(DeliveryClip { at: spans[i].start - 1, first: 2, length: 3, file: path.clone(), rights: "owned" })
+        }
+        let f = delivery_plan(d, false)?
+        let t = tile()
+        let cursor = d.start
+        let counted: u64 = 0
+        for i in 0..spans.len() {
+            let part = spans[i]
+            assert part.start == cursor && part.reference + part.length <= DELIVERY_DAY
+            let header = delivery_header(part, false, "", "", "")
+            assert std.bytes.load_u32_le(header.view_of(), 54).to_u64() == 8 * part.length
+            if i > 0 && i < 4 { assert 8 * part.length == 1382400000 }
+            let end = cursor + part.length.to_i64()
+            // This fixture has impulses only in the first two and final frame
+            // of a part. Prove the entire untouched interior is outside every clip.
+            for c in d.clips { assert c.at + c.length.to_i64() <= cursor + 2 || c.at >= end - 1 }
+            fill_tile(f, cursor, 3, mut t)
+            if i > 0 {
+                assert t.dry[0] == 0.25 && t.dry[1] == -0.5
+                assert t.dry[2] == 0.125 && t.dry[3] == -0.25
+                counted += 2
+            }
+            assert t.dry[4] == 0.0
+            fill_tile(f, end - 1, 1, mut t)
+            if i < 4 { assert t.dry[0] == 0.5; counted += 1 }
+            cursor = end
+        }
+        assert cursor == d.start + 691200000 && counted == 12
+        assert f.plan.audio_bytes == 3 * (691200000 * 8 + 5 * 58)
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "preflight gate, interrupted publication and signed limits leave existing work untouched" {
+    provide { std.sys.Host } {
+        let base = scratch_archive()?
+        let path = "$base/source.wav"
+        let root = "$base/approved"
+        let d = delivery_scene(path)
+        assert (try deliver(d, root, false)) is .Err(.MissingMedia)
+        std.sys.Fs.write(path, pairs(44100)?.print_native()?)?
+        assert (try deliver(d, root, false)) is .Err(.SourceFormat)
+        std.sys.Fs.write(path, pairs(48000)?.print_native()?)?
+        d.clips[0].rights = ""
+        assert (try deliver(d, root, false)) is .Err(.MissingRights)
+        d.clips[0].rights = "print"
+        assert (try deliver(d, root, true)) is .Err(.MissingRights)
+        d.clips[0].version = "changed"
+        assert (try check_delivery(d, false)) is .Err(.ChangedMedia)
+        d.clips[0].version = ""
+        d.clips[0].gain = 3.1
+        assert (try deliver(d, root, false)) is .Err(.Clipping)
+        assert !std.sys.Fs.exists(root)? && std.sys.Fs.list(base)?.len() == 1
+        d.clips[0].gain = 1.0
+        let recovery = deliver(d, root, false)?
+        assert recovery.files.len() == 36
+        std.sys.Fs.remove(path)?
+        assert verify_delivery(root)?.request == recovery.request
+        d.start = std.i64.MAX
+        assert (try d.spans()) is .Err(.Range)
+        d.start = std.i64.MIN
+        assert (try d.spans()) is .Err(.Range)
+        d.head = 0
+        d.clips[0].at = std.i64.MIN
+        assert (try d.spans()) is .Err(.Range)
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "PCM24 dither, stereo payloads and float sample sums remain identical at irregular part boundaries" {
+    provide { std.sys.Host } {
+        let base = scratch_archive()?
+        let source = "$base/quiet.wav"
+        let bytes = Vec.new<u8>()
+        for i in 0..17461 {
+            bytes.push_u32_le((0.41 * std.f64.cos(0.032 * i.to_f64())).to_f32().to_bits())
+            bytes.push_u32_le((0.0000002 * std.f64.sin(0.012 * i.to_f64())).to_f32().to_bits())
+        }
+        std.sys.Fs.write(source, raw_wave(48000, 3, 32, bytes.view_of()))?
+        let d = Delivery { start: 200, length: 17461, bwf: true,
+            clips: [DeliveryClip { file: source.clone(), rights: "print", at: 200, length: 17461 }] }
+        let one = "$base/continuous"
+        let split = "$base/chopped"
+        assert deliver(d, one, false)?.spans.len() == 1
+        d.segment = 5397
+        let parts = deliver(d, split, false)?
+        assert parts.spans.len() == 4
+        for bus in 0..3 {
+            for bwf in [false, true] {
+                let head = if bwf { bwf_length() } else { 58u64 }
+                let expected = std.sys.Fs.read(std.path.join(one, delivery_name(0, bus, bwf)))?
+                let at = head
+                for index in 0..4 {
+                    let part = std.sys.Fs.read(std.path.join(split, delivery_name(index, bus, bwf)))?
+                    for i in head..part.len() {
+                        assert expected[at] == part[i]
+                        at += 1
+                    }
+                }
+                assert at == expected.len()
+            }
+        }
+        std.sys.Fs.remove_tree(base)?
+    }
+}

@@ -1,0 +1,176 @@
+/// Native-clock, deterministic stereo regions. Build the plan off the render thread.
+namespace resonance
+
+pub const SAMPLE_LIMIT: u64 = 2880000
+priv const OUTPUT_LIMIT: u64 = 5760000
+priv const SPEED_CLOCK: u64 = 96000
+
+@derive(Copy, Eq, Show)
+pub enum SampleError { Layout, Rate, TooLong, Nonfinite, Speed, Loop, Grain, Component, Null }
+
+@derive(Copy, Eq, Show)
+pub enum Treatment { Original, Loop, Grains, Transient, Partials, Residual, Rebuild }
+
+/// Frame numbers for grain length, output duration and crossfade are on the output clock.
+/// A missing crossfade requests a short default overlap. An explicit zero preserves a hard seam.
+pub struct Playback {
+    pub speed: f64 = 1.0
+    pub backwards: bool = false
+    pub loops: u64 = 2
+    pub crossfade: Option<u64> = .None
+    pub grain: Option<u64> = .None
+    pub duration: Option<u64> = .None
+    pub overlap: u64 = 4
+    pub spread: f64 = 1.0
+    pub freeze: Option<f64> = .None
+    pub seed: u64 = 41
+}
+
+pub struct SamplePlan {
+    priv kind: Treatment
+    priv rate: u32
+    priv frames: u64
+    priv bank: engine.RateBank
+    priv span: u64
+    priv blend: u64
+    priv length: u64
+    priv options: Playback
+    priv hop: u64
+    priv envelope: Vec<f64>
+}
+
+priv fn check_audio(data: [f32], rate: u32, limit: u64) fails { SampleError } {
+    if rate < 8000 || rate > 384000 { fail .Rate }
+    if data.len == 0 || data.len % 2 != 0 { fail .Layout }
+    if data.len / 2 > limit { fail .TooLong }
+    for x in data { if !x.is_finite() { fail .Nonfinite } }
+}
+
+/// Pass the same plan to every microphone pair. The time decisions depend only on
+/// the plan and absolute output frame. A re-ordered or repeated block is identical.
+pub fn SamplePlan.new(frames: u64, rate: u32, kind: Treatment, move p: Playback) -> SamplePlan fails { SampleError } {
+    if rate < 8000 || rate > 384000 { fail .Rate }
+    if frames == 0 { fail .Layout }
+    if frames > SAMPLE_LIMIT { fail .TooLong }
+    if !p.speed.is_finite() || p.speed < 0.25 || p.speed > 4.0 { fail .Speed }
+    let step = (p.speed * SPEED_CLOCK.to_f64()).round().to_u64()
+    let span = (frames * SPEED_CLOCK + step - 1) / step
+    let length = span
+    let blend: u64 = 0
+    let hop: u64 = 1
+    let envelope = Vec.new<f64>()
+    if kind == .Loop {
+        if p.loops < 2 || p.loops > 1024 { fail .Loop }
+        blend = p.crossfade ?? std.num.min(rate.to_u64() / 100, span / 4)
+        if blend > span / 2 || blend > rate.to_u64() { fail .Loop }
+        length += (p.loops - 1) * (span - blend)
+        for i in 0..blend {
+            envelope.push(0.5 - 0.5 * std.f64.cos(std.f64.PI * (i + 1).to_f64() / (blend + 1).to_f64()))
+        }
+    } else if kind == .Grains {
+        if p.overlap < 2 || p.overlap > 8 || !legal_control(p.spread) { fail .Grain }
+        if p.freeze is .Some(x) { if !legal_control(x) { fail .Grain } }
+        let grain = p.grain ?? std.num.min(rate.to_u64() / 12, std.num.max(p.overlap, span / 2))
+        if grain < p.overlap || grain > span || grain > 65536 { fail .Grain }
+        hop = (grain + p.overlap - 1) / p.overlap
+        length = p.duration ?? frames
+        if length == 0 { fail .Grain }
+        for i in 0..grain {
+            envelope.push(0.5 - 0.5 * std.f64.cos(TURN * (i.to_f64() + 0.5) / grain.to_f64()))
+        }
+    } else if kind != .Original { fail .Component }
+    if length > OUTPUT_LIMIT { fail .TooLong }
+    let .Some(bank) = engine.RateBank.new(step.to_u32(), SPEED_CLOCK.to_u32()) else { fail .Speed }
+    SamplePlan { kind, rate, frames, bank: move bank, span, blend, length, options: move p, hop, envelope: move envelope }
+}
+
+pub fn SamplePlan.length(p: SamplePlan) -> u64 { p.length }
+
+/// Validate a linked stereo lane once before scheduling blocks.
+pub fn SamplePlan.validate(p: SamplePlan, data: [f32], rate: u32) fails { SampleError } {
+    if rate != p.rate { fail .Rate }
+    if data.len != 2 * p.frames { fail .Layout }
+    check_audio(data, rate, SAMPLE_LIMIT)?
+}
+
+// Counter-based sequence. No mutable random state to drift between lanes or after a seek.
+@overflow(wrap)
+priv fn scatter(seed: u64, index: u64) -> f64 {
+    let x = seed + (index + 1) * 0x9e3779b97f4a7c15u64
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebu64
+    ((x ^ (x >> 31)) >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Report the chosen start in pitched, direction-adjusted frames, before windowing.
+/// Grain number overlap−1 begins at frame zero. Earlier windows supply the pre-roll.
+pub fn SamplePlan.grain_offset(p: SamplePlan, index: u64) -> Option<u64> {
+    if p.kind != .Grains || index > (p.length - 1) / p.hop + p.options.overlap - 1 { return .None }
+    let travel = p.span - p.envelope.len()
+    let last = (p.length - 1) / p.hop + p.options.overlap - 1
+    let t = index.to_f64() / last.to_f64()
+    let center = (p.options.freeze ?? std.num.min(1.0, t)) * travel.to_f64()
+    let radius = (std.num.min(travel, p.envelope.len() * 2)).to_f64() * p.options.spread
+    let low = std.num.max(0.0, center - radius)
+    let high = std.num.min(travel.to_f64(), center + radius)
+    .Some((low + (high - low) * scatter(p.options.seed, index)).round().to_u64())
+}
+
+priv fn pitched(p: SamplePlan, data: [f32], i: u64) -> engine.RateFrame {
+    p.bank.frame(data, 0, if p.options.backwards { p.span - 1 - i } else { i })
+}
+
+priv fn cloud(p: SamplePlan, data: [f32], i: u64) -> engine.RateFrame {
+    let left = 0.0
+    let right = 0.0
+    let sum = 0.0
+    let current = i / p.hop + p.options.overlap - 1
+    for k in 0..p.options.overlap {
+        let age = i % p.hop + k * p.hop
+        if age >= p.envelope.len() { break }
+        let start = p.grain_offset(current - k) ?? 0u64
+        let v = pitched(p, data, start + age)
+        let w = p.envelope[age]
+        left += v.left.to_f64() * w
+        right += v.right.to_f64() * w
+        sum += w
+    }
+    engine.RateFrame { left: (left / sum).to_f32(), right: (right / sum).to_f32() }
+}
+
+priv fn play_frame(p: SamplePlan, data: [f32], i: u64) -> engine.RateFrame {
+    if p.kind == .Grains { return cloud(p, data, i) }
+    if p.kind == .Original { return pitched(p, data, i) }
+    let period = p.span - p.blend
+    let pass = std.num.min(i / period, p.options.loops - 1)
+    let at = i - pass * period
+    let a = pitched(p, data, at)
+    if pass == 0 || at >= p.blend { return a }
+    let b = pitched(p, data, period + at)
+    let gain = p.envelope[at]
+    engine.RateFrame {
+        left: (a.left.to_f64() * gain + b.left.to_f64() * (1.0 - gain)).to_f32(),
+        right: (a.right.to_f64() * gain + b.right.to_f64() * (1.0 - gain)).to_f32()
+    }
+}
+
+/// Input must be the validated immutable lane. Reject malformed block bounds before writing.
+pub fn SamplePlan.render(p: SamplePlan, data: [f32], at: u64, mut output: [f32]) -> bool {
+    if data.len != 2 * p.frames || output.len % 2 != 0 || at > p.length || output.len / 2 > p.length - at {
+        return false
+    }
+    for i in 0..(output.len / 2) {
+        let v = play_frame(p, data, at + i)
+        output[2 * i] = v.left
+        output[2 * i + 1] = v.right
+    }
+    true
+}
+
+pub fn play_sample(data: [f32], rate: u32, kind: Treatment, move p: Playback) -> Vec<f32> fails { SampleError } {
+    let plan = SamplePlan.new(data.len / 2, rate, kind, move p)?
+    plan.validate(data, rate)?
+    let out = Vec.filled<f32>(2 * plan.length(), 0.0)
+    if !plan.render(data, 0, mut out.items.slice_mut(0, 2 * plan.length())) { fail .Layout }
+    out
+}

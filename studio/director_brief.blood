@@ -1,0 +1,239 @@
+/// Local Director plans are pure data. A question never writes, and no
+/// direction can read a path, dispatch playback or run untrusted source.
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DirectorPlan {
+    pub action: str
+    pub title: str
+    pub message: str
+    pub sheet: FoleySheet
+    pub goal: EarGoal = EarGoal {}
+    pub locked: Vec<str> = []
+}
+
+priv fn brief_decline(sheet: FoleySheet, message: str) -> DirectorPlan {
+    DirectorPlan { action: "unknown", title: "No change", message: message.clone(), sheet: sheet.clone() }
+}
+
+priv fn brief_selected(s: str) -> bool {
+    brief_has(s, "selected|selection|current layer|current cue|this layer|this cue|this hit")
+}
+
+priv fn brief_keep(s: str) -> bool {
+    brief_has(s, "keep|preserve|protect|lock the|leave|unchanged|except|without changing")
+}
+
+priv fn brief_editing(s: str, n: BriefNumbers) -> bool {
+    if brief_selected(s) || brief_keep(s) || n.nudge != 0 || n.layer.is_some() { return true }
+    if brief_has(s, "make it|give it|turn it|make this|make that|edit|change|make the tail|make the decay|variation|variant|variations|vary|another take|again|tweak|adjust|reduce|raise|lower|turn up|turn down|move|nudge|shift|pan|set|boost|shorten|lengthen|make the impact|more organic|less harsh") { return true }
+    brief_has(s, "louder|quieter|softer|heavier|bigger|wider|brighter|darker|warmer|deeper|higher|longer|shorter|thicker|stronger|more|less") && !brief_has(s, "new|create|build|design|a|an")
+}
+
+priv fn brief_index(s: str, n: BriefNumbers, selected: u64) -> Option<u64> {
+    if n.layer is .Some(i) { return .Some(i) }
+    if brief_selected(s) { return .Some(selected) }
+    if brief_has(s, "first layer|first cue") { return .Some(0) }
+    if brief_has(s, "second layer|second cue") { return .Some(1) }
+    if brief_has(s, "third layer|third cue") { return .Some(2) }
+    .None
+}
+
+priv fn brief_add(sheet: FoleySheet, selected: u64, s: str, n: BriefNumbers, b: BriefStyle, seed: u64) -> DirectorPlan {
+    let .Some(sound) = brief_sound(s) else { return brief_decline(sheet, "Name a sound to add, such as Glass, Brush or Sub drop.") }
+    let index = brief_first(sheet)
+    let at = sheet.cues[index].at.samples() ?? return brief_decline(sheet, "Check the sheet clock.")
+    if n.contact is .Some(t) { at = if n.absolute { t } else { sheet.start + t } }
+    else if brief_selected(s) {
+        if selected >= sheet.cues.len() { return brief_decline(sheet, "Select an existing layer.") }
+        at = sheet.cues[selected].at.samples() ?? return brief_decline(sheet, "Check the selected layer.")
+    }
+    at += n.nudge
+    let locks = Vec.new<str>()
+    for c in sheet.cues { locks.push(c.id.clone()) }
+    let suffix = sheet.cues.len() + 1
+    for _ in 0..513 {
+        let used = for c in sheet.cues { if c.id == "detail-$suffix" { break true } } else { false }
+        if !used { break }
+        suffix += 1
+    }
+    let v = SpotSound { id: "detail-$suffix", at: session.Time { ticks: at, scale: 48000 },
+        sound, length: if n.duration == 0 { 33792 } else { n.duration }, gain_db: -10.0, seed }
+    if at < sheet.start || at > sheet.start + sheet.frames.to_i64() || v.length > 1440000 {
+        return brief_decline(sheet, "Place the new layer inside the sheet and keep it under 30 seconds.")
+    }
+    brief_style_hit(mut v, b, seed, suffix, true)
+    if n.duration > 0 { v.length = n.duration }
+    let next = sheet.clone()
+    let detail = v.sound.clone()
+    if b.fixed { locks.push(v.id.clone()) }
+    next.cues.push(move v)
+    if !spot_valid(next) { return brief_decline(sheet, "The new layer must overlap the sheet and fit its cue budget.") }
+    DirectorPlan { action: "edit", title: "Add $detail", message: "Added $detail at sample $at. Earlier layers are protected.",
+        sheet: move next, locked: move locks, goal: b.goal }
+}
+
+priv fn brief_edit(sheet: FoleySheet, selected: u64, s: str, n: BriefNumbers, style: BriefStyle, seed: u64, refine: bool) -> DirectorPlan {
+    let variation = brief_has(s, "variation|variant|variations|variants|vary|another take|again|reinterpret|randomize|alternative|alternatives|different take|interpretation|interpretations")
+    let cut = n.db.is_none() && n.semitones.is_none() && n.duration == 0 && brief_has(s, "drop layer|cut layer")
+    let remove = cut || brief_has(s, "remove|delete")
+    if remove && brief_keep(s) {
+        return brief_decline(sheet, "Remove one layer per turn. Protect other layers with their IDs.")
+    }
+    let scope = brief_index(s, n, selected)
+    if scope is .Some(i) { if i >= sheet.cues.len() { return brief_decline(sheet, "That layer is outside this sheet.") } }
+    let keep = brief_keep(s)
+    let replace = brief_has(s, "replace|swap|change") && scope.is_some() && brief_has(s, "to|with|for") && !keep
+    let replacement = if replace { brief_sound(s) } else { Option<str>.None }
+    if brief_has(s, "replace|swap") && replacement.is_none() {
+        return brief_decline(sheet, "Try replace layer 2 with Glass.")
+    }
+    let set_level = brief_has(s, "set") && n.db.is_some()
+    if set_level {
+        let .Some(db) = n.db else { return brief_decline(sheet, "Set gain in dB.") }
+        if db > 6.0 { return brief_decline(sheet, "Use a gain from -96 dB through +6 dB.") }
+    }
+    let protect_one = keep && scope.is_some()
+    let attack = brief_has(s, "attack|impact|initial hit|first hit|transient|contact|onset|landing|hit")
+    let preserve_attack = keep && attack
+    let tail = brief_has(s, "decay|tail|release|after the hit|after the impact")
+    let anchor = brief_first(sheet)
+    let t = sheet.cues[anchor].at.samples() ?? return brief_decline(sheet, "Check the sheet clock.")
+    let named = if scope.is_none() && !attack && !tail && !brief_has(s, "less metallic|more metallic|make it metal") { brief_sound(s) } else { Option<str>.None }
+    let timing = n.nudge != 0 || n.contact.is_some()
+    let exact = replacement.is_some() || timing || n.duration != 0 || style.fixed || remove || style.pan.is_some()
+    let rescore = refine && !brief_active(style) && !timing && !variation && !remove && n.duration == 0
+    if keep && !protect_one && !preserve_attack && named.is_none() && !brief_has(s, "timing|time|sync|onsets") {
+        return brief_decline(sheet, "Specify a protected layer or say keep the initial impact.")
+    }
+    if !rescore && replacement.is_none() && !set_level && !remove && !variation && !brief_active(style) && n.duration == 0 && !timing {
+        return brief_decline(sheet, "Try darker, more organic, a variation, or refine to -20 LUFS.")
+    }
+    if (timing || remove) && scope.is_none() && !attack && named.is_none() && !tail && !brief_has(s, "everything|all|whole") {
+        return brief_decline(sheet, "Name a layer, select the contact, or specify all layers.")
+    }
+    let target = if n.contact is .Some(v) { if n.absolute { v } else { sheet.start + v } } else { t }
+    // Consecutive seeds also change the character of a requested alternate,
+    // independently of the small physical variations on each layer.
+    let contour = style
+    if variation && !brief_active(style) {
+        match seed % 5 {
+            0 => { contour.color = -0.26; contour.tune = -0.10; contour.force = 0.14 }
+            1 => { contour.length = 0.59; contour.color = 0.17; contour.tune = 0.12 }
+            2 => { contour.spread = 1.67; contour.length = 1.33; contour.force = -0.19 }
+            3 => { contour.organic = true; contour.tune = -0.07; contour.color = -0.16 }
+            _ => { contour.mechanical = true; contour.color = 0.12; contour.tune = 0.07 }
+        }
+    }
+    let limited = (!keep && (scope.is_some() || named.is_some() || attack)) || tail
+    let out = FoleySheet { start: sheet.start, frames: sheet.frames, cues: [] }
+    let locks = Vec.new<str>()
+    let count = 0u64
+    for i in 0..sheet.cues.len() {
+        let c = sheet.cues[i].clone()
+        let at = c.at.samples() ?? return brief_decline(sheet, "Check cue timing.")
+        let applies = true
+        if scope is .Some(k) { applies = if protect_one { i != k } else { i == k } }
+        else if named is .Some(sound) { applies = if keep { c.sound != sound } else { c.sound == sound } }
+        else if tail { applies = i != anchor && at >= t && c.sound != "Riser" }
+        else if attack && !keep { applies = i == anchor }
+        if preserve_attack && (i == anchor || ((at < t && tail) || c.sound == "Riser")) { applies = false }
+        if applies {
+            count += 1
+            if remove { continue }
+            if !rescore {
+                if replacement is .Some(voice) {
+                    c.sound = voice.clone()
+                    c.body = ""
+                    c.edge = ""
+                }
+                let original = c.gain_db
+                brief_style_hit(mut c, contour, seed, i, variation)
+                if set_level {
+                    if n.db is .Some(db) { c.gain_db = db }
+                } else if n.db.is_some() && (original + style.gain < -96.0 || original + style.gain > 6.0) {
+                    return brief_decline(sheet, "That gain change would exceed the layer range.")
+                }
+                if n.duration != 0 {
+                    if n.duration > 1440000 { return brief_decline(sheet, "Layer lengths are limited to 30 seconds.") }
+                    c.length = n.duration
+                }
+                if timing {
+                    let delta = if limited && !tail { target - at } else { target - t }
+                    let shift = if n.contact.is_some() { delta } else { 0i64 }
+                    let tick = at + n.nudge + shift
+                    if tick < sheet.start || tick > sheet.start + sheet.frames.to_i64() {
+                        return brief_decline(sheet, "Move the contact inside the sheet.")
+                    }
+                    c.at = session.Time { ticks: tick, scale: 48000 }
+                }
+            }
+        }
+        if !applies || exact { locks.push(c.id.clone()) }
+        out.cues.push(move c)
+    }
+    if count == 0 || out.cues.is_empty() || !spot_valid(out) {
+        return brief_decline(sheet, "No eligible layers, or the result would be outside this sheet.")
+    }
+    if !rescore && std.json.encode(out) == std.json.encode(sheet) { return brief_decline(sheet, "Those controls are already at the requested setting.") }
+    let goal = style.goal
+    if !refine && n.lufs.is_none() { goal.lufs = 0.0 }
+    let verb = if remove { "Removed" } else if rescore { "Listening to" } else { "Edited" }
+    let title = if remove { "Remove" } else if rescore { "Refine" } else if variation { "Alternate take" } else { "Adjust" }
+    let noun = if count == 1 { "layer" } else { "layers" }
+    let note = if timing { "Updated contact timing." } else { "Existing contact times kept." }
+    DirectorPlan { action: if rescore { "refine" } else { "edit" }, title, message: "$verb $count $noun. $note",
+        sheet: move out, locked: move locks, goal }
+}
+
+priv fn brief_create(s: str) -> bool {
+    brief_has(s, "create|build|design|new|make me|generate|synthesize|give me a|make a|make an")
+}
+
+pub fn director_plan(current: FoleySheet, selected: u64, brief: str, seed: u64) -> DirectorPlan {
+    if brief.len() > 3000 || brief.contains("\u{0}") { return brief_decline(current, "Use a text brief up to 3,000 bytes.") }
+    let s = brief_words(brief)
+    if brief_help(s) {
+        return DirectorPlan { action: "help", title: "Local directions", sheet: current.clone(),
+            message: "Try a cathedral collapsing underwater, a 4s airlock, a blizzard or a failing turbine. Then try darker, a variation or listen and refine." }
+    }
+    if brief_question(s, brief) || s == " listen " || s == " inspect " {
+        return DirectorPlan { action: "critique", title: "Listen", sheet: current.clone(),
+            message: "Measure the current sound. Leave every layer intact." }
+    }
+    if brief_has(s, "dont|never|do not|no|no changes|not|without|no edits|no change") && !s.contains(" without changing ") {
+        return brief_decline(current, "For protected edits, say keep the impact or keep layer 2.")
+    }
+    let .Some(n) = brief_numbers(s) else {
+        return brief_decline(current, "Check numerical values. Try 4 seconds, at 750 ms, layer 2, -3 dB or -18 LUFS.")
+    }
+    let style = brief_style(s, n)
+    let adding = brief_has(s, "add|insert|overlay|layer in") && !(n.db.is_some() && brief_sound(s).is_none())
+    let explicit = brief_create(s)
+    let refine = brief_has(s, "listen|refine|fix|polish|optimize|balance|rebalance|improve|master|normalize|clean up|smooth out|repair|tame") ||
+        n.lufs.is_some() || n.ceiling.is_some()
+    let request_edit = brief_has(s, "refine|normalize|polish|improve|repair|rebalance|fix|optimize") || brief_editing(s, n) || brief_has(s, "delete|remove|replace|variants|interpretation|interpretations|more natural|alternative|randomize|reinterpret|do it again")
+    if !adding && !brief_keep(s) && (!request_edit || explicit) && !brief_selected(s) && n.layer.is_none() {
+        if brief_scene(s) is .Some(scene) {
+            let .Some(sheet) = brief_sheet(scene, n, style, seed, brief_has(s, "right to left")) else {
+                return brief_decline(current, "Use a duration from 0.25 to 20 seconds with the contact inside it.")
+            }
+            let center = sheet.cues[brief_first(sheet)].at.samples() ?? 0i64
+            let count = sheet.cues.len()
+            let locks = Vec.new<str>()
+            if style.fixed { for c in sheet.cues { locks.push(c.id.clone()) } }
+            return DirectorPlan { action: "create", title: scene.title.clone(), sheet: move sheet,
+                message: "$count layers. Main contact at sample $center.", goal: style.goal, locked: move locks }
+        }
+    }
+    if !spot_valid(current) { return brief_decline(current, "Start with a new effect or a valid cue sheet.") }
+    if adding && brief_has(s, "kit impact|a sample|a recording|wav") {
+        return brief_decline(current, "Link recordings in your cue sheet before asking for a revision.")
+    }
+    if adding { return brief_add(current, selected, s, n, style, seed) }
+    if !explicit || request_edit || refine {
+        return brief_edit(current, selected, s, n, style, seed, refine)
+    }
+    brief_decline(current, "No local sound matched that brief. Try an airlock, footsteps, a storm, an impact or a flyby.")
+}

@@ -1,0 +1,100 @@
+namespace bloodsynth
+
+priv fn keeps_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  keeps list DIR                       Inspect committed takes and incomplete attempts\n")?
+    std.sys.Stdio.write_out("  keeps verify DIR TAKE                Reconstruct the entire Print and compare all frames\n")?
+    std.sys.Stdio.write_out("  keeps export DIR TAKE NEW.wav        Export current edit from the surviving Print\n")?
+    std.sys.Stdio.write_out("  keeps add DIR ID HEAD INPUT.wav      Keep a linked audio-only Print\n")?
+    std.sys.Stdio.write_out("  keeps trim DIR ID HEAD TAKE IN END   Trim once in original client frames\n")?
+    std.sys.Stdio.write_out("  keeps undo DIR ID HEAD               Undo one trim as a new revision\n")?
+    std.sys.Stdio.write_out("  keeps retry DIR PENDING_FILE         Retry a fully written pending revision\n")?
+    std.sys.Stdio.write_out("  keeps relink DIR ID HEAD TAKE WAV    Verify a moved Source or Shape WAV and save a linked copy\n")?
+    std.sys.Stdio.write_out("  keeps salvage DIR ID HEAD PENDING_FILE    Rescue a stale complete Print as a separate audio-only take\n")?
+    std.sys.Stdio.write_out("  keeps migrate DIR ID HEAD PROJECT INPUT.wav    Import a legacy project and Print\n")?
+}
+
+priv fn natural(s: str) -> u64 fails { session.KeepError } {
+    std.num.parse_u64(s) catch { _ => fail .Invalid }
+}
+
+priv fn keeps_apply(args: Vec<str>) -> str needs { std.sys.Fs } fails {
+    session.KeepError, std.sys.IoError, session.PcmError, UsageFault
+} {
+    if args.len() < 3 || args[2].trim().is_empty() { fail session.KeepError.Invalid }
+    let root = args[2]
+    let op = args[1]
+    let n = args.len()
+    if op == "list" && n == 3 {
+        let report = session.recover(root)?
+        return std.json.encode_pretty(report)
+    }
+    if (op == "verify" && n == 4) || (op == "export" && n == 5) {
+        let take = natural(args[3])?
+        let opened = session.open_keep(root, take)?
+        if op == "verify" { return studio.recall_label(studio.recall_status(opened)) }
+        let src = session.Source.take(move opened.wav)?
+        src.trim(opened.first, opened.end)?
+        let wave = src.print_native()?
+        pcm_save(args[4], wave.view_of())?
+        return "Exported ${src.length()} linked frames at ${src.rate()} Hz."
+    }
+    if op == "retry" && n == 4 {
+        let saved = session.retry_pending(root, args[3])?
+        return "Committed revision $saved"
+    }
+    if n < 5 { fail session.KeepError.Invalid }
+    let id = args[3]
+    let expected = natural(args[4])?
+    let rev = 0u64
+    if op == "undo" && n == 5 { rev = session.undo_keep(root, id, expected)? }
+    else if op == "trim" && n == 8 {
+        rev = session.trim_keep(root, id, expected, natural(args[5])?, natural(args[6])?, natural(args[7])?)?
+    } else if op == "relink" && n == 7 {
+        rev = session.relink_keep(root, id, expected, natural(args[5])?, args[6]) { o => studio.recall_status(o) }?
+    } else if op == "salvage" && n == 6 {
+        rev = session.salvage_keep(root, id, expected, args[5])?
+    } else if op == "add" && n == 6 {
+        let src = pcm_read(args[5])?
+        let wav = src.print_float(0)?
+        let item = session.Keep { request_id: id.clone(), expected, name: "Source / $id", start: 0, log: "", source: args[5].clone() }
+        rev = session.save_keep(root, item, wav.view_of())?
+    } else if op == "migrate" && n == 7 {
+        let src = pcm_read(args[6])?
+        let wav = src.print_float(0)?
+        rev = session.migrate_keep(root, id, expected, args[5], wav.view_of())?
+    } else { fail session.KeepError.Invalid }
+    "Committed revision $rev"
+}
+
+priv fn keeps_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 || args[1] == "--help" { keeps_help()?; return 0 }
+    let line = keeps_apply(args) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Keep I/O failed. Choose an available file or directory."); return 1u8 }
+        session.KeepError.Stale => {
+            if args[1] == "retry" {
+                std.sys.Stdio.eprintln("Archive advanced. Use keeps list and salvage a complete pending Print under a new ID.")
+            } else { std.sys.Stdio.eprintln("Stale archive revision or changed source. Check keeps list.") }
+            return 2u8
+        }
+        session.KeepError.ReusedRequest => { std.sys.Stdio.eprintln("Request already used for another edit."); return 2u8 }
+        session.KeepError.Pending | session.KeepError.DiskFull => { std.sys.Stdio.eprintln("Pending. Check storage and retry the same request."); return 1u8 }
+        session.KeepError.Corrupt => { std.sys.Stdio.eprintln("Incomplete archive. Open an earlier revision."); return 1u8 }
+        session.KeepError.InvalidPrint => {
+            if args[1] == "relink" {
+                std.sys.Stdio.eprintln("The source version or reconstructed Print did not match. The original take is unchanged.")
+            } else { std.sys.Stdio.eprintln("Invalid stereo Print.") }
+            return 2u8
+        }
+        session.KeepError.Unsupported => {
+            std.sys.Stdio.eprintln("Relink requires a linked Source or Shape recipe. Salvage requires a complete pending Save.")
+            return 2u8
+        }
+        session.KeepError.Missing => {
+            std.sys.Stdio.eprintln("Take, pending file or replacement source unavailable. Check keeps list.")
+            return 2u8
+        }
+        _ => { std.sys.Stdio.eprintln("Keep rejected. Check the selected take, WAV format and arguments."); return 2u8 }
+    }
+    std.sys.Stdio.write_out("$line\n")?
+    if line == "Gap" { 3u8 } else { 0u8 }
+}

@@ -1,0 +1,125 @@
+namespace studio
+
+test "Pilot Mix routes live FX, renders cropped project snapshots and an impulse through project roundtrip" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        doc.work.desks.session_cues = .Some(cue_model())
+        assert pilot_scene(mut doc,PilotStep { op: "mix.route", index: 0, input: "cues" })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.route", index: 1, input: "cues", values: [22200.0,15100.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.route", index: 2, input: "gesture" })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.impulse", input: "cues", values: [24130.0,3000.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.lane", index: 2, name: "gain", value: -10.0 })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.lane", index: 1, name: "pan", value: -0.28 })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.lane", index: 0, name: "send", value: 0.1 })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.master", name: "target", value: -21.0 })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.master", name: "ceiling", value: -2.2 })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.master", name: "duck", value: 6.0 })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.master", name: "decay", value: 1.6 })
+        assert !pilot_scene(mut doc,PilotStep { op: "mix.master", name: "duck", value: 24.1 })
+        assert !pilot_scene(mut doc,PilotStep { op: "mix.lane", index: 3, name: "gain", value: 0.0 })
+        assert !pilot_scene(mut doc,PilotStep { op: "mix.impulse", input: "cues", values: [24130.0,144001.0] })
+        assert !pilot_scene(mut doc,PilotStep { op: "mix.route", index: 1, input: "/tmp/arbitrary.wav" })
+        let .Some(b) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(replay) = project_decode(b.view_of(),"") else { assert false; return }
+        let .Some(m) = replay.work.desks.session_mix else { assert false; return }
+        assert m.source == 1 && m.lanes[1].audio.len() == 30200 && m.lanes[2].gain == -10.0
+        assert m.impulse.len() == 6000 && m.duck == 6.0 && m.ceiling == -2.2 && m.target == -21.0
+        let .Some(first) = pilot_mix_render(doc) else { assert false; return }
+        let .Some(second) = pilot_mix_render(replay) else { assert false; return }
+        assert !first.is_empty() && first == second
+        assert pilot_scene(mut doc,PilotStep { op: "cue.set", index: 1, name: "gain", value: -38.0 })
+        let .Some(changed) = pilot_mix_render(doc) else { assert false; return }
+        assert changed != first
+        assert pilot_scene(mut doc,PilotStep { op: "mix.impulse", input: "clear" })
+        assert pilot_scene(mut doc,PilotStep { op: "mix.route", index: 2, input: "clear" })
+    }
+}
+
+test "Pilot maps existing linked bodies and edges without letting a model supply a filesystem path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-pilot-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bytes = recipe_input()
+        assert shot_save_file(std.path.join(tmp.path(),"body.wav"),bytes.view_of())
+        assert shot_save_file(std.path.join(tmp.path(),"edge.wav"),bytes.view_of())
+        let d = cue_model()
+        d.root = tmp.path().clone()
+        d.sheet.cues[1].sound = "Sample"
+        d.sheet.cues[1].body = "body.wav"
+        d.sheet.cues[2].sound = "Sample"
+        d.sheet.cues[2].body = "edge.wav"
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        doc.work.desks.session_cues = .Some(move d)
+        assert !pilot_scene(mut doc,PilotStep { op: "cue.link", index: 3, input: "../body.wav", values: [1.0] })
+        assert !pilot_scene(mut doc,PilotStep { op: "cue.link", index: 3, values: [0.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "cue.link", index: 3, values: [1.0,2.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "cue.copy", index: 3, name: "reflection", values: [55000.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "cue.set", index: 3, name: "sound", input: "Vent" })
+        let .Some(c) = doc.work.desks.session_cues else { assert false; return }
+        assert c.sheet.cues[3].body.is_empty() && c.sheet.cues[3].edge.is_empty()
+        let hit = c.sheet.cues[4]
+        assert hit.sound == "Kit impact" && hit.body == "body.wav" && hit.edge == "edge.wav"
+        assert (try spot_mix(c.sheet,c.root)).is_ok()
+    }
+}
+
+test "Pilot builds physical Foley layers, repositions and syncs frame-accurately, and validates every source name" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        assert pilot_scene(mut doc,PilotStep { op: "cue.new", name: "hit", input: "Impact", value: 192000.0,
+            values: [4800.0,28000.0,-7.0,0.21,0.33,0.74,0.88,91.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "cue.add", name: "approach", input: "Riser", values: [4800.0,3500.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "cue.sync", name: "all", text: "hit", values: [17.0,24000.0,1001.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "space.path", text: "hit", values: [-110.0,22.0,2.0,125.0,13.0,3.0,0.57] })
+        assert pilot_scene(mut doc,PilotStep { op: "cue.copy", name: "echo", values: [68100.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "space.lfe", index: 2, value: 0.03 })
+        assert pilot_scene(mut doc,PilotStep { op: "cue.set", index: 2, name: "gain", value: -21.0 })
+        let .Some(c) = doc.work.desks.session_cues else { assert false; return }
+        assert c.sheet.cues[0].at.samples()? == 34034 && spot_first(c.sheet.cues[1])? == 30534
+        assert c.sheet.cues[0].seed == 91 && c.sheet.cues[2].gain_db == -21.0
+        let paths = game_layout(c.sheet,c.layout)?
+        assert paths.paths[2].start == paths.paths[0].start && paths.paths[2].lfe == 0.03 && paths.paths[0].lfe == 0.57
+        let .Some(snapshot) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        for p in [PilotStep { op: "cue.set", index: 1, name: "length", value: 129.5 },
+            PilotStep { op: "cue.add", input: "Sample", name: "file" }, PilotStep { op: "cue.add", input: "Rainfall", name: "../bad" },
+            PilotStep { op: "cue.add", input: "Vent", name: "hit" }, PilotStep { op: "space.lfe", value: 1.1 },
+            PilotStep { op: "cue.set", index: 1, name: "pitch", value: -0.1 }, PilotStep { op: "cue.sync", values: [5.0,24000.0,0.0] }] {
+            assert !pilot_scene(mut doc,p)
+        }
+        let .Some(held) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        assert held == snapshot
+        assert pilot_scene(mut doc,PilotStep { op: "cue.remove", text: "echo" })
+        let guide = pilot_scene_guide()
+        for i in 0..SPOT_COUNT {
+            let sound = spot_name(i)
+            assert pilot_scene(mut doc,PilotStep { op: "cue.set", name: "sound", input: sound.clone() }) == spot_generated(i)
+            if spot_generated(i) { assert guide.contains(sound) }
+        }
+    }
+}
+
+test "Pilot keeps picture guide timestamps, clip automation and independent imported sound through persistence" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        doc.work.desks.session_cues = .Some(cue_model())
+        let c = Cut { total: 96000, end: 96000, room: [], dry: [], rights: true }
+        c.guide.frames.push(picture.GuideFrame { pts: session.Time { ticks: 37, scale: 60 },
+            at: 29600, end: 30400, pixels: Vec.filled(14400,32u8) })
+        doc.work.field.cut = .Some(move c)
+        assert pilot_scene(mut doc,PilotStep { op: "arrange.set", name: "contact", values: [0.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "cue.sync", input: "shape", index: 1, values: [0.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "arrange.range", values: [20.0,76012.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "arrange.load", input: "cues", value: 12000.0, values: [20000.0,5000.0] })
+        assert pilot_scene(mut doc,PilotStep { op: "arrange.motion", values: [0.0,0.2,0.4,1.0,1.0,0.0] })
+        assert !pilot_scene(mut doc,PilotStep { op: "arrange.motion", values: [0.0,0.0,0.0,0.5] })
+        assert !pilot_scene(mut doc,PilotStep { op: "arrange.set", name: "contact", values: [1.0] })
+        assert !pilot_scene(mut doc,PilotStep { op: "arrange.set", name: "duration", value: 60000.0 })
+        let .Some(bytes) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(replay) = project_decode(bytes.view_of(),"") else { assert false; return }
+        let .Some(d) = replay.work.field.cut else { assert false; return }
+        assert d.extra_cue == 12000 && d.extra.len() == 10000 && d.motion.len() == 3 && d.cue == 29600
+        assert d.start == 20 && d.end == 76012 && !d.rights && d.guide.frames.len() == 1
+        let .Some(cues) = replay.work.desks.session_cues else { assert false; return }
+        assert cues.sheet.cues[1].at.samples()? == 29600
+    }
+}

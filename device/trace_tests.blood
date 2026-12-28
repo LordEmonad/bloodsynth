@@ -1,0 +1,116 @@
+namespace device
+
+test "discovery rejects missing default and malformed variable properties" {
+    let r = Reply { status: 0, bytes: 4 }
+    assert has_default(r, 1) && !has_default(r, 0)
+    assert !has_default(Reply { status: -50, bytes: 4 }, 1)
+    assert !has_default(Reply { status: 0, bytes: 0 }, 1)
+    assert bounded_table(12, 4) && bounded_table(0, 4)
+    assert bounded_table(56 * 12, 56) && !bounded_table(57, 56)
+    assert !bounded_table(1_048_580, 4) && !bounded_table(56, 0)
+    assert range_ok(44100.0, 48000.0) && !range_ok(48000.0, 44100.0)
+    assert !range_ok(0.0, 0.0)
+}
+
+test "observer refuses a missing context, pre-existing unit, unmuted unit or a missing buffer" {
+    provide { Output } {
+        let busy = Live { unit: 1 }
+        assert !busy.open_muted() && !busy.settled() && busy.snapshot().coherent == 0
+        assert measured_render(.None, .None, .None, 0, 128, .None) == BAD_LAYOUT
+        for muted in [false, true] {
+            let .Some(c) = init_context(48000.0, 128, 1, muted) else { assert false }
+            defer Output.release(c)
+            let live = Live { context: .Some(c) }
+            assert measured_render(.Some(c), .None, .None, 0, 128, .None) == BAD_LAYOUT
+            let t = live.snapshot()
+            assert !live.settled()
+            if muted {
+                assert t.coherent == 1 && t.faults == 1 && t.callbacks == 0
+            } else {
+                assert t.coherent == 0
+            }
+        }
+    }
+}
+
+test "measured ABI preserves silence, snapshots safely and waits through the last fade" {
+    provide { Output, std.Unsafe } {
+        let .Some(c) = init_context(48000.0, 128, 1, true) else { assert false }
+        defer Output.release(c)
+        let .Some(list) = Output.allocate(1, 24) else { assert false }
+        defer Output.release(list)
+        let .Some(data) = Output.allocate(130, 4) else { assert false }
+        defer Output.release(data)
+        std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+        std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8).write(Plane { channels: 1, bytes: 512, data: data.raw() + 4 })
+        let samples = std.ffi.MutPtr.from_raw<u32>(data.raw())
+        for i in 0..130 { samples.write_at(i, 99) }
+        let h = Live { context: .Some(c) }
+        assert !h.settled() && !all_silent(list.raw())
+        assert h.pulse(0.7, 0.2, 0.8)
+        for i in 0..3 {
+            if i == 1 { h.damp() }
+            assert measured_render(.Some(c), .None, .None, 0, 128, .Some(list)) == 0
+            assert all_silent(list.raw()) && samples.read() == 99 && samples.read_at(129) == 99
+            assert h.settled() == (i == 2)
+        }
+        let t = h.snapshot()
+        assert t.callbacks == 3 && t.frames == 384 && t.first_frames == 128
+        assert t.muted == 1 && t.coherent == 1 && t.energized == 1 && t.nonzero == 0
+        assert t.foreign == 0 && t.thread_changes == 0 && t.faults == 0 && !restart_ok(t)
+        assert t.allocs == 0 && t.first_allocs == 0 && t.copies == 0
+        assert t.peak_ns >= t.first_ns && t.peak_ns >= t.later_peak_ns
+        assert t.cutoff == t.ack && t.submitted == 1 && t.retired == 1
+        assert h.pulse(0.5, -0.1, 0.8) && !h.settled()
+        put_word(c.raw(), SEQUENCE, 7)
+        assert h.snapshot().coherent == 0
+    }
+}
+
+test "first and subsequent costs, overhead counters and exact period budget are distinct" {
+    provide { Output } {
+        let .Some(c) = init_context(48000.0, 128, 1, true) else { assert false }
+        defer Output.release(c)
+        let h = Live { context: .Some(c) }
+        let b = c.raw()
+        record(b, 48, 100, 1_000_000, 3, 1)
+        record(b, 96, 1_000_100, 2_000_001, 4, 0)
+        record(b, 48, 3_000_100, 20, 0, 2)
+        let t = h.snapshot()
+        assert t.first_ns == 1_000_000 && t.later_peak_ns == 2_000_001 && t.peak_ns == 2_000_001
+        assert t.gap_min_ns == 1_000_000 && t.gap_max_ns == 2_000_000
+        assert t.late == 1 && t.first_allocs == 3 && t.allocs == 7 && t.copies == 3
+        assert t.first_frames == 48 && t.min_frames == 48 && t.max_frames == 96
+    }
+}
+
+test "native allocation counters see a deliberately allocated control buffer" {
+    let before = std.perf.heap_allocs()
+    let data = Vec.filled<u64>(2_048, 13)
+    let after = std.perf.heap_allocs()
+    assert before < after && data[2_047] == 13
+}
+
+test "ordinary startup withholds the first complete span and rejects stalls and faults" {
+    provide { Output, std.Unsafe } {
+        let .Some(c) = init_context(48000.0, 128, 1, false) else { assert false }
+        defer Output.release(c)
+        let .Some(list) = Output.allocate(1, 24) else { assert false }
+        defer Output.release(list)
+        let .Some(data) = Output.allocate(128, 4) else { assert false }
+        defer Output.release(data)
+        std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+        std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8).write(Plane { channels: 1, bytes: 512, data: data.raw() })
+        let b = c.raw()
+        put_word(b, WARM, 1)
+        assert await_prime(b, 0) == -3
+        // Deliberately inject a pre-start strike into this synthetic host.
+        let h = Live { context: .Some(c) }
+        assert h.pulse(0.7, 0.2, 0.8)
+        assert checked_span(c, list) == 0 && all_silent(list.raw())
+        assert take_word(b, ENERGIZED) == 1 && await_prime(b, 0) == 0
+        assert checked_span(c, list) == 0 && !all_silent(list.raw())
+        put_word(b, FAULT, 1)
+        assert await_prime(b, 0) == BAD_LAYOUT
+    }
+}

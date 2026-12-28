@@ -1,0 +1,230 @@
+/// Offline resynthesis. The patch never contains a playable excerpt. Every
+/// sample comes from the phase-continuous oscillators and seeded filter bank.
+namespace studio
+
+@derive(Copy)
+priv struct DnaVoice {
+    hz: f64 = 0.0
+    gain: f64 = 0.0
+    phase: f64 = 0.0
+}
+
+priv struct DnaBand {
+    a: f64
+    b: f64
+    k: f64
+    y1: f64 = 0.0
+    y2: f64 = 0.0
+    z1: f64 = 0.0
+    z2: f64 = 0.0
+    gain: f64 = 0.0
+    target: f64 = 0.0
+    color: f64
+}
+
+priv fn dna_tilt(hz: f64, color: f64) -> f64 {
+    std.num.clamp(std.f64.pow(hz / 1000.0, color * 0.5), 0.15, 5.0)
+}
+
+priv fn dna_filters(c: DnaControls) -> Vec<DnaBand> {
+    let edges = dna_edges()
+    let bank = Vec.with_capacity<DnaBand>(DNA_BANDS)
+    for k in 0..DNA_BANDS {
+        let f = std.f64.sqrt(edges[k] * edges[k + 1])
+        let w = TAU * f / 48000.0
+        let alpha = std.f64.sin(w) * (edges[k + 1] - edges[k]) / (2.0 * f)
+        // Bandpass with zeros at DC and Nyquist. Compensate its white-noise
+        // gain for a uniform excitation of variance 1/3.
+        bank.push(DnaBand { a: 2.0 * std.f64.cos(w) / (1.0 + alpha),
+            b: (1.0 - alpha) / (1.0 + alpha), k: std.f64.sqrt(3.0 * alpha / (1.0 + alpha)),
+            color: dna_tilt(f, c.brightness) })
+    }
+    bank
+}
+
+priv fn dna_level(s: DnaSlice) -> f64 {
+    let sum = 0.0
+    for q in s.shape {
+        let x = dna_value(q)
+        sum += x * x
+    }
+    std.f64.sqrt(sum / 8.0)
+}
+
+priv fn dna_lerp(a: f64, b: f64, x: f64) -> f64 {
+    if x == 0.0 { return a }
+    if x == 1.0 { return b }
+    a + (b - a) * x
+}
+
+priv fn dna_voices(a: DnaSlice, b: DnaSlice, x: f64, c: DnaControls, index: u64,
+    old: Vec<DnaVoice>, mut next: Vec<DnaVoice>, mut samples: [f64])
+{
+    let used = [false; 8]
+    let ratio = std.f64.pow(2.0, c.pitch / 12.0)
+    for j in 0..std.num.max(a.hz10.len(), b.hz10.len()) {
+        let fa = if j < a.hz10.len() { a.hz10[j] } else { b.hz10[j] }
+        let fb = if j < b.hz10.len() { b.hz10[j] } else { fa }
+        let g1 = if j < a.peaks.len() { dna_value(a.peaks[j]) } else { 0.0 }
+        let g2 = if j < b.peaks.len() { dna_value(b.peaks[j]) } else { 0.0 }
+        let gain = dna_lerp(g1, g2, x)
+        if gain < 0.00001 { continue }
+        // Interpolate in pitch space. At 50% an octave pair meets six
+        // semitones above the lower source, rather than playing both notes.
+        let f = dna_lerp(fa.to_f64().ln(), fb.to_f64().ln(), x).exp() * 0.1 * ratio
+        if f >= 22500.0 || f < 12.0 { continue }
+        let amp = gain * 1.4142135623730951 * dna_tilt(f, c.brightness) *
+            std.num.clamp((22500.0 - f) / 1500.0, 0.0, 1.0)
+        let best = old.len()
+        let error = 0.14
+        for i in 0..old.len() {
+            if used[i] { continue }
+            let diff = (old[i].hz - f).abs() / std.num.max(f, old[i].hz)
+            if diff < error { error = diff; best = i }
+        }
+        let start = DnaVoice { hz: f, gain: if index == 0 { amp } else { 0.0 },
+            phase: (std.rand.splitmix_word(c.seed, index * 8 + j) >> 32).to_f64() / 4294967296.0 }
+        if best < old.len() { used[best] = true; start = old[best] }
+        let phase = start.phase
+        for i in 0..samples.len {
+            let t = i.to_f64() / samples.len.to_f64()
+            samples[i] += audio.fast_sin01(phase.to_f32()).to_f64() * dna_lerp(start.gain, amp, t)
+            phase += dna_lerp(start.hz, f, t) / 48000.0
+            if phase >= 1.0 { phase -= 1.0 }
+        }
+        next.push(DnaVoice { hz: f, gain: amp, phase })
+    }
+    for j in 0..old.len() {
+        if used[j] { continue }
+        let v = old[j]
+        for i in 0..samples.len {
+            samples[i] += audio.fast_sin01(v.phase.to_f32()).to_f64() * v.gain * (1.0 - i.to_f64() / samples.len.to_f64())
+            v.phase += v.hz / 48000.0
+            if v.phase >= 1.0 { v.phase -= 1.0 }
+        }
+    }
+}
+
+priv fn dna_profile_peak(p: DnaProfile) -> u64 {
+    let strongest = 0.0
+    let at = 0u64
+    for i in 0..p.slices.len() {
+        let rms = dna_level(p.slices[i])
+        if rms > strongest { strongest = rms; at = i }
+    }
+    at * DNA_HOP
+}
+
+priv fn dna_slice_at(p: DnaProfile, time: u64, span: u64) -> u64 {
+    std.num.min(p.slices.len() - 1, time * p.frames / span / DNA_HOP)
+}
+
+priv fn dna_sound(a: DnaProfile, b: DnaProfile, c: DnaControls) -> Vec<f32> {
+    let mix = c.morph
+    let span = dna_lerp(a.frames.to_f64(), b.frames.to_f64(), mix).round().to_u64()
+    let peak = dna_lerp(dna_profile_peak(a).to_f64(), dna_profile_peak(b).to_f64(), mix)
+    let frames = (peak + (span.to_f64() - peak) * c.decay).round().to_u64()
+    let pcm = Vec.with_capacity<f32>(frames * 2)
+    let bank = dna_filters(c)
+    let rng = std.rand.seeded(c.seed)
+    let last = Vec.with_capacity<DnaVoice>(DNA_TONES)
+    let next = Vec.with_capacity<DnaVoice>(DNA_TONES)
+    let x1 = 0.0
+    let x2 = 0.0
+    let y1 = 0.0
+    let y2 = 0.0
+    let slow = 0.0
+    let prev = 0.0
+    let prior_edge = 0.0
+    let prior_pan = 0.0
+    let max_sample = 0.0
+    let first = 0u64
+    let side = c.width * 0.55
+    let mid = std.f64.sqrt(1.0 - side * side)
+    while first < frames {
+        let time = if first.to_f64() <= peak { first } else {
+            (peak + (first.to_f64() - peak) / c.decay).to_u64()
+        }
+        let l = a.slices[dna_slice_at(a, time, span)]
+        let r = b.slices[dna_slice_at(b, time, span)]
+        let count = std.num.min(DNA_HOP, frames - first)
+        let tones = [0.0f64; 480]
+        next.clear()
+        dna_voices(l, r, mix, c, first / DNA_HOP, last, mut next, mut tones[0..count])
+        last.clear()
+        for item in next { last.push(item) }
+        let level_l = dna_level(l) * a.peak
+        let level_r = dna_level(r) * b.peak
+        let pan = dna_lerp(l.pan.to_f64(), r.pan.to_f64(), mix) * 0.001
+        if first == 0 { prior_pan = pan }
+        for k in 0..DNA_BANDS {
+            bank[k].target = dna_lerp(dna_value(l.bands[k]), dna_value(r.bands[k]), mix) * bank[k].color
+            if first == 0 { bank[k].gain = bank[k].target }
+        }
+        let level = 0.0
+        let edge = 0.0
+        for i in 0..count {
+            let t = i.to_f64() / count.to_f64()
+            if i % 60 == 0 {
+                let j = i / 60
+                let fine = dna_lerp(dna_value(l.shape[j]) * a.peak, dna_value(r.shape[j]) * b.peak, mix)
+                let broad = dna_lerp(level_l, level_r, mix)
+                edge = std.num.clamp((fine - 1.4 * slow) / std.num.max(fine, 1e-10), 0.0, 1.0)
+                edge = std.num.max(edge, prior_edge * 0.75)
+                level = dna_lerp(broad, fine, edge)
+                if fine == 0.0 { level = 0.0 }
+                slow += 0.14 * (fine - slow)
+            }
+            let x = rng.range_f64(-1.0, 1.0)
+            let y = rng.range_f64(-1.0, 1.0)
+            let noise = 0.0
+            let width = 0.0
+            for k in 0..DNA_BANDS {
+                let f = bank[k]
+                let u = f.k * (x - x2) + f.a * f.y1 - f.b * f.y2
+                let v = f.k * (y - y2) + f.a * f.z1 - f.b * f.z2
+                let gain = dna_lerp(f.gain, f.target, t)
+                noise += gain * u
+                width += gain * v
+                let hist = f.y1
+                let z = f.z1
+                bank[k].y2 = hist
+                bank[k].y1 = u
+                bank[k].z2 = z
+                bank[k].z1 = v
+            }
+            x2 = x1
+            x1 = x
+            y2 = y1
+            y1 = y
+            let dt = ((i % 60) + 1).to_f64() / 60.0
+            let attack = dna_lerp(prior_edge, edge, dt)
+            let tonal = dna_lerp(c.tone, c.transient, attack)
+            let airy = dna_lerp(c.noise, c.transient, attack)
+            let env = dna_lerp(prev, level, dt) * std.num.min(1.0, (frames - 1 - first - i).to_f64() / 144.0)
+            if i % 60 == 59 { prev = level; prior_edge = edge }
+            let center = tonal * tones[i] + airy * mid * noise
+            let offset = airy * side * width
+            let balance = std.num.clamp(dna_lerp(prior_pan, pan, t), -1.0, 1.0)
+            let left = (center + offset) * env * std.f64.sqrt(1.0 - balance)
+            let right = (center - offset) * env * std.f64.sqrt(1.0 + balance)
+            max_sample = std.num.max(max_sample, std.num.max(left.abs(), right.abs()))
+            pcm.push(left.to_f32())
+            pcm.push(right.to_f32())
+        }
+        for k in 0..DNA_BANDS { bank[k].gain = bank[k].target }
+        prior_pan = pan
+        first += count
+    }
+    if max_sample > 0.80 {
+        let trim = (0.80 / max_sample).to_f32()
+        for v in mut pcm { v *= trim }
+    }
+    pcm
+}
+
+pub fn dna_render(p: DnaPatch) -> Option<Vec<f32>> {
+    if !dna_valid(p) { return .None }
+    if p.b is .Some(b) { return .Some(dna_sound(p.a, b, p.controls)) }
+    .Some(dna_sound(p.a, p.a, p.controls))
+}

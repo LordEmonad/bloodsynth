@@ -1,0 +1,197 @@
+/// Bounded offline ridge fitting. Conjugate bins share one mask, both mics retain
+/// their own complex coefficients. An opposed microphone pair cannot cancel the detector.
+namespace resonance
+
+priv const WINDOW: u64 = 1024
+priv const HOP: u64 = 256
+
+@derive(Copy)
+priv struct Bin { re: f64 = 0.0, im: f64 = 0.0 }
+
+priv fn fft(mut x: Vec<Bin>, roots: Vec<Bin>, inverse: bool) {
+    let j: u64 = 0
+    for i in 1..WINDOW {
+        let bit = WINDOW / 2
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if j > i {
+            let tmp = x[i]
+            x[i] = x[j]
+            x[j] = tmp
+        }
+    }
+    let half: u64 = 1
+    while half < WINDOW {
+        let step = WINDOW / (2 * half)
+        let base: u64 = 0
+        while base < WINDOW {
+            for k in 0..half {
+                let a = base + k
+                let b = a + half
+                let w = roots[k * step]
+                let s = if inverse { w.im } else { -w.im }
+                let r = x[b].re * w.re - x[b].im * s
+                let t = x[b].im * w.re + x[b].re * s
+                let p = x[a]
+                x[a] = Bin { re: p.re + r, im: p.im + t }
+                x[b] = Bin { re: p.re - r, im: p.im - t }
+            }
+            base += 2 * half
+        }
+        half *= 2
+    }
+}
+
+/// Frame is the analysis center on the input clock. IDs are local to one fit.
+@derive(Copy)
+pub struct Ridge {
+    pub id: u64
+    pub frame: u64
+    pub hz: f64
+    pub amplitude: f64
+}
+
+@derive(Copy)
+priv struct Peak {
+    bin: f64 = 0.0
+    power: f64 = 0.0
+    drift: f64 = 0.0
+    id: u64 = 0
+    age: u64 = 0
+}
+
+priv fn power(b: Bin) -> f64 { b.re * b.re + b.im * b.im }
+
+// Keep at most 16 simultaneous ridges. Reject broad noise via a local guard band
+// and measure the peak between bins with a parabola on the log-power spectrum.
+priv fn peaks(left: Vec<Bin>, right: Vec<Bin>, mut list: Vec<Peak>) {
+    list.clear()
+    let energy: [f64; 513] = [0.0; 513]
+    let high = 0.0
+    for i in 0..513 {
+        energy[i] = power(left[i]) + power(right[i])
+        high = std.num.max(high, energy[i])
+    }
+    for i in 2..511 {
+        let v = energy[i]
+        if v <= high * 0.00001 || v <= energy[i - 1] || v < energy[i + 1] { continue }
+        let background = 0.0
+        for j in 3..9 {
+            let low = if i < j { 0u64 } else { i - j }
+            background += energy[low] + energy[std.num.min(512u64, i + j)]
+        }
+        if v <= background { continue }
+        let a = std.f64.ln(energy[i - 1] + 1e-100)
+        let b = std.f64.ln(v + 1e-100)
+        let c = std.f64.ln(energy[i + 1] + 1e-100)
+        let bend = a - 2.0 * b + c
+        let shift = if bend < -1e-12 { 0.5 * (a - c) / bend } else { 0.0 }
+        let p = Peak { bin: i.to_f64() + std.num.clamp(shift, -0.5, 0.5), power: v }
+        if list.len() < 16 { list.push(p) }
+        else {
+            let weakest: u64 = 0
+            for k in 1..16 { if list[k].power < list[weakest].power { weakest = k } }
+            if v > list[weakest].power { list[weakest] = p }
+        }
+    }
+}
+
+// A ridge needs a match in a second window to enter the tonal stem.
+// Pair to extrapolated frequency, then favor close level. Never share a predecessor.
+priv fn follow(mut list: Vec<Peak>, prev: Vec<Peak>, mut mask: [f64], mut result: Vec<Ridge>,
+    frame: u64, rate: u32, window_end: u64)
+{
+    let used: [bool; 16] = [false; 16]
+    for i in 0..list.len() {
+        let peak = list[i]
+        let best: u64 = 16
+        let score = 2.75
+        for j in 0..prev.len() {
+            if used[j] { continue }
+            let q = prev[j]
+            let cost = (peak.bin - q.bin - q.drift).abs() + 0.20 * (peak.power - q.power).abs() / (peak.power + q.power)
+            if cost < score { score = cost; best = j }
+        }
+        if best == 16 {
+            peak.id = (window_end / HOP) * 16 + i
+            peak.age = 1
+        } else {
+            used[best] = true
+            let q = prev[best]
+            peak.id = q.id
+            peak.age = q.age + 1
+            peak.drift = 0.35 * q.drift + 0.65 * (peak.bin - q.bin)
+            result.push(Ridge {
+                frame, id: peak.id, hz: peak.bin * rate.to_f64() / WINDOW.to_f64(),
+                amplitude: 4.0 * std.f64.sqrt(peak.power) / WINDOW.to_f64()
+            })
+            let center = peak.bin.round().to_u64()
+            for bin in (center - 2)..(center + 3) {
+                let d = (bin.to_f64() - peak.bin).abs()
+                let weight = if d <= 1.25 { 1.0 } else { 0.5 + 0.5 * std.f64.cos((d - 1.25) * std.f64.PI / 1.25) }
+                mask[bin] = std.num.max(mask[bin], weight)
+            }
+        }
+        list[i] = peak
+    }
+}
+
+priv fn tonal(input: [f32], clicks: Vec<f32>, rate: u32, mut tracks: Vec<Ridge>) -> Vec<f32> {
+    let frames = input.len / 2
+    let output = Vec.filled<f32>(input.len, 0.0)
+    let left = Vec.filled<Bin>(WINDOW, Bin {})
+    let right = Vec.filled<Bin>(WINDOW, Bin {})
+    let roots = Vec.with_capacity<Bin>(WINDOW)
+    let win = Vec.with_capacity<f64>(WINDOW)
+    for i in 0..WINDOW {
+        let phase = TURN * i.to_f64() / WINDOW.to_f64()
+        roots.push(Bin { re: std.f64.cos(phase), im: std.f64.sin(phase) })
+        win.push(0.5 - 0.5 * std.f64.cos(phase))
+    }
+    let list = Vec.with_capacity<Peak>(16)
+    let prev = Vec.with_capacity<Peak>(16)
+    // Zero pad both sides. Four Hann-squared windows sum to exactly 3/2,
+    // including the first and last original frames.
+    let end = HOP
+    while end < frames + WINDOW {
+        for k in 0..WINDOW {
+            let t = end + k
+            if t < WINDOW || t >= frames + WINDOW {
+                left[k] = Bin {}
+                right[k] = Bin {}
+            } else {
+                let i = 2 * (t - WINDOW)
+                left[k] = Bin { re: win[k] * (input[i].to_f64() - clicks[i].to_f64()) }
+                right[k] = Bin { re: win[k] * (input[i + 1].to_f64() - clicks[i + 1].to_f64()) }
+            }
+        }
+        fft(mut left, roots, false)
+        fft(mut right, roots, false)
+        peaks(left, right, mut list)
+        let mask: [f64; 513] = [0.0; 513]
+        let frame = std.num.min(frames - 1, std.num.max(WINDOW / 2, end) - WINDOW / 2)
+        follow(mut list, prev, mut mask, mut tracks, frame, rate, end)
+        prev.clear()
+        for p in list { prev.push(p) }
+        for k in 0..WINDOW {
+            let m = mask[std.num.min(k, WINDOW - k)]
+            left[k] = Bin { re: left[k].re * m, im: left[k].im * m }
+            right[k] = Bin { re: right[k].re * m, im: right[k].im * m }
+        }
+        fft(mut left, roots, true)
+        fft(mut right, roots, true)
+        for k in 0..WINDOW {
+            let t = end + k
+            if t < WINDOW || t >= frames + WINDOW { continue }
+            let i = 2 * (t - WINDOW)
+            let gain = win[k] / (1.5 * WINDOW.to_f64())
+            output[i] += (left[k].re * gain).to_f32()
+            output[i + 1] += (right[k].re * gain).to_f32()
+        }
+        end += HOP
+    }
+    output
+}

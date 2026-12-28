@@ -1,0 +1,217 @@
+namespace studio
+
+priv fn cue_key(code: u16) -> u64 {
+    match code {
+        53 => 1
+        20 => 27
+        5 => 25
+        11 => 26
+        13 => 23
+        2 => 24
+        31 => 2
+        1 => 3
+        14 => 4
+        49 => 5
+        37 => 6
+        0 => 8
+        51 => 9
+        33 => 10
+        30 => 11
+        123 => 12
+        124 => 13
+        6 => 15
+        126 => 16
+        125 => 17
+        27 => 18
+        24 => 19
+        48 => 20
+        _ => 0
+    }
+}
+
+priv fn cue_action(mut d: CueDesk, mut deck: device.Transport, id: u64, fine: bool)
+    needs { Kit, device.Output, std.sys.Fs }
+{
+    d.message = ""
+    if id == 6 { d.cycle = !d.cycle; deck.repeat(d.cycle); return }
+    let running = deck.active()
+    deck.close()
+    if id == 25 || id == 26 {
+        let .Some(panel) = Kit.save_panel(Kit.save_panel_class()) else { d.message = "Folder picker unavailable"; return }
+        Kit.save_name(panel, text_id(if id == 25 { "Bloodsynth Game" } else { "Bloodshot Layers" }))
+        if Kit.save_modal(panel) != 1 { return }
+        let .Some(url) = Kit.save_url(panel) else { return }
+        if !Kit.is_file(url) { d.message = "Choose a new local folder"; return }
+        let .Some(name) = Kit.path_of(url) else { return }
+        let path = native_text(name)
+        if id == 26 {
+            d.message = if export_shot(d.sheet, d.root, path) { "Bloodshot project ready. Open edit.json to move the layers." }
+                else { "Check WAV links and choose a new folder name on a writable disk." }
+        } else {
+            let result = try game_export(d.sheet, d.root, path, d.layout)
+            d.message = match result {
+                .Ok(m) => { d.spatial_saved = std.json.encode(d.layout); "Exported ${m.events.len()} emitters, stereo, 5.1, AmbiX and MIDI markers." }
+                .Err(.Exists) => "Choose a new folder name."
+                .Err(.Source) => "Check linked recordings and try again."
+                _ => "Cannot create the game folder. Check sheet limits and available space."
+            }
+        }
+        return
+    }
+    if id == 2 {
+        let .Some(path) = shot_path(false) else { return }
+        if !cue_load(mut d, path) { d.message = "Choose a valid cue sheet or contacts JSON. The edit was preserved." }
+    } else if id == 23 || id == 24 {
+        if id == 24 && d.sheet.cues[d.selected].body.is_empty() {
+            d.message = "Choose a WAV for the body first, then choose an edge from the same folder."
+            return
+        }
+        let .Some(s) = source_pick() else { return }
+        let frames = (s.length() * 48000 + s.rate().to_u64() / 2) / s.rate().to_u64()
+        d.message = if cue_attach(mut d, s.link_path, id == 24, frames) {
+            "Linked. Save the sheet beside its WAVs. Length is capped at 30 seconds."
+        } else { "Use WAVs up to 60 seconds from one folder and check the cue budget." }
+    } else if id == 3 {
+        let result = save_layers(d.sheet, d.root)
+        if result == 1 { d.saved = std.json.encode(d.sheet) }
+        d.message = layer_receipt(result)
+    } else if id == 4 || id == 5 {
+        if id == 5 && running { return }
+        let .Some(wave) = cue_wav(d) else { d.message = "Render failed. Check cue lengths and local WAV links."; return }
+        if id == 4 {
+            d.message = match save_wav("Foley.wav", wave.view_of()) {
+                1 => "Stereo float saved. The print is unmastered."
+                2 => "Write failed"
+                _ => "Cancelled"
+            }
+        } else {
+            d.head = 0
+            if !play_print(mut deck, move wave, d.cycle) { d.message = "Preview unavailable" }
+        }
+    } else { cue_edit(mut d, id, fine) }
+}
+
+priv fn cues_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
+    let d = std.mem.replace(mut q.desks.session_cues, Option<CueDesk>.None) ?? cue_model()
+    let back = cue_events(app, win, mut d, mut q.deck)
+    d.held = 0
+    d.hover = 0
+    q.desks.session_cues = .Some(move d)
+    back
+}
+
+priv fn cue_events(app: Id, win: Id, mut d: CueDesk, mut deck: device.Transport) -> bool
+    needs { Kit, std.sys.Fs, device.Output }
+{
+    let panel = export_plane(Kit.content(win), "Cues. Space previews, A adds a hit. 3 opens spatial motion. G exports game files. B exports a Bloodshot project. Arrows select and move. Brackets change sound. W links a WAV, D adds a second attack. Escape returns.")
+    defer Kit.detach(panel)
+    defer deck.close()
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let width = -1.0
+    let height = -1.0
+    let dirty = true
+    let watch = DeckWatch {}
+    let origin = 0i64
+    let down = 0.0
+    let shifted = false
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        let active = Kit.key_window(win)
+        if !active || l.w != width || l.h != height { d.held = 0 }
+        if deck.active() {
+            let t = deck.progress()
+            d.head = std.num.min(d.sheet.frames - 1, t.position)
+            if !active || deck_done(mut watch, t, Kit.uptime(clock)) {
+                deck.close()
+                if t.position == t.length { d.head = 0 }
+                else if active { d.message = "Preview interrupted" }
+            }
+            dirty = true
+        }
+        if dirty || width != l.w || height != l.h {
+            cue_paint(panel, l, d, deck.active())
+            Kit.update(app)
+            dirty = false
+            width = l.w
+            height = l.h
+        }
+        let delay = if deck.active() { 0.024 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), delay), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        let id = 0u64
+        let fine = false
+        if typ == 10 {
+            id = cue_key(Kit.key(e))
+            fine = (Kit.modifiers(e) & 0x20000) != 0
+            if d.held != 0 || (Kit.repeat_key(e) && (id < 12 || id > 19 || id == 15)) { continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let p = Kit.location(e)
+            if !p.x.is_finite() || !p.y.is_finite() { continue }
+            let hit = cue_hit(l, p)
+            if export_event(panel, e, typ, hit, d.held, 4) is .Some(first) {
+                d.held = 0
+                d.hover = 0
+                dirty = true
+                d.message = drag_print(panel, first, "Cues", cue_wav(d))
+                continue
+            }
+            if d.hover != hit { d.hover = hit; dirty = true }
+            if typ == 5 { continue }
+            if typ == 1 {
+                d.held = hit
+                if hit == 0 { Kit.dispatch(app, e); continue }
+                if hit >= 30 || hit == 7 { deck.close(); d.message = "" }
+                if hit >= 40 { cue_remember(mut d) }
+                else if hit >= 30 {
+                    let n = d.selected / 7 * 7 + hit - 30
+                    if n >= d.sheet.cues.len() { d.held = 0; continue }
+                    d.selected = n
+                    origin = d.sheet.cues[n].at.samples() ?? 0i64
+                    down = p.x
+                    shifted = false
+                    dirty = true
+                }
+            }
+            let ruler = cue_rect(l, 7)
+            if d.held >= 40 || d.held == 7 {
+                let b = cue_rect(l, d.held)
+                let x = std.num.clamp((p.x - b.x) / b.w, 0.0, 1.0)
+                if d.held == 7 { d.head = (x * (d.sheet.frames - 1).to_f64()).to_u64() }
+                else {
+                    let index = d.held - 40
+                    cue_set(mut d, index, x)
+                    if !spot_valid(d.sheet) { cue_undo(mut d); d.held = 0; d.message = "Cue budget exceeded" }
+                }
+                dirty = true
+            } else if d.held >= 30 && down >= ruler.x && (shifted || (p.x - down).abs() > 1.0) {
+                if !shifted { cue_remember(mut d); shifted = true }
+                let delta = std.num.clamp((p.x - down) / ruler.w, -1.0, 1.0)
+                cue_shift(mut d, origin + std.f64.round(delta * d.sheet.frames.to_f64()).to_i64())
+                dirty = true
+            }
+            if typ == 2 {
+                if hit == d.held && hit < 30 && hit != 7 { id = hit }
+                d.held = 0
+            }
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        if id == 1 { return true }
+        if id == 27 {
+            deck.close()
+            d.held = 0
+            d.hover = 0
+            if !spatial_window(app, win, mut d) { return false }
+            dirty = true
+            continue
+        }
+        if id == 5 { watch = DeckWatch {} }
+        cue_action(mut d, mut deck, id, fine)
+        dirty = true
+    }
+    false
+}

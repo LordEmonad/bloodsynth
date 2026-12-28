@@ -1,0 +1,141 @@
+/// Apple silicon CLAP 1.2.11. The data symbol's first 40 bytes form
+/// clap_plugin_entry. The remaining storage holds only module metadata.
+namespace clap
+
+priv const PLUGIN_ID: str = "local.bloodsynth.instrument"
+priv const HOST: u64 = 96
+priv const READY: u64 = 104
+priv const ACTIVE: u64 = 112
+priv const RUNNING: u64 = 120
+priv const RATE: u64 = 128
+priv const MAX_BLOCK: u64 = 136
+priv const AUDIO: u64 = 144
+priv const NOTES: u64 = 160
+priv const PARAMS: u64 = 176
+priv const STATE: u64 = 224
+priv const TAIL: u64 = 240
+priv const GUI: u64 = 248
+priv const VALUES: u64 = 384
+priv const PLAYING: u64 = 456
+priv const WINDOW: u64 = 464
+priv const NEEDS_SYNC: u64 = 472
+priv const EDITS: u64 = 480
+priv const EVENT: u64 = 560
+priv const LIVE: u64 = 624
+priv const BANK: u64 = 1024
+
+priv extern service Native {
+    priv fn alloc(n: u64, size: u64) -> u64 = "calloc"
+    priv fn drop(p: u64) = "free"
+    priv fn clear(p: u64, value: i32, n: u64) -> u64 = "memset"
+    priv fn read(p: u64, order: i32) -> u64 = "__atomic_load_8"
+    priv fn write(p: u64, v: u64, order: i32) = "__atomic_store_8"
+    priv fn exchange(p: u64, v: u64, order: i32) -> u64 = "__atomic_exchange_8"
+    priv fn inc(p: u64, v: u64, order: i32) -> u64 = "__atomic_fetch_add_8"
+    priv fn dec(p: u64, v: u64, order: i32) -> u64 = "__atomic_fetch_sub_8"
+}
+
+priv extern service Host {
+    @indirect priv fn count(f: u64, list: u64) -> u32
+    @indirect priv fn get(f: u64, list: u64, index: u32) -> u64
+    @indirect priv fn event(f: u64, list: u64, event: u64) -> bool
+    @indirect priv fn stream(f: u64, stream: u64, data: u64, n: u64) -> i64
+    @indirect priv fn notify(f: u64, host: u64)
+    @indirect priv fn extension(f: u64, host: u64, key: std.ffi.CStr) -> u64
+    @indirect priv fn rescan(f: u64, host: u64, flags: u32)
+}
+
+// Only the linker resolves the entry's address. Never invoke this symbol.
+priv extern service Entry {
+    @c_symbol("clap_entry") priv fn storage() -> std.ffi.CFn<fn() -> u64>
+}
+
+priv fn word(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
+priv fn put(p: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(v) }
+priv fn get32(p: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p).read() }
+priv fn put32(p: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p).write(v) }
+priv fn get16(p: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p).read() }
+priv fn put16(p: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p).write(v) }
+priv fn address(p: u64, s: str) -> bool needs { std.Unsafe } {
+    if p == 0 { return false }
+    let a = std.ffi.Ptr.from_raw<u8>(p)
+    for i in 0..s.len() { if a.read_at(i) != s.byte(i) { return false } }
+    a.read_at(s.len()) == 0
+}
+priv fn text_at(p: u64, s: str) needs { std.Unsafe } {
+    let a = std.ffi.MutPtr.from_raw<u8>(p)
+    for i in 0..s.len() { a.write_at(i, s.byte(i)) }
+    a.write_at(s.len(), 0)
+}
+priv fn table(p: u64, methods: [u64]) needs { std.Unsafe } {
+    for i in 0..methods.len { put(p + 8 * i, methods[i]) }
+}
+
+priv fn metadata(b: u64) needs { Api, std.Unsafe } {
+    table(b + 40, [Api.count().raw(), Api.description().raw(), Api.create().raw()])
+    let desc = b + 64
+    put32(desc, 1)
+    put32(desc + 4, 2)
+    put32(desc + 8, 11)
+    let names = [PLUGIN_ID, "Bloodsynth", "Bloodsynth", "", "", "", "0.1.0", "24-voice synthesizer with host-synced pulse"]
+    let at = b + 224
+    for i in 0..8 {
+        put(desc + 16 + 8 * i, at)
+        text_at(at, names[i])
+        at += names[i].len() + 1
+    }
+    put(desc + 80, b + 152)
+    let features = ["instrument", "synthesizer", "stereo"]
+    for i in 0..3 {
+        put(b + 152 + 8 * i, at)
+        text_at(at, features[i])
+        at += features[i].len() + 1
+    }
+}
+
+@export("bsclap_init")
+pub fn init(_path: u64) -> bool {
+    provide { Entry, Api, Native, std.Unsafe } {
+        let b = Entry.storage().raw()
+        if Native.inc(b + 992, 1, 4) == 0 { metadata(b) }
+        true
+    }
+}
+
+@export("bsclap_deinit")
+pub fn deinit() {
+    provide { Entry, Native } {
+        let p = Entry.storage().raw() + 992
+        if Native.read(p, 2) > 0 { let _ = Native.dec(p, 1, 4) }
+    }
+}
+
+@export("bsclap_factory")
+pub fn factory(id: u64) -> u64 {
+    provide { Entry, Native, std.Unsafe } {
+        let b = Entry.storage().raw()
+        if Native.read(b + 992, 2) > 0 && address(id, "clap.plugin-factory") { b + 40 } else { 0 }
+    }
+}
+
+priv fn instance(factory: u64, host: u64, id: u64) -> u64 needs { Api, Native, std.Unsafe } {
+    if host == 0 || get32(host) < 1 || !address(id, PLUGIN_ID) { return 0 }
+    let p = Native.alloc(1, BANK + std.mem.size_of<resonance.Synth>() + std.mem.size_of<Converter>() + 1024)
+    if p == 0 { return 0 }
+    put(p, factory + 24)
+    put(p + 8, p)
+    put(p + HOST, host)
+    install(p)
+    for i in 0..9 { set_value(p, i, default_value(i)) }
+    p
+}
+
+priv fn extension(p: u64, id: u64) -> u64 needs { std.Unsafe } {
+    if address(id, "clap.audio-ports") { return p + AUDIO }
+    if address(id, "clap.note-ports") { return p + NOTES }
+    if address(id, "clap.params") { return p + PARAMS }
+    if address(id, "clap.state") { return p + STATE }
+    if address(id, "clap.gui") { return p + GUI }
+    if address(id, "clap.tail") { return p + TAIL }
+    0
+}

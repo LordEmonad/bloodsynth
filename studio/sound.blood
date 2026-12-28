@@ -1,0 +1,123 @@
+namespace studio
+
+// UI side of the device bridge. Discrete strikes survive a press and release
+// between two draw frames. The callback only reads the bounded device mailbox.
+@derive(Copy)
+priv struct Monitor {
+    mode: u64 = 0
+    count: u64 = 0
+    head: f64 = 0.0
+    started: f64 = 0.0
+    playing: bool = false
+    silences: u64 = 0
+    held: bool = false
+}
+
+priv struct Batch {
+    strikes: Vec<Knot> = []
+    damp: bool = false
+    lift: bool = false
+    held: bool = false
+}
+
+// Open on the left, closed on the right. Crossing a loop splits the interval.
+// A tie with a preceding lift starts a fresh contact at the same timestamp.
+priv fn crossings(mut batch: Batch, t: Take, left: f64, right: f64) {
+    if right <= left { return }
+    let lo: u64 = 0
+    let hi = t.points.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.points[mid].at <= left { lo = mid + 1 } else { hi = mid }
+    }
+    for i in lo..t.points.len() {
+        let p = t.points[i]
+        if p.at > right { break }
+        if !p.down { batch.lift = true }
+        else if i == 0 || !t.points[i - 1].down { batch.strikes.push(p) }
+    }
+}
+
+priv fn transitions(mut mon: Monitor, s: Studio, g: Gesture) -> Batch {
+    let playing = s.take.playing && s.showing_take
+    let held = pressed(g) && (!s.showing_take || playing)
+    let end = s.showing_take && s.ended_at >= 0.0 && !playing && mon.silences == s.silences
+    let batch = Batch { held, damp: mon.silences != s.silences || s.mode != mon.mode || (mon.playing && !playing && !end) }
+    if s.showing_take {
+        if mon.playing && (playing || end) {
+            if playing && mon.started != s.take.started {
+                crossings(mut batch, s.take, mon.head, s.take.duration)
+                crossings(mut batch, s.take, -1.0, s.take.head)
+            } else { crossings(mut batch, s.take, mon.head, s.take.head) }
+        } else if playing {
+            if s.take.head == 0.0 { crossings(mut batch, s.take, -1.0, 0.0) }
+            else if held { batch.strikes.push(take_sample(s.take)) }
+        }
+    } else if held && (g.count != mon.count || !mon.held) {
+        batch.strikes.push(Knot { at: 0.0, x: g.x, y: g.y, down: true, pressure: g.pressure })
+    }
+    if held && s.mode != mon.mode && batch.strikes.is_empty() {
+        batch.strikes.push(Knot { at: s.take.head, x: g.x, y: g.y, down: true, pressure: g.pressure })
+    }
+    mon = Monitor { mode: s.mode, count: g.count, head: s.take.head, started: s.take.started, playing, silences: s.silences, held }
+    batch
+}
+
+priv fn update_audio(mut live: device.Live, mut mon: Monitor, mut s: Studio) needs { device.Output } {
+    if !s.sound {
+        if live.active() {
+            live.close()
+            s.fault = live.error()
+            mon = Monitor {}
+        }
+        return
+    }
+    if !live.active() && !live.open() {
+        s.fault = live.error()
+        s.sound = false
+        return
+    }
+    publish(mut live, mut mon, mut s)
+}
+
+// The muted stress runner shares the exact publisher, but cannot reach
+// the branch that opens a user-facing output.
+priv fn publish(mut live: device.Live, mut mon: Monitor, mut s: Studio) needs { device.Output } {
+    let g = visible_gesture(s)
+    let batch = transitions(mut mon, s, g)
+    if batch.damp { live.damp() }
+    live.shape(s.rig, if batch.held { g.pressure } else { 0.0 })
+    if batch.lift || batch.damp { live.update(s.mode, s.v.tension, s.v.decay, g.x, g.y, false) }
+    live.update(s.mode, s.v.tension, s.v.decay, g.x, g.y, batch.held)
+    if !live.active() {
+        s.fault = live.error()
+        s.sound = false
+        mon = Monitor {}
+        return
+    }
+    if s.v.size > 0.0 {
+        for p in batch.strikes {
+            if !live.pulse(p.x, p.y, resonance.attack(s.v.size, p.pressure)) {
+                live.damp()
+                live.close()
+                s.fault = -3
+                s.sound = false
+                mon = Monitor {}
+                return
+            }
+        }
+    }
+}
+
+priv fn render_take(s: Studio) -> Option<Vec<u8>> {
+    if s.take.recording { return .None }
+    let points = Vec.new<resonance.Motion>()
+    for p in s.take.points { points.push(resonance.Motion { at: p.at, x: p.x, y: p.y, down: p.down, pressure: p.pressure }) }
+    if s.pcm24 { return resonance.print_pcm24(points.view_of(), s.take.duration, s.mode, s.v.tension, s.v.decay, s.v.size, s.rig) }
+    resonance.print_float(points.view_of(), s.take.duration, s.mode, s.v.tension, s.v.decay, s.v.size, s.rig)
+}
+
+priv fn export_take(s: Studio) -> u64 needs { Kit } {
+    let .Some(bytes) = render_take(s) else { return 3 }
+    save_wav("${surface_name(s.mode)} - ${s.take.name}.wav", bytes.view_of())
+}

@@ -1,0 +1,181 @@
+namespace studio
+
+priv fn pilot_local(r: PilotRequest) -> str {
+    let text = r.brief.trim()
+    if text.starts_with("{") { return text }
+    let words = brief_words(text)
+    let p = PilotPlan { note: "Local project edit", listen: r.focus.clone(), steps: [] }
+    if brief_has(words,"inspect|listen|critique|review|measure|analyze|analyse") {
+        p.note = "Local measurements"
+        return std.json.encode(p)
+    } else if brief_has(words,"forge|wavetable|glass pulse|forge pulse") {
+        p.listen = "forge"
+        if brief_has(words,"dna|source|recording") {
+            if brief_has(words,"source|recording") {
+                p.steps.push(PilotStep { op: "dna.analyze", name: "a", input: "source" })
+            }
+            p.steps.push(PilotStep { op: "dna.to_forge" })
+        } else {
+            let index = if brief_has(words,"machine|mechanical") { 786u64 } else if brief_has(words,"bass") { 234u64 } else { 71u64 }
+            p.steps.push(PilotStep { op: "forge.preset", index })
+        }
+        p.steps.push(PilotStep { op: "forge.draw", name: "filter", values: [0.1,0.72,0.31,0.85,0.12] })
+        p.steps.push(PilotStep { op: "forge.set", name: "width", value: 0.28 })
+    } else if brief_has(words,"morph|dna") {
+        p.listen = "dna"
+        if brief_has(words,"source|recording") {
+            p.steps.push(PilotStep { op: "dna.analyze", name: "a", input: "source" })
+            p.steps.push(PilotStep { op: "dna.analyze", name: "b", input: "gesture" })
+        } else { p.steps.push(PilotStep { op: "dna.demo" }) }
+        p.steps.push(PilotStep { op: "dna.set", name: "morph", value: 0.62 })
+    } else if brief_has(words,"refine") {
+        p.listen = "cues"
+        p.steps.push(PilotStep { op: "director.refine" })
+    } else if !brief_has(words,"finish|master|cassette|rewind|punch") {
+        p.listen = "cues"
+        p.steps.push(PilotStep { op: "director.scene", text })
+    }
+    if brief_has(words,"finish|master|cassette|rewind|punch") {
+        if p.listen != "finish" { p.steps.push(PilotStep { op: "finish.input", input: p.listen.clone() }) }
+        p.listen = "finish"
+        let preset = if brief_has(words,"cassette") { "cassette" } else if brief_has(words,"rewind") { "rewind" } else { "punch" }
+        p.steps.push(PilotStep { op: "finish.preset", name: preset })
+        p.steps.push(PilotStep { op: "finish.set", name: "target", value: -18.0 })
+    }
+    if r.variants && !p.steps.is_empty() {
+        for v in [0.22f64,0.76] {
+            let ops = p.steps.clone()
+            if p.listen == "forge" { ops.push(PilotStep { op: "forge.set", name: "tone", value: v }) }
+            else if p.listen == "dna" { ops.push(PilotStep { op: "dna.set", name: "morph", value: v }) }
+            else if p.listen == "finish" { ops.push(PilotStep { op: "finish.set", name: "wet", value: v }) }
+            else { ops.push(PilotStep { op: "cue.set", name: "color", value: v }) }
+            p.alternatives.push(PilotOption { note: "Alternative   ·   ${pct(v)}", listen: p.listen.clone(), steps: move ops })
+        }
+    }
+    std.json.encode(p)
+}
+
+priv fn pilot_plan(raw: str, ticket: u64) -> Option<PilotPlan> {
+    if raw.len() > MODEL_REPLY_LIMIT { return .None }
+    let p = std.json.decode<PilotPlan>(raw) ?? return .None
+    if p.ticket != ticket || p.alternatives.len() > 2 { return .None }
+    .Some(move p)
+}
+
+priv fn pilot_unfrozen(s: PilotStep, freeze: Vec<str>) -> bool {
+    let desk = pilot_desk(s.op)
+    if desk.is_empty() || freeze.contains(desk) { return false }
+    if s.op == "dna.to_forge" && freeze.contains("forge") { return false }
+    if s.op.starts_with("director.") && freeze.contains("take") { return false }
+    true
+}
+
+priv fn pilot_allowed(doc: LoadedStudio, s: PilotStep, freeze: Vec<str>, locks: Vec<str>) -> bool {
+    if !pilot_unfrozen(s,freeze) { return false }
+    if !locks.is_empty() && (s.op == "cue.new" || s.op == "cue.start_print") { return false }
+    if s.op.starts_with("space.") && !locks.is_empty() {
+        let sheet = pilot_sheet(doc)
+        let i = pilot_scene_index(sheet,s) ?? return false
+        if locks.contains(sheet.cues[i].id) { return false }
+    }
+    true
+}
+
+priv fn pilot_try(raw: [u8], dir: str, r: PilotRequest, p: PilotOption, mut report: PilotReport) -> str
+    needs { std.sys.Fs,std.sys.Process,std.sys.Env,Kit }
+{
+    if !pilot_track(p.listen) || p.note.len() > 1024 || p.note.contains("\0") || !pilot_steps_ok(p.steps) {
+        return "Invalid output, note or operation count."
+    }
+    let plan = std.json.encode(p)
+    if plan.len() > MODEL_REPLY_LIMIT { return "Split the plan into smaller reusable edits." }
+    let n = report.choices.len()+1
+    let folder = "$dir/$n"
+    if (try std.sys.Fs.create_dir_mode(folder,448u32)).is_err() { return "Cannot create proposal folder." }
+    let keep = false
+    defer { if !keep { let _ = try std.sys.Fs.remove_tree(folder) } }
+    let .Some(doc) = project_decode(raw,"$folder/Assets") else { return "Cannot restore the working copy." }
+    let before = pilot_sheet(doc)
+    let locks = Vec.new<str>()
+    if doc.work.desks.direction is .Some(d) { locks = d.locks.clone() }
+    let complex = 0u64
+    for i in 0..p.steps.len() {
+        let step = p.steps[i]
+        let name = "Step ${i+1}   ·   ${step.op}"
+        if !pilot_allowed(doc,step,r.locks,locks) { return "$name is locked or unavailable." }
+        if pilot_heavy(step.op) { complex += 1 }
+        if complex > 16 { return "Split this direction into smaller sets of renders." }
+        if step.op == "finish.input" && timbre_index(step.input,["gesture","rack","forge","dna","cues","source"]).is_none() {
+            return "Finish accepts gesture, rack, forge, DNA, cues or source. Print other signals to cues first."
+        }
+        if !pilot_step(mut doc,step,folder) { return "$name failed. Check the controls and input." }
+        if !pilot_guard(doc,before,locks) { return "$name would alter a locked layer or create an invalid cue." }
+    }
+    let .Some(pcm) = pilot_audio(doc,p.listen) else { return "Cannot render ${p.listen}. Check the routing." }
+    let .Some(after) = ear_measure(pcm.view_of()) else { return "Cannot measure the proposed result." }
+    let note = if p.note.is_empty() || p.steps.is_empty() && p.note == "Local measurements" { ear_critique(after) } else { p.note.clone() }
+    if !p.steps.is_empty() {
+        if doc.work.pilot.len() == 8 { let _ = doc.work.pilot.remove(0) ?? return "Cannot update history." }
+        doc.work.pilot.push(PilotMemo { brief: r.brief.clone(), note: note.clone(), listen: p.listen.clone(), steps: p.steps.clone(), level: after.lufs })
+    }
+    let .Some(bytes) = project_bytes(doc.s,doc.work,doc.audio) else { return "The proposal exceeds the project or media limits." }
+    if project_decode(bytes.view_of(),"").is_none() { return "Reopening the proposal failed. Session preserved." }
+    if !shot_save_file("$folder/Project.bloodstudio",bytes.view_of()) || !dir_audio(folder,"Preview.wav",pcm) ||
+        !dir_write(folder,"Plan.json",plan) { return "Cannot save the proposal." }
+    report.choices.push(PilotChoice { note, listen: p.listen.clone(), steps: p.steps.clone(), after })
+    keep = true
+    ""
+}
+
+priv fn pilot_make(raw: [u8], dir: str, r: PilotRequest, mut report: PilotReport) -> str
+    needs { Kit,std.sys.Fs,std.sys.Env,std.sys.Process }
+{
+    if r.brief.trim().is_empty() || r.brief.len() > 3000 || r.brief.contains("\0") || !pilot_track(r.focus) ||
+        r.locks.len() > 12 || r.recipe.len() > MODEL_REPLY_LIMIT || !r.provider.is_empty() && !r.recipe.is_empty() ||
+        !r.model.is_empty() && !director_provider(r.provider) { return "Check the brief, provider and project input." }
+    for name in r.locks { if !pilot_track(name) { return "Unknown lock." } }
+    let .Some(doc) = project_decode(raw,"$dir/Read") else { return "The input project did not validate." }
+    let .Some(pcm) = pilot_audio(doc,r.focus) else { return "Choose an available focus or create that sound first." }
+    report.before = ear_measure(pcm.view_of()) ?? return "The current signal cannot be measured."
+    if !dir_audio(dir,"Before.wav",pcm) { return "Cannot save comparison." }
+    let answer = r.recipe.clone()
+    let ticket = 0u64
+    if !r.provider.is_empty() {
+        ticket = 100000u64 + Kit.draw_seed().to_u64()%900000
+        let (ok,response) = pilot_online(doc,r,report.before,pcm.view_of(),ticket)
+        if !ok { return response }
+        answer = move response
+    } else if answer.is_empty() { answer = pilot_local(r) }
+    let .Some(plan) = pilot_plan(answer,ticket) else { return "Expected a complete project plan with the correct ticket. No changes made." }
+    let primary = PilotOption { note: plan.note.clone(), listen: plan.listen.clone(), steps: plan.steps.clone() }
+    let problem = pilot_try(raw,dir,r,primary,mut report)
+    if !problem.is_empty() { report.rejected.push(problem) }
+    if r.variants || !r.recipe.is_empty() {
+        for variant in plan.alternatives {
+            let failed = pilot_try(raw,dir,r,variant,mut report)
+            if !failed.is_empty() { report.rejected.push(failed) }
+        }
+    }
+    if report.choices.is_empty() { return report.rejected[0].clone() }
+    ""
+}
+
+priv fn pilot_generate(dir: str, r: PilotRequest) -> PilotReport needs { Kit,std.sys.Fs,std.sys.Env,std.sys.Process } {
+    let report = PilotReport {}
+    let .Ok(file) = try std.sys.Fs.read_regular_bounded_nofollow("$dir/Base.bloodstudio",PROJECT_MAX) else {
+        report.issue = "Project snapshot unavailable."
+        return move report
+    }
+    let problem = pilot_make(file.view_of(),dir,r,mut report)
+    report.issue = move problem
+    move report
+}
+
+priv fn pilot_worker(dir: str, online: bool) -> u8 needs { Kit,std.sys.Fs,std.sys.Env,std.sys.Process } {
+    let file = std.sys.Fs.read_regular_bounded_nofollow("$dir/Direction.json",524288) ?? return 2
+    let text = file.to_str() ?? return 2
+    let r = std.json.decode<PilotRequest>(text) ?? return 2
+    if online != !r.provider.is_empty() { return 2 }
+    let result = pilot_generate(dir,r)
+    if dir_write(dir,"Result.json",std.json.encode_pretty(result)) { 0u8 } else { 1u8 }
+}

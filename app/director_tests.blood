@@ -1,0 +1,105 @@
+namespace bloodsynth
+
+test "Director CLI publishes replayable float WAVs, never overwrites and listens read only" {
+    provide { std.sys.Host, studio.Kit } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_director")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let out = "$base/Created"
+        let call: Vec<str> = ["director", "new", "A bright laser", out.clone(), "--seed", "41", "--passes", "2"]
+        let report = direction_command(call)?
+        assert report == std.sys.Fs.read_text("$out/Review.json")?
+        let info = std.json.decode<studio.DirectionReport>(report)?
+        assert info.action == "create" && info.revision == 41 && info.attempts <= 2
+        let .Some(saved) = studio.director_snapshot("$out/Cues.json") else { assert false; return }
+        let printed = direct_pcm("$out/Take.wav")?
+        assert studio.spot_mix(saved, out)? == printed
+        let first = studio.director_plan(studio.spot_example(), 0, "A bright laser", 41)
+        assert direct_pcm("$out/Original.wav")? == studio.spot_mix(first.sheet, ".")?
+        let repeat: Option<str> = try direction_command(call)
+        assert repeat.is_none()
+        let listen = direction_command(["director", "listen", "$out/Take.wav"])?
+        let review = std.json.decode<studio.DirectionReport>(listen)?
+        assert review.action == "critique" && review.after == info.after
+        let ask = direction_command(["director", "edit", "$out/Cues.json", "What could be improved?", "$base/Advice"])?
+        assert std.json.decode<studio.DirectionReport>(ask)?.action == "critique"
+        assert !std.sys.Fs.exists("$base/Advice")?
+        assert report == std.sys.Fs.read_text("$out/Review.json")?
+        assert printed == direct_pcm("$out/Take.wav")?
+    }
+}
+
+test "Director CLI saves both kit recordings and selected edits independent of the source" {
+    provide { std.sys.Host, studio.Kit } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_director_links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let out = "$base/Revision"
+        mix_float(base, "body.wav", cinema.synthesize_sine_stereo(48000, 0.25, 170.0, 0.24))?
+        mix_float(base, "edge.wav", cinema.synthesize_sine_stereo(48000, 0.12, 817.0, 0.21))?
+        let sheet = studio.spot_example()
+        sheet.cues[1].sound = "Kit impact"
+        sheet.cues[1].body = "body.wav"
+        sheet.cues[1].edge = "edge.wav"
+        let src = "$base/Input.json"
+        std.sys.write_text(src, std.json.encode(sheet))?
+        let receipt = direction_command(["director", "edit", src.clone(), "Make the selected layer 3 dB quieter",
+            out.clone(), "--layer", "2", "--lock", "ring"])?
+        assert std.json.decode<studio.DirectionReport>(receipt)?.action == "edit"
+        assert direct_pcm("$out/Original.wav")? == studio.spot_mix(sheet, base)?
+        assert std.sys.Fs.read_text(src)? == std.json.encode(sheet)
+        for file in ["body.wav", "edge.wav"] {
+            assert std.sys.Fs.read("$base/$file")? == std.sys.Fs.read("$out/$file")?
+            std.sys.Fs.remove("$base/$file")?
+        }
+        let .Some(saved) = studio.director_snapshot("$out/Cues.json") else { assert false; return }
+        sheet.cues[1].gain_db -= 3.0
+        assert std.json.encode(saved) == std.json.encode(sheet)
+        assert studio.spot_mix(saved, out)? == direct_pcm("$out/Take.wav")?
+        let missing: Option<str> = try direction_command(["director", "refine", src.clone(), "$base/Missing"])
+        assert missing.is_none() || (missing ?? "").starts_with("Error: ")
+        assert !std.sys.Fs.exists("$base/Missing")?
+    }
+}
+
+test "Director CLI splits takes by seed and refuses invalid controls without publishing" {
+    provide { std.sys.Host, studio.Kit } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_director_takes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let out = "$base/Choices"
+        let report = direction_command(["director", "new", "A bright UI click", out.clone(),
+            "--takes", "2", "--passes", "0", "--seed", "711"])?
+        let info = std.json.decode<Vec<studio.DirectionReport>>(report)?
+        assert info.len() == 2 && info[0].revision == 711 && info[1].revision == 712
+        assert direct_pcm("$out/Take-1/Take.wav")? != direct_pcm("$out/Take-2/Take.wav")?
+        for folder in ["$out/Take-1", "$out/Take-2"] {
+            assert direct_pcm("$folder/Original.wav")? == direct_pcm("$folder/Take.wav")?
+        }
+        let invalid = "$base/Invalid"
+        for pair in [["--takes", "6"], ["--passes", "13"], ["--layer", "0"], ["--lock", "absent"], ["--seed", "999999996"]] {
+            let bad: Option<str> = try direction_command(["director", "new", "A bright UI click",
+                invalid.clone(), pair[0].clone(), pair[1].clone()])
+            assert bad.is_none() && !std.sys.Fs.exists(invalid)?
+        }
+    }
+}
+
+test "Director CLI routes named accounts separately from WAV models and local multi-take requests" {
+    provide { std.sys.Host, studio.Kit } {
+        let r = studio.Direction { sheet: studio.spot_example(), brief: "Refine" }
+        let count = 1u64
+        let id = "fortytwo/fortytwo/laser-blue"
+        direct_parse(["--provider", "fortytwo", "--model-id", id.clone()], mut r, mut count, 0)?
+        assert r.provider == "fortytwo" && r.selection == id && !r.model && count == 1
+        let invalid: Vec<Vec<str>> = [["--model", "--provider", "chatgpt"], ["--provider", "other"],
+            ["--model-id", id.clone()], ["--provider", "claude", "--takes", "2"],
+            ["--provider", "claude", "--provider", "fortytwo"]]
+        for opts in invalid {
+            let req = studio.Direction { sheet: studio.spot_example(), brief: "Refine" }
+            let n = 1u64
+            let result = try direct_parse(opts, mut req, mut n, 0)
+            assert !(result is .Ok(_))
+        }
+    }
+}

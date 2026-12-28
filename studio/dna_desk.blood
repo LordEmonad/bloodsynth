@@ -1,0 +1,127 @@
+namespace studio
+
+priv struct DnaDesk {
+    patch: Option<DnaPatch> = .None
+    unsaved: bool = false
+    clean: str = ""
+    demo: bool = false
+    undo: Vec<str> = []
+    pcm: Vec<f32> = []
+    trace: Vec<f64> = []
+    hover: u64 = 0
+    held: u64 = 0
+    focus: u64 = 0
+    message: str = ""
+    looped: bool = false
+    playing: bool = false
+    pending: bool = false
+    cursor: u64 = 0
+    peak: f64 = 0.0
+    start_value: f64 = 0.0
+}
+
+priv fn dna_snapshot(d: DnaDesk) -> str {
+    if d.patch is .Some(p) { return std.json.encode(p) }
+    ""
+}
+
+priv fn dna_trace(mut d: DnaDesk) {
+    let frames = d.pcm.len() / 2
+    let bins = std.num.min(1320u64, frames)
+    d.trace = Vec.with_capacity<f64>(bins)
+    d.peak = 0.0
+    for i in 0..bins {
+        let high = 0.0
+        for j in (frames * i / bins)..(frames * (i + 1) / bins) {
+            high = std.num.max(high, std.num.max(d.pcm[2 * j].abs(), d.pcm[2 * j + 1].abs()).to_f64())
+        }
+        d.trace.push(high)
+        d.peak = std.num.max(d.peak, high)
+    }
+    if d.peak > 0.0 {
+        for i in 0..bins { d.trace[i] = std.f64.sqrt(d.trace[i] / d.peak) }
+    }
+}
+
+priv fn dna_hash(d: DnaDesk) -> str {
+    if d.patch.is_none() { return "" }
+    std.enc.hex_32(std.hash.blake3(dna_snapshot(d)))
+}
+
+priv fn dna_install(mut d: DnaDesk, move patch: DnaPatch, saved: bool) -> bool {
+    let .Some(pcm) = dna_render(patch) else { d.message = "Invalid patch. Previous sound retained."; return false }
+    d.patch = .Some(move patch)
+    d.demo = false
+    d.pcm = move pcm
+    dna_trace(mut d)
+    let digest = dna_hash(d)
+    if saved { d.clean = digest.clone() }
+    d.unsaved = d.clean != digest
+    d.pending = d.playing
+    d.message = ""
+    true
+}
+
+priv fn dna_restore(raw: str) -> Option<DnaDesk> {
+    let d = DnaDesk {}
+    if !raw.is_empty() {
+        let p = dna_decode(raw) ?? return .None
+        if !dna_install(mut d, move p, true) { return .None }
+    }
+    .Some(move d)
+}
+
+priv fn dna_remember(mut d: DnaDesk) {
+    if d.patch.is_none() { return }
+    if d.undo.len() >= 12 { let _ = d.undo.remove(0) ?? return }
+    d.undo.push(dna_snapshot(d))
+}
+
+priv fn dna_undo(mut d: DnaDesk) {
+    let raw = d.undo.pop() ?? return
+    let patch = dna_decode(raw) ?? return
+    let _ = dna_install(mut d, move patch, false)
+}
+
+priv fn dna_fraction(c: DnaControls, id: u64) -> f64 {
+    match id {
+        0 => c.morph
+        1 => 0.5 * c.tone
+        2 => 0.5 * c.noise
+        3 => 0.5 * c.transient
+        4 => if c.decay < 1.0 { (c.decay - 0.25) / 1.5 } else { 0.5 + (c.decay - 1.0) / 4.0 }
+        5 => (c.pitch + 24.0) / 48.0
+        6 => 0.5 * (c.brightness + 1.0)
+        _ => c.width
+    }
+}
+
+priv fn dna_set(mut c: DnaControls, id: u64, amount: f64) {
+    let t = std.num.clamp(amount, 0.0, 1.0)
+    match id {
+        0 => { c.morph = t }
+        1 => { c.tone = 2.0 * t }
+        2 => { c.noise = 2.0 * t }
+        3 => { c.transient = 2.0 * t }
+        4 => { c.decay = if t < 0.5 { 0.25 + 1.5 * t } else { 1.0 + (t - 0.5) * 4.0 } }
+        5 => { c.pitch = (48.0 * t - 24.0).round() }
+        6 => { c.brightness = 2.0 * t - 1.0 }
+        _ => { c.width = t }
+    }
+}
+
+priv fn dna_change(mut d: DnaDesk, id: u64, x: f64) {
+    let .Some(p) = std.mem.replace(mut d.patch, Option<DnaPatch>.None) else { return }
+    if id != 0 || p.b.is_some() { dna_set(mut p.controls, id, x) }
+    d.patch = .Some(move p)
+}
+
+priv fn dna_commit(mut d: DnaDesk) {
+    let .Some(p) = std.mem.replace(mut d.patch, Option<DnaPatch>.None) else { return }
+    let _ = dna_install(mut d, move p, false)
+}
+
+priv fn dna_wav(d: DnaDesk) -> Option<Vec<u8>> {
+    let wav = resonance.stereo_wave(d.pcm.view_of(), 48000) ?? return .None
+    .Some(move wav)
+}

@@ -1,0 +1,255 @@
+/// Sample-accurate stereo RMS/peak followers and Convert Audio to Keyframes. Build the
+/// checkpoints or the three RMS curves once. Arbitrary-time queries have no playhead,
+/// no warm-up and no allocation; a backward seek gives exactly the same levels as playback.
+namespace cinema
+
+/// RMS across both channels and absolute sample peak across either, in linear full-scale units.
+@derive(Copy)
+pub struct AudioLevels {
+    pub rms: f32
+    pub peak: f32
+}
+
+priv const FOLLOWER_STRIDE: u64 = 128
+
+@derive(Copy)
+priv struct FollowerState {
+    power: f64 = 0.0
+    peak: f64 = 0.0
+}
+
+pub struct AudioEnvelope {
+    pub sample_rate: u32
+    pub frames: u64
+    pub attack: f64
+    pub release: f64
+    priv checkpoints: Vec<FollowerState>
+}
+
+/// A time constant is one e-fold of error. Non-positive and non-finite times are instantaneous.
+@budget(max_heap_allocs: 0)
+priv fn follower_pole(time_ms: f32, sr: u32) -> f64 {
+    if !(time_ms > 0.0) || !std.f32.is_finite(time_ms) { return 0.0 }
+    std.f64.exp(-1000.0 / (time_ms.to_f64() * sr.to_f64()))
+}
+
+@derive(Copy)
+priv struct FollowerPoles { attack: f64, release: f64 }
+
+@budget(max_heap_allocs: 0)
+priv fn follower_feed(mut state: FollowerState, buf: audio.Buffer, first: u64, end: u64, poles: FollowerPoles) {
+    for i in first..end {
+        let l = analysis_pcm(buf.samples[2 * i]).to_f64()
+        let r = analysis_pcm(buf.samples[2 * i + 1]).to_f64()
+        let power = 0.5 * (l * l + r * r)
+        let peak = std.num.max<f64>(l.abs(), r.abs())
+        let rms_c = if power > state.power { poles.attack } else { poles.release }
+        let pk_c = if peak > state.peak { poles.attack } else { poles.release }
+        state.power = power + rms_c * (state.power - power)
+        state.peak = peak + pk_c * (state.peak - peak)
+    }
+}
+
+/// Index the same one-pole detectors used during a seek. The sparse checkpoints cost
+/// 16 bytes per 128 stereo frames; the PCM remains owned by the caller.
+pub fn envelope(buf: audio.Buffer, attack_ms: f32, release_ms: f32) -> AudioEnvelope {
+    let sample_rate = analysis_rate(buf)
+    let frames = buf.samples.len() / 2
+    let attack = follower_pole(attack_ms, sample_rate)
+    let release = follower_pole(release_ms, sample_rate)
+    let checkpoints: Vec<FollowerState> = Vec.with_capacity(frames / FOLLOWER_STRIDE + 1)
+    let state = FollowerState {}
+    let i: u64 = 0
+    checkpoints.push(state)
+    while i + FOLLOWER_STRIDE <= frames {
+        follower_feed(mut state, buf, i, i + FOLLOWER_STRIDE, FollowerPoles { attack, release })
+        checkpoints.push(state)
+        i += FOLLOWER_STRIDE
+    }
+    AudioEnvelope { sample_rate, frames, attack, release, checkpoints }
+}
+
+/// Supply the same immutable buffer used to build the index. Includes the nearest sample
+/// at `t_ns`, then releases into silence past the end; replays at most 127 samples.
+@budget(max_heap_allocs: 0)
+pub fn AudioEnvelope.at(env: AudioEnvelope, buf: audio.Buffer, t_ns: u64) -> AudioLevels {
+    if env.frames == 0 || env.frames != buf.samples.len() / 2 || env.sample_rate != analysis_rate(buf) {
+        return AudioLevels { rms: 0.0, peak: 0.0 }
+    }
+    let count = audio.ns_to_frame(t_ns, env.sample_rate) + 1
+    let end = std.num.min<u64>(count, env.frames)
+    let block = end / FOLLOWER_STRIDE
+    if block >= env.checkpoints.len() {
+        return AudioLevels { rms: 0.0, peak: 0.0 }
+    }
+    let state = env.checkpoints[block]
+    follower_feed(mut state, buf, block * FOLLOWER_STRIDE, end, FollowerPoles { attack: env.attack, release: env.release })
+    if count > end {
+        let tail = std.f64.pow(env.release, (count - end).to_f64())
+        state.power *= tail
+        state.peak *= tail
+    }
+    AudioLevels { rms: std.f64.sqrt(state.power).to_f32(), peak: state.peak.to_f32() }
+}
+
+/// The first PCM sample whose timestamp is at or after a rational frame boundary.
+/// Use the engine's wide division before rounding; never round through nanoseconds.
+@budget(max_heap_allocs: 0)
+priv fn audio_ceil_ratio(index: u64, step: u64, divisor: u64) -> u64 {
+    let w = index.mul_wide(step)
+    let qr = analysis_div_wide(w.hi, w.lo, divisor)
+    if qr.r == 0 { qr.q } else { qr.q + 1 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audio_key_ns(frame: u64, num: u64, den: u64) -> u64 {
+    let w = frame.mul_wide(den * ANALYSIS_SECOND)
+    analysis_div_wide(w.hi, w.lo, num).q
+}
+
+/// One pass for all three sliders. Keep the phase-independent stereo power convention
+/// of `audio.analyze_qa`; neither the active-voice gate nor K-weighting belongs in a key.
+@budget(max_heap_allocs: 0)
+priv fn audio_key_levels(buf: audio.Buffer, first: u64, end: u64) -> (f32, f32, f32) {
+    if first >= end { return (0.0, 0.0, 0.0) }
+    let l2: f64 = 0.0
+    let r2: f64 = 0.0
+    for j in first..end {
+        let l = analysis_pcm(buf.samples[2 * j]).to_f64()
+        let r = analysis_pcm(buf.samples[2 * j + 1]).to_f64()
+        l2 += l * l
+        r2 += r * r
+    }
+    let scale = 10000.0 / (end - first).to_f64()
+    (std.f64.sqrt(l2 * scale).to_f32(), std.f64.sqrt(r2 * scale).to_f32(),
+        std.f64.sqrt(0.5 * (l2 + r2) * scale).to_f32())
+}
+
+test "audio.analysis: RMS and peak attack and release are sample-accurate on backward seeks" {
+    for sr in [44100u32, 48000u32] {
+        let n = sr.to_u64() / 100
+        let buf = audio.Buffer { sample_rate: sr, samples: Vec.filled(6 * n, 0.0) }
+        for i in 0..n {
+            buf.samples[i * 2] = 1.0
+            buf.samples[i * 2 + 1] = -1.0
+        }
+        let env = envelope(buf, 10.0, 20.0)
+        let allocs = std.perf.heap_allocs()
+        let tail = env.at(buf, audio.frame_to_ns(3 * n - 1, sr))
+        let top = env.at(buf, audio.frame_to_ns(n - 1, sr))
+        let again = env.at(buf, audio.frame_to_ns(3 * n - 1, sr))
+        assert std.perf.heap_allocs() == allocs
+        assert (top.peak - 0.63212056).abs() < 0.00001
+        assert (top.rms * top.rms - top.peak).abs() < 0.00001
+        assert (tail.peak - 0.23254416).abs() < 0.00001
+        assert (tail.rms * tail.rms - tail.peak).abs() < 0.00001
+        assert tail.peak == again.peak && tail.rms == again.rms
+        assert env.at(buf, analysis_seconds(20.0)).peak == 0.0
+    }
+}
+
+test "audio.analysis: instant followers, clipped sample, empty buffer and non-finite data" {
+    let buf = audio.Buffer { sample_rate: 48000u32, samples: [-2.0, 0.0] }
+    let env = envelope(buf, -10.0, 0.0)
+    let v = env.at(buf, 0)
+    assert v.peak == 1.0 && (v.rms - 0.70710678).abs() < 0.00001
+    assert env.at(buf, ms(1)).rms == 0.0
+    let bad = audio.Buffer { sample_rate: 0u32, samples: [1.0, 1.0, std.f32.NAN, std.f32.NEG_INFINITY] }
+    let instant = envelope(bad, std.f32.INFINITY, std.f32.NAN)
+    assert instant.at(bad, 0).rms == 1.0
+    assert instant.at(bad, audio.frame_to_ns(1, 48000u32)).peak == 0.0
+    let empty = audio.Buffer { sample_rate: 0u32, samples: [] }
+    let none = envelope(empty, 0.0, 1.0)
+    assert none.at(empty, 0).rms == 0.0
+}
+
+test "audio.analysis: AudioEnvelope.at returns silence for empty or short checkpoints" {
+    let buf = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(512, 0.5) }
+    let empty_cp = AudioEnvelope { sample_rate: 48000u32, frames: 256, attack: 0.0, release: 0.0, checkpoints: [] }
+    let r0 = empty_cp.at(buf, 0)
+    assert r0.rms == 0.0 && r0.peak == 0.0
+    let short_cp = AudioEnvelope { sample_rate: 48000u32, frames: 256, attack: 0.0, release: 0.0, checkpoints: [FollowerState {}] }
+    let r1 = short_cp.at(buf, ANALYSIS_SECOND)
+    assert r1.rms == 0.0 && r1.peak == 0.0
+}
+
+/// Independent three-channel RMS key, ready to use in a linear animation curve.
+/// Sample intervals are half-open. Values are percentages of digital full scale.
+@derive(Copy, std.Json)
+pub struct AudioKeyframe {
+    pub time_ns: u64
+    pub first: u64
+    pub end: u64
+    pub left: f32
+    pub right: f32
+    pub both: f32
+}
+
+/// Convert without a film timeline. Compute each rational boundary separately
+/// so neither frame count nor sample coverage drifts at fractional frame rates.
+pub fn audio_keyframes(buf: audio.Buffer, fps_num: u32, fps_den: u32) -> Option<Vec<AudioKeyframe>> {
+    let num = fps_num.to_u64()
+    let den = fps_den.to_u64()
+    let sr = analysis_rate(buf).to_u64()
+    let step = sr * den
+    if den == 0 || num < den || num > 240 * den || num > step { return .None }
+    let samples = buf.samples.len() / 2
+    if samples.mul_wide(ANALYSIS_SECOND).hi >= sr { return .None }
+    let frames = audio_ceil_ratio(samples, num, step)
+    if frames > 131072 { return .None }
+    let keys = Vec.with_capacity<AudioKeyframe>(frames)
+    let first = 0u64
+    for i in 0..frames {
+        let end = std.num.min(samples, audio_ceil_ratio(i + 1, step, num))
+        let (left, right, both) = audio_key_levels(buf, first, end)
+        keys.push(AudioKeyframe { time_ns: audio_key_ns(i, num, den), first, end, left, right, both })
+        first = end
+    }
+    .Some(move keys)
+}
+
+test "audio.analysis: rational frames partition stereo RMS, including a partial final frame" {
+    for sr in [44100u32, 48000u32] {
+        for num in [24000u32, 60000u32, 60u32, 120u32] {
+            let den = if num > 120u32 { 1001u32 } else { 1u32 }
+            let n = sr.to_u64()
+            let first = (n * den.to_u64() + num.to_u64() - 1) / num.to_u64()
+            let buf = audio.Buffer { sample_rate: sr, samples: Vec.filled(n * 2, 0.0) }
+            for i in 0..n { buf.samples[2 * i] = 0.25 }
+            buf.samples[2 * first - 1] = -0.5
+            buf.samples[2 * first + 1] = 1.0
+            buf.samples[2 * n - 1] = 1.0
+            let .Some(keys) = audio_keyframes(buf, num, den) else { assert false; return }
+            let count = (num.to_u64() + den.to_u64() - 1) / den.to_u64()
+            assert keys.len() == count
+            assert (keys[0].right - 50.0 / std.f32.sqrt(first.to_f32())).abs() < 0.0001
+            let seen = 0u64
+            for i in 0..count {
+                let k = keys[i]
+                assert k.first == seen && k.end > k.first
+                assert k.time_ns == i * ANALYSIS_SECOND * den.to_u64() / num.to_u64()
+                let rms = measure_rms_f64(buf.samples.view_of(), k.first, k.end)
+                assert k.left == 25.0 && (k.both - 100.0 * rms.to_f32()).abs() < 0.0001
+                if i == 1 || i + 1 == count {
+                    assert (k.right - 100.0 / std.f32.sqrt((k.end - k.first).to_f32())).abs() < 0.0001
+                }
+                seen = k.end
+            }
+            assert seen == n
+        }
+    }
+    assert audio_key_ns(24000, 3600000000, 150150000) == 1001 * ANALYSIS_SECOND
+}
+
+test "audio.analysis: invalid rate, empty sections and one last sample" {
+    let empty = audio.Buffer { sample_rate: 48000u32, samples: [] }
+    assert audio_keyframes(empty, 60u32, 0u32).is_none()
+    let .Some(blank) = audio_keyframes(empty, 60u32, 1u32) else { assert false; return }
+    assert blank.is_empty()
+    let buf = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(802, 0.0) }
+    buf.samples[800] = 1.5
+    buf.samples[801] = -1.0
+    let .Some(keys) = audio_keyframes(buf, 120u32, 1u32) else { assert false; return }
+    assert keys.len() == 2 && keys[0].both == 0.0
+    assert keys[1].time_ns == 8333333 && keys[1].both == 100.0 && keys[1].right == 100.0
+}

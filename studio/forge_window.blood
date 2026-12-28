@@ -1,0 +1,339 @@
+namespace studio
+
+priv fn forge_open(mut f: Forge) needs { Kit, std.sys.Fs } {
+    let .Some(panel) = Kit.open_panel(Kit.open_class()) else { return }
+    Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("json")))
+    if Kit.save_modal(panel) != 1 { return }
+    let .Some(url) = Kit.save_url(panel) else { return }
+    if !Kit.is_file(url) { return }
+    let .Some(path) = Kit.path_of(url) else { return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(native_text(path), 32768) ?? { f.message = "Could not read a local patch up to 32 KiB"; return }
+    let .Some(p) = forge_decode(bytes.to_str() ?? "") else { f.message = "Invalid Forge patch. Current sound preserved."; return }
+    forge_load(mut f, move p)
+    f.message = "Opened editable patch"
+}
+
+priv fn forge_save(mut f: Forge, wav: bool) needs { Kit } {
+    let p = forge_current(f)
+    let name = forge_name(p.slot)
+    let data = if wav { forge_wav(p) ?? return } else { std.bytes.of_str(std.json.encode(p)) }
+    let filename = if wav { "$name.wav" } else { "$name.json" }
+    let result = save_wav(filename, data.view_of())
+    f.message = match result {
+        1 => if wav { "Saved 48 kHz stereo float WAV" } else { "Saved Forge patch" }
+        2 => "Write failed. Current sound preserved."
+        _ => "Cancelled"
+    }
+    if result == 1 && !wav && !f.comparing { f.clean = std.json.encode(f.book.patch) }
+}
+
+priv fn forge_key(code: u16, mods: u64) -> u64 {
+    if mods & 0x100000 != 0 {
+        return match code {
+            3 => 12
+            31 => 2
+            1 => 3
+            14 => 4
+            6 => if mods & 0x20000 != 0 { 9u64 } else { 8u64 }
+            _ => 0
+        }
+    }
+    match code {
+        53 => 1
+        49 => 5
+        37 => 6
+        35 => 10
+        11 => 11
+        46 => 36
+        34 => 37
+        33 => 92
+        30 => 93
+        15 => 94
+        123 => 15
+        124 => 16
+        126 => 90
+        125 => 91
+        6 => 17
+        7 => 18
+        0 => 50
+        13 => 51
+        1 => 52
+        14 => 53
+        2 => 54
+        3 => 55
+        17 => 56
+        5 => 57
+        16 => 58
+        4 => 59
+        32 => 60
+        38 => 61
+        40 => 62
+        _ => 0
+    }
+}
+
+priv fn forge_action(mut f: Forge, id: u64) needs { Kit } {
+    f.message = ""
+    if id == 8 || id == 9 { forge_undo(mut f, id == 9); return }
+    if id == 10 {
+        f.book.pin = .Some(f.book.patch.clone())
+        if f.comparing { f.comparing = false; forge_refresh(mut f) }
+        f.message = "Pinned as A. Edit B and switch with A/B."
+    } else if id == 11 {
+        if f.book.pin.is_none() { f.message = "Pin a patch to compare it first"; return }
+        f.comparing = !f.comparing
+        forge_refresh(mut f)
+    } else if id == 14 {
+        f.book.starred = !f.book.starred
+        f.book.page = 0
+        forge_filter(mut f, false)
+    } else if id == 15 || id == 16 {
+        let pages = std.num.max(1u64, (f.hits.len() + FORGE_ROWS - 1) / FORGE_ROWS)
+        f.book.page = (f.book.page + if id == 15 { pages - 1 } else { 1u64 }) % pages
+    } else if id == 17 || id == 18 || id >= 50 && id < 63 { forge_keynote(mut f, id) }
+    else if id >= 20 && id < 26 { f.book.lane = id - 20 }
+    else if id >= 30 && id < 34 { forge_transform(mut f, id - 30) }
+    else if id == 35 && !f.hits.is_empty() {
+        let index = Kit.draw_seed().to_u64() % f.hits.len()
+        let slot = f.hits[index]
+        forge_select(mut f, slot)
+    } else if id == 36 { f.advanced = !f.advanced }
+    else if id == 37 {
+        let .Some(s) = source_pick() else { return }
+        let .Some(curve) = forge_extract(s) else { f.message = "No usable cycle in this WAV"; return }
+        forge_start_edit(mut f)
+        if f.book.lane > 1 { f.book.lane = 0 }
+        let lane = f.book.lane
+        f.book.patch.curves[lane] = move curve
+        forge_refresh(mut f)
+        f.message = "Cycle loaded into the selected table"
+    } else if id == 38 {
+        forge_start_edit(mut f)
+        f.book.patch.modulation.bypass = !f.book.patch.modulation.bypass
+        forge_refresh(mut f)
+    } else if id >= 70 && id < 89 {
+        let n = f.book.page * FORGE_ROWS + id % 10
+        if n >= f.hits.len() { return }
+        let slot = f.hits[n]
+        if id >= 80 { forge_star(mut f, slot) }
+        else { forge_select(mut f, slot) }
+    } else if id == 90 || id == 91 { forge_step(mut f, id == 91) }
+    else if id == 92 || id == 93 {
+        let step = if id == 92 { -1i64 } else { 1i64 }
+        let note = std.num.clamp(f.book.patch.note.to_i64() + step, 24i64, 96i64).to_u64()
+        f.root = forge_root(note)
+        forge_keynote(mut f, 50 + (note - forge_root(note)))
+    } else if id == 94 {
+        let .Some(p) = forge_preset(f.book.patch.slot) else { return }
+        forge_load(mut f, move p)
+    }
+}
+
+priv fn forge_drag(mut f: Forge, l: Layout, pt: Pair) {
+    let id = f.held
+    let b = forge_area(l, id)
+    if id == 19 {
+        let z = inset(b, 12.0)
+        forge_draw(mut f, (pt.x - z.x) / z.w, (pt.y - z.y) / z.h)
+    } else if id == 34 {
+        let t = forge_unit((pt.x - b.x - 59.0) / (b.w - 128.0))
+        f.book.patch.duration_ms = 100 + (7900.0 * t + 0.5).to_u64()
+    } else if id >= 40 && id < 48 {
+        forge_set_param(mut f, id-40, forge_unit((pt.x - b.x - 12.0) / (b.w - 24.0)))
+    }
+}
+
+priv fn forge_preview(mut f: Forge, mut deck: device.Transport) needs { device.Output } {
+    let p = forge_current(f)
+    let .Some(pcm) = forge_render(p) else { f.message = "Invalid patch"; return }
+    for v in mut pcm { v *= 0.25f32 }
+    let ok = if deck.active() { deck.replace_print(pcm.view_of(), true) }
+        else { deck.play_editable(pcm.view_of(), f.repeat) }
+    if !ok { deck.close(); f.message = "Audio output unavailable" }
+    f.playing = ok
+    f.progress = 0.0
+}
+
+priv fn forge_query(mut f: Forge, field: Id) needs { Kit } {
+    let query = native_text(Kit.get_text(field))
+    if query.len() > 96 {
+        Kit.set_text(field, text_id(f.book.query))
+        f.message = "Search accepts up to 96 UTF-8 bytes"
+        return
+    }
+    for v in std.bytes.of_str(query) {
+        if v < 32 || v == 127 { Kit.set_text(field, text_id(f.book.query)); return }
+    }
+    if query == f.book.query { return }
+    f.book.query = query
+    f.book.page = 0
+    forge_filter(mut f, false)
+}
+
+priv fn forge_loop(app: Id, win: Id, mut f: Forge, mut deck: device.Transport) -> bool
+    needs { Kit, std.sys.Fs, device.Output }
+{
+    let panel = export_plane(Kit.content(win), "Forge. Draw a waveform or motion curve. Command F finds sounds. Space previews the selected patch. A to K play notes. Escape returns.")
+    defer Kit.detach(panel)
+    let field = name_field(Kit.content(win))
+    defer Kit.detach(field)
+    Kit.placeholder(field, text_id("Find a sound    ⌘F"))
+    Kit.set_text(field, text_id(f.book.query))
+    Kit.accessible_label(field, text_id("Find a Forge sound"))
+    Kit.accessible_help(field, text_id("Search by number or words. Return accepts."))
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let clock = Kit.process(Kit.process_class())
+    let watch = DeckWatch {}
+    let dirty = true
+    let width = -1.0
+    let height = -1.0
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        let active = Kit.key_window(win)
+        if !active || width != l.w || height != l.h { f.held = 0; f.last = 65 }
+        if !active && (f.playing || f.requested) {
+            deck.close()
+            f.playing = false
+            f.requested = false
+            dirty = true
+        }
+        if active && f.requested && !deck.pending() {
+            f.requested = false
+            watch = DeckWatch {}
+            forge_preview(mut f, mut deck)
+            dirty = true
+        }
+        if f.playing {
+            let waiting = f.requested || deck.pending()
+            let pos = deck.progress()
+            if waiting { pos.position = 0 }
+            let ms = if f.comparing && f.book.pin is .Some(a) { a.duration_ms } else { f.book.patch.duration_ms }
+            f.progress = forge_unit(pos.position.to_f64() / (48 * ms).to_f64())
+            if deck_done(mut watch, pos, Kit.uptime(clock)) {
+                if pos.position < pos.length || pos.error != 0 { f.message = "Audio device stopped" }
+                deck.close()
+                f.playing = false
+            }
+            dirty = true
+        }
+        if dirty || l.w != width || l.h != height {
+            forge_paint(panel, l, f)
+            let search = forge_area(l, 12)
+            Kit.frame(field, row(search.x + 9.0, search.y + 6.0, search.w - 18.0, 20.0))
+            Kit.hidden(field, false)
+            Kit.update(app)
+            width = l.w
+            height = l.h
+            dirty = false
+        }
+        let delay = if f.playing { 0.028 } else { 0.09 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), delay), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && Kit.modifiers(e) & 0x100000 != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if Kit.editor(field) is .Some(editor) {
+            if typ == 10 {
+                let key = Kit.key(e)
+                if (key == 53 || key == 36 || key == 76) && !Kit.marked(editor) {
+                    let _ = Kit.responder(win, .None)
+                } else if Kit.modifiers(e) & 0x100000 != 0 {
+                    if key == 9 { Kit.director_paste(editor, field) }
+                    else if key == 0 { Kit.director_all(editor, field) }
+                    else if key == 8 { Kit.director_copy(editor, field) }
+                    else if key == 7 { Kit.director_cut(editor, field) }
+                    else { Kit.dispatch(app, e) }
+                } else { Kit.dispatch(app, e) }
+                forge_query(mut f, field)
+                dirty = true
+                continue
+            }
+            if typ == 1 && !inside(forge_area(l, 12), Kit.location(e).x, Kit.location(e).y) {
+                let _ = Kit.responder(win, .None)
+                forge_query(mut f, field)
+            } else { Kit.dispatch(app, e); continue }
+        }
+        let id = 0u64
+        if typ == 10 {
+            if !active || f.held != 0 { continue }
+            id = forge_key(Kit.key(e), Kit.modifiers(e))
+            if Kit.repeat_key(e) && id != 90 && id != 91 { continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let pt = Kit.location(e)
+            if !pt.x.is_finite() || !pt.y.is_finite() { continue }
+            let hit = forge_hit(l, pt)
+            if export_event(panel, e, typ, hit, f.held, 4) is .Some(first) {
+                f.held = 0
+                f.hover = 0
+                f.message = drag_print(panel, first, "Forge", forge_wav(forge_current(f)))
+                dirty = true
+                continue
+            }
+            if hit != f.hover { f.hover = hit; dirty = true }
+            if typ == 5 { continue }
+            if typ == 1 {
+                f.held = hit
+                if hit == 0 { Kit.dispatch(app, e); continue }
+                if hit == 12 { f.held = 0; Kit.select_text(field, win); continue }
+                if hit == 19 || hit == 34 || hit >= 40 && hit < 48 {
+                    forge_start_edit(mut f)
+                    f.last = 65
+                }
+                if hit >= 50 && hit < 63 {
+                    forge_keynote(mut f, hit)
+                    f.held = 0
+                    dirty = true
+                    continue
+                }
+            }
+            if f.held == 19 || f.held == 34 || f.held >= 40 && f.held < 48 {
+                forge_drag(mut f, l, pt)
+                if typ == 2 {
+                    f.last = 65
+                    f.held = 0
+                    forge_refresh(mut f)
+                }
+                dirty = true
+                continue
+            }
+            if typ == 2 {
+                if f.held == hit { id = hit }
+                f.held = 0
+            }
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        if id == 1 { return true }
+        dirty = true
+        f.message = ""
+        if id == 2 { forge_open(mut f) }
+        else if id == 3 || id == 4 { forge_save(mut f, id == 4) }
+        else if id == 5 {
+            if f.playing { deck.close(); f.playing = false; f.requested = false }
+            else { f.requested = true }
+        } else if id == 6 { f.repeat = !f.repeat; deck.repeat(f.repeat) }
+        else if id == 7 { f.auto = !f.auto; f.requested = f.auto }
+        else if id == 12 { Kit.select_text(field, win) }
+        else if id == 13 {
+            f.book.query = ""
+            f.book.starred = false
+            Kit.set_text(field, text_id(""))
+            forge_filter(mut f, true)
+        } else { forge_action(mut f, id) }
+    }
+    false
+}
+
+priv fn forge_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
+    q.deck.close()
+    let f = std.mem.replace(mut q.desks.forge, Option<Forge>.None) ?? forge_model()
+    let back = forge_loop(app, win, mut f, mut q.deck)
+    q.deck.close()
+    f.playing = false
+    f.requested = false
+    f.held = 0
+    f.last = 65
+    f.hover = 0
+    q.desks.forge = .Some(move f)
+    back
+}

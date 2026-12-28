@@ -1,0 +1,91 @@
+/// Attack-aligned sampler on the signed 48 kHz project timeline.
+namespace session
+
+@derive(Copy)
+pub struct Placement {
+    pub start: i64
+    pub attack: i64
+    pub end: i64
+    priv selection: Region
+    priv lead: u32
+    priv identity: u32
+}
+
+priv fn locate_source(s: Source, attack: i64, lead: u64) -> Placement fails { PcmError } {
+    let rate = s.rate().to_u64()
+    let before = ((lead * 48000 + rate / 2) / rate).to_i64()
+    let after = (((s.length() - lead) * 48000 + rate - 1) / rate).to_i64()
+    let start = attack.checked_sub(before) catch { std.Overflow {} => fail .BadTime }
+    let end = attack.checked_add(after) catch { std.Overflow {} => fail .BadTime }
+    Placement { start, attack, end, selection: s.range, lead: lead.to_u32(), identity: s.identity }
+}
+
+pub fn Source.place(s: Source, mark: Time) -> Placement fails { PcmError } {
+    let attack = mark.samples() ?? fail .BadTime
+    let .Some(lead) = s.attack() else { fail .Silent }
+    locate_source(s, attack, lead)?
+}
+
+priv fn check_placement(s: Source, cue: Placement) fails { PcmError } {
+    let r = cue.selection
+    let now = s.range
+    if s.identity != cue.identity || r.first != now.first || r.end != now.end ||
+        r.reversed != now.reversed || r.pan != now.pan || r.bypass != now.bypass ||
+        cue.lead.to_u64() >= s.length() { fail .Stale }
+    let expected = locate_source(s, cue.attack, cue.lead.to_u64())?
+    if expected.start != cue.start || expected.end != cue.end { fail .Stale }
+}
+
+// 128 output frames cover at most 1,024 input frames at 384 kHz. Decode
+// the edited span and both wings once per tile on fixed storage. Each
+// wing reaches at most 512 input frames.
+// The halo is cut at the first attack and the exclusive end of the edit.
+priv fn rate_tile(s: Source, lead: u64, offset: u64, mut output: [f32]) {
+    let frames = output.len / 2
+    let rate = s.rate().to_u64()
+    let center = offset * rate / 48000
+    let last = (offset + frames - 1) * rate / 48000
+    let left = center - std.num.min(center, s.converter.radius())
+    let right = std.num.min(last + s.converter.radius() + 1, s.length() - lead)
+    let input: [f32; 4096] = [0.0; 4096]
+    for k in 0..(right - left) {
+        let v = s.sample(lead + left + k)
+        input[2 * k] = v.left
+        input[2 * k + 1] = v.right
+    }
+    for i in 0..frames {
+        let v = s.converter.frame(input[0..(2 * (right - left))], left, offset + i)
+        output[i * 2] = v.left
+        output[i * 2 + 1] = v.right
+    }
+}
+
+/// Fills [first, first + pcm.len/2). Invalid calls leave the span untouched.
+/// A new edit needs a fresh placement. No allocation or block history.
+pub fn Source.render(s: Source, cue: Placement, first: i64, mut pcm: [f32]) fails { PcmError } {
+    if pcm.len % 2 != 0 { fail .OddBlock }
+    let frames = pcm.len / 2
+    let limit = first.checked_add(frames.to_i64()) catch { std.Overflow {} => fail .BadTime }
+    check_placement(s, cue)?
+    for sample in mut pcm { sample = 0.0 }
+    let begin = std.num.max(cue.attack, first)
+    let end = std.num.min(cue.end, limit)
+    if begin >= end { return }
+    let lead = cue.lead.to_u64()
+    let start = (begin - first).to_u64()
+    let offset = (begin - cue.attack).to_u64()
+    let count = (end - begin).to_u64()
+    // Pin the first attack exactly. Every native-rate sample is a direct read.
+    let direct = if s.rate() == 48000 { count } else if offset == 0 { 1u64 } else { 0u64 }
+    for i in 0..direct {
+        let v = s.sample(lead + offset + i)
+        pcm[2 * (start + i)] = v.left
+        pcm[2 * (start + i) + 1] = v.right
+    }
+    let i = direct
+    while i < count {
+        let n = std.num.min(count - i, 128u64)
+        rate_tile(s, lead, offset + i, mut pcm[(2 * (start + i))..(2 * (start + i + n))])
+        i += n
+    }
+}

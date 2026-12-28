@@ -1,0 +1,150 @@
+/// Offline Instrument qualification. Each independent plan reserves its
+/// sample storage, 60 s stereo ring, grain cache and FX memory before timing.
+namespace bloodsynth
+
+priv const LOOP_FRAMES: u64 = 8192
+priv const KEEP_FRAMES: u64 = 2880000
+
+priv struct InstrumentPlan {
+    voices: resonance.Synth
+    scalar: bool
+    a: Vec<f32>
+    b: Vec<f32>
+    window: Vec<f32>
+    cache: Vec<f32>
+    delay: Vec<f32>
+    history: Vec<f32>
+    frozen: bool = false
+    cursor: u64 = 0
+    left: f32 = 0.0
+    right: f32 = 0.0
+}
+
+@derive(std.Json)
+priv struct InstrumentStats {
+    scalar: bool
+    period: u64
+    seconds: u64
+    blocks: u64 = 0
+    voice_ns: u64 = 0
+    samples_ns: u64 = 0
+    grains_ns: u64 = 0
+    fx_ns: u64 = 0
+    history_ns: u64 = 0
+    wall_ns: u64 = 0
+    thread_ns: u64 = 0
+    peak_wall_ns: u64 = 0
+    peak_thread_ns: u64 = 0
+    reserve_frames: u64 = 0
+    low_frames: u64 = 0
+    missing_frames: u64 = 0
+    drained_frames: u64 = 0
+    drained_energy: f64 = 0.0
+    late_wall: u64 = 0
+    late_thread: u64 = 0
+}
+
+priv fn plan_new(scalar: bool) -> InstrumentPlan {
+    let s = resonance.Synth.new(48000)
+    s.scalar(scalar)
+    s.patch(resonance.VoicePatch { mode: 1, motion: 0.74, color: 0.64 })
+    for i in 0..24 { s.midi(144, (40 + i).to_u8(), (60 + i * 2).to_u8()) }
+    let a = Vec.filled<f32>(LOOP_FRAMES * 2, 0.0)
+    let b = Vec.filled<f32>(LOOP_FRAMES * 2, 0.0)
+    let window = Vec.filled<f32>(1024, 0.0)
+    for i in 0..LOOP_FRAMES {
+        let x = 6.283185307179586 * i.to_f64() / LOOP_FRAMES.to_f64()
+        a[i * 2] = (0.09 * std.f64.sin(37.0 * x)).to_f32()
+        a[i * 2 + 1] = (0.11 * std.f64.sin(38.0 * x)).to_f32()
+        b[i * 2] = (0.08 * std.f64.sin(103.0 * x + std.f64.cos(21.0 * x))).to_f32()
+        b[i * 2 + 1] = (0.07 * std.f64.cos(99.0 * x)).to_f32()
+        if i < 1024 { window[i] = ((1.0 - std.f64.cos(8.0 * x)) / 24.0).to_f32() }
+    }
+    InstrumentPlan { voices: move s, scalar, a: move a, b: move b, window: move window,
+        cache: Vec.filled<f32>(2 * LOOP_FRAMES, 0.0), delay: Vec.filled<f32>(4096, 0.0),
+        history: Vec.filled<f32>(2 * KEEP_FRAMES, 0.0) }
+}
+
+// Each lane starts 16 frames later. At every wrap it chooses a new source
+// region. The schedule repeats after exactly eight grain lifetimes.
+priv fn cloud(a: [f32], b: [f32], window: [f32], at: u64, mut out: [f32]) {
+    for lane in 0..64 {
+        let src = if lane % 2 == 0 { a } else { b }
+        let k = 0u64
+        while k < out.len / 2 {
+            let absolute = at + k + lane * 16
+            let phase = absolute % 1024
+            let first = (lane * 307 + (absolute / 1024) * 3072 + phase) % LOOP_FRAMES
+            let n = std.num.min(out.len / 2 - k, std.num.min(1024 - phase, LOOP_FRAMES - first))
+            for i in 0..n {
+                let w = window[phase + i]
+                out[2 * (k + i)] += src[2 * (first + i)] * w
+                out[2 * (k + i) + 1] += src[2 * (first + i) + 1] * w
+            }
+            k += n
+        }
+    }
+}
+
+/// Print only the stateless periodic grain node. Disabling its cache resumes
+/// live computation at the current playhead, preserving all downstream tails.
+priv fn freeze_cloud(mut p: InstrumentPlan, enabled: bool) {
+    if enabled && !p.frozen {
+        for x in mut p.cache { x = 0.0 }
+        cloud(p.a[0..p.a.len()], p.b[0..p.b.len()], p.window[0..1024], 0, mut p.cache[0..16384])
+    }
+    p.frozen = enabled
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn plan_block(mut p: InstrumentPlan, mut out: [f32], mut times: InstrumentStats) needs { device.Output } {
+    let cpu = device.thread_cpu_ns()
+    let start = std.perf.now_ns()
+    let n = out.len / 2
+    p.voices.render(mut out)
+    let voice = std.perf.now_ns()
+    for i in 0..n {
+        let j = 2 * ((p.cursor + i) % LOOP_FRAMES)
+        out[2 * i] += p.a[j] + p.b[j]
+        out[2 * i + 1] += p.a[j + 1] + p.b[j + 1]
+    }
+    let samples = std.perf.now_ns()
+    let temp = [0.0f32; 256]
+    if !p.frozen {
+        cloud(p.a[0..p.a.len()], p.b[0..p.b.len()], p.window[0..1024], p.cursor, mut temp[0..out.len])
+    }
+    for i in 0..out.len {
+        out[i] += if p.frozen { p.cache[(2 * p.cursor + i) % (2 * LOOP_FRAMES)] } else { temp[i] }
+    }
+    let grains = std.perf.now_ns()
+    for i in 0..n {
+        let j = 2 * ((p.cursor + i) % 2048)
+        let l = p.delay[j]
+        let r = p.delay[j + 1]
+        p.left += 0.32f32 * (out[i * 2] - p.left)
+        p.right += 0.32f32 * (out[i * 2 + 1] - p.right)
+        p.delay[j] = p.left + 0.37f32 * r
+        p.delay[j + 1] = p.right + 0.37f32 * l
+        out[2 * i] = p.left * 0.61f32 + l * 0.11f32
+        out[2 * i + 1] = p.right * 0.61f32 + r * 0.11f32
+    }
+    let effects = std.perf.now_ns()
+    for i in 0..out.len { p.history[(2 * p.cursor + i) % (2 * KEEP_FRAMES)] = out[i] }
+    p.cursor += n
+    let stop = std.perf.now_ns()
+    let wall = stop - start
+    let active = device.thread_cpu_ns() - cpu
+    let deadline = n * 1000000000 / 48000
+    times.blocks += 1
+    times.voice_ns += voice - start
+    times.samples_ns += samples - voice
+    times.grains_ns += grains - samples
+    times.fx_ns += effects - grains
+    times.history_ns += stop - effects
+    times.wall_ns += wall
+    times.thread_ns += active
+    times.peak_wall_ns = std.num.max(times.peak_wall_ns, wall)
+    times.peak_thread_ns = std.num.max(times.peak_thread_ns, active)
+    if wall > deadline { times.late_wall += 1 }
+    if active > deadline { times.late_thread += 1 }
+}

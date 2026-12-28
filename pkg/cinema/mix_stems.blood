@@ -1,0 +1,45 @@
+namespace cinema
+
+pub struct MixStems {
+    pub voice: audio.Buffer
+    pub music: audio.Buffer
+    pub foley: audio.Buffer
+    pub room: audio.Buffer
+}
+
+priv fn aligned_stem(source: audio.Buffer, rate: u32, frames: u64) -> audio.Buffer {
+    let samples = Vec.filled<f32>(2 * frames, 0.0)
+    add_bus_scaled(mut samples, rate, source, 1.0)
+    audio.Buffer { sample_rate: rate, samples: move samples }
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Fader {
+    pub at: u64
+    pub db: f32
+}
+
+pub fn automate(mut samples: Vec<f32>, curve: Vec<Fader>) -> bool {
+    if samples.len() % 2 != 0 || curve.len() > 4096 { return false }
+    if curve.is_empty() { return true }
+    for i in 0..curve.len() {
+        let p = curve[i]
+        if p.at >= samples.len() / 2 || (i > 0 && p.at <= curve[i-1].at) ||
+            !p.db.is_finite() || p.db < -120.0 || p.db > 24.0 { return false }
+    }
+    let j = 0u64
+    for i in 0..(samples.len()/2) {
+        while j+1 < curve.len() && i >= curve[j+1].at { j += 1 }
+        let a = curve[j]
+        let db = a.db
+        if j+1 < curve.len() && i > a.at {
+            let b = curve[j+1]
+            db += (b.db - a.db) * ((i-a.at).to_f64() / (b.at-a.at).to_f64()).to_f32()
+        }
+        let level = db_to_linear(db)
+        samples[i*2] *= level
+        samples[i*2+1] *= level
+    }
+    true
+}

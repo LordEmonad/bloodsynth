@@ -1,0 +1,251 @@
+namespace studio
+
+priv fn make_shelf() -> Shelf needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    Shelf { home: if home.starts_with("/") { std.path.join(home, "Music/Bloodsynth") } else { "" } }
+}
+
+priv fn reserve_phrase(live: device.Live, mut shelf: Shelf, surface: u64) -> Option<Draft> needs { Kit, device.Output, std.sys.Fs } {
+    let h = live.history()
+    if !h.armed || h.end <= h.first { shelf.message = "No history yet. Play a phrase and press K."; return .None }
+    let .Some(take) = live.reserve_history(h.generation, h.first, h.end) else {
+        shelf.message = "History changed during capture. Press K to retry."
+        return .None
+    }
+    // Freeze the end before any potentially slow library scan.
+    refresh_shelf(mut shelf)
+    let id = "keep-${Kit.draw_seed()}-${Kit.draw_seed()}-${Kit.draw_seed()}-${Kit.draw_seed()}"
+    let result = new_draft(move take, shelf.revision, id, "${surface_name(surface)}  /  Take ${shelf.takes.len() + 1}")
+    if result.is_none() { shelf.message = "Cannot reserve these frames." }
+    result
+}
+
+priv fn keep_key(code: u16, modifiers: u64, library: bool) -> u64 {
+    if (modifiers & 0x100000) != 0 {
+        return match code { 6 => 6, 0 => 7, 14 => 8, 1 => 10, _ => 0 }
+    }
+    if (modifiers & 0xc0000) != 0 { return 0 }
+    match code {
+        53 => 12
+        36 | 76 => 10
+        49 => 9
+        37 => 11
+        48 => 15
+        123 => if library { 19 } else { 13 }
+        124 => if library { 20 } else { 14 }
+        _ => 0
+    }
+}
+
+priv fn shelf_action(app: Id, win: Id, mode: u64, mut shelf: Shelf, action: u64, mut work: Workspace) -> bool needs { Kit, std.sys.Fs, std.sys.Env, device.Output, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe } {
+    if shelf.takes.is_empty() { return true }
+    if action == 19 && shelf.index > 0 { shelf.index -= 1 }
+    if action == 20 && shelf.index + 1 < shelf.takes.len() { shelf.index += 1 }
+    if action != 8 && action != 10 { return true }
+    let number = shelf.takes[shelf.index].revision
+    let .Ok(o) = try session.open_keep(shelf.home, number) else { shelf.message = "Take unavailable"; return true }
+    if action == 8 {
+        shelf.message = "Take #$number   ·   ${recall_label(recall_status(o))}"
+        return true
+    }
+    let .Some(clip) = library_clip(move o) else { shelf.message = "Could not open the Print"; return true }
+    let keep = source_run(app, win, mut clip, mode, mut work, true)
+    refresh_shelf(mut shelf)
+    keep
+}
+
+priv fn pending_action(mut d: Draft, mut q: SourceUi, mut shelf: Shelf, action: u64, clock: Id) -> bool
+    needs { Kit, std.sys.Fs }
+{
+    if action == 9 {
+        source_action(mut d.clip, mut q, action, clock)
+        shelf.message = if q.sound.is_some() { "Preview uses the default output" } else { q.message.clone() }
+        return false
+    }
+    source_stop(mut q)
+    if action == 10 { return draft_commit(mut shelf, mut d) }
+    if action == 8 {
+        let .Ok(wav) = try d.clip.print_float(0) else { shelf.message = "Cannot export selection"; return false }
+        let result = save_wav("Bloodsynth phrase.wav", wav.view_of())
+        if result == 1 { shelf.message = "WAV exported   ·   Keep still pending" }
+        if result == 2 { shelf.message = "Export failed   ·   Keep still pending" }
+        return false
+    }
+    if action == 15 { q.edge = 3 - q.edge; return false }
+    if d.attempted {
+        shelf.message = "Pending save   ·   Retry or export before editing"
+    } else if action == 5 {
+        let samples = Vec.with_capacity<f32>(d.clip.frames() * 2)
+        for i in 0..d.clip.frames() {
+            let v = d.clip.original_at(i)
+            samples.push(v.left)
+            samples.push(v.right)
+        }
+        if phrase(samples.view_of(), d.clip.rate().to_u64()) is .Some(r) {
+            if (try d.clip.trim(r.first, r.end)) is .Err { shelf.message = "Undo an edit before suggesting a new phrase." }
+        } else { shelf.message = "No clear break. Drag to select the phrase." }
+    } else {
+        if (try source_edit(mut d.clip, q, action)) is .Err { shelf.message = "Edit unavailable" }
+    }
+    q.edit = d.clip.state()
+    false
+}
+
+priv fn keep_arming(mut s: Studio, mut live: device.Live, mut shelf: Shelf, confirm: bool) -> bool needs { device.Output } {
+    if live.history().armed {
+        if !confirm { shelf.confirming = 16; shelf.message = "Click again to clear rolling history. Pending stays."; return false }
+        live.disarm_history()
+        shelf.message = "History cleared and disarmed"
+        return false
+    }
+    let opened = live.active()
+    if !opened && !live.open() { s.fault = live.error(); shelf.message = "Could not start output"; return false }
+    if !live.arm_history() {
+        if !opened { live.close() }
+        shelf.message = "Unable to reserve memory for 60 seconds"
+        return false
+    }
+    s.sound = true
+    s.fault = 0
+    s.notice = "History armed   ·   K keeps the last phrase"
+    true
+}
+
+priv fn keep_window(app: Id, win: Id, mut s: Studio, mut live: device.Live, mut draft: Option<Draft>, mut shelf: Shelf, mut work: Workspace) -> bool
+    needs { Kit, std.sys.Fs, std.sys.Env, device.Output, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
+{
+    let panel = export_plane(Kit.content(win), "Keep a phrase. L toggles Library. Return saves a reserved phrase. Escape returns to the instrument.")
+    defer Kit.detach(panel)
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let q = SourceUi { bins: [], total: 0, edit: session.Region { first: 0, end: 0 } }
+    if draft is .Some(d) { q = source_model(d.clip) }
+    defer source_stop(mut q)
+    let width = 0.0
+    let height = 0.0
+    let drawn = 0.0
+    let dirty = true
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        let b = source_card(l)
+        let focused = Kit.key_window(win)
+        let now = Kit.uptime(clock)
+        if live.active() && !live.route_ok() {
+            s.sound = false
+            s.fault = live.error()
+            shelf.message = "Output disconnected. Pending audio stays available."
+            dirty = true
+        }
+        let resize = l.w != width || l.h != height
+        if (resize || !focused) && q.held != 0 {
+            q.held = 0
+            if draft is .Some(original) { q.edit = original.clip.state() }
+            dirty = true
+        }
+        if q.sound.is_some() { source_poll(mut q, now, focused); dirty = true }
+        if dirty || resize || (live.active() && now - drawn > 0.5) {
+            keep_paint(panel, l, s, shelf, draft, q, live.history())
+            Kit.update(app)
+            dirty = false
+            width = l.w
+            height = l.h
+            drawn = now
+        }
+        let wait = if q.sound.is_some() { 0.033 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), wait), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) {
+            if draft.is_some() { shelf.message = "Pending in memory. Save or discard before closing."; dirty = true; continue }
+            return false
+        }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        let action = 0u64
+        if typ == 10 {
+            let id = keep_key(Kit.key(e), Kit.modifiers(e), shelf.library)
+            if q.held != 0 && id == 12 {
+                q.held = 0
+                if draft is .Some(d) { q.edit = d.clip.state() }
+                dirty = true
+                continue
+            }
+            if q.held == 0 && (!Kit.repeat_key(e) || id == 13 || id == 14) { action = id }
+        } else if typ == 5 || typ == 1 || typ == 2 || typ == 6 {
+            let p = Kit.location(e)
+            if !p.x.is_finite() || !p.y.is_finite() { continue }
+            let hit = keep_hit(b, shelf, draft, q, p, live.active(), live.history().armed)
+            if !shelf.library && export_event(panel, e, typ, hit, q.held, 8) is .Some(first) {
+                q.held = 0
+                shelf.hover = 0
+                dirty = true
+                if draft is .Some(d) {
+                    shelf.message = drag_print(panel, first, "Phrase", (try d.clip.print_float(0)).ok())
+                }
+                continue
+            }
+            if hit != shelf.hover {
+                shelf.hover = hit
+                q.hover = hit
+                dirty = true
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hit == 0 { Kit.arrow(k) } else if hit == 3 { Kit.cross(k) }
+                    else if hit <= 2 { Kit.horizontal(k) } else { Kit.hand(k) })
+            }
+            if typ == 1 {
+                q.held = hit
+                if hit >= 1 && hit <= 3 {
+                    source_stop(mut q)
+                    let strip = source_strip(b)
+                    q.anchor = source_at(strip, p.x, q.total)
+                    q.grab = if hit == 1 { p.x - source_x(strip, q.edit.first, q.total) }
+                        else if hit == 2 { p.x - source_x(strip, q.edit.end, q.total) } else { 0.0 }
+                    source_drag(mut q, b, p.x)
+                    dirty = true
+                } else if hit == 0 && !inside(b, p.x, p.y) { Kit.dispatch(app, e) }
+            }
+            if (typ == 6 || typ == 2) && q.held >= 1 && q.held <= 3 { source_drag(mut q, b, p.x); dirty = true }
+            if typ == 2 {
+                if q.held == hit || (q.held >= 1 && q.held <= 3) { action = q.held }
+                q.held = 0
+            }
+        } else { Kit.dispatch(app, e) }
+        if action == 0 { continue }
+        dirty = true
+        let confirmed = shelf.confirming == action
+        shelf.confirming = 0
+        shelf.message = ""
+        if action == 12 { return true }
+        if action != 9 { source_stop(mut q) }
+        if action == 11 { shelf.library = !shelf.library; continue }
+        if action == 17 && live.active() {
+            s.dimmed = !s.dimmed
+            live.monitor(if s.dimmed { device.Monitor.Dim } else { device.Monitor.Normal }, 0.0, 0.0)
+            shelf.message = "Dim affects instrument monitoring only"
+            continue
+        }
+        if action == 16 || (action == 10 && !shelf.library && draft.is_none()) {
+            if action == 10 && live.history().armed { return true }
+            if keep_arming(mut s, mut live, mut shelf, confirmed) { return true }
+            continue
+        }
+        if shelf.library {
+            if !shelf_action(app, win, s.mode, mut shelf, action, mut work) { return false }
+            continue
+        }
+        if action == 18 {
+            if !confirmed { shelf.confirming = 18; shelf.message = "Click again to discard this reservation"; continue }
+            draft = .None
+            return true
+        }
+        if action == 10 {
+            shelf.message = "Writing Print and replay log…"
+            keep_paint(panel, l, s, shelf, draft, q, live.history())
+            Kit.update(app)
+        }
+        let current = std.mem.replace(mut draft, Option<Draft>.None)
+        let .Some(d) = move current else { continue }
+        if !pending_action(mut d, mut q, mut shelf, action, clock) { draft = .Some(move d) }
+    }
+    false
+}

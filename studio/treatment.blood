@@ -1,0 +1,41 @@
+namespace studio
+
+priv fn effect_name(i: u64) -> str {
+    match i {
+        1 => "Loop"
+        2 => "Grains"
+        3 => "Transient"
+        4 => "Partials"
+        5 => "Residual"
+        6 => "Rebuild"
+        _ => "Original"
+    }
+}
+
+priv fn stereo_selection(s: session.Source) -> Vec<f32> {
+    let samples = Vec.with_capacity<f32>(s.length() * 2)
+    for i in 0..s.length() {
+        let v = s.sample(i)
+        samples.push(v.left)
+        samples.push(v.right)
+    }
+    samples
+}
+
+// Rendering happens only on explicit preview or export. Keep the source,
+// selection and undo stack intact when switching between components.
+priv fn effect_render(s: session.Source, effect: u64) -> Option<Vec<u8>> {
+    if effect == 0 { return (try s.print_float(0)).ok() }
+    if effect > 6 || s.length() > 2880000 { return .None }
+    let mode: resonance.Treatment = match effect {
+        1 => .Loop
+        2 => .Grains
+        3 => .Transient
+        4 => .Partials
+        5 => .Residual
+        _ => .Rebuild
+    }
+    let input = stereo_selection(s)
+    let .Ok(rendered) = try resonance.treat(input.view_of(), s.rate(), mode) else { return .None }
+    (try resonance.stereo_wave(rendered.view_of(), s.rate())).ok()
+}

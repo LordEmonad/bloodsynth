@@ -1,0 +1,38 @@
+namespace device
+
+test "varied client spans preserve pressure and render safely through both entry paths" {
+    provide { Output, std.Unsafe } {
+        for rate in [44100.0f64, 48000.0, 96000.0] {
+            let .Some(c) = init_context(rate, 8192, 2, true) else { assert false; return }
+            defer Output.release(c)
+            let .Some(list) = Output.allocate(1, 24) else { assert false; return }
+            defer Output.release(list)
+            let .Some(data) = Output.allocate(16386, 4) else { assert false; return }
+            defer Output.release(data)
+            std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+            let h = Live { context: .Some(c) }
+            h.shape(resonance.Rig { pickup_x: -0.6, pickup_y: 0.25, grip: 0.4, support: 0.8 }, 0.75)
+            let r = decode_rig(take_word(c.raw(), SHAPE))
+            assert (r.pickup_x + 0.6).abs() < 0.001 && (r.support - 0.8).abs() < 0.001
+            h.update(0, 0.45, 0.9, -0.4, 0.5, true)
+            assert h.pulse(-0.4, 0.5, 0.9)
+            let spans: [u32; 10] = [1, 2, 17, 63, 128, 129, 470, 471, 1024, 8192]
+            let samples = std.ffi.MutPtr.from_raw<u32>(data.raw())
+            for n in spans {
+                let stop = 2 * n.to_u64() + 1
+                samples.write(42)
+                samples.write_at(stop, 42)
+                std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8).write(Plane { channels: 2, bytes: 8 * n, data: data.raw() + 4 })
+                for framed in [false, true] {
+                    samples.write_at(1, 99)
+                    let result = if framed { Output.invoke_control(.Some(c), .None, .None, 0, n, .Some(list)) }
+                        else { Output.invoke(.Some(c), .None, .None, 0, n, .Some(list)) }
+                    assert result == 0 && all_silent(list.raw()) && samples.read() == 42 && samples.read_at(stop) == 42
+                }
+            }
+            assert take_word(c.raw(), CALLS) == 20 && take_word(c.raw(), ENERGIZED) == 1
+            let v = std.ffi.Ptr.from_raw<Voice>(c.raw() + STATE).read()
+            assert v.rig == take_word(c.raw(), SHAPE) && v.pressure == normalized(0.75)
+        }
+    }
+}

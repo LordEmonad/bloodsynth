@@ -1,0 +1,146 @@
+namespace device
+
+test "history restores sounding state, includes a fade and verifies arbitrary interleaved trims" {
+    provide { Output } {
+        let .Some(k) = history_fixture() else { assert false }
+        assert k.rate == 48000 && k.first == 0 && k.end == 96000 && k.events >= 64
+        assert k.pcm.len() == 192000 && k.log.len() == HEADER + k.events * STEP
+        assert verify_history(k.pcm.view_of(), k.log.view_of()) == 1
+        for at in [70023u64, 45321, 31787, 25172, 21011, 9077, 0, 90011] {
+            let end = at + 5111
+            let .Some(data) = replay_history(k.log.view_of(), at, end) else { assert false }
+            let .Some(edited) = trim_history(k.log.view_of(), at, end) else { assert false }
+            assert verify_history(data.view_of(), edited.view_of()) == 1
+            for i in 0..data.len() { assert data[i].to_bits() == k.pcm[2 * at + i].to_bits() }
+            assert replay_history(edited.view_of(), at, end + 1) is .None
+        }
+        let .Some(tail) = trim_history(k.log.view_of(), 63000, 72000) else { assert false }
+        assert tail.len() == HEADER && verify_history(k.pcm[126000..144000], tail.view_of()) == 1
+        assert verify_history(k.pcm[0..3000], k.log.view_of()) == 3
+        assert verify_history(k.pcm.view_of(), k.log[0..10]) == 2
+        k.pcm[5555] = -0.5f32
+        assert verify_history(k.pcm.view_of(), k.log.view_of()) == 2
+    }
+}
+
+test "a complete sixty-second ring wraps mid-page and keeps the ringing predecessor after rearming" {
+    provide { Output } {
+        let .Some(c) = init_context(48000.0, 8192, 2, true) else { assert false }
+        defer Output.release(c)
+        let h = Live { context: .Some(c) }
+        let v = Voice {}
+        let b = resonance.Body.new(48000.0)
+        simulated_span(mut v, mut b, c.raw(), 128)
+        assert !h.history().armed && h.pages is .None && h.arm_history()
+        defer release_history(mut h)
+        let s = h.history()
+        assert s.capacity == 2880000 && s.armed && s.end == 0
+        for _ in 0..351 { simulated_span(mut v, mut b, c.raw(), 8192) }
+        assert h.pulse(-0.2, 0.45, 0.7)
+        simulated_span(mut v, mut b, c.raw(), 8192)
+        simulated_span(mut v, mut b, c.raw(), 1737)
+        let now = h.history()
+        assert now.end - now.first == 2880000 && now.first > 2048 && now.first % PAGE != 0
+        assert now.last_strike == 351 * 8192 && now.capacity == now.rate * 60
+        assert h.reserve_history(now.generation, now.first - 1, now.end) is .None
+        let .Some(kept) = h.reserve_history(now.generation, now.first, now.end) else { assert false }
+        assert kept.pcm.len() == 5760000 && kept.events == 1
+        assert verify_history(kept.pcm.view_of(), kept.log.view_of()) == 1
+        h.disarm_history()
+        assert !h.history().armed && h.reserve_history(now.generation, now.first, now.end) is .None
+        assert h.arm_history()
+        let fresh = h.history()
+        assert fresh.generation != now.generation && fresh.end == 0
+        simulated_span(mut v, mut b, c.raw(), 3000)
+        assert h.reserve_history(now.generation, 0, 400) is .None
+        let .Some(tail) = h.reserve_history(fresh.generation, 0, 3000) else { assert false }
+        assert tail.events == 0 && tail.pcm[0] != 0.0
+        assert verify_history(tail.pcm.view_of(), tail.log.view_of()) == 1
+    }
+}
+
+test "rapid wrapping, effective event quota and independently owned keeps survive overload" {
+    provide { Output } {
+        let .Some(c) = init_context(44100.0, 1024, 2, true) else { assert false }
+        defer Output.release(c)
+        let h = Live { context: .Some(c) }
+        assert install_history(mut h, c.raw(), 2048)
+        defer release_history(mut h)
+        let v = Voice {}
+        let b = resonance.Body.new(44100.0)
+        for i in 0..64 {
+            h.update(i % 3, i.to_f64() / 64.0, 0.5, 0.1, 0.5, true)
+            assert h.pulse(0.2, 0.3, 0.75)
+            simulated_span(mut v, mut b, c.raw(), 16)
+        }
+        let s = h.history()
+        assert s.end == PAGE && s.event_gaps == 1
+        let .Some(pre) = h.reserve_history(s.generation, 0, 512) else { assert false }
+        let .Some(over) = h.reserve_history(s.generation, 0, 1024) else { assert false }
+        assert pre.events == 32 && verify_history(pre.pcm.view_of(), pre.log.view_of()) == 1
+        assert over.log.is_empty() && verify_history(over.pcm.view_of(), over.log.view_of()) == 2
+        for j in 0..54 {
+            if j % 3 == 0 { h.damp() }
+            if j % 2 == 0 { assert h.pulse(0.45, 0.2, 0.44) }
+            simulated_span(mut v, mut b, c.raw(), 471)
+        }
+        let curr = h.history()
+        let .Some(follow) = h.reserve_history(curr.generation, curr.first, curr.end) else { assert false }
+        assert verify_history(follow.pcm.view_of(), follow.log.view_of()) == 1
+        assert verify_history(pre.pcm.view_of(), pre.log.view_of()) == 1
+        assert h.reserve_history(curr.generation, 0, 1024) is .None
+    }
+}
+
+test "program audio nulls over monitor modes and cold worker memory cannot arm history" {
+    provide { Output, std.Unsafe } {
+        assert LATEST + 8 <= PROBE_LIST && PROBE_LIST + 24 <= PROBE_OK
+        assert PROBE_DONE + 8 <= QUEUE && STATE_B + resonance.CHECKPOINT_WORDS * 8 <= CHANGES
+        assert CHANGES + STEP * QUOTA <= PCM_DATA && PCM_DATA + PAGE * 8 == STRIDE
+        let .Some(c) = init_context(48000.0, 128, 2, false) else { assert false }
+        defer Output.release(c)
+        let .Some(list) = Output.allocate(1, 24) else { assert false }
+        defer Output.release(list)
+        let .Some(out) = Output.allocate(256, 4) else { assert false }
+        defer Output.release(out)
+        std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+        std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8).write(Plane { channels: 2, bytes: 1024, data: out.raw() })
+        let h = Live { context: .Some(c) }
+        assert install_history(mut h, c.raw(), 4096)
+        defer release_history(mut h)
+        let token = h.history().generation
+        assert h.pulse(-0.5, 0.2, 0.88)
+        let frame = 0u64
+        let samples = std.ffi.Ptr.from_raw<f32>(out.raw())
+        for mode in [Monitor.Normal, Monitor.Dim, Monitor.Solo, Monitor.DimSolo] {
+            h.monitor(mode, 0.75f32, -0.5f32)
+            assert checked_span(c, list) == 0
+            let .Some(k) = h.reserve_history(token, frame, frame + 128) else { assert false }
+            let difference = false
+            for i in 0..256 {
+                let heard = samples.read_at(i)
+                assert heard == monitor_level(k.pcm[i], take_word(c.raw(), MONITOR))
+                if heard != k.pcm[i] { difference = true }
+            }
+            assert difference && verify_history(k.pcm.view_of(), k.log.view_of()) == 1
+            frame += 128
+        }
+        assert checked_span(c, list) == 0
+        assert live_render(.Some(c), .None, .None, 0, 128, .None) == BAD_LAYOUT
+        assert h.history().gaps == 1
+    }
+}
+
+test "ten synthetic phrase recoveries preserve exact attacks and the silent separator" {
+    provide { Output } {
+        for i in 0..10 {
+            let .Some(k) = history_phrase(i) else { assert false }
+            let at = (240 + i * 7) * 256
+            for j in (82u64 * 256 + 48)..at { assert k.pcm[2 * j] == 0.0 && k.pcm[2 * j + 1] == 0.0 }
+            assert k.pcm[2 * at] != 0.0 || k.pcm[2 * at + 1] != 0.0
+            let .Some(cut) = trim_history(k.log.view_of(), at, k.end) else { assert false }
+            assert verify_history(k.pcm[(2 * at)..k.pcm.len()], cut.view_of()) == 1
+        }
+        assert history_phrase(10) is .None
+    }
+}

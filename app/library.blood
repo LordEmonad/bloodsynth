@@ -1,0 +1,186 @@
+namespace bloodsynth
+
+priv fn library_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  library scan DIR NEW.json ORIGIN RIGHTS [--window FRAMES]   Index local stereo WAVs\n")?
+    std.sys.Stdio.write_out("  library extend INDEX DIR NEW.json ORIGIN RIGHTS [--window FRAMES]\n")?
+    std.sys.Stdio.write_out("  library search INDEX QUERY.wav [--origin NAME] [--rights NAME] [--limit 1..64]\n")?
+    std.sys.Stdio.write_out("    --weights DURATION BRIGHTNESS ATTACK TONE RELEASE MOTION    Six weights in 0..1000\n")?
+    std.sys.Stdio.write_out("  library attach|relink INDEX GROUP LABEL WAV NEW.json   Use absolute source paths\n")?
+    std.sys.Stdio.write_out("  library print INDEX REGION LABEL NEW.wav   Export verified region of a named microphone\n")?
+    std.sys.Stdio.write_out("  library benchmark   Measure 100000 synthetic resident regions\n")?
+}
+
+priv fn library_benchmark() -> str fails { session.LibraryError } {
+    let lib = session.search_fixture()
+    lib.validate()?
+    let times = Vec.new<u64>()
+    let checksum: u64 = 0
+    for i in 0..105 {
+        let target = (i * 2851) % lib.count()
+        let .Some(item) = lib.region(target) else { fail .Invalid }
+        let start = std.perf.now_ns()
+        let hits = lib.search(item.features, session.even_weights(), "", "", 8)?
+        let elapsed = std.perf.now_ns() - start
+        if hits.len() != 8 || hits[0].id != target || hits[0].distance != 0.0 { fail .Invalid }
+        if i >= 5 { times.push(elapsed); checksum += hits[7].id }
+    }
+    times.sort()
+    "{\"synthetic\":true,\"regions\":${lib.count()},\"queries\":100,\"topK\":8,\"p50ns\":${times[49]},\"p95ns\":${times[94]},\"maxNs\":${times[99]},\"checksum\":$checksum}"
+}
+
+priv fn load_library(path: str) -> session.Library needs { std.sys.Fs }
+    fails { std.sys.IoError, session.LibraryError }
+{
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File || stat.len > session.PCM_MAX_BYTES { fail session.LibraryError.Invalid }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, stat.len)?
+    let text = bytes.to_str() ?? fail session.LibraryError.Invalid
+    let lib = std.json.decode<session.Library>(text) ?? fail session.LibraryError.Invalid
+    lib.validate()?
+    lib
+}
+
+priv fn lib_files(path: str, depth: u64, mut paths: Vec<str>) needs { std.sys.Fs }
+    fails { std.sys.IoError, session.LibraryError }
+{
+    if !path.starts_with("/") || depth > 12 || std.sys.Fs.stat(path)?.kind != .Dir { fail session.LibraryError.Invalid }
+    for entry in std.sys.Fs.list(path)? {
+        if entry.name.starts_with(".") || entry.hidden { continue }
+        let next = std.path.join(path, entry.name)
+        if entry.kind == .Dir { lib_files(next, depth + 1, mut paths)? }
+        if entry.kind == .File && (entry.name.ends_with(".wav") || entry.name.ends_with(".WAV")) {
+            if paths.len() >= session.LIBRARY_LIMIT { fail session.LibraryError.Full }
+            paths.push(move next)
+        }
+    }
+}
+
+priv fn library_source(path: str) -> session.Source needs { std.sys.Fs }
+    fails { std.sys.IoError, session.LibraryError }
+{
+    if !path.starts_with("/") || std.sys.Fs.stat(path)?.kind != .File { fail session.LibraryError.Invalid }
+    pcm_read(path) catch { _ => fail session.LibraryError.Invalid }
+}
+
+priv fn save_library(lib: session.Library, path: str, duplicates: u64) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, session.LibraryError }
+{
+    lib.validate()?
+    if lib.count() == 0 { fail session.LibraryError.Missing }
+    let text = std.json.encode(lib)
+    if text.len() > session.PCM_MAX_BYTES { fail session.LibraryError.Full }
+    pcm_save(path, text)?
+    "{\"regions\":${lib.count()},\"recordings\":${lib.recordings()},\"duplicatesSkipped\":$duplicates}"
+}
+
+priv fn lib_weight(s: str) -> f64 fails { session.LibraryError } { std.num.parse_f64(s) ?? fail .Weights }
+
+priv fn library_find(lib: session.Library, args: Vec<str>) -> str needs { std.sys.Fs }
+    fails { session.LibraryError }
+{
+    let src = pcm_read(args[3]) catch { _ => fail session.LibraryError.Invalid }
+    let origin = ""
+    let rights = ""
+    let limit = 8u64
+    let w = session.even_weights()
+    let i = 4u64
+    while i < args.len() {
+        if i + 1 >= args.len() { fail .Invalid }
+        if args[i] == "--origin" { origin = args[i + 1].clone() }
+        else if args[i] == "--rights" { rights = args[i + 1].clone() }
+        else if args[i] == "--limit" { limit = std.num.parse_u64(args[i + 1]) ?? fail .Invalid }
+        else if args[i] == "--weights" && i + 6 < args.len() {
+            w = session.Features { duration: lib_weight(args[i + 1])?, brightness: lib_weight(args[i + 2])?,
+                attack: lib_weight(args[i + 3])?, tone: lib_weight(args[i + 4])?,
+                release: lib_weight(args[i + 5])?, motion: lib_weight(args[i + 6])? }
+            i += 5
+        } else { fail .Invalid }
+        i += 2
+    }
+    let hits = lib.search(session.describe(src), w, origin, rights, limit)?
+    let out = "["
+    for h in hits {
+        let .Some(r) = lib.region(h.id) else { fail .Invalid }
+        let .Some(g) = lib.recording(r.group) else { fail .Invalid }
+        if out.len() > 1 { out.push(",") }
+        out.push("{\"hit\":${std.json.encode(h)},\"region\":${std.json.encode(r)},\"recording\":${std.json.encode(g)}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn library_command(args: Vec<str>) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, session.LibraryError }
+{
+    let n = args.len()
+    if n < 2 { fail session.LibraryError.Invalid }
+    let op = args[1]
+    if op == "benchmark" && n == 2 { return library_benchmark()? }
+    if n < 4 { fail session.LibraryError.Invalid }
+    let lib = if op == "scan" { session.Library.new() } else { load_library(args[2])? }
+    if op == "scan" || op == "extend" {
+        let base = if op == "scan" { 2u64 } else { 3u64 }
+        let window: u64 = 0
+        if n == base + 6 && args[base + 4] == "--window" {
+            window = std.num.parse_u64(args[base + 5]) ?? fail session.LibraryError.Invalid
+            if window == 0 { fail session.LibraryError.Invalid }
+        } else if n != base + 4 { fail session.LibraryError.Invalid }
+        let paths = Vec.new<str>()
+        lib_files(std.path.normalize(args[base]), 0, mut paths)?
+        if paths.is_empty() { fail session.LibraryError.Missing }
+        paths.sort()
+        let duplicates: u64 = 0
+        for path in paths {
+            let s = library_source(path)?
+            let result = try lib.index(s, path, args[base + 2], args[base + 3], window)
+            if result is .Err(err) {
+                if err != .Duplicate { fail err }
+                duplicates += 1
+            }
+        }
+        return save_library(lib, args[base + 1], duplicates)?
+    }
+    if op == "search" { return library_find(lib, args)? }
+    if (op == "attach" || op == "relink") && n == 7 {
+        let group = std.num.parse_u64(args[3]) ?? fail session.LibraryError.Invalid
+        let path = std.path.normalize(args[5])
+        let s = library_source(path)?
+        if op == "attach" { lib.attach(group, args[4], path, s)? }
+        else { lib.relink(group, args[4], path, s)? }
+        return save_library(lib, args[6], 0)?
+    }
+    if op == "print" && n == 6 {
+        let id = std.num.parse_u64(args[3]) ?? fail session.LibraryError.Invalid
+        let .Some(r) = lib.region(id) else { fail session.LibraryError.Missing }
+        let .Some(g) = lib.recording(r.group) else { fail session.LibraryError.Missing }
+        for m in g.mics {
+            if m.label != args[4] { continue }
+            let s = library_source(m.path)?
+            if s.byte_version() != m.version || s.frames() != g.frames || s.rate() != g.rate { fail session.LibraryError.Version }
+            s.trim(r.first, r.end) catch { _ => fail session.LibraryError.Invalid }
+            let wave = s.print_native() catch { _ => fail session.LibraryError.Invalid }
+            pcm_save(args[5], wave.view_of())?
+            return "Exported ${s.length()} native stereo frames."
+        }
+        fail session.LibraryError.Missing
+    }
+    fail session.LibraryError.Invalid
+}
+
+priv fn library_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 || args[1] == "--help" { library_help()?; return 0u8 }
+    let text = library_command(args) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Library file operation failed ($kind). Use local files and a new destination.")
+            return 1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("Library rejected (${std.text.show(err)}). See library --help. Source paths must be absolute.")
+            return 2u8
+        }
+    }
+    std.sys.Stdio.write_out("$text\n")?
+    0u8
+}

@@ -1,0 +1,309 @@
+namespace cinema
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct ScoreNote {
+    pub at: u64
+    pub frames: u64
+    pub midi: f32 = 57.0
+    pub velocity: f32 = 0.8
+    pub crest: f64 = 0.35
+    pub slide_st: f64 = 0.0
+    pub interval: f32 = 0.0
+    pub glide_ms: f32 = 0.0
+    pub dive_oct: f32 = 0.0
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct ScorePoint {
+    pub at: u64
+    pub gain: f32 = 1.0
+    pub pan: f32 = 0.0
+    pub send: f32 = 1.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ScoreTrack {
+    pub name: str
+    pub instrument: str
+    pub level_db: f32 = -6.0
+    pub pan: f32 = 0.0
+    pub send: f32 = 0.0
+    pub mute: bool = false
+    pub solo: bool = false
+    pub tight: f32 = 0.6
+    pub bright: f32 = 0.6
+    pub warm: f32 = 0.5
+    pub grit: f32 = 0.2
+    pub punch: f32 = 0.5
+    pub vowel: str = "O"
+    pub to: str = "A"
+    pub part: str = "auto"
+    pub notes: Vec<ScoreNote> = []
+    pub grid: str = ""
+    pub first_step: u64 = 0
+    pub repeats: u64 = 1
+    pub automation: Vec<ScorePoint> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ScoreFile {
+    pub schema: u64
+    pub frames: u64
+    pub tail: u64 = 0
+    pub bpm: f64 = 120.0
+    pub swing: f32 = 50.0
+    pub humanize_ms: f32 = 0.0
+    pub seed: u64 = 1
+    pub gain_db: f32 = -6.0
+    pub hall_s: f32 = 1.5
+    pub hall_db: f32 = -12.0
+    pub tracks: Vec<ScoreTrack>
+}
+
+@derive(std.Json, Copy)
+pub struct ScorePlan {
+    pub rate: u64 = 48000
+    pub frames: u64
+    pub tail: u64
+    pub output_frames: u64
+    pub cues: u64
+    pub tracks: u64
+}
+
+@derive(Copy, Show)
+pub enum ScoreFault { Header, Limit, Track, Instrument, Note, Grid, Automation, Render }
+
+pub fn score_instruments() -> Vec<str> {
+    ["bowed", "brass", "choir", "bronze", "drum", "kick", "hat", "open_hat", "rim", "clap",
+        "bass", "reese", "glass", "pluck", "wood", "metal", "bell", "membrane", "glass_hit",
+        "pulse", "triangle", "noise", "metallic_noise"]
+}
+
+priv fn score_in(s: str, choices: Vec<str>) -> bool {
+    for c in choices { if s == c { return true } }
+    false
+}
+
+priv fn score_range(x: f32, lo: f32, hi: f32) -> bool { x >= lo && x <= hi }
+priv fn score_unit(x: f32) -> bool { score_range(x, 0.0, 1.0) }
+priv fn score_groove(f: ScoreFile) -> audio.Groove {
+    audio.Groove.mpc(f.bpm, f.swing).with_humanize_ms(f.humanize_ms).with_seed(f.seed)
+}
+
+priv fn score_grid_time(g: audio.Groove, t: ScoreTrack, i: u64, j: u64) -> u64 {
+    g.step_time_ns((t.first_step + j).to_u32(), i.to_u32())
+}
+
+pub fn ScoreFile.validate(f: ScoreFile) -> ScorePlan fails { ScoreFault } {
+    if f.schema != 1 || !(f.bpm >= 24.0 && f.bpm <= 360.0) || !score_range(f.swing, 50.0, 75.0)
+        || !score_range(f.humanize_ms, 0.0, 8.0) || !score_range(f.gain_db, -96.0, 12.0)
+        || !score_range(f.hall_db, -96.0, 6.0) || !score_range(f.hall_s, 0.2, 8.0) { fail .Header }
+    if f.frames < 64 || f.frames > 5760000 || f.tail > 576000 || f.tracks.is_empty()
+        || f.tracks.len() > 24 || (f.frames + f.tail) * (f.tracks.len() + 4) > 32000000 { fail .Limit }
+    let g = score_groove(f)
+    let cues = 0u64
+    let work = 0u64
+    for i in 0..f.tracks.len() {
+        let t = f.tracks[i]
+        let k = t.instrument
+        let prev = cues
+        if !score_in(k, score_instruments()) { fail .Instrument }
+        if t.name.is_empty() || t.name.len() > 64 || !score_range(t.level_db, -96.0, 12.0)
+            || !score_range(t.pan, -1.0, 1.0) || !score_unit(t.send) || !score_unit(t.tight)
+            || !score_unit(t.warm) || !score_unit(t.punch) || !score_unit(t.grit) || !score_unit(t.bright)
+            || !score_in(t.part, ["auto", "soprano", "alto", "tenor", "bass"])
+            || !score_in(t.vowel, ["A", "E", "I", "O", "U"]) || !score_in(t.to, ["A", "E", "I", "O", "U"]) { fail .Track }
+        for j in 0..i { if t.name == f.tracks[j].name { fail .Track } }
+        if t.automation.len() > 1024 || t.notes.len() > 2048 { fail .Limit }
+        for j in 0..t.automation.len() {
+            let p = t.automation[j]
+            if p.at >= f.frames + f.tail || (j > 0 && p.at <= t.automation[j-1].at)
+                || !score_range(p.gain, 0.0, 4.0) || !score_range(p.pan, -1.0, 1.0)
+                || !score_unit(p.send) { fail .Automation }
+        }
+        for n in t.notes {
+            if n.at >= f.frames || n.frames < 64 || n.frames > f.frames - n.at
+                || !score_range(n.midi, 16.0, 114.0) || !score_unit(n.velocity) || n.velocity == 0.0
+                || !(n.crest >= 0.01 && n.crest <= 0.99 && n.slide_st.abs() <= 24.0)
+                || !score_range(n.interval, -24.0, 24.0) || !score_range(n.glide_ms, 0.0, 4000.0)
+                || !score_range(n.dive_oct, 0.0, 4.0) { fail .Note }
+            work += n.frames
+            cues += 1
+        }
+        if t.first_step > 16384 || t.grid.len() > 1024 || t.repeats < 1 || t.repeats > 128
+            || t.grid.len() * t.repeats > 4096 { fail .Grid }
+        if !t.grid.is_empty() && !score_in(k, ["kick", "hat", "open_hat", "rim", "clap"]) { fail .Grid }
+        for j in 0..t.grid.len() * t.repeats {
+            let ch = t.grid.byte(j % t.grid.len())
+            if ch == 46 { continue }
+            if ch != 120 && (ch < 49 || ch > 57) { fail .Grid }
+            if audio.ns_to_frame(score_grid_time(g, t, i, j), audio.SR) >= f.frames { fail .Grid }
+            cues += 1
+        }
+        if cues == prev { fail .Track }
+        if cues > 2048 || work > 18000000 { fail .Limit }
+    }
+    ScorePlan { frames: f.frames, tail: f.tail, output_frames: f.frames + f.tail, cues, tracks: f.tracks.len() }
+}
+
+priv fn score_vowel(v: str) -> audio.Vowel {
+    match v { "A" => .A, "E" => .E, "I" => .I, "U" => .U, _ => .O }
+}
+
+priv fn score_section(t: ScoreTrack, frames: u64) -> audio.Buffer {
+    let e = Ensemble.new(audio.frame_to_ns(frames, audio.SR))
+    for n in t.notes {
+        let start = n.at.to_f64() / 48000.0
+        let len = n.frames.to_f64() / 48000.0
+        let s = Swell { start_s: start, crest_s: start + len * n.crest, end_s: start + len,
+            hz: audio.midi_to_hz(n.midi).to_f64(), level_db: audio.lin_to_db(n.velocity.to_f64()), slide_st: n.slide_st }
+        match t.instrument {
+            "bowed" => e.bow(s)
+            "brass" => e.brass(s, n.interval, t.grit)
+            "choir" => {
+                let a = score_vowel(t.vowel)
+                let b = score_vowel(t.to)
+                if t.part == "auto" { e.sing(s, a, b) }
+                else {
+                    let p: audio.VoicePart = match t.part {
+                        "soprano" => .Soprano, "alto" => .Alto, "tenor" => .Tenor, _ => .Bass
+                    }
+                    e.sing_part(s, p, a, b)
+                }
+            }
+            "bronze" => e.bronze(s)
+            _ => e.drum(start, s.hz.to_f32(), len.to_f32(), s.level_db)
+        }
+    }
+    audio.sfx.Track.to_buffer(move e.track)
+}
+
+priv fn score_track(g: audio.Groove, t: ScoreTrack, i: u64, frames: u64) -> audio.Buffer {
+    let k = t.instrument
+    if score_in(k, ["bowed", "brass", "choir", "bronze", "drum"]) { return score_section(t, frames) }
+    let sc = audio.Score.new(g, audio.Key.major(0), audio.frame_to_ns(frames, audio.SR))
+    sc.sidechain_pump_db(0.0)
+    let base = match k {
+        "bass" => audio.Rack.warm_analog_sub()
+        "reese" => audio.Rack.warm_analog_sub()
+        "glass" => audio.Rack.glass_fm_pluck()
+        _ => audio.Rack.braun_kit()
+    }
+    let rack = base.grit(t.grit).warm(t.warm).punch(t.punch).tight(t.tight).bright(t.bright).room(0.0)
+    let role: audio.PadRole = match k {
+        "kick" => .Kick, "hat" => .ClosedHat, "open_hat" => .OpenHat, "rim" => .Rim, _ => .Clap
+    }
+    let first = frames
+    for n in t.notes {
+        first = std.num.min(first, n.at)
+        let at_ns = audio.frame_to_ns(n.at, audio.SR)
+        let dur_ns = audio.frame_to_ns(n.frames, audio.SR)
+        let midi = n.midi
+        let vel = n.velocity
+        let glide_ms = n.glide_ms
+        let glide_st = n.slide_st.to_f32()
+        if k == "bass" { sc.bass_note_ns(rack, at_ns, dur_ns, midi, vel, glide_ms) }
+        else if k == "reese" {
+            sc.reese_note(audio.ReeseSpec { rack, at_ns, dur_ns, midi, vel, glide_ms, dive_oct: n.dive_oct })
+        } else if k == "glass" {
+            sc.glass(audio.GlassSpec { rack, at_ns, midi, vel, glide_ms, glide_st, decay_mul: std.num.max(0.1f32, n.frames.to_f32() / 48000.0) })
+        } else if k == "pluck" {
+            sc.string_pluck(audio.PluckSpec { at_ns, midi, vel, bright: t.bright, damping: t.tight, room: 0.0 })
+        } else if score_in(k, ["pulse", "triangle", "noise", "metallic_noise"]) {
+            let wave: audio.ChipWave = match k {
+                "pulse" => .Pulse, "triangle" => .Triangle, "noise" => .Noise, _ => .NoiseMetallic
+            }
+            sc.chip_note(audio.ChipSpec { wave, at_ns, dur_ns, midi, vel, glide_ms, glide_st, room: 0.0 })
+        } else if score_in(k, ["wood", "metal", "bell", "membrane", "glass_hit"]) {
+            let material: audio.ModalMaterial = match k {
+                "wood" => .Wood, "metal" => .Metal, "bell" => .Bell, "membrane" => .Membrane, _ => .Glass
+            }
+            sc.modal_hit(audio.ModalSpec { material, at_ns, midi, vel, bright: t.bright, tight: t.tight, room: 0.0 })
+        } else {
+            sc.drum_hit(audio.DrumSpec { rack, role, at_ns, vel, pitch_st: midi - 57.0, pan: .Some(0.0) })
+        }
+    }
+    for j in 0..t.grid.len() * t.repeats {
+        let c = t.grid.byte(j % t.grid.len())
+        if c == 46 { continue }
+        let vel = if c == 120 { 0.8f32 } else { (c - 48u8).to_f32() / 9.0f32 }
+        let at_ns = score_grid_time(g, t, i, j)
+        first = std.num.min(first, audio.ns_to_frame(at_ns, audio.SR))
+        sc.drum_hit(audio.DrumSpec { rack, role, at_ns, vel, pan: .Some(0.0) })
+    }
+    let b = sc.bounce_raw(audio.KitBank.empty())
+    // Remove the rack anti-denormal bias before the first scheduled frame.
+    for j in 0..2 * std.num.min(first, b.frames()) { b.samples[j] = 0.0 }
+    move b
+}
+
+pub struct ScoreMix {
+    pub master: audio.Buffer
+    pub room: audio.Buffer
+    pub stems: Vec<audio.Buffer>
+}
+
+// One forward cursor for all three lanes. A later first point ramps from unity at frame zero.
+priv fn score_fader(t: ScoreTrack, master_gain: f32, mut b: audio.Buffer, mut mix: audio.Buffer, mut sends: audio.Buffer) {
+    let base = audio.db_to_lin(t.level_db) * master_gain
+    let j = 0u64
+    let a = ScorePoint { at: 0 }
+    for i in 0..b.frames() {
+        if j < t.automation.len() && t.automation[j].at == i { a = t.automation[j]; j += 1 }
+        let gain = a.gain
+        let pan = a.pan
+        let send = a.send
+        if j < t.automation.len() {
+            let z = t.automation[j]
+            let x = (i - a.at).to_f32() / (z.at - a.at).to_f32()
+            gain += x * (z.gain - gain)
+            pan += x * (z.pan - pan)
+            send += x * (z.send - send)
+        }
+        let p = audio.clamp_f32(t.pan + pan, -1.0, 1.0)
+        b.samples[i * 2] *= base * gain * (1.0f32 - std.num.max(p, 0.0f32))
+        b.samples[i * 2 + 1] *= base * gain * (1.0f32 + std.num.min(p, 0.0f32))
+        for h in i * 2..i * 2 + 2 {
+            mix.samples[h] += b.samples[h]
+            sends.samples[h] += b.samples[h] * send * t.send
+        }
+    }
+}
+
+pub fn ScoreFile.render(f: ScoreFile) -> ScoreMix fails { ScoreFault } {
+    let plan = f.validate()?
+    let frames = plan.output_frames
+    let master = audio.Buffer.silent(audio.SR, frames)
+    let sends = audio.Buffer.silent(audio.SR, frames)
+    let stems = Vec.new<audio.Buffer>()
+    let solo = false
+    let wet = false
+    for t in f.tracks { if t.solo { solo = true } }
+    let g = score_groove(f)
+    for i in 0..f.tracks.len() {
+        let t = f.tracks[i]
+        if t.mute || (solo && !t.solo) {
+            stems.push(audio.Buffer.silent(audio.SR, frames))
+            continue
+        }
+        let b = score_track(g, t, i, frames)
+        if b.frames() != frames || !b.all_finite() { fail .Render }
+        score_fader(t, audio.db_to_lin(f.gain_db), mut b, mut master, mut sends)
+        if t.send > 0.0 { wet = true }
+        stems.push(move b)
+    }
+    let room = if wet { run_fdn_interleaved(sends.samples.view_of(), audio.SR, ensemble_hall_config(f.hall_s), false) }
+        else { audio.Buffer.silent(audio.SR, frames) }
+    if room.frames() != frames { fail .Render }
+    let amount = audio.db_to_lin(f.hall_db)
+    for i in 0..master.samples.len() {
+        room.samples[i] *= amount
+        master.samples[i] += room.samples[i]
+    }
+    if !master.all_finite() { fail .Render }
+    ScoreMix { master: move master, room: move room, stems: move stems }
+}

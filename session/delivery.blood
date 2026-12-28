@@ -1,0 +1,167 @@
+/// Stereo delivery at 48 kHz. Absolute project positions are signed.
+/// Source positions and lengths are nonnegative sample frames.
+namespace session
+
+pub const DELIVERY_DAY: u64 = 4147200000
+pub const DELIVERY_HOUR: u64 = 172800000
+priv const DELIVERY_BLOCK: u64 = 8192
+priv const DELIVERY_FILES: u64 = 1024
+priv const DELIVERY_INPUT: u64 = 402653184
+
+@derive(Copy, Eq, Show)
+pub enum DeliveryError {
+    Invalid, Range, MissingRights, MissingMedia, ChangedMedia, SourceFormat,
+    Clipping, Exists, Limit, Io, DiskFull, Corrupt, Pending
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DeliveryClip {
+    pub file: str
+    pub rights: str
+    pub at: i64
+    pub length: u64
+    pub bus: str = "dry"
+    pub first: u64 = 0
+    pub latency: u64 = 0
+    pub tail: u64 = 0
+    pub gain: f64 = 1.0
+    pub version: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DeliveryAsset {
+    pub file: str
+    pub label: str
+    pub rights: str
+    pub version: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Delivery {
+    pub start: i64
+    pub length: u64
+    pub clips: Vec<DeliveryClip>
+    pub extras: Vec<DeliveryAsset> = []
+    pub version: u64 = 1
+    pub origin: u64 = 0
+    pub segment: u64 = 172800000
+    pub bwf: bool = false
+    pub head: u64 = 0
+    pub tail: u64 = 0
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DeliverySpan {
+    pub start: i64
+    pub length: u64
+    pub day: i64
+    pub reference: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DeliveryFile {
+    pub file: str
+    pub bytes: u64
+    pub blake3: str
+    pub peak: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DeliveryReceipt {
+    pub version: u64
+    pub rate: u32
+    pub frames: u64
+    pub collected: bool
+    pub created: str
+    pub request: str
+    pub timeline: str
+    pub spans: Vec<DeliverySpan>
+    pub files: Vec<DeliveryFile>
+}
+
+priv fn deliver_io(err: std.sys.IoError) -> DeliveryError {
+    if err.kind == .Exists { return .Exists }
+    if err.kind is .Other(code) && code == 28 { return .DiskFull }
+    .Io
+}
+
+priv fn reserved_permission(value: str, marker: str) -> bool {
+    if value.len() != marker.len() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b != marker.byte(i) && !(b >= 65 && b <= 90 && b + 32 == marker.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn permitted_media(r: str, collect: bool) -> bool {
+    if collect { return r == "collect" || r == "owned" }
+    if r.len() > 512 || r.contains("\u{0}") { return false }
+    let text = r.trim()
+    !text.is_empty() && !reserved_permission(text, "unknown") && !reserved_permission(text, "denied")
+}
+
+priv fn delivery_rights(clip: DeliveryClip, collect: bool) -> bool {
+    permitted_media(clip.rights, collect)
+}
+
+priv fn check_assets(d: Delivery, collect: bool) fails { DeliveryError } {
+    if d.extras.len() > 128 { fail .Limit }
+    let seen = Set.new<str>()
+    for asset in d.extras {
+        if !permitted_media(asset.rights, collect) { fail .MissingRights }
+        let name = asset.label
+        if name.is_empty() || name.len() > 95 || name.starts_with(".") || name.starts_with("source-") ||
+            name.starts_with("master-") || name.starts_with("dry-") || name.starts_with("room-") ||
+            name == "manifest.json" || name == "timeline.json" || seen.contains(name) ||
+            asset.file.is_empty() || asset.file.contains("\u{0}") || asset.file.len() > 4096 { fail .Invalid }
+        for x in name.chars() {
+            if !((x >= 'a' && x <= 'z') || (x >= '0' && x <= '9') || x == '-' || x == '_' || x == '.') { fail .Invalid }
+        }
+        let _ = seen.insert(name.clone())
+    }
+}
+
+priv fn check_delivery_clip(c: DeliveryClip, collect: bool) fails { DeliveryError } {
+    if !delivery_rights(c, collect) { fail .MissingRights }
+    if c.file.is_empty() || c.file.len() > 4096 || c.file.contains("\u{0}") ||
+        (c.bus != "dry" && c.bus != "room") || !c.gain.is_finite() || c.gain.abs() > 64.0 { fail .Invalid }
+    if c.length == 0 || c.first > PCM_MAX_FRAMES || c.length > PCM_MAX_FRAMES ||
+        c.tail > PCM_MAX_FRAMES || c.latency > PCM_MAX_FRAMES ||
+        c.first + c.length + c.tail > PCM_MAX_FRAMES { fail .Range }
+    let onset = c.at.checked_sub(c.latency.to_i64()) ?? fail .Range
+    let _ = onset.checked_add((c.length + c.tail).to_i64()) ?? fail .Range
+}
+
+/// Plan common half-open splits without allocating any audio. Preserve the day
+/// number separately from BWF's nonnegative sample count since midnight.
+pub fn Delivery.spans(d: Delivery) -> Vec<DeliverySpan> fails { DeliveryError } {
+    if d.version != 1 || d.segment == 0 || d.segment > DELIVERY_HOUR || d.origin >= DELIVERY_DAY ||
+        d.length == 0 || d.length > DELIVERY_DAY || d.head > DELIVERY_HOUR || d.tail > DELIVERY_HOUR ||
+        d.clips.len() > 4096 { fail .Invalid }
+    for c in d.clips { check_delivery_clip(c, false)? }
+    check_assets(d, false)?
+    let cursor = d.start.checked_sub(d.head.to_i64()) ?? fail .Range
+    let remaining = d.head + d.length + d.tail
+    let _ = cursor.checked_add(remaining.to_i64()) ?? fail .Range
+    let spans = Vec.new<DeliverySpan>()
+    let day = DELIVERY_DAY.to_i64()
+    while remaining != 0 {
+        if spans.len() >= DELIVERY_FILES { fail .Limit }
+        let ordinal = cursor / day
+        let clock = cursor % day + d.origin.to_i64()
+        if clock < 0 { clock += day; ordinal -= 1 }
+        if clock >= day { clock -= day; ordinal += 1 }
+        let length = std.num.min(remaining, std.num.min(d.segment, (day - clock).to_u64()))
+        spans.push(DeliverySpan { start: cursor, length, day: ordinal, reference: clock.to_u64() })
+        cursor += length.to_i64()
+        remaining -= length
+    }
+    spans
+}

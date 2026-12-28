@@ -1,0 +1,137 @@
+/// Offline time processing for current Shape patches.
+namespace engine
+
+// Resample on the exact pitch clock, interpolating two neighboring phases of
+// the offline Blackman-windowed bank. Never accumulate rounded frame steps.
+priv fn pitch_clock(input: [f32], semitones: f64) -> Vec<f32> {
+    let ratio = std.f64.exp2(semitones / 12.0)
+    let n = input.len / 2
+    let frames = std.f64.ceil(n.to_f64() / ratio).to_u64()
+    let out = Vec.filled<f32>(2 * frames, 0.0)
+    let src = std.f64.ceil(48000.0 * ratio).to_u64()
+    let radius = std.num.max(64u64, (src * 64 + 47999) / 48000)
+    let taps = rate_filter(src, 48000, RATE_PHASES, radius)
+    let width = radius * 2
+    out[0] = input[0]
+    out[1] = input[1]
+    for i in 1..frames {
+        let clock = i.to_f64() * ratio
+        let center = clock.to_u64()
+        let phase = (clock - center.to_f64()) * RATE_PHASES.to_f64()
+        let first = std.num.min(phase.to_u64(), RATE_PHASES - 1)
+        let blend = phase - first.to_f64()
+        let x = Stereo {}
+        for j in 0..width {
+            let k = center + j + 1
+            let at = k - std.num.min(radius, k)
+            let frame = std.num.min(at, n - 1)
+            let index = first * width + j
+            let a = taps[index]
+            let w = a + (taps[index + width] - a) * blend
+            x.l += w * input[frame * 2].to_f64()
+            x.r += w * input[frame * 2 + 1].to_f64()
+        }
+        out[2 * i] = rate_float(x.l)
+        out[2 * i + 1] = rate_float(x.r)
+    }
+    out
+}
+
+// Coarse comparisons vary the step to avoid a regular comb of blind
+// frequencies. Refine at every sample on both channels together.
+priv fn similarity(source: [f32], window: [f32], pos: u64, ideal: u64, sparse: bool) -> f64 {
+    let xy = 0.0
+    let energy = 0.0
+    let j = 0u64
+    while j < window.len / 2 {
+        for c in 0..2 {
+            let x = source[2 * (pos + j) + c].to_f64()
+            let y = window[2 * j + c].to_f64()
+            xy += x * y
+            energy += x*x + y*y
+        }
+        j += if sparse { 3 + (j % 5) } else { 1 }
+    }
+    2.0 * xy / (energy + 1.0e-30) - (pos.to_f64() - ideal.to_f64()).abs() * 1.0e-6
+}
+
+priv fn alignment(input: [f32], window: [f32], ideal: u64, lo: u64, hi: u64) -> u64 {
+    let best = ideal
+    let score = -2.0
+    for pos in lo..=hi {
+        let v = similarity(input, window, pos, ideal, true)
+        if v > score { score = v; best = pos }
+    }
+    let from = std.num.max(lo, best - std.num.min(best, 4u64))
+    let until = std.num.min(hi, best + 4)
+    score = -2.0
+    for pos in from..=until {
+        let v = similarity(input, window, pos, ideal, false)
+        if v > score { score = v; best = pos }
+    }
+    best
+}
+
+priv fn linked_segment(input: [f32], mut out: [f32]) {
+    let n = input.len / 2
+    let target = out.len / 2
+    if n == 0 || target == 0 { return }
+    let shorter = std.num.min(n, target)
+    let hop = std.num.min(640u64, std.num.max(1u64, shorter / 3))
+    let blend = std.num.max(1u64, hop / 2)
+    let span = hop + blend
+    let radius = std.num.min(256u64, hop / 2)
+    let first = if n == target || shorter < 8 { shorter } else { span }
+    for i in 0..(2 * first) { out[i] = input[i] }
+    if n == target || shorter < 8 { return }
+    let at = hop
+    while at < target {
+        let count = std.num.min(span, target - at)
+        let overlap = std.num.min(blend, count)
+        let last = n - count
+        // Never duplicate an isolated contact from the first few ms.
+        let guard = std.num.min(last, std.num.min(120u64, n / 8))
+        let ideal = std.num.clamp((at * n + target / 2) / target, guard, last)
+        let lo = std.num.max(guard, ideal - std.num.min(ideal, radius))
+        let hi = std.num.min(last, ideal + radius)
+        let pos = alignment(input, out[2*at..(2*(at+overlap))], ideal, lo, hi)
+        for j in 0..count {
+            let f = if j >= overlap { 1.0 } else { j.to_f64() / blend.to_f64() }
+            let weight = f * f * (3.0 - 2.0 * f)
+            for c in 0..2 {
+                let k = 2 * (at+j) + c
+                let a = out[k].to_f64()
+                let b = input[2*(pos+j)+c].to_f64()
+                out[k] = rate_float(a + (b-a) * weight)
+            }
+        }
+        at += hop
+    }
+}
+
+// Strong new attacks start independent regions on the absolute output clock.
+// A common segmentation protects inter-channel location and phase. A slow
+// peak release suppresses false triggers from individual waveform cycles.
+priv fn retime(input: [f32], target: u64) -> Vec<f32> {
+    let n = input.len / 2
+    let out = Vec.filled<f32>(target * 2, 0.0)
+    let start = 0u64
+    let written = 0u64
+    let envelope = 0.0
+    let seen = false
+    for i in 0..n {
+        let peak = std.num.max(input[2*i].abs(), input[2*i+1].abs()).to_f64()
+        if peak > 0.00003 && peak > 3.0 * envelope && ((!seen && i > 0) || i >= start + 240) {
+            let dest = std.num.min(target - 1, (i * target + n / 2) / n)
+            if dest > written {
+                linked_segment(input[(start*2)..(i*2)], mut out[(written*2)..(dest*2)])
+                start = i
+                written = dest
+            }
+        }
+        if peak > 0.00003 { seen = true }
+        envelope = std.num.max(peak, envelope * 0.9974)
+    }
+    linked_segment(input[(2*start)..input.len], mut out[(2*written)..out.len()])
+    out
+}

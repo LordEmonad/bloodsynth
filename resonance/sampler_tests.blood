@@ -1,0 +1,117 @@
+namespace resonance
+
+priv fn sample_fixture(n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(2 * n)
+    for i in 0..n {
+        let v = (0.4 * std.f64.sin(0.073 * i.to_f64()) + 0.15 * std.f64.cos(0.141 * i.to_f64())).to_f32()
+        out.push(v)
+        out.push(-0.5f32 * v)
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sample_blocks(p: SamplePlan, lane: [f32], mut out: [f32]) {
+    let n = out.len
+    assert p.render(lane, 129, mut out[258..n])
+    assert p.render(lane, 0, mut out[0..258])
+}
+
+test "single read heads retain stereo polarity, linked microphone alignment and exact seeks across pitched clouds and loops" {
+    let source = sample_fixture(4400)
+    let room = source.clone()
+    for i in 0..room.len() { room[i] *= -0.25f32 }
+    let kinds: [Treatment; 3] = [.Original, .Loop, .Grains]
+    for kind in kinds {
+        let p = SamplePlan.new(4400, 44100, kind, Playback { speed: 1.375, backwards: true, grain: .Some(323) })?
+        p.validate(source, 44100)?
+        p.validate(room, 44100)?
+        assert (try p.validate(room, 48000)).is_err()
+        let n = 2 * p.length()
+        let a = Vec.filled<f32>(n, 0.0)
+        let b = Vec.filled<f32>(n, 0.0)
+        let c = Vec.filled<f32>(n, 0.0)
+        assert p.render(source, 0, mut a.items.slice_mut(0, n))
+        sample_blocks(p, source, mut b.items.slice_mut(0, n))
+        sample_blocks(p, room, mut c.items.slice_mut(0, n))
+        assert a == b
+        for i in 0..p.length() {
+            assert a[2 * i + 1] == -0.5f32 * a[2 * i]
+            assert c[2 * i] == -0.25f32 * a[2 * i]
+            assert c[2 * i + 1] == -0.25f32 * a[2 * i + 1]
+        }
+    }
+}
+
+test "unity is exact and a hard loop reverses asymmetric microphone arrivals without wrapping past the tail" {
+    let source: [f32; 12] = [0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0, -0.2, 0.0, 0.0, 0.0, 1e-14]
+    let dry = treat(source, 48000, .Original)?
+    for i in 0..12 { assert source[i].to_bits() == dry[i].to_bits() }
+    let p = Playback { backwards: true, loops: 3, crossfade: .Some(0) }
+    let out = play_sample(source, 48000, .Loop, move p)?
+    assert out.len() == 36
+    for i in 0..18 {
+        let j = 5 - i % 6
+        assert out[2 * i] == source[2 * j] && out[2 * i + 1] == source[2 * j + 1]
+    }
+}
+
+test "cloud decisions are replayable and normalized at both boundaries including uneven hop and high density" {
+    let lane = Vec.filled<f32>(14400, 0.25)
+    let p = Playback { grain: .Some(259), overlap: 8, duration: .Some(18927), freeze: .Some(0.4), seed: std.u64.MAX }
+    let plan = SamplePlan.new(7200, 48000, .Grains, move p)?
+    let q = Playback { grain: .Some(259), overlap: 8, duration: .Some(18927), freeze: .Some(0.4), seed: std.u64.MAX }
+    let copy = SamplePlan.new(7200, 48000, .Grains, move q)?
+    assert plan.grain_offset(1) != plan.grain_offset(9)
+    assert plan.grain_offset(std.u64.MAX).is_none()
+    for j in 0..100 { assert plan.grain_offset(j) == copy.grain_offset(j) }
+    let output = Vec.filled<f32>(37854, 0.0)
+    assert plan.render(lane, 0, mut output.items.slice_mut(0, 37854))
+    for x in output { assert x == 0.25 }
+}
+
+test "invalid bounds, settings and buffers fail without partial writes" {
+    assert (try SamplePlan.new(8, 8000, .Loop, Playback { crossfade: .Some(5) })).is_err()
+    assert (try SamplePlan.new(8, 8000, .Loop, Playback { loops: std.u64.MAX })).is_err()
+    assert (try SamplePlan.new(8, 8000, .Original, Playback { speed: std.f64.NAN })).is_err()
+    assert (try SamplePlan.new(8, 8000, .Grains, Playback { overlap: 9 })).is_err()
+    assert (try SamplePlan.new(8, 8000, .Grains, Playback { duration: .Some(std.u64.MAX) })).is_err()
+    let p = SamplePlan.new(8, 48000, .Original, Playback {})?
+    let data = sample_fixture(8)
+    let out: [f32; 3] = [1.0; 3]
+    assert !p.render(data, 0, mut out)
+    assert !p.render(data, 8, mut out[0..2])
+    assert !p.render(data, std.u64.MAX, mut out[0..2])
+    for x in out { assert x == 1.0 }
+    data[7] = std.f32.NAN
+    assert (try p.validate(data, 48000)).is_err()
+}
+
+test "overlap smooths a deliberately discontinuous seam and preserves both ends" {
+    let lane = Vec.new<f32>()
+    for i in 0..256 {
+        let x = i.to_f32() / 255.0f32
+        lane.push(x)
+        lane.push(-x)
+    }
+    let output = play_sample(lane, 48000, .Loop, Playback { crossfade: .Some(64) })?
+    assert output.len() == 896 && output[0] == 0.0 && output[894] == 1.0
+    for i in 1..448 { assert (output[2 * i] - output[2 * i - 2]).abs() < 0.03 }
+}
+
+test "pitched stereo retains measured fractional phase offset while out-of-band content is rejected" {
+    let input = Vec.new<f32>()
+    for i in 0..8192 {
+        let phase = TURN * 997.0 * i.to_f64() / 48000.0
+        let ultrasonic = 0.17 * std.f64.sin(TURN * 17000.0 * i.to_f64() / 48000.0)
+        input.push((0.35 * std.f64.sin(phase) + ultrasonic).to_f32())
+        input.push((0.23 * std.f64.sin(phase - 0.41) + ultrasonic).to_f32())
+    }
+    let out = play_sample(input, 48000, .Original, Playback { speed: 2.0 })?
+    assert out.len() == 8192
+    for i in 64..4032 {
+        let phase = TURN * 1994.0 * i.to_f64() / 48000.0
+        assert (out[2 * i].to_f64() - 0.35 * std.f64.sin(phase)).abs() < 0.0001
+        assert (out[2 * i + 1].to_f64() - 0.23 * std.f64.sin(phase - 0.41)).abs() < 0.0001
+    }
+}

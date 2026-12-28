@@ -1,0 +1,132 @@
+namespace bloodsynth
+
+// Keep the true sample peaks, including floating point overs, for QA.
+// The upper bound rejects implausible PCM before a very large value can
+// overflow a transform inside the analysis package.
+priv fn analysis_load(path: str, rate: u32, limit: u64) -> audio.Buffer needs { std.sys.Fs }
+    fails { std.sys.IoError, UsageFault, session.PcmError }
+{
+    let source = pcm_read(path)?
+    if source.length() == 0 || source.length() > limit { fail UsageFault.Option }
+    if rate != 0 && rate != source.rate() { fail session.PcmError.Rate }
+    let pcm = Vec.with_capacity<f32>(2 * source.length())
+    for i in 0..source.length() {
+        let sample = source.sample(i)
+        if sample.left.abs() > 1024.0 || sample.right.abs() > 1024.0 { fail UsageFault.Number }
+        pcm.push(sample.left)
+        pcm.push(sample.right)
+    }
+    audio.Buffer { sample_rate: source.rate(), samples: move pcm }
+}
+
+priv fn analysis_image(buf: audio.Buffer, o: AnalysisOptions) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if o.image.is_empty() { return }
+    let w = 1536u32
+    let h = if o.seam { 320u32 } else { 768u32 }
+    let img = if o.seam {
+        cinema.render_seam_waveform_rgba8(buf.samples.view_of(), buf.sample_rate, 2u32, w, h, 20.0)
+    } else {
+        cinema.render_spectrogram_rgba8(buf.samples.view_of(), buf.sample_rate,
+            cinema.SpecStyle { width: w, height: h, channels: 2u32, fft_size: 4096u32, waveform_height: 128u32 })
+    }
+    let bytes = cinema.analysis_png_rgba(w, h, img.view_of())
+    pcm_save(o.image, bytes.view_of())?
+}
+
+priv fn analysis_sections(buf: audio.Buffer, marks: Vec<cinema.SectionMark>, chord: Vec<u32>) -> str {
+    let sec = cinema.analyze_sections(buf.samples.view_of(), buf.sample_rate, marks.view_of())
+    let text = "["
+    for i in 0..marks.len() {
+        if i > 0 { text.push(",") }
+        let m = marks[i]
+        let chroma = cinema.chroma_profile(buf.samples.view_of(), buf.sample_rate, m.start_s, m.end_s)
+        text.push("{\"levels\":${sec[i].to_json()},\"chroma\":${std.json.encode([x for x in chroma])}")
+        if !chord.is_empty() {
+            let fit = cinema.check_chord_fit(chroma, chord.view_of())
+            text.push(",\"chord_fit\":${std.json.encode(fit)}")
+        }
+        text.push("}")
+    }
+    text.push("]")
+    text
+}
+
+// Compare only the separately supplied stems with one another. The primary
+// file is the reference mix. Its residual is useful even with mastering FX.
+priv fn analysis_stems(buf: audio.Buffer, names: Vec<AnalysisStem>, spans: Vec<cinema.SectionMark>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, UsageFault, session.PcmError }
+{
+    if names.is_empty() { return "null" }
+    let stems = Vec.new<cinema.StemInput>()
+    let total = 0u64
+    for name in names {
+        let limit = std.num.min(buf.frames(), session.PCM_MAX_FRAMES - total)
+        let source = analysis_load(name.path, buf.sample_rate, limit)?
+        total += source.frames()
+        stems.push(cinema.StemInput { name: name.name.clone(), samples: move source.samples })
+    }
+    let peak = 0.0
+    let energy = 0.0
+    for i in 0..buf.samples.len() {
+        let delta = buf.samples[i].to_f64()
+        for stem in stems {
+            if i < stem.samples.len() { delta -= stem.samples[i].to_f64() }
+        }
+        peak = std.num.max(peak, delta.abs())
+        energy += delta * delta
+    }
+    let rms = std.f64.sqrt(energy / buf.samples.len().to_f64())
+    let reports = cinema.analyze_stems(stems.view_of(), buf.sample_rate, spans.view_of())
+    let text = "{\"residual_peak\":$peak,\"residual_rms\":$rms,\"inputs\":["
+    for i in 0..reports.len() {
+        if i > 0 { text.push(",") }
+        text.push(reports[i].to_json())
+    }
+    text.push("]}")
+    text
+}
+
+priv fn analysis_commands_valid(buf: audio.Buffer, mut marks: Vec<cinema.SectionMark>, o: AnalysisOptions)
+    fails { UsageFault }
+{
+    let rate = buf.sample_rate.to_f64()
+    let duration = buf.frames().to_f64() / rate
+    if o.at >= duration || o.f0 >= rate * 0.48 { fail .Number }
+    if marks.is_empty() { marks.push(cinema.SectionMark { name: "whole", start_s: 0.0, end_s: duration }) }
+    let cost = 0u64
+    for m in marks {
+        let first = (m.start_s * rate).round().to_u64()
+        let end = (m.end_s * rate).round().to_u64()
+        if first >= end || end > buf.frames() { fail .Number }
+        cost += end - first
+    }
+    if cost * (o.stems.len() + 1) > 134217728 { fail .Option }
+}
+
+priv fn analysis_command(path: str, o: AnalysisOptions) -> AnalysisResult needs { std.sys.Fs }
+    fails { std.sys.IoError, UsageFault, session.PcmError }
+{
+    let buf = analysis_load(path, 0u32, session.PCM_MAX_FRAMES)?
+    let marks = Vec.new<cinema.SectionMark>()
+    for s in o.spans { marks.push(cinema.SectionMark { name: s.name.clone(), start_s: s.start_s, end_s: s.end_s }) }
+    analysis_commands_valid(buf, mut marks, o)?
+    let body = "{\"schema\":1,\"file\":${std.json.encode(path)}"
+    if o.num > 0 {
+        let .Some(keys) = cinema.audio_keyframes(buf, o.num, o.den) else { fail UsageFault.Number }
+        body.push(",\"fps\":[${o.num},${o.den}],\"keyframes\":${std.json.encode(keys)}")
+    }
+    let gate = o.gate
+    let qa = cinema.analyze_audio_qa(buf, gate, o.qa)
+    let boundary = cinema.check_audio_loop_seam(buf.samples.view_of(), buf.sample_rate)
+    let passed = qa.passed && (!o.qa.is_loop || boundary.ok)
+    body.push(",\"passed\":$passed,\"gate\":{\"min_lufs\":${gate.min_lufs},\"max_lufs\":${gate.max_lufs}")
+    body.push(",\"max_dbtp\":${gate.max_true_peak_dbtp},\"loop\":${o.qa.is_loop},\"allow_in\":${o.qa.allow_sof_hard_cut},\"allow_out\":${o.qa.allow_eof_hard_cut}}")
+    body.push(",\"qa\":${qa.to_json()},\"seam\":${boundary.to_json()}")
+    body.push(",\"octave_hz\":${std.json.encode([x for x in cinema.OCTAVE_BAND_HZ])},\"expected_pc\":${std.json.encode(o.chord)}")
+    body.push(",\"sections\":${analysis_sections(buf, marks, o.chord)}")
+    body.push(",\"stems\":${analysis_stems(buf, o.stems, marks)?}")
+    body.push(",\"beats\":${std.json.encode(cinema.detect_beats(buf))}")
+    body.push(",\"features\":${analysis_features(buf, o)?}}")
+    analysis_image(buf, o)?
+    AnalysisResult { body: move body, passed }
+}

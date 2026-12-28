@@ -1,0 +1,76 @@
+/// Versioned logical state for off-thread replay. No pointer, padding or native
+/// struct layout enters the log. Recompute fixed coefficients from controls.
+namespace resonance
+
+pub const CHECKPOINT_WORDS: u64 = 20 + 16 * 6
+
+pub fn Body.snapshot_words(body: Body, mut out: [u64]) {
+    if out.len != CHECKPOINT_WORDS { return }
+    out[0] = body.rate.to_bits()
+    out[1] = body.mode
+    let i = 2u64
+    for x in [body.tension, body.decay, body.rig.pickup_x, body.rig.pickup_y, body.rig.grip,
+        body.rig.support, body.rig.roughness, body.x, body.y, body.scan_x, body.scan_y,
+        body.height, body.load, body.pressure, body.motion] {
+        out[i] = x.to_bits()
+        i += 1
+    }
+    out[17] = if body.held { 1 } else { 0 }
+    out[18] = if body.active { 1 } else { 0 }
+    out[19] = 1
+    for j in 0..PARTIALS {
+        let p = body.bank[j]
+        let r = body.receivers[j]
+        let k = 20 + 6 * j
+        out[k] = p.velocity.to_bits()
+        out[k + 1] = p.displacement.to_bits()
+        out[k + 2] = p.a.to_bits()
+        out[k + 3] = p.b.to_bits()
+        out[k + 4] = r.mid.to_bits()
+        out[k + 5] = r.side.to_bits()
+    }
+}
+
+pub fn restore_plate(bytes: [u8], rate: u64) -> Option<Body> {
+    if bytes.len != CHECKPOINT_WORDS * 8 || rate < 32000 || rate > 192000 { return .None }
+    let mode = std.bytes.load_u64_le(bytes, 8)
+    let held = std.bytes.load_u64_le(bytes, 17 * 8)
+    let active = std.bytes.load_u64_le(bytes, 18 * 8)
+    if mode > 2 || held > 1 || active > 1 || std.bytes.load_u64_le(bytes, 19 * 8) != 1 { return .None }
+    let values: [f64; 116] = [0.0; 116]
+    for i in 0..CHECKPOINT_WORDS {
+        values[i] = std.f64.from_bits(std.bytes.load_u64_le(bytes, i * 8))
+        if !values[i].is_finite() || values[i].abs() > 1e6 { return .None }
+    }
+    if values[0] != rate.to_f64() || values[13].abs() > 4.0 ||
+        values[15] < 0.0 || values[15] > 3.0 { return .None }
+    for i in [2u64, 3, 6, 7, 8, 14, 16] {
+        if values[i] < 0.0 || values[i] > 1.0 { return .None }
+    }
+    for i in [4u64, 5, 9, 10, 11, 12] { if values[i].abs() > 1.0 { return .None } }
+    let b = Body.new(values[0])
+    b.control(mode, values[2], values[3])
+    b.setup(Rig { pickup_x: values[4], pickup_y: values[5], grip: values[6], support: values[7], roughness: values[8] })
+    b.x = values[9]
+    b.y = values[10]
+    b.scan_x = values[11]
+    b.scan_y = values[12]
+    b.height = values[13]
+    b.load = values[14]
+    b.pressure = values[15]
+    b.motion = values[16]
+    b.held = held == 1
+    b.active = active == 1
+    locate(mut b)
+    for i in 0..PARTIALS {
+        let j = 20 + 6 * i
+        b.bank[i].velocity = values[j]
+        b.bank[i].displacement = values[j + 1]
+        b.bank[i].a = values[j + 2]
+        b.bank[i].b = values[j + 3]
+        if square(values[j + 2]) + square(values[j + 3]) > 1.0 { return .None }
+        b.receivers[i].mid = values[j + 4]
+        b.receivers[i].side = values[j + 5]
+    }
+    .Some(move b)
+}

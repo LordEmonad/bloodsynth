@@ -1,0 +1,39 @@
+namespace session
+
+test "exact search through 100000 entries retains provenance filters and stable weighted ties" {
+    let lib = search_fixture()
+    lib.validate()?
+    assert lib.count() == 100000 && lib.recordings() == 1000
+    let .Some(target) = lib.region(97841) else { assert false; return }
+    let hits = lib.search(target.features, even_weights(), "", "", 8)?
+    assert hits.len() == 8 && hits[0].distance == 0.0 && hits[0].id == 97841
+    for i in 1..8 { assert hits[i].distance >= hits[i - 1].distance }
+    let subset = lib.search(target.features, even_weights(), "studio", "cleared", 16)?
+    assert subset.len() == 16
+    for h in subset {
+        let .Some(r) = lib.region(h.id) else { assert false; return }
+        let .Some(g) = lib.recording(r.group) else { assert false; return }
+        assert g.origin == "studio" && g.rights == "cleared"
+    }
+    let w = Features { duration: 1.0, attack: 0.0, brightness: 0.0, release: 0.0, tone: 0.0, motion: 0.0 }
+    let ties = lib.search(target.features, w, "", "", 8)?
+    for i in 0..8 { assert ties[i].id == i }
+    w.duration = 0.0
+    assert (try lib.search(target.features, w, "", "", 8)) is .Err(.Weights)
+    assert lib.search(target.features, even_weights(), "", "unknown", 8)?.is_empty()
+}
+
+test "an index retains a short final range and rejects duplicate contents and mismatched linked mic clocks" {
+    let lib = Library.new()
+    let s = pairs(48000)?
+    assert lib.index(s, "/library/a.wav", "personal", "review", 5)? == 0
+    assert lib.count() == 2
+    let .Some(last) = lib.region(1) else { assert false; return }
+    assert last.first == 5 && last.end == 6
+    assert (try lib.index(s, "/library/b.wav", "copy", "review", 0)) is .Err(.Duplicate)
+    assert (try lib.attach(0, "room", "/room.wav", pairs(44100)?)) is .Err(.Clock)
+    let decoded = std.json.decode<Library>(std.json.encode(lib))?
+    decoded.validate()?
+    decoded.regions[1].first = 0
+    assert (try decoded.validate()) is .Err(.Invalid)
+}

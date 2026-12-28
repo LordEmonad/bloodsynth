@@ -1,0 +1,161 @@
+/// English directions are lexical. Exact word boundaries keep e.g. "keyboard"
+/// from selecting Key and "ice" from matching voice. UTF-8 is accepted.
+namespace studio
+
+priv fn brief_digit(x: u8) -> bool { x >= 48 && x <= 57 }
+
+priv fn brief_words(input: str) -> str {
+    let s = input.ascii_lower_str().replace("−", "-").replace("’", "'")
+    let v = std.bytes.Bytes.new()
+    v.push_byte(32)
+    let last = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let follows = i+1 < s.len() && brief_digit(s.byte(i+1))
+        if b == 39 { continue }
+        let kind = if b >= 97 && b <= 122 { 1u64 }
+            else if brief_digit(b) || (b == 46 && follows) || ((b == 45 || b == 43) && follows && last == 0) { 2u64 }
+            else { 0u64 }
+        if kind != last && last != 0 { v.push_byte(32) }
+        if kind != 0 { v.push_byte(b) }
+        last = kind
+    }
+    if last != 0 { v.push_byte(32) }
+    let normalized = v.to_str() ?? " "
+    let number = 0u64
+    for word in ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"] {
+        number += 1
+        for unit in ["second", "seconds", "sample", "samples", "db", "semitones"] {
+            let phrase = " $word $unit "
+            if normalized.contains(phrase) { normalized = normalized.replace(phrase, " $number $unit ") }
+        }
+    }
+    normalized
+}
+
+priv fn brief_has(s: str, aliases: str) -> bool {
+    for term in aliases.split("|") { if s.contains(" $term ") { return true } }
+    false
+}
+
+priv struct BriefNumbers {
+    duration: u64 = 0
+    // Contact time, local to the sheet unless sample count is explicit.
+    contact: Option<i64> = .None
+    absolute: bool = false
+    nudge: i64 = 0
+    db: Option<f64> = .None
+    lufs: Option<f64> = .None
+    ceiling: Option<f64> = .None
+    layer: Option<u64> = .None
+    semitones: Option<f64> = .None
+}
+
+priv fn brief_time_factor(unit: str) -> f64 {
+    match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => 48000.0
+        "ms" | "millisecond" | "milliseconds" => 48.0
+        "sample" | "samples" => 1.0
+        _ => 0.0
+    }
+}
+
+priv fn brief_numbers(s: str) -> Option<BriefNumbers> {
+    let n = BriefNumbers {}
+    let words = s.trim().split(" ")
+    for i in 0..words.len() {
+        let word = words[i]
+        if word.is_empty() { continue }
+        let first = word.byte(0)
+        if !brief_digit(first) && first != 45 && first != 43 && first != 46 { continue }
+        let value = std.num.parse_f64(word) ?? return .None
+        if !value.is_finite() || value.abs() > 1000000000000.0 { return .None }
+        let prev = if i > 0 { words[i-1] } else { "" }
+        let unit = if i+1 < words.len() { words[i+1] } else { "" }
+        if (prev == "layer" || prev == "cue" || prev == "track") && unit != "db" && unit != "semitones" && brief_time_factor(unit) == 0.0 {
+            if n.layer.is_some() || value < 1.0 || value > 512.0 || value != std.f64.round(value) { return .None }
+            n.layer = .Some(value.to_u64()-1)
+        } else if unit == "db" {
+            if value.abs() > 96.0 || n.db.is_some() { return .None }
+            n.db = .Some(value)
+        } else if unit == "lufs" {
+            if value < -60.0 || value > -6.0 || n.lufs.is_some() { return .None }
+            n.lufs = .Some(value)
+        } else if unit == "dbtp" {
+            if value < -12.0 || value > -0.1 || n.ceiling.is_some() { return .None }
+            n.ceiling = .Some(value)
+        } else if unit == "semitone" || unit == "semitones" {
+            if value.abs() > 24.0 || n.semitones.is_some() { return .None }
+            n.semitones = .Some(value)
+        } else if prev == "sample" && i >= 2 && (words[i-2] == "at" || words[i-2] == "to") {
+            if n.contact.is_some() || value != std.f64.round(value) { return .None }
+            n.contact = .Some(value.to_i64())
+            n.absolute = true
+        } else if brief_time_factor(unit) > 0.0 {
+            let k = brief_time_factor(unit)
+            if value.abs() > 5760000.0 / k || (k == 1.0 && value != std.f64.round(value)) { return .None }
+            let frames = std.f64.round(value * k).to_i64()
+            if prev == "at" || (prev == "to" && brief_has(s, "move|shift|place|align|hit|land|contact")) {
+                if n.contact.is_some() || frames < 0 { return .None }
+                n.contact = .Some(frames)
+            } else if brief_has(s, "later|earlier|delay|advance|nudge|postpone|forward|backward") {
+                if n.nudge != 0 || frames == 0 { return .None }
+                let earlier = brief_has(s, "earlier|advance|backward")
+                n.nudge = if earlier && frames > 0 { -frames } else { frames }
+            } else {
+                if n.duration != 0 || frames < 128 { return .None }
+                n.duration = frames.to_u64()
+            }
+        } else if unit != "times" && unit != "x" && unit != "variations" && unit != "takes" && unit != "different" && unit != "interpretations" {
+            return .None
+        }
+    }
+    .Some(move n)
+}
+
+priv fn brief_question(s: str, raw: str) -> bool {
+    if (s.starts_with(" hear ") || brief_has(s, "listen|inspect|check")) && !brief_has(s, "refine|fix|correct|repair|improve|adjust|balance|rebalance|normalize|optimize|polish|tame|master|create|build|make|want|feel|design") { return true }
+    if raw.contains("?") || brief_has(s, "critique|analyze|analyse|diagnose|feedback|explain|review|evaluate|thoughts|opinion|why|what|how|suggest|advice|check my|check the|listen only|read only|no edits|dont edit|do not change") { return true }
+    for prefix in [" is ", " are ", " would ", " should ", " does ", " do you ", " can you ", " could you "] {
+        if s.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn brief_help(s: str) -> bool {
+    s == " " || brief_has(s, "help|tutorial|examples|commands|what can you do|what can i say|how do i")
+}
+
+// Prefer a named sound over a modifier. A glass tap is a glass event.
+priv fn brief_sound(s: str) -> Option<str> {
+    if brief_has(s, "rubble|brickwork|stones|bricks") { return .Some("Masonry") }
+    if brief_has(s, "air pocket|bubbles|bubbling") { return .Some("Bubble plume") }
+    if brief_has(s, "strain|torsion|creaking") { return .Some("Stress") }
+    if brief_has(s, "rotor|gearing|gearbox") { return .Some("Turbine") }
+    if brief_has(s, "crosswind|squall") { return .Some("Gale") }
+    if brief_has(s, "bellowing|snarl") { return .Some("Bellow") }
+    if brief_has(s, "echo|reflections") { return .Some("Vault echo") }
+    for id in [48u64, 49, 50, 51, 52, 53, 54, 43, 44, 45, 46, 47, 12, 29, 37, 3, 4, 2, 5, 6, 20, 7, 10, 1, 9, 8, 16, 0, 28, 11,
+        13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 30, 31, 32, 33, 34, 35, 36, 38, 39, 40] {
+        let name = spot_name(id)
+        if brief_has(s, name.ascii_lower_str()) { return .Some(move name) }
+    }
+    if brief_has(s, "ice|shards|crystal|shatter|splinter") { return .Some("Glass") }
+    if brief_has(s, "steel|chain|iron|tin|aluminum|metallic|sword|blade|anvil") { return .Some("Metal") }
+    if brief_has(s, "wooden|timber|oak|bamboo") { return .Some("Wood") }
+    if brief_has(s, "boom|hit|slam|smash|crash|strike|punch|knock|thud") { return .Some("Impact") }
+    if brief_has(s, "swoosh|swish|rush|wind") { return .Some("Whoosh") }
+    if brief_has(s, "scrape|grind|creak|hiss|drag") { return .Some("Friction") }
+    if brief_has(s, "texture|air|noise|ambience") { return .Some("Room tone") }
+    if brief_has(s, "sub|bass|rumble") { return .Some("Sub drop") }
+    if brief_has(s, "tactile|switch|button") { return .Some("Click") }
+    .None
+}
+
+priv fn brief_material(s: str) -> str {
+    if brief_has(s, "glass|crystal|ice|frozen|shards|bottle|mirror|window|porcelain") { return "Glass" }
+    if brief_has(s, "metal|steel|iron|chain|tin|metallic|aluminum|sword|blade|anvil|mechanical|robotic|armor") { return "Metal" }
+    if brief_has(s, "wood|wooden|timber|oak|bamboo|branch|forest|log|twig") { return "Wood" }
+    if brief_has(s, "cloth|fabric|pillow|wool|felt|carpet|soft|velvet|snow") { return "Felt" }
+    ""
+}

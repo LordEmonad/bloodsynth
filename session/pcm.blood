@@ -1,0 +1,241 @@
+/// Immutable linked stereo audio with a small undo log of absolute native ranges.
+namespace session
+
+pub const PCM_MAX_BYTES: u64 = 134217728
+pub const PCM_MAX_FRAMES: u64 = 16777216
+
+@derive(Copy, Eq, Show)
+pub enum PcmError {
+    Malformed, UnsupportedEncoding, NotStereo, Rate, Nonfinite, TooLarge,
+    BadRange, BadPan, UndoFull, ActivePan, Silent, BadTime, Stale, OddBlock
+}
+
+@derive(Copy, std.Json)
+pub struct Region {
+    pub first: u64
+    pub end: u64
+    pub reversed: bool = false
+    pub pan: f64 = 0.0
+    pub bypass: bool = false
+}
+
+@derive(Copy)
+pub struct PcmFrame {
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Wave {
+    rate: u32
+    bits: u16
+    floating: bool
+    stride: u64
+    data: u64
+    frames: u64
+    fmt: u64
+    fmt_size: u64
+}
+
+pub struct Source {
+    pub link_path: str = ""
+    priv wave: Wave
+    priv original: Vec<u8>
+    priv converter: engine.RateBank
+    priv range: Region
+    priv history: Vec<Region> = []
+    priv identity: u32
+}
+
+// Accept standard RIFF/WAVE chunks and stereo extensible headers.
+// Padding belongs to the outer container, never to an audio frame.
+priv fn inspect_wave(b: [u8]) -> Wave fails { PcmError } {
+    if b.len > PCM_MAX_BYTES { fail .TooLarge }
+    if b.len < 44 || std.bytes.load_u32_le(b, 0) != 0x46464952 ||
+        std.bytes.load_u32_le(b, 4).to_u64() != b.len - 8 ||
+        std.bytes.load_u32_le(b, 8) != 0x45564157 { fail .Malformed }
+    let pos: u64 = 12
+    let fmt: u64 = 0
+    let fmt_size: u64 = 0
+    let data: u64 = 0
+    let bytes: u64 = 0
+    while pos < b.len {
+        if b.len - pos < 8 { fail .Malformed }
+        let kind = std.bytes.load_u32_le(b, pos)
+        let count = std.bytes.load_u32_le(b, pos + 4).to_u64()
+        pos += 8
+        let padded = count + count % 2
+        if padded > b.len - pos { fail .Malformed }
+        if kind == 0x20746d66 {
+            if fmt != 0 || count < 16 || count == 17 { fail .Malformed }
+            fmt = pos
+            fmt_size = count
+        } else if kind == 0x61746164 {
+            if data != 0 || count == 0 { fail .Malformed }
+            data = pos
+            bytes = count
+        }
+        pos += padded
+    }
+    if data == 0 || fmt == 0 { fail .Malformed }
+    let tag = std.bytes.load_u16_le(b, fmt)
+    if std.bytes.load_u16_le(b, fmt + 2) != 2 { fail .NotStereo }
+    let rate = std.bytes.load_u32_le(b, fmt + 4)
+    if rate < 8000 || rate > 384000 { fail .Rate }
+    let bits = std.bytes.load_u16_le(b, fmt + 14)
+    if fmt_size > 16 && std.bytes.load_u16_le(b, fmt + 16).to_u64() > fmt_size - 18 { fail .Malformed }
+    if tag == 65534 {
+        if fmt_size < 40 || std.bytes.load_u16_le(b, fmt + 16) < 22 { fail .Malformed }
+        let valid = std.bytes.load_u16_le(b, fmt + 18)
+        let mask = std.bytes.load_u32_le(b, fmt + 20)
+        if valid == 0 || valid > bits || (mask != 0 && mask != 3) { fail .UnsupportedEncoding }
+        let suffix: [u8; 14] = [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+        for i in 0..14 {
+            if b[fmt + 26 + i] != suffix[i] { fail .UnsupportedEncoding }
+        }
+        tag = std.bytes.load_u16_le(b, fmt + 24)
+        if tag == 3 && valid != bits { fail .UnsupportedEncoding }
+    }
+    if tag == 1 {
+        if bits != 8 && bits != 16 && bits != 24 && bits != 32 { fail .UnsupportedEncoding }
+    } else if tag == 3 {
+        if bits != 32 && bits != 64 { fail .UnsupportedEncoding }
+    } else { fail .UnsupportedEncoding }
+    let stride = bits.to_u64() / 4
+    if bytes % stride != 0 || std.bytes.load_u16_le(b, fmt + 12).to_u64() != stride ||
+        std.bytes.load_u32_le(b, fmt + 8) != rate * stride.to_u32() { fail .Malformed }
+    let frames = bytes / stride
+    if frames > PCM_MAX_FRAMES { fail .TooLarge }
+    if tag == 3 {
+        for i in 0..(frames * 2) {
+            let at = data + i * (stride / 2)
+            if bits == 32 {
+                if !std.f32.from_bits(std.bytes.load_u32_le(b, at)).is_finite() { fail .Nonfinite }
+            } else {
+                let x = std.f64.from_bits(std.bytes.load_u64_le(b, at))
+                if !x.is_finite() || x.abs() > 3.4028234663852886e38 { fail .Nonfinite }
+            }
+        }
+    }
+    Wave { rate, bits, floating: tag == 3, stride, data, frames, fmt, fmt_size }
+}
+
+/// Take ownership without copying a file buffer.
+pub fn Source.take(move bytes: Vec<u8>) -> Source fails { PcmError } {
+    let wave = inspect_wave(bytes.view_of())?
+    let identity = std.hash.crc32(bytes.view_of())
+    let .Some(converter) = engine.RateBank.offline(wave.rate) else { fail .Rate }
+    Source { wave, original: move bytes, converter: move converter, identity, range: Region { first: 0, end: wave.frames } }
+}
+
+pub fn Source.open(bytes: [u8]) -> Source fails { PcmError } {
+    if bytes.len > PCM_MAX_BYTES { fail .TooLarge }
+    let copy = Vec.with_capacity<u8>(bytes.len)
+    for b in bytes { copy.push(b) }
+    Source.take(move copy)?
+}
+
+/// Version the complete imported file, independent of all later region edits.
+pub fn Source.original_bytes(s: Source) -> [u8] { s.original.view_of() }
+
+pub fn Source.byte_version(s: Source) -> str { std.enc.hex_32(std.hash.blake3(s.original.view_of())) }
+
+pub fn Source.state(s: Source) -> Region { s.range }
+pub fn Source.rate(s: Source) -> u32 { s.wave.rate }
+pub fn Source.frames(s: Source) -> u64 { s.wave.frames }
+pub fn Source.bits(s: Source) -> u16 { s.wave.bits }
+pub fn Source.floating(s: Source) -> bool { s.wave.floating }
+pub fn Source.length(s: Source) -> u64 { s.range.end - s.range.first }
+
+priv fn remember(mut s: Source, range: Region) fails { PcmError } {
+    let old = s.range
+    if old.first == range.first && old.end == range.end && old.reversed == range.reversed &&
+        old.pan == range.pan && old.bypass == range.bypass { return }
+    if s.history.len() >= 1024 { fail .UndoFull }
+    s.history.push(old)
+    s.range = range
+}
+
+pub fn Source.trim(mut s: Source, first: u64, end: u64) fails { PcmError } {
+    if first >= end || end > s.frames() { fail .BadRange }
+    let r = Region { first, end, ..s.range }
+    remember(mut s, r)?
+}
+
+pub fn Source.reverse(mut s: Source) fails { PcmError } {
+    let r = Region { reversed: !s.range.reversed, ..s.range }
+    remember(mut s, r)?
+}
+
+/// Stereo balance never folds a channel into its partner.
+pub fn Source.pan(mut s: Source, pan: f64) fails { PcmError } {
+    if !pan.is_finite() || pan < -1.0 || pan > 1.0 { fail .BadPan }
+    let r = Region { pan, ..s.range }
+    remember(mut s, r)?
+}
+
+pub fn Source.bypass(mut s: Source, enabled: bool) fails { PcmError } {
+    let r = Region { bypass: enabled, ..s.range }
+    remember(mut s, r)?
+}
+
+pub fn Source.undo(mut s: Source) -> bool {
+    let previous = s.history.pop() ?? return false
+    s.range = previous
+    true
+}
+
+priv fn native_index(r: Region, i: u64) -> u64 {
+    if r.reversed { r.end - 1 - i } else { r.first + i }
+}
+
+priv fn channel(data: [u8], w: Wave, at: u64) -> f32 {
+    if w.floating {
+        if w.bits == 32 { return std.f32.from_bits(std.bytes.load_u32_le(data, at)) }
+        return std.f64.from_bits(std.bytes.load_u64_le(data, at)).to_f32()
+    }
+    if w.bits == 8 { return ((data[at].to_f64() - 128.0) / 128.0).to_f32() }
+    let raw = if w.bits == 16 { std.bytes.load_u16_le(data, at).to_u32() }
+        else if w.bits == 24 { std.bytes.load_u24_le(data, at) }
+        else { std.bytes.load_u32_le(data, at) }
+    let scale = 1i64 << (w.bits.to_i64() - 1)
+    let v = raw.to_i64()
+    let signed = if v < scale { v } else { v - 2 * scale }
+    (signed.to_f64() / scale.to_f64()).to_f32()
+}
+
+pub fn Source.sample(s: Source, i: u64) -> PcmFrame {
+    if i >= s.length() { return PcmFrame {} }
+    let w = s.wave
+    let r = s.range
+    let at = w.data + native_index(r, i) * w.stride
+    let left = channel(s.original.view_of(), w, at)
+    let right = channel(s.original.view_of(), w, at + w.stride / 2)
+    if !r.bypass {
+        if r.pan > 0.0 { left *= (1.0 - r.pan).to_f32() }
+        if r.pan < 0.0 { right *= (1.0 + r.pan).to_f32() }
+    }
+    PcmFrame { left, right }
+}
+
+/// First nonzero post-balance frame relative to the edited range.
+pub fn Source.attack(s: Source) -> Option<u64> {
+    for i in 0..s.length() {
+        let p = s.sample(i)
+        if p.left != 0.0 || p.right != 0.0 { return .Some(i) }
+    }
+    .None
+}
+
+/// Unprocessed original frame for a source overview, independent of the undo stack.
+pub fn Source.original_at(s: Source, frame: u64) -> PcmFrame {
+    let w = s.wave
+    if frame >= w.frames { return PcmFrame {} }
+    let at = w.data + frame * w.stride
+    PcmFrame {
+        left: channel(s.original.view_of(), w, at),
+        right: channel(s.original.view_of(), w, at + w.stride / 2)
+    }
+}
+
+pub fn Source.can_undo(s: Source) -> bool { !s.history.is_empty() }

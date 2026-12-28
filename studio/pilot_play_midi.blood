@@ -1,0 +1,91 @@
+/// Program actual Performance events, retaining incoming capture order at
+/// ties. No packet is sent to hardware. The same recording drives MIDI
+/// export, session persistence and the normal performance render path.
+namespace studio
+
+priv fn play_packet(mut packets: Vec<device.MidiEvent>, ns: u64, status: u64, a: u64, b: u64) {
+    // Arrival order is temporary, never exposed as an input-port generation.
+    let order = packets.len()
+    packets.push(device.MidiEvent { status: status.to_u8(), a: a.to_u8(), b: b.to_u8(),
+        stamp_ns: ns, generation: order })
+}
+
+priv fn play_midi(mut p: Performance, step: PilotStep) -> bool {
+    if p.armed { return false }
+    if step.op == "midi.clear" {
+        p = Performance { unsaved: true }
+        return true
+    }
+    if step.index < 1 || step.index > 16 || p.duration > 120000000000 { return false }
+    let ch = step.index - 1
+    let v = step.values
+    let width = match step.op {
+        "midi.notes" => 4u64
+        "midi.poly" | "midi.cc" => 3u64
+        "midi.pressure" | "midi.bend" => 2u64
+        _ => return false
+    }
+    if v.is_empty() || v.len() % width != 0 { return false }
+    let batch = Vec.new<device.MidiEvent>()
+    for i in 0..(v.len() / width) {
+        let j = i * width
+        if v[j] < 0.0 || v[j] > 120000.0 { return false }
+        let ns = (v[j] * 1000000.0 + 0.5).to_u64()
+        let a = v[j+1]
+        if width == 4 {
+            if a < 1.0 || v[j] + a > 120000.0 || !play_uint(v[j+2], 127) ||
+                !play_uint(v[j+3], 127) || v[j+3] == 0.0 { return false }
+            let key = v[j+2].to_u64()
+            let stop = ((v[j] + a) * 1000000.0 + 0.5).to_u64()
+            play_packet(mut batch, ns, 144 + ch, key, v[j+3].to_u64())
+            play_packet(mut batch, stop, 128 + ch, key, 0)
+        } else if width == 3 {
+            if !play_uint(a, 127) || !play_uint(v[j+2], 127) { return false }
+            let op = if step.op == "midi.poly" { 160u64 } else { 176u64 }
+            play_packet(mut batch, ns, op + ch, a.to_u64(), v[j+2].to_u64())
+        } else if step.op == "midi.pressure" {
+            if !play_uint(a, 127) { return false }
+            play_packet(mut batch, ns, 208 + ch, a.to_u64(), 0)
+        } else {
+            if !play_uint(a, 16383) { return false }
+            play_packet(mut batch, ns, 224 + ch, a.to_u64() % 128, a.to_u64() / 128)
+        }
+    }
+    if p.events.len() + batch.len() > 131072 { return false }
+    batch.sort_by { a, b =>
+        if a.stamp_ns < b.stamp_ns { .Less }
+        else if a.stamp_ns > b.stamp_ns { .Greater }
+        else if a.status < b.status || a.status == b.status && a.generation < b.generation { .Less }
+        else if a.generation == b.generation { .Equal } else { .Greater }
+    }
+    let merged = Vec.with_capacity<device.MidiEvent>(p.events.len() + batch.len())
+    let cursor = 0u64
+    for i in 0..batch.len() {
+        let e = batch[i]
+        while cursor < p.events.len() && p.events[cursor].stamp_ns <= e.stamp_ns {
+            merged.push(p.events[cursor])
+            cursor += 1
+        }
+        e.generation = 0
+        merged.push(e)
+    }
+    for i in cursor..p.events.len() { merged.push(p.events[i]) }
+    p.duration = std.num.max(p.duration, batch[batch.len() - 1].stamp_ns)
+    p.channels += batch.len()
+    p.events = move merged
+    p.unsaved = true
+    true
+}
+
+priv fn pilot_midi_render(doc: LoadedStudio) -> Option<Vec<f32>> {
+    let p = doc.work.desks.performance
+    if p.armed || p.channels == 0 || p.duration > 120000000000 { return .None }
+    let voice = patch(1)
+    if !doc.work.field.patch_json.is_empty() {
+        let selected = load_patch(doc.work.field.patch_json) ?? return .None
+        if selected.draft.model >= 1 && selected.draft.model <= 4 { voice = move selected }
+    }
+    let wav = perform_wave(p, voice) ?? return .None
+    let b = audio.decode_wav(wav.view_of()) ?? return .None
+    .Some(move b.samples)
+}

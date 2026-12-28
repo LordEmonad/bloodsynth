@@ -1,0 +1,127 @@
+namespace studio
+
+// The strip keeps transport, library, Impact and Trail operable while the
+// pickup and boundary conditions are being edited. No dialog or focus grab.
+priv fn section_box(l: Layout, h: Hit) -> Rect {
+    let a = catalog_item(l, 2)
+    let left = a.x + a.w
+    let right = dial_box(l, 0).x
+    let step = std.num.min(88.0, ((right - left - 14.0) / 5.0).floor())
+    let x = ((right + left) * 0.5 - 2.5 * step).floor()
+    let i = if h == .Motion { 0.0 } else if h == .Material { 1.0 } else if h == .Source { 2.0 } else if h == .Lab { 3.0 } else { 4.0 }
+    row(x + step * i, dial_center(l, 0).y - 16.0, step, 32.0)
+}
+
+priv fn sections(c: Id, l: Layout, s: Studio) needs { Kit } {
+    let a = section_box(l, .Motion)
+    let b = row(a.x - 3.0, a.y - 3.0, a.w * 5.0 + 6.0, a.h + 6.0)
+    tile(c, b, 10.0, 0x161619)
+    outline(c, inset(b, 0.5), 9.5, EDGE, 1.0)
+    for h in [Hit.Motion, Hit.Material, Hit.Source, Hit.Lab, Hit.Direct] {
+        let t = section_box(l, h)
+        let p = middle(t)
+        let selected = if s.material { h == .Material } else { h == .Motion }
+        let hover = s.v.hover == h
+        let name = if h == .Motion { "Gesture" } else if h == .Material { "Material" } else if h == .Source { "Source" } else if h == .Lab { "Shape" } else { "Director" }
+        if selected { tile(c, t, 7.0, 0x323237) }
+        else if hover { tile(c, t, 7.0, 0x242429) }
+        let ink = if (h == .Source || h == .Lab || h == .Direct) && s.take.recording { DIM } else if h == .Direct { WARM } else if hover || selected { PAPER } else { SUB }
+        words(name, p.x, p.y, if t.w < 67.0 { 10.5 } else { 12.5 }, if selected { 0.31 } else { 0.14 }, ink, false, 1)
+        if selected { tile(c, row(p.x - 10.0, t.y, 20.0, 2.0), 1.0, accent(s.mode)) }
+    }
+}
+
+priv fn rig_target(h: Hit) -> bool {
+    h == .Pickup || h == .Grip || h == .Support || h == .Grain
+}
+
+priv fn fit_box(l: Layout, h: Hit) -> Rect {
+    let width = l.right - l.left
+    let pad = std.num.min(202.0, width * 0.32).floor()
+    let height = l.bottom - FOOT - 30.0
+    if h == .Pickup { return row(l.left + 21.0, FOOT + 15.0, pad, height - 20.0) }
+    let offset = if h == .Grip { 2.0 } else if h == .Support { 1.0 } else { 0.0 }
+    row(l.left + pad + 45.0, FOOT + 15.0 + offset * height / 3.0, width - pad - 70.0, height / 3.0)
+}
+
+priv fn fit_rail(b: Rect) -> Rect {
+    row(b.x + 86.0, b.y, b.w - 138.0, b.h)
+}
+
+priv fn playing_hit(s: Studio, l: Layout, p: Pair) -> Hit {
+    if s.material && !s.focus && p.x >= l.left && p.x < l.right && p.y >= FOOT && p.y < l.bottom {
+        for h in [Hit.Pickup, Hit.Grip, Hit.Support, Hit.Grain] {
+            if inside(fit_box(l, h), p.x, p.y) { return h }
+        }
+        return .None
+    }
+    hit_test(l, p.x, p.y)
+}
+
+priv fn reset_fit(mut s: Studio, h: Hit) {
+    if h == .Pickup { s.rig.pickup_x = 0.0; s.rig.pickup_y = 0.0 }
+    if h == .Grip { s.rig.grip = 0.0 }
+    if h == .Support { s.rig.support = 0.0 }
+    if h == .Grain { s.rig.roughness = 0.5 }
+    s.saved = 0
+    s.revision += 1
+}
+
+priv fn fit_control(mut s: Studio, l: Layout, h: Hit, p: Pair) {
+    let b = fit_box(l, h)
+    if h == .Pickup {
+        s.rig.pickup_x = std.num.clamp(2.0 * (p.x - b.x) / b.w - 1.0, -1.0, 1.0)
+        s.rig.pickup_y = std.num.clamp(2.0 * (p.y - b.y) / b.h - 1.0, -1.0, 1.0)
+    } else {
+        let r = fit_rail(b)
+        let u = std.num.clamp((p.x - r.x) / r.w, 0.0, 1.0)
+        if h == .Grip { s.rig.grip = u } else if h == .Support { s.rig.support = u } else { s.rig.roughness = u }
+    }
+    s.saved = 0
+    s.revision += 1
+}
+
+priv fn material_strip(l: Layout, s: Studio) needs { Kit } {
+    let c = context()
+    let b = fit_box(l, .Pickup)
+    let color = accent(s.mode)
+    let bright = s.v.hover == .Pickup || s.captured == .Pickup
+    let x = b.x + (1.0 + s.rig.pickup_x) * b.w * 0.5
+    let y = b.y + (1.0 + s.rig.pickup_y) * b.h * 0.5
+    box(c, row(l.left, FOOT, l.right - l.left, l.bottom - FOOT), 0x101013)
+    box(c, row(l.left, l.bottom - 1.0, l.right - l.left, 1.0), EDGE)
+    mono("PICKUP", b.x, l.bottom - 20.0, 10.5, SUB, 0)
+    mono("${percent(s.rig.pickup_x)}  /  ${percent(s.rig.pickup_y)}", b.x + b.w, l.bottom - 20.0, 10.5, MINT, 2)
+    tile(c, b, 6.0, 0x18181c)
+    outline(c, b, 6.0, if bright { MINT } else { 0x313136 }, 1.0)
+    for i in 1..16 {
+        for j in 1..8 {
+            let px = b.x + b.w * i.to_f64() / 16.0
+            let py = b.y + b.h * j.to_f64() / 8.0
+            dot(c, px, py, if i == 8 || j == 4 { 0.9 } else { 0.68 }, 0x4b4d54)
+        }
+    }
+    pen(c, MINT, 0.8, 0.55)
+    segment(c, b.x, y, b.x + b.w, y)
+    segment(c, x, b.y, x, b.y + b.h)
+    dot(c, x, y, 6.0, 0x093933)
+    dot(c, x, y, 3.4, MINT)
+    for h in [Hit.Grip, Hit.Support, Hit.Grain] {
+        let area = fit_box(l, h)
+        let r = fit_rail(area)
+        let v = if h == .Grip { s.rig.grip } else if h == .Support { s.rig.support } else { s.rig.roughness }
+        let label = if h == .Grip { "Grip" } else if h == .Support { "Support" } else { "Roughness" }
+        let cy = middle(area).y.floor()
+        let cx = r.x + r.w * v
+        let active = s.v.hover == h || s.captured == h
+        words(label, area.x, cy, 12.5, 0.12, if active { PAPER } else { SUB }, false, 0)
+        mono("${percent(v)}%", area.x + area.w, cy, 11.5, if active { color } else { PAPER }, 2)
+        tile(c, row(r.x, cy - 1.5, r.w, 3.0), 1.5, 0x38383e)
+        if v > 0.01 { tile(c, row(r.x, cy - 1.5, std.num.max(3.0, r.w * v), 3.0), 1.5, color) }
+        for k in 0..11 {
+            let tx = r.x + r.w * k.to_f64() / 10.0
+            box(c, row(tx, cy - 7.0, 1.0, if k % 5 == 0 { 3.0 } else { 1.5 }), 0x55555e)
+        }
+        dot(c, cx, cy, if active { 6.0 } else { 4.5 }, if active { color } else { PAPER })
+    }
+}

@@ -1,0 +1,66 @@
+/// Deterministic offline replay of a bounded producer and a 48 kHz
+/// periodic consumer. Only for material known ahead of time. The direct
+/// performance callback never waits for or passes through this reserve.
+namespace engine
+
+pub const RESERVE: u64 = 12288
+
+pub struct Schedule {
+    priv stereo: Vec<f32>
+    priv period: u64
+    priv read: u64 = 0
+    priv write: u64 = 0
+    priv count: u64 = 0
+    priv ticks: u64 = 0
+    pub rendered: u64 = 0
+    pub drained: u64 = 0
+    pub missing: u64 = 0
+    pub low: u64 = RESERVE
+    pub energy: f64 = 0.0
+}
+
+pub fn Schedule.new(period: u64) -> Schedule {
+    Schedule { stereo: Vec.filled<f32>(2 * RESERVE, 0.0), period }
+}
+
+priv fn schedule_pull(mut s: Schedule, n: u64) {
+    let got = std.num.min(s.count, n)
+    for i in 0..(2 * got) {
+        let x = s.stereo[s.read + i].to_f64()
+        s.energy += x * x
+    }
+    s.read = (s.read + 2 * got) % (2 * RESERVE)
+    s.count -= got
+    s.drained += got
+    s.missing += n - got
+}
+
+/// First fill is explicitly outside playback. Once full, the producer must
+/// wait until the consumer pulls, forfeiting any remaining idle credit.
+/// Service cost includes scheduler stalls. Use frame-nanoseconds to avoid
+/// drift from rounding e.g. 64 frames to a whole number of nanoseconds.
+pub fn Schedule.offer(mut s: Schedule, pcm: [f32], elapsed_ns: u64) -> bool {
+    let n = s.period
+    if (n != 64 && n != 128) || pcm.len != n * 2 || elapsed_ns > 3600000000000 { return false }
+    if s.rendered >= RESERVE {
+        if s.count == RESERVE { schedule_pull(mut s, n); s.ticks = 0 }
+        let step = n * 1000000000
+        let elapsed = s.ticks + 48000 * elapsed_ns
+        let pulls = if elapsed == 0 { 0u64 } else { (elapsed - 1) / step }
+        s.ticks = elapsed - pulls * step
+        let available = std.num.min(pulls, s.count / n)
+        for _ in 0..available { schedule_pull(mut s, n) }
+        s.missing += (pulls - available) * n
+        s.low = std.num.min(s.low, s.count)
+    }
+    for i in 0..pcm.len { s.stereo[s.write + i] = pcm[i] }
+    s.write = (s.write + 2 * n) % (2 * RESERVE)
+    s.rendered += n
+    s.count += n
+    true
+}
+
+pub fn Schedule.finish(mut s: Schedule) -> bool {
+    while s.count > 0 { schedule_pull(mut s, s.period) }
+    s.drained == s.rendered && s.missing == 0 && s.energy.is_finite()
+}

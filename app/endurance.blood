@@ -1,0 +1,147 @@
+/// Foreground synthetic endurance run. No filesystem, device or GUI services.
+namespace bloodsynth
+
+priv const SOAK_FRAMES: u64 = 4096
+priv const SOAK_RATES: [u64; 4] = [44100, 48000, 96000, 192000]
+
+@derive(Copy)
+priv struct Soak {
+    cycles: u64 = 0
+    blocks: u64 = 0
+    frames: u64 = 0
+    peak: f64 = 0.0
+    worst_ns: u64 = 0
+}
+
+priv fn soak_event(mut s: resonance.Synth, frame: u64, seed: u64) {
+    if frame == 0 {
+        s.patch(resonance.voice_preset(seed % 4, (seed / 4) % 3))
+        s.midi(176, 64, 127)
+        for j in 0..32 {
+            s.midi((145 + j % 15).to_u8(), (32 + seed % 12 + j).to_u8(), (72 + j).to_u8())
+        }
+    } else if frame == 511 {
+        for j in 1..16 {
+            s.midi((224 + j).to_u8(), 0, (40 + (j + seed) % 48).to_u8())
+            s.midi((176 + j).to_u8(), 74, (8 * j).to_u8())
+            s.midi((208 + j).to_u8(), (100 - 4 * j).to_u8(), 0)
+        }
+    } else if frame == 1024 { s.midi(176, 123, 0) }
+    else if frame == 1403 { s.midi(176, 64, 0) }
+    else if frame == 2048 || frame == 3968 { s.midi(176, 120, 0) }
+    else if frame == 2176 {
+        s.patch(resonance.voice_preset((seed + 1) % 4, (seed + 2) % 3))
+        s.midi(144, (45 + seed % 31).to_u8(), 112)
+    } else if frame == 3521 { s.midi(176, 123, 0) }
+}
+
+// Repeat the same event timeline under two host block partitions. Keep the
+// exact stereo bits for only one cycle. Validate clock carry at every edge.
+priv fn soak_pass(seed: u64, repeat: bool, mut reference: [u64; 4096], mut stats: Soak) -> u64 {
+    let rate = SOAK_RATES[(seed / 12 + seed) % 4]
+    let clock = engine.ClientClock.new(rate.to_u32()) ?? return 1
+    let s = resonance.Synth.new(rate)
+    let sizes = [1u64, 127, 470, 471, 64, 256, 33, 1024]
+    let start = 0u64
+    let ticks = 0u64
+    let index = seed
+    let peaks = [0.0f64; 2]
+    while start < SOAK_FRAMES {
+        let size = if repeat { sizes[index % sizes.len] } else { 512u64 }
+        let stop = std.num.min(SOAK_FRAMES, start + size)
+        ticks += clock.advance((stop - start).to_u32())
+        if ticks != stop * 48000 / rate { return 1 }
+        stats.blocks += 1
+        for t in start..stop {
+            soak_event(mut s, t, seed)
+            if t == 0 && (s.active() != 24 || s.stolen() != 8) { return 2 }
+            let pair = s.frame()
+            let l = pair.left.to_f64()
+            let r = pair.right.to_f64()
+            let level = std.num.max(l.abs(), r.abs())
+            if !l.is_finite() || !r.is_finite() || level > 0.671 { return 3 }
+            if ((t >= 2048 && t < 2176) || t >= 3968) && (level != 0.0 || s.active() != 0) { return 4 }
+            peaks[t / 2048] = std.num.max(peaks[t / 2048], level)
+            let bits = (pair.left.to_bits().to_u64() << 32) | pair.right.to_bits().to_u64()
+            if repeat {
+                if reference[t] != bits { return 5 }
+            } else { reference[t] = bits }
+            stats.frames += 1
+        }
+        index += 1
+        start = stop
+    }
+    if peaks[0] < 0.0001 || peaks[1] < 0.0001 { return 6 }
+    stats.peak = std.num.max(stats.peak, std.num.max(peaks[0], peaks[1]))
+    0
+}
+
+// Keep the dry transport diagnostic entirely in scratch memory.
+priv fn soak_transport(seed: u64) -> bool {
+    let start = -1i64 - (seed % 63).to_i64()
+    let d = engine.Driver.new(start)
+    let scratch = [0.0f32; 128]
+    let hit = engine.Event { at: 0, action: .Hold, value: 0.25 }
+    if d.push(hit) != .Accepted || d.push(engine.Event { at: start + 64, action: .Release }) != .Accepted { return false }
+    if !d.render(start, mut scratch) || d.pending() != 1 { return false }
+    for i in 0..64 {
+        let x = if start + i.to_i64() < 0 { 0.0f32 } else { 0.25f32 }
+        if scratch[2 * i] != x || scratch[2 * i + 1] != x { return false }
+    }
+    if !d.render(start + 64, mut scratch) || d.pending() != 0 { return false }
+    for x in scratch { if x != 0.0 { return false } }
+    d.panic()
+    if !d.restart(d.generation(), start) || d.push(hit) != .Stale { return false }
+    d.position() == start && d.pending() == 0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn soak_cycle(mut stats: Soak) -> u64 {
+    if !soak_transport(stats.cycles) { return 7 }
+    let reference = [0u64; 4096]
+    let seed = stats.cycles
+    for second in [false, true] {
+        let error = soak_pass(seed, second, mut reference, mut stats)
+        if error != 0 { return error }
+    }
+    stats.cycles += 1
+    0
+}
+
+priv fn soak_duration(s: str) -> u64 {
+    let seconds = std.num.parse_u64(s) ?? return 0
+    if seconds > 86400 { 0 } else { seconds }
+}
+
+priv fn endurance_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let seconds = if args.len() == 2 { soak_duration(args[1]) } else { 0u64 }
+    if seconds == 0 {
+        std.sys.Stdio.write_out("Usage  bloodsynth endurance SECONDS   (1 to 86400, silent foreground run)\n")?
+        return if args.len() == 2 && args[1] == "--help" { 0u8 } else { 2u8 }
+    }
+    std.sys.Stdio.write_out("Starting silent synth and transport endurance for $seconds seconds\n")?
+    let interval = if seconds <= 10 { 1u64 } else if seconds <= 300 { 10u64 } else { 60u64 }
+    let next = interval
+    let stats = Soak {}
+    let start = std.perf.now_ns()
+    let now = start
+    while now - start < seconds * 1000000000 {
+        let before = std.perf.now_ns()
+        let error = soak_cycle(mut stats)
+        now = std.perf.now_ns()
+        if now <= before || before < start { std.sys.Stdio.eprintln("FAIL monotonic clock"); return 1u8 }
+        stats.worst_ns = std.num.max(stats.worst_ns, now - before)
+        let elapsed = (now - start) / 1000000000
+        if error != 0 {
+            let reasons = ["", "transport clock", "voice stealing", "sample level", "panic silence", "replay mismatch", "missing signal", "transport restart"]
+            std.sys.Stdio.eprintln("FAIL ${reasons[error]} at cycle ${stats.cycles}, frame ${stats.frames % SOAK_FRAMES}, elapsed_ms=${(now - start) / 1000000}")
+            return 1u8
+        }
+        if elapsed >= next && elapsed < seconds {
+            std.sys.Stdio.write_out("Progress $elapsed/$seconds s  cycles=${stats.cycles} frames=${stats.frames} peak=${stats.peak}\n")?
+            next = elapsed + interval
+        }
+    }
+    std.sys.Stdio.write_out("PASS elapsed_ms=${(now - start) / 1000000} cycles=${stats.cycles} blocks=${stats.blocks} frames=${stats.frames} peak=${stats.peak} worst_cycle_ns=${stats.worst_ns}\n")?
+    0u8
+}

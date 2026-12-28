@@ -1,0 +1,49 @@
+namespace clap
+
+// Exercise a real Cocoa parent and its actions without a window or DAW.
+@c_fn("bsclap_editor_check")
+pub fn editor_check() -> bool {
+    provide { Native, Ui, std.Unsafe } {
+        let pool = Ui.pool()
+        defer Ui.drain(pool)
+        let _ = Ui.shared(Ui.app())
+        let parent = Ui.frame(Ui.alloc(Ui.view()), box(0.0, 0.0, WIDTH.to_f64(), HEIGHT.to_f64()))
+        defer Ui.release(parent)
+        let host = Native.alloc(1, 512)
+        if host == 0 { return false }
+        defer Native.drop(host)
+        put32(host, 1)
+        text_at(host + 96, PLUGIN_ID)
+        let p = cb_create(host + 128, host, host + 96)
+        if p == 0 { return false }
+        defer cb_destroy(p)
+        if !cb_initialize(p) { return false }
+        let w = host + 320
+        put(w + 8, parent.raw)
+        let sel = Ui.selector(c"adjustBloodsynth:")
+        if !cb_gui_preferred(p, w, w + 16) || !cb_gui_support(p, word(w), false) { return false }
+        for _ in 0..3 {
+            if !cb_gui_create(p, word(w), false) || cb_gui_create(p, word(w), false) { return false }
+            if !cb_gui_size(p, w + 20, w + 24) || get32(w + 20) != WIDTH || get32(w + 24) != HEIGHT { return false }
+            if !cb_gui_parent(p, w) || !cb_gui_show(p) { return false }
+            let slider = obj(p + CONTROLS + 8)
+            let target = obj(p + TARGET)
+            Ui.level(slider, 0.125)
+            if !Ui.send(slider, sel, target) || value(p, 1) != 0.125 { return false }
+            let menu = obj(p + CONTROLS + 72)
+            for j in 0..12 {
+                Ui.select(menu, j + 1)
+                if !Ui.send(menu, sel, target) { return false }
+                cb_flush(p, 0, 0)
+                let v = resonance.voice_preset(j / 3, j % 3)
+                if value(p, 0) != v.mode.to_f64() || value(p, 1) != v.color { return false }
+            }
+            set_value(p, 1, 0.75)
+            cb_callback(p)
+            if Ui.read(slider) != 0.75 || !cb_gui_hide(p) { return false }
+            cb_gui_destroy(p)
+            if cb_gui_show(p) { return false }
+        }
+        true
+    }
+}

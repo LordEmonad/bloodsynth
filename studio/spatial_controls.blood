@@ -1,0 +1,163 @@
+namespace studio
+
+priv struct SpatialDesk {
+    plan: GameLayout
+    ending: bool = false
+    hover: u64 = 0
+    held: u64 = 0
+    edits: u64 = 0
+    changed: bool = false
+    range: f64 = 10.0
+    message: str = ""
+    motion: bool = false
+    began: f64 = 0.0
+    phase: f64 = 0.0
+}
+
+priv fn orbit_box(l: Layout, id: u64) -> Rect {
+    let right = l.w - 268.0
+    let center = (right + 198.0) * 0.5
+    let top = l.h - 56.0
+    if id >= 30 && id < 37 {
+        let h = (l.h - 197.0) / 7.0
+        return row(14.0, l.h - 126.0 - (id - 29).to_f64() * h, 170.0, h - 5.0)
+    }
+    if id >= 20 && id < 24 {
+        let h = (l.h - 351.0) / 4.0
+        return row(right + 25.0, l.h - 212.0 - (id - 19).to_f64() * h, 218.0, h - 8.0)
+    }
+    match id {
+        1 => row(l.w - 89.0, top, 65.0, 32.0)
+        2 => row(l.w - 438.0, top, 80.0, 32.0)
+        3 => row(l.w - 350.0, top, 106.0, 32.0)
+        4 => row(l.w - 236.0, top, 139.0, 32.0)
+        5 => row(l.w - 514.0, top, 68.0, 32.0)
+        6 => row(14.0, 30.0, 82.0, 32.0)
+        7 => row(102.0, 30.0, 82.0, 32.0)
+        8 => row(right + 24.0, l.h - 189.0, 106.0, 35.0)
+        9 => row(right + 138.0, l.h - 189.0, 106.0, 35.0)
+        10 => row(right + 24.0, 86.0, 106.0, 32.0)
+        11 => row(right + 138.0, 86.0, 106.0, 32.0)
+        12 => row(center - 191.0, 76.0, 85.0, 32.0)
+        13 => row(center - 99.0, 76.0, 85.0, 32.0)
+        14 => row(center - 7.0, 76.0, 85.0, 32.0)
+        15 => row(center + 85.0, 76.0, 106.0, 32.0)
+        16 => bounds(center, 0.5 * (l.h + 42.0), std.num.min((right - 298.0) * 0.5, (l.h - 286.0) * 0.5))
+        _ => row(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn orbit_range(p: GamePath) -> f64 {
+    let far = std.num.max(p.start.meters, p.end.meters)
+    if far <= 10.0 { 10.0 } else if far <= 100.0 { 100.0 } else { 1000.0 }
+}
+
+priv fn orbit_xy(b: Rect, p: GamePoint, scale: f64) -> Pair {
+    let a = p.azimuth * TAU / 360.0
+    let r = b.w * 0.5 * std.f64.ln(1.0 + 3.0 * p.meters) / std.f64.ln(1.0 + 3.0 * scale)
+    Pair { x: middle(b).x + r * std.f64.sin(a), y: middle(b).y + r * std.f64.cos(a) }
+}
+
+priv fn orbit_radius(a: Pair, b: Pair) -> f64 {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    std.f64.sqrt(x * x + y * y)
+}
+
+priv fn orbit_at(b: Rect, p: Pair, previous: GamePoint, scale: f64) -> GamePoint {
+    let o = middle(b)
+    let r = std.num.min(1.0, 2.0 * orbit_radius(o, p) / b.w)
+    let a = if r < 0.001 { previous.azimuth } else { std.f64.atan2(p.x - o.x, p.y - o.y) * 360.0 / TAU }
+    // Preserve whole turns when a drag crosses the seam behind the listener.
+    a += 360.0 * ((previous.azimuth - a) / 360.0).round()
+    let distance = (std.f64.exp(r * std.f64.ln(1.0 + 3.0 * scale)) - 1.0) / 3.0
+    GamePoint { azimuth: std.num.clamp(a, -1440.0, 1440.0), elevation: previous.elevation,
+        meters: std.num.clamp(distance, 0.1, scale) }
+}
+
+priv fn orbit_hit(l: Layout, p: Pair) -> u64 {
+    for i in 1..37 {
+        let b = orbit_box(l, i)
+        if i == 16 {
+            if orbit_radius(middle(b), p) <= b.w * 0.5 + 13.0 { return i }
+        } else if b.w > 0.0 && inside(b, p.x, p.y) { return i }
+    }
+    0
+}
+
+priv fn orbit_near(b: Rect, pos: Pair, path: GamePath) -> u64 {
+    let a = orbit_radius(pos, orbit_xy(b, path.start, orbit_range(path)))
+    let z = orbit_radius(pos, orbit_xy(b, path.end, orbit_range(path)))
+    if a > 15.0 && z > 15.0 { return 0 }
+    if (a - z).abs() < 0.1 { return 3 }
+    if a < z { 1 } else { 2 }
+}
+
+priv fn orbit_remember(mut s: SpatialDesk, mut d: CueDesk) {
+    cue_remember(mut d)
+    s.edits = std.num.min(24u64, s.edits + 1)
+    s.changed = true
+}
+
+priv fn orbit_apply(mut s: SpatialDesk, mut d: CueDesk, move p: GamePath) {
+    let old = s.plan.paths[d.selected]
+    if p.start == old.start && p.end == old.end && p.lfe == old.lfe { return }
+    if !s.changed { orbit_remember(mut s, mut d) }
+    s.plan.paths[d.selected] = p.clone()
+    for i in 0..d.layout.paths.len() {
+        if d.layout.paths[i].id == p.id {
+            d.layout.paths[i] = move p
+            return
+        }
+    }
+    d.layout.paths.push(move p)
+}
+
+priv fn orbit_drag(l: Layout, pos: Pair, mut s: SpatialDesk, mut d: CueDesk) {
+    let path = s.plan.paths[d.selected].clone()
+    let tip = if s.ending { path.end } else { path.start }
+    let b = orbit_box(l, s.held)
+    let t = std.num.clamp((pos.x - b.x) / b.w, 0.0, 1.0)
+    match s.held {
+        16 => { tip = orbit_at(b, pos, tip, s.range) }
+        20 => { tip.azimuth = 360.0 * t - 180.0 }
+        21 => { tip.meters = std.f64.pow(10.0, 4.0 * t - 1.0) }
+        22 => { tip.elevation = 180.0 * t - 90.0 }
+        23 => { path.lfe = t }
+        _ => { return }
+    }
+    if s.ending { path.end = tip } else { path.start = tip }
+    orbit_apply(mut s, mut d, move path)
+}
+
+priv fn orbit_action(mut s: SpatialDesk, mut d: CueDesk, id: u64) {
+    s.changed = false
+    s.motion = false
+    s.message = ""
+    if id >= 30 && id < 37 {
+        let index = d.selected / 7 * 7 + id - 30
+        if index < d.sheet.cues.len() { d.selected = index }
+    } else if id == 6 { d.selected = (d.selected + d.sheet.cues.len() - 1) % d.sheet.cues.len() }
+    else if id == 7 { d.selected = (d.selected + 1) % d.sheet.cues.len() }
+    else if id == 8 || id == 9 { s.ending = id == 9 }
+    else if id == 5 {
+        if s.edits == 0 { s.message = "No spatial edits to undo here."; return }
+        cue_undo(mut d)
+        s.edits -= 1
+        s.plan = game_layout(d.sheet, d.layout) ?? return
+    } else if id >= 10 && id <= 14 {
+        let p = s.plan.paths[d.selected].clone()
+        if id == 10 { let first = p.start; p.start = p.end; p.end = first }
+        if id == 11 { p = spatial_default(d.sheet.cues[d.selected]) }
+        if id == 12 { if s.ending { p.start = p.end } else { p.end = p.start } }
+        if id == 13 {
+            p.start = GamePoint { azimuth: -110.0, meters: 3.0 }
+            p.end = GamePoint { azimuth: 110.0, meters: 1.0, elevation: 15.0 }
+        }
+        if id == 14 {
+            p.end = p.start
+            p.end.azimuth += if p.start.azimuth <= 1080.0 { 360.0 } else { -360.0 }
+        }
+        orbit_apply(mut s, mut d, move p)
+    }
+}

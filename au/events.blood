@@ -1,0 +1,113 @@
+/// A writer never waits for a contended queue. Fail closed on overflow so a
+/// dropped release cannot leave a note stuck. Equal offsets stay in send order.
+namespace au
+
+priv fn submit(p: u64, word: u64) -> i32 needs { Native } {
+    if Native.swap(p + WRITER, 1, 4) != 0 { put(p + PANIC, 1); return -10863 }
+    defer put(p + WRITER, 0)
+    let i = get(p + IN)
+    if i - get(p + OUT) >= SLOTS { put(p + PANIC, 1); return -10863 }
+    put(p + EVENTS + 8 * (i % SLOTS), word)
+    put(p + IN, i + 1)
+    0
+}
+
+@c_fn("bsau_midi", signal_safe)
+pub fn midi(p: u64, status: u32, a: u32, b: u32, offset: u32) -> i32 {
+    midi_checked(p, status, a, b, offset)
+}
+
+@c_fn("bsau_midi_checked")
+pub fn midi_checked(p: u64, status: u32, a: u32, b: u32, offset: u32) -> i32 {
+    provide { Native } {
+        if get(p + READY) == 0 { return -10867 }
+        if status == 255 { put(p + PANIC, 1); return 0 }
+        if status < 128 || status > 239 || a > 127 || b > 127 || offset >= 8192 { return -50 }
+        submit(p, (offset.to_u64() << 48) | (b.to_u64() << 16) | (a.to_u64() << 8) | status.to_u64())
+    }
+}
+
+priv fn valid_parameter(id: u32, v: f32) -> bool {
+    id < 8 && v.is_finite() && v >= 0.0 && (v <= 1.0 || (id == 0 && v <= 3.0))
+}
+
+priv fn change(p: u64, id: u32, v: f32, offset: u32) -> i32 needs { Native } {
+    if !valid_parameter(id, v) || offset >= 8192 { return -66743 }
+    let value = if id == 0 { (v + 0.5f32).to_u32().to_f32() } else { v }
+    let bits = value.to_bits().to_u64()
+    put(p + PARAMS + 8 * id.to_u64(), bits)
+    if get(p + READY) == 0 { return 0 }
+    submit(p, (offset.to_u64() << 48) | ((id.to_u64() + 1) << 32) | bits)
+}
+
+@c_fn("bsau_param_set", signal_safe)
+pub fn set_parameter(p: u64, id: u32, scope: u32, elem: u32, v: f32, offset: u32) -> i32 {
+    set_parameter_checked(p, id, scope, elem, v, offset)
+}
+
+@c_fn("bsau_param_set_checked")
+pub fn set_parameter_checked(p: u64, id: u32, scope: u32, elem: u32, v: f32, offset: u32) -> i32 {
+    provide { Native } {
+        if scope != 0 || elem != 0 || id >= 8 { return -10878 }
+        change(p, id, v, offset)
+    }
+}
+
+@c_fn("bsau_param_read", signal_safe)
+pub fn get_parameter(p: u64, id: u32, scope: u32, elem: u32, out: u64) -> i32 {
+    get_parameter_checked(p, id, scope, elem, out)
+}
+
+@c_fn("bsau_param_read_checked")
+pub fn get_parameter_checked(p: u64, id: u32, scope: u32, elem: u32, out: u64) -> i32 {
+    provide { Native, std.Unsafe } {
+        if scope != 0 || elem != 0 || id >= 8 { return -10878 }
+        if out == 0 { return -50 }
+        std.ffi.MutPtr.from_raw<u32>(out).write(get(p + PARAMS + 8 * id.to_u64()).to_u32())
+        0
+    }
+}
+
+@c_fn("bsau_schedule", signal_safe)
+pub fn schedule(p: u64, addr: u64, count: u32) -> i32 {
+    schedule_checked(p, addr, count)
+}
+
+@c_fn("bsau_schedule_checked")
+pub fn schedule_checked(p: u64, addr: u64, count: u32) -> i32 {
+    provide { Native, std.Unsafe } {
+        if addr == 0 || count > 512 { return -50 }
+        for i in 0..count.to_u64() {
+            let event = std.ffi.Ptr.from_raw<u32>(addr + i * 32)
+            if event.read() != 0 || event.read_at(1) != 0 || event.read_at(3) != 1 { return -10878 }
+            let code = change(p, event.read_at(2), std.f32.from_bits(event.read_at(5)), event.read_at(4))
+            if code != 0 { return code }
+        }
+        0
+    }
+}
+
+priv fn collect(p: u64, mut batch: [u64], mut overflow: bool) -> u64 needs { Native } {
+    let a = get(p + OUT)
+    let recall = Native.swap(p + RECALL, 0, 4)
+    if recall != 0 { a = std.num.max(a, recall - 1) }
+    let z = get(p + IN)
+    let n = if recall == 0 { get(p + PENDING) } else { 0u64 }
+    let panic = Native.swap(p + PANIC, 0, 4) != 0 || n + (z - a) > SLOTS
+    overflow = panic || recall != 0
+    put(p + PENDING, 0)
+    if panic { put(p + OUT, z); return 0 }
+    for i in 0..n { batch[i] = get(p + PENDING + 8 + 8 * i) }
+    for i in a..z {
+        let word = get(p + EVENTS + 8 * (i % SLOTS))
+        let j = n
+        while j > 0 && batch[j - 1] >> 48 > word >> 48 {
+            batch[j] = batch[j - 1]
+            j -= 1
+        }
+        batch[j] = word
+        n += 1
+    }
+    put(p + OUT, z)
+    n
+}

@@ -1,0 +1,174 @@
+/// A floating host frame is unnecessary for a fixed-size AppKit view.
+/// Each editor owns its controller. The controller's list of editors is
+/// non-owning and accessed only by VST3 UI callbacks.
+namespace vst
+
+priv const HANDLER: u64 = 584
+priv const FIRST_VIEW: u64 = 592
+priv const PARENT: u64 = 584
+priv const NEXT_VIEW: u64 = 592
+
+priv extern service ViewApi {
+    @c_symbol("bsv_gui_close") priv fn close() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bsv_gui_supports") priv fn supports() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bsv_gui_attached") priv fn attached() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bsv_gui_removed") priv fn removed() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bsv_gui_wheel") priv fn wheel() -> std.ffi.CFn<fn(u64, f32) -> i32>
+    @c_symbol("bsv_gui_key") priv fn key() -> std.ffi.CFn<fn(u64, u16, i16, i16) -> i32>
+    @c_symbol("bsv_gui_size") priv fn size() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bsv_gui_on_size") priv fn on_size() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bsv_gui_focus") priv fn focus() -> std.ffi.CFn<fn(u64, u8) -> i32>
+    @c_symbol("bsv_gui_frame") priv fn frame() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bsv_gui_resizable") priv fn resizable() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bsv_gui_constraint") priv fn constraint() -> std.ffi.CFn<fn(u64, u64) -> i32>
+}
+
+priv fn literal(ptr: u64, s: str) -> bool needs { std.Unsafe } {
+    if ptr == 0 { return false }
+    let data = std.ffi.Ptr.from_raw<u8>(ptr)
+    for i in 0..s.len() { if data.read_at(i) != s.byte(i) { return false } }
+    data.read_at(s.len()) == 0
+}
+
+priv fn replace_handler(c: u64, next: u64) needs { std.Unsafe, Host } {
+    let old = word(c + HANDLER)
+    if old == next { return }
+    if next != 0 { let _ = Host.refs(method(next, 1), next) }
+    put(c + HANDLER, next)
+    if old != 0 { let _ = Host.refs(method(old, 2), old) }
+}
+
+priv fn drop_owner(p: u64) -> u32 needs { Native, Host, std.Unsafe } {
+    let old = Native.minus(p + REFS, 1, 4)
+    if old == 1 {
+        if word(p + KIND) == 2 { replace_handler(p, 0) }
+        Native.drop(p)
+    }
+    (old - 1).to_u32()
+}
+
+priv fn refresh_all(c: u64) needs { Ui, Native, std.Unsafe } {
+    let p = word(c + FIRST_VIEW)
+    while p != 0 {
+        refresh(p)
+        p = word(p + NEXT_VIEW)
+    }
+}
+
+priv fn make_view(c: u64) -> u64 needs { Vtable, ViewApi, Native, std.Unsafe } {
+    let p = Native.alloc(1, 1024)
+    if p == 0 { return 0 }
+    bind(p, 0, [
+        Vtable.query().raw(), Vtable.retain().raw(), ViewApi.close().raw(),
+        ViewApi.supports().raw(), ViewApi.attached().raw(), ViewApi.removed().raw(),
+        ViewApi.wheel().raw(), ViewApi.key().raw(), ViewApi.key().raw(),
+        ViewApi.size().raw(), ViewApi.on_size().raw(), ViewApi.focus().raw(),
+        ViewApi.frame().raw(), ViewApi.resizable().raw(), ViewApi.constraint().raw()
+    ])
+    put(p + KIND, 3)
+    put(p + REFS, 1)
+    put(p + PARENT, c)
+    put(p + NEXT_VIEW, word(c + FIRST_VIEW))
+    put(c + FIRST_VIEW, p)
+    let _ = Native.plus(c + REFS, 1, 0)
+    p
+}
+
+@c_fn("bsv_gui_close")
+pub fn gui_close(p: u64) -> u32 {
+    provide { Ui, Native, std.Unsafe } {
+        let old = Native.minus(p + REFS, 1, 4)
+        if old == 1 {
+            let c = word(p + PARENT)
+            let link = c + FIRST_VIEW
+            while word(link) != 0 && word(link) != p { link = word(link) + NEXT_VIEW }
+            if word(link) == p { put(link, word(p + NEXT_VIEW)) }
+            destroy_editor(p)
+            Native.drop(p)
+            provide { Host } { let _ = drop_owner(c) }
+        }
+        (old - 1).to_u32()
+    }
+}
+
+@c_fn("bsv_gui_supports")
+pub fn gui_supports(_p: u64, kind: u64) -> i32 {
+    provide { std.Unsafe } {
+        if literal(kind, "NSView") { 0 } else { 1 }
+    }
+}
+
+@c_fn("bsv_gui_attached")
+pub fn gui_attached(p: u64, parent: u64, kind: u64) -> i32 {
+    provide { std.Unsafe, Native, Ui } {
+        if parent == 0 || !literal(kind, "NSView") || !create_editor(p) { return 1 }
+        Ui.add(Obj { raw: parent }, obj(p + WINDOW))
+        Ui.hidden(obj(p + WINDOW), false)
+        0
+    }
+}
+
+@c_fn("bsv_gui_removed")
+pub fn gui_removed(p: u64) -> i32 {
+    provide { std.Unsafe, Native, Ui } {
+        destroy_editor(p)
+        0
+    }
+}
+
+@c_fn("bsv_gui_wheel")
+pub fn gui_wheel(_p: u64, _distance: f32) -> i32 {
+    1
+}
+
+@c_fn("bsv_gui_key")
+pub fn gui_key(_p: u64, _key: u16, _code: i16, _mods: i16) -> i32 {
+    1
+}
+
+@c_fn("bsv_gui_size")
+pub fn gui_size(_p: u64, r: u64) -> i32 {
+    provide { std.Unsafe } {
+        if r == 0 { return 2 }
+        put32(r, 0)
+        put32(r + 4, 0)
+        put32(r + 8, WIDTH)
+        put32(r + 12, HEIGHT)
+        0
+    }
+}
+
+@c_fn("bsv_gui_on_size")
+pub fn gui_on_size(_p: u64, r: u64) -> i32 {
+    provide { std.Unsafe } {
+        if r == 0 { return 2 }
+        if get32(r + 8).to_i64() - get32(r).to_i64() == WIDTH.to_i64() &&
+            get32(r + 12).to_i64() - get32(r + 4).to_i64() == HEIGHT.to_i64() { 0 } else { 1 }
+    }
+}
+
+@c_fn("bsv_gui_focus")
+pub fn gui_focus(_p: u64, _focused: u8) -> i32 {
+    0
+}
+
+@c_fn("bsv_gui_frame")
+pub fn gui_frame(_p: u64, _frame: u64) -> i32 {
+    0
+}
+
+@c_fn("bsv_gui_resizable")
+pub fn gui_resizable(_p: u64) -> i32 {
+    1
+}
+
+@c_fn("bsv_gui_constraint")
+pub fn gui_constraint(_p: u64, r: u64) -> i32 {
+    provide { std.Unsafe } {
+        if r == 0 { return 2 }
+        if get32(r) > std.i32.MAX - WIDTH || get32(r + 4) > std.i32.MAX - HEIGHT { return 1 }
+        put32(r + 8, get32(r) + WIDTH)
+        put32(r + 12, get32(r + 4) + HEIGHT)
+        0
+    }
+}

@@ -1,0 +1,205 @@
+namespace studio
+
+priv struct PilotReview {
+    report: PilotReport = PilotReport {}
+    done: Option<DirectionJob> = .None
+    selected: u64 = 0
+    focus: u64 = 0
+    frozen: Vec<str> = []
+    variations: bool = false
+    share: bool = false
+    recall: u64 = 0
+    chain: bool = false
+    assessment: str = ""
+    before: str = ""
+    pending: str = ""
+    trace: Vec<f64> = []
+    lines: Vec<str> = []
+    span: f64 = 0.0
+}
+
+priv fn pilot_ready(v: PilotReview) -> bool { v.done.is_some() && v.selected < v.report.choices.len() }
+
+// A freeze may be added after the preview was generated. Check every edit
+// in the selected branch before continuing from it or replacing the project.
+priv fn pilot_conflict(v: PilotReview) -> str {
+    if v.frozen.is_empty() || !pilot_ready(v) { return "" }
+    for step in v.report.choices[v.selected].steps {
+        if !pilot_unfrozen(step,v.frozen) { return "${step.op} touches a frozen desk. Unfreeze it or propose from the project." }
+    }
+    ""
+}
+
+// The worker starts from an already rendered parent. Retain its operations
+// in the review and exported plan, without executing them a second time.
+priv fn pilot_combine(parent: PilotChoice, mut report: PilotReport) -> bool {
+    let joined = Vec.new<PilotOption>()
+    for choice in report.choices {
+        if parent.steps.len()+choice.steps.len() > 96 { return false }
+        let steps = parent.steps.clone()
+        for s in choice.steps { steps.push(s.clone()) }
+        let heavy = 0u64
+        for s in steps { if pilot_heavy(s.op) { heavy += 1 } }
+        if heavy > 16 { return false }
+        let plan = PilotOption { note: choice.note.clone(), listen: choice.listen.clone(), steps: move steps }
+        if std.json.encode(plan).len() > MODEL_REPLY_LIMIT { return false }
+        joined.push(move plan)
+    }
+    for i in 0..joined.len() { report.choices[i].steps = joined[i].steps.clone() }
+    true
+}
+
+priv fn pilot_start(r: PilotRequest, now: f64, data: [u8]) -> Option<DirectionJob> needs { Kit,std.sys.Fs } {
+    let route = Direction { mode: "project", brief: "Project", sheet: spot_example(), model: !r.provider.is_empty() }
+    job_spawn(route,now,data,std.json.encode(r))
+}
+
+priv fn pilot_send(mut v: PilotReview, mut d: DirectorRoom, p: StudioPage, brief: str, plan: str, now: f64)
+    needs { Kit,std.sys.Fs }
+{
+    if d.busy || p.history.is_empty() { return }
+    if brief.trim().is_empty() || brief.len() > 3000 { d.status = "Enter a direction of up to 3000 UTF-8 bytes."; return }
+    let remote = d.remote && plan.is_empty()
+    let r = PilotRequest { brief: brief.clone(), focus: PILOT_TRACKS[v.focus].clone(), locks: v.frozen.clone(),
+        variants: v.variations, share_history: v.share, recipe: plan.clone() }
+    if remote { r.provider = d.picker.active.clone(); r.model = d.picker.model.clone() }
+    let job = Option<DirectionJob>.None
+    if v.chain && pilot_ready(v) {
+        let conflict = pilot_conflict(v)
+        if !conflict.is_empty() { d.status = move conflict; return }
+        let .Some(j) = v.done else { return }
+        if r.provider == "audio" && !confirm_loss("Send up to 6 seconds of ${r.focus} from proposal ${v.selected+1}? This render can include embedded recordings routed by the proposed edits.", "Send proposal audio") {
+            d.status = "Audio request cancelled."
+            return
+        }
+        let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow("${j.dir}/${v.selected+1}/Project.bloodstudio",PROJECT_MAX) else {
+            d.status = "Cannot continue from this proposal."
+            return
+        }
+        job = pilot_start(r,now,data.view_of())
+    } else { job = pilot_start(r,now,p.history[p.at].view_of()) }
+    if job.is_none() { d.status = "Could not start the project worker."; return }
+    v.pending = r.focus.clone()
+    d.job = move job
+    d.busy = true
+    d.status = ""
+    d.waiting = if remote { "Waiting for ${account_label(r.provider)} and checking the result…" } else { "Rendering a private copy and measuring the sound…" }
+}
+
+priv fn pilot_read(dir: str) -> Option<PilotReport> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/Result.json",2097152) ?? return .None
+    let text = data.to_str() ?? return .None
+    let r = std.json.decode<PilotReport>(text) ?? return .None
+    if r.issue.is_empty() && (r.choices.is_empty() || r.choices.len() > 3) { return .None }
+    .Some(move r)
+}
+
+priv fn pilot_pcm(v: PilotReview, original: bool) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let .Some(j) = v.done else { return .None }
+    if !pilot_ready(v) { return .None }
+    if original { return job_audio("${j.dir}/Before.wav",v.report.before.frames) }
+    job_audio("${j.dir}/${v.selected+1}/Preview.wav",v.report.choices[v.selected].after.frames)
+}
+
+priv fn pilot_trace(mut v: PilotReview, mut d: DirectorRoom) needs { std.sys.Fs } {
+    d.position = 0.0
+    v.trace = []
+    if pilot_pcm(v,d.comparing) is .Some(pcm) { v.trace = director_trace(pcm) }
+    else { d.status = "Preview unavailable." }
+}
+
+priv fn pilot_poll(mut v: PilotReview, mut d: DirectorRoom, now: f64, cancel: bool) -> bool needs { Kit,std.sys.Fs } {
+    if !d.picker.pending.is_empty() { return room_poll(mut d,now,cancel) }
+    let .Some(j) = std.mem.replace(mut d.job,Option<DirectionJob>.None) else { return false }
+    if Kit.director_running(j.task) {
+        let stop = (cancel || now > j.start + 300.0) && !j.cancel
+        if stop { j.cancel = true; d.waiting = "Stopping…"; Kit.director_stop(j.task) }
+        d.job = .Some(move j)
+        return stop
+    }
+    // The pointer may still be down on Cancel when the same button becomes Send.
+    d.held = 0
+    d.busy = false
+    d.waiting = ""
+    if j.cancel || cancel { job_cleanup(j); d.status = "Stopped. Project unchanged."; return true }
+    let .Some(result) = pilot_read(j.dir) else { job_cleanup(j); d.status = "Project worker failed. No edits applied."; return true }
+    if Kit.director_status(j.task) != 0 || !result.issue.is_empty() { job_cleanup(j); d.status = result.issue.clone(); return true }
+    // Critiquing or measuring is non-destructive, even during an unsaved edit.
+    let editable = false
+    for c in result.choices { if !c.steps.is_empty() { editable = true } }
+    if !editable && pilot_ready(v) {
+        let source = if v.chain { "Proposal ${v.selected+1}" } else { "Project" }
+        let report = result.choices[0]
+        let meter = report.after
+        v.assessment = "$source / ${report.listen}    ${short_number(meter.lufs)} LUFS   ${short_number(meter.true_peak)} dBTP\n${report.note}"
+        v.span = 0.0
+        d.scroll = 0
+        d.status = "Review added. Your proposal is still available."
+        job_cleanup(j)
+        return true
+    }
+    if v.chain && pilot_ready(v) && !pilot_combine(v.report.choices[v.selected],mut result) {
+        d.status = "Combined plan too long. Save or apply the previous proposal before continuing."
+        job_cleanup(j)
+        return true
+    }
+    v.assessment = ""
+    if v.done is .Some(old) { job_cleanup(old) }
+    v.done = .Some(move j)
+    v.report = move result
+    v.selected = 0
+    v.before = v.pending.clone()
+    if v.chain && d.picker.active != "audio" {
+        for i in 0..12 { if PILOT_TRACKS[i] == v.report.choices[0].listen { v.focus = i } }
+    }
+    v.span = 0.0
+    d.comparing = false
+    d.scroll = 0
+    d.status = if !v.report.rejected.is_empty() { "Skipped ${v.report.rejected.len()}   ·   ${v.report.rejected[0]}" } else { "" }
+    pilot_trace(mut v,mut d)
+    true
+}
+
+priv fn pilot_listen(v: PilotReview, original: bool) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let pcm = pilot_pcm(v,original) ?? return .None
+    let a = v.report.before
+    let b = v.report.choices[v.selected].after
+    let level = if original { a.lufs } else { b.lufs }
+    let trim = if a.lufs > -70.0 && b.lufs > -70.0 { std.num.min(a.lufs,b.lufs) - level } else { 0.0 }
+    let peak = if original { a.true_peak } else { b.true_peak }
+    let gain = 0.25f32 * audio.db_to_lin(std.num.min(trim,-peak).to_f32())
+    for x in mut pcm { x *= gain }
+    .Some(move pcm)
+}
+
+priv fn pilot_accept(v: PilotReview, mut book: StudioBook, mut s: Studio, mut work: Workspace, mut src: Option<session.Source>) -> str
+    needs { std.sys.Fs }
+{
+    if !pilot_ready(v) || v.report.choices[v.selected].steps.is_empty() { return "No proposed edits to apply." }
+    let conflict = pilot_conflict(v)
+    if !conflict.is_empty() { return move conflict }
+    let .Some(j) = v.done else { return "No proposal." }
+    let file = std.sys.Fs.read_regular_bounded_nofollow("${j.dir}/${v.selected+1}/Project.bloodstudio",PROJECT_MAX) ?? return "Cannot read the proposal."
+    let i = book.active
+    if book.pages[i].history[book.pages[i].at].len() + file.len() > 201326592 { return "Project too large for safe undo. Save the plan and run it from the CLI." }
+    let next = project_decode(file.view_of(),book.cache) ?? return "Cannot reopen the proposal."
+    let bytes = std.bytes.Bytes.into_vec(move file)
+    if !project_push(mut book.pages[i],move bytes) { return "Already applied." }
+    let rev = s.revision
+    let reduced = s.reduced
+    work = move next.work
+    s = move next.s
+    src = move next.audio
+    s.revision = rev+1
+    s.reduced = reduced
+    s.notice = "Director edits applied    ·    ⌥⌘Z to undo"
+    if !project_flush(mut book.pages[i],book.recovery) { s.notice = "Applied. Recovery unavailable. Save with ⇧⌘S." }
+    ""
+}
+
+priv fn pilot_plan_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,MODEL_REPLY_LIMIT) ?? return .None
+    let text = data.to_str() ?? return .None
+    if pilot_plan(text,0).is_none() { return .None }
+    .Some(move text)
+}

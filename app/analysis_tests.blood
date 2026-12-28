@@ -1,0 +1,53 @@
+namespace bloodsynth
+
+test "analyze writes a non-overwriting spectrum and returns a complete structured report for a matched stem" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_analysis")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let input = "${temp.path()}/input.wav"
+        let png = "${temp.path()}/spectrogram.png"
+        let buf = cinema.synthesize_sine_stereo(48000u32, 0.56, 440.0, 0.15)
+        let encoded = resonance.stereo_wave(buf.samples.view_of(), buf.sample_rate)?
+        std.sys.Fs.write(input, encoded)?
+        let o = analysis_options(["analyze", input.clone(), "--at", "0.3", "--chord", "9,0,4", "--fps", "24000", "1001",
+            "--align", input.clone(), "--section", "Attack", "0", "0.12", "--section", "Tail", "0.12", "0.56",
+            "--stem", "Main", input.clone(), "--spectrogram", png.clone(), "--strict"])?
+        let report = analysis_command(input, o)?
+        let parsed = std.json.decode<std.json.Value>(report.body)?
+        assert parsed is std.json.Value.Object { .. }
+        assert !report.passed && report.body.contains("\"residual_peak\":0")
+        assert report.body.contains("\"chord_fit\"") && report.body.contains("\"alignment\"")
+        assert report.body.contains("\"Tail\"") && report.body.contains("\"keyframes\"")
+        let image = std.sys.Fs.read(png)?
+        assert image.len() > 256 && image[0] == 137 && image[1] == 80
+        let again: Option<AnalysisResult> = try analysis_command(input, o)
+        assert again.is_none() && std.sys.Fs.read(png)? == image && std.sys.Fs.read(input)? == encoded
+    }
+}
+
+test "analyze rejects invalid controls, duplicate spans, inconsistent clocks and out-of-range queries" {
+    assert (try analysis_options(["analyze", "x", "--fps", "0", "1"])).is_err()
+    assert (try analysis_options(["analyze", "x", "--section", "S", "0", "1", "--section", "S", "1", "2"])).is_err()
+    assert (try analysis_options(["analyze", "x", "--loop", "--allow-in"])).is_err()
+    assert (try analysis_options(["analyze", "x", "--chord", "0,12"])).is_err()
+    assert (try analysis_options(["analyze", "x", "--at", "NaN"])).is_err()
+    assert (try analysis_options(["analyze", "x", "--lag-ms", "500"])).is_err()
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_analysis")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let input = "${temp.path()}/input.wav"
+        let other = "${temp.path()}/other.wav"
+        let x = Vec.filled<f32>(4096, 0.0)
+        std.sys.Fs.write(input, resonance.stereo_wave(x, 48000)?)?
+        std.sys.Fs.write(other, resonance.stereo_wave(x, 44100)?)?
+        let opts = analysis_options(["analyze", input.clone(), "--align", other.clone()])?
+        let bad: Option<AnalysisResult> = try analysis_command(input, opts)
+        assert bad.is_none()
+        let late: Option<AnalysisResult> = try analysis_command(input, AnalysisOptions { at: 1.0 })
+        assert late.is_none()
+        let quiet = analysis_command(input, AnalysisOptions { align: input.clone() })?
+        assert quiet.body.contains("\"alignment\":null")
+        let parsed = std.json.decode<std.json.Value>(quiet.body)?
+        assert parsed is std.json.Value.Object { .. }
+    }
+}

@@ -1,0 +1,93 @@
+/// Confirm the actual package graph resolved by the pinned compiler. G0 has
+/// a closed set of packages. A new member requires a deliberate review.
+namespace audit
+
+@derive(std.Json)
+priv struct Location {
+    kind: str
+    path: str
+}
+
+@derive(std.Json)
+priv struct Info {
+    ok: bool
+    name: str
+    source: Location
+    deps: Vec<str>
+    test_only: bool
+    entry: Option<str> = .None
+    ffi_summary: Option<str> = .None
+    src: Option<str> = .None
+}
+
+priv fn members() -> Vec<str> {
+    ["audio", "audio.sfx", "cinema", "session", "bench", "engine", "resonance", "studio", "device", "audit", "picture", "bundle", "bloodsynth", "au", "vst", "clap"]
+}
+
+priv fn directory(name: str) -> str {
+    match name {
+        "bloodsynth" => "app"
+        "audio" => "pkg/audio"
+        "audio.sfx" => "pkg/audio/sfx"
+        "cinema" => "pkg/cinema"
+        _ => name.clone()
+    }
+}
+
+priv fn valid_source(info: Info, name: str) -> bool {
+    if !info.ok || info.test_only || info.name != name || info.source.kind != "workspace" ||
+        info.source.path != directory(name) { return false }
+    if info.src is .Some(src) && src != "." { return false }
+    if name == "device" || name == "picture" || name == "studio" || name == "bloodsynth" || name == "au" || name == "vst" || name == "clap" {
+        if info.ffi_summary != .Some("ffi (0 c_sources, 0 libs)") { return false }
+    } else if info.ffi_summary is .Some(_) { return false }
+    for dep in info.deps { if !members().contains(dep) { return false } }
+    true
+}
+
+priv fn compiler_info(name: str) -> Option<Info> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("blood")
+    for arg in ["--json", "pkg", "info", name.clone()] { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("could not resolve $name ${out.stderr}")
+        return .None
+    }
+    try {
+        let item = std.json.decode<Info>(out.stdout)?
+        if valid_source(item, name) { .Some(move item) } else { .None }
+    } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("unexpected compiler metadata for $name")
+            .None
+        }
+    }
+}
+
+priv fn resolved() -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let all = Vec.new<Info>()
+    for name in members() {
+        let .Some(item) = compiler_info(name)? else {
+            std.sys.Stdio.eprintln("audit refused resolved package $name")
+            return false
+        }
+        all.push(move item)
+    }
+    for pkg in all {
+        if pkg.entry is .Some(entry) {
+            let visited: Vec<str> = [pkg.name.clone()]
+            let i: u64 = 0
+            while i < visited.len() {
+                for item in all {
+                    if item.name != visited[i] { continue }
+                    for dep in item.deps {
+                        if !visited.contains(dep) { visited.push(dep.clone()) }
+                    }
+                }
+                i += 1
+            }
+            std.sys.Stdio.write_out("Resolved $entry  ${std.json.encode(visited)}\n")?
+        }
+    }
+    true
+}

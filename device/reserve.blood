@@ -1,0 +1,124 @@
+namespace device
+
+priv fn still_page(page: u64, generation: u64, index: u64) -> bool needs { Output } {
+    take_word(page, 0) == generation && take_word(page, INDEX) == index
+}
+
+/// Reservations make independent copies on the caller. Payload words are
+/// atomic. Recheck both page identifiers after copying, so concurrent wrap
+/// refuses the request without delaying the writer or pinning its next page.
+pub fn Live.reserve_history(live: Live, generation: u64, first: u64, end: u64) -> Option<Keep> needs { Output } {
+    let h = live.history()
+    if !h.armed || generation != h.generation || first < h.first || first >= end || end > h.end { return .None }
+    let .Some(c) = live.context else { return .None }
+    let b = c.raw()
+    let slots = take_word(b, SLOT_COUNT)
+    let slab = take_word(b, SLAB)
+    let keep = Keep { generation, first, end, rate: h.rate, pcm: Vec.with_capacity<f32>((end - first) * 2) }
+    let start = first - (first % PAGE)
+    let log = Vec.new<u8>()
+    header(mut log, h.rate, generation, start, end, 0)
+    let replayable = true
+    for id in (first / PAGE)..=((end - 1) / PAGE) {
+        let page = slab + (id % slots) * STRIDE
+        if !still_page(page, generation, id) { return .None }
+        if id * PAGE == start {
+            for i in 0..6 { log.push_u64_le(take_word(page, STATE_V + 8 * i)) }
+            for i in 0..resonance.CHECKPOINT_WORDS { log.push_u64_le(take_word(page, STATE_B + 8 * i)) }
+        }
+        let missing = take_word(page, OVER)
+        if missing != 0 && missing <= end { replayable = false }
+        let count = take_word(page, COUNT)
+        if count > QUOTA { return .None }
+        for j in 0..count {
+            let entry = page + CHANGES + j * STEP
+            if take_word(entry, 0) >= end { break }
+            for i in 0..WORDS { log.push_u64_le(take_word(entry, i * 8)) }
+        }
+        let lo = std.num.max(first, id * PAGE)
+        let hi = std.num.min(end, (id + 1) * PAGE)
+        for frame in lo..hi {
+            let samples = take_word(page, PCM_DATA + (frame % PAGE) * 8)
+            keep.pcm.push(low_sample(samples))
+            keep.pcm.push(high_sample(samples))
+        }
+        if !still_page(page, generation, id) { return .None }
+    }
+    if take_word(b, REQUEST) != generation { return .None }
+    if replayable {
+        let count = (log.len() - HEADER) / STEP
+        for i in 0..8 { log[40 + i] = ((count >> (8 * i)) & 255).to_u8() }
+        if trim_history(log.view_of(), first, end) is .Some(trimmed) {
+            keep.events = (trimmed.len() - HEADER) / STEP
+            keep.log = move trimmed
+        }
+    }
+    .Some(move keep)
+}
+
+/// Headless driver using the exact producer, consumer, page writer and DSP.
+priv fn simulated_span(mut v: Voice, mut body: resonance.Body, base: u64, frames: u64) needs { Output } {
+    let w = begin_span(mut v, mut body, base)
+    for i in 0..frames { capture_frame(mut w, mut v, mut body, i) }
+    if w.token != 0 { put_word(base, HEAD, w.start + frames) }
+}
+
+pub fn history_fixture() -> Option<Keep> needs { Output } {
+    let .Some(c) = init_context(48000.0, 512, 2, true) else { return .None }
+    defer Output.release(c)
+    let live = Live { context: .Some(c) }
+    if !install_history(mut live, c.raw(), 96000) { return .None }
+    defer release_history(mut live)
+    put_word(c.raw(), REQUEST, 7)
+    let voice = Voice {}
+    let body = resonance.Body.new(48000.0)
+    for i in 0..375 {
+        if i == 4 || i == 220 { let _ = live.pulse(-0.4, 0.2, 0.68) }
+        if i >= 20 && i < 80 {
+            let u = (i - 20).to_f64() / 60.0
+            live.shape(resonance.Rig { pickup_x: u * 0.75, support: 0.23, grip: 0.11 }, u)
+            live.update(1, 0.45 + 0.1 * u, 0.65, u - 0.4, 0.15, true)
+        }
+        if i == 80 { live.update(1, 0.55, 0.65, 0.60, 0.15, false) }
+        if i == 177 { live.damp() }
+        simulated_span(mut voice, mut body, c.raw(), 256)
+    }
+    live.reserve_history(7, 0, 96000)
+}
+
+/// Ten deterministic two-phrase trials. At least 40,400 silent frames follow
+/// the first fade. The target attack is exactly (240 + 7 * i) * 256.
+pub fn history_phrase(i: u64) -> Option<Keep> needs { Output } {
+    if i >= 10 { return .None }
+    let .Some(c) = init_context(48000.0, 256, 2, true) else { return .None }
+    defer Output.release(c)
+    let live = Live { context: .Some(c) }
+    if !install_history(mut live, c.raw(), 131072) { return .None }
+    defer release_history(mut live)
+    let generation = i + 101
+    put_word(c.raw(), REQUEST, generation)
+    let voice = Voice {}
+    let body = resonance.Body.new(48000.0)
+    let attack = 240 + 7 * i
+    let d = i.to_f64() / 9.0
+    let x = -0.72 + d * 1.35
+    let y = 0.42 - d * d * 0.88
+    let rig = resonance.Rig { pickup_x: 0.6 - d * 1.1, pickup_y: y * 0.65, grip: 0.09 * d, support: 0.21 }
+    for block in 0..512 {
+        if block == 8 && !live.pulse(0.25, -0.42, 0.63) { return .None }
+        if block == 82 { live.damp() }
+        if block == attack && !live.pulse(x, y, resonance.attack(0.71, 0.18 + d * 0.7)) { return .None }
+        if block >= attack && block < attack + 60 {
+            let t = (block - attack).to_f64() / 60.0
+            live.shape(rig, 0.18 + d * 0.7 + 0.1 * t)
+            live.update(i % 3, 0.35 + d * 0.30, 0.75, x * (1.0 - t), y + t * 0.19, true)
+        }
+        if block == attack + 60 {
+            live.shape(rig, 0.0)
+            live.update(i % 3, 0.35 + d * 0.30, 0.75, 0.0, y + 0.19, false)
+        }
+        simulated_span(mut voice, mut body, c.raw(), 256)
+    }
+    if live.history().last_strike != attack * 256 { return .None }
+    live.reserve_history(generation, 0, 131072)
+}

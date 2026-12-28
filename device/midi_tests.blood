@@ -1,0 +1,131 @@
+namespace device
+
+test "packet alignment, running status, split messages, zero velocity and MPE timestamp" {
+    provide { Output, std.Unsafe } {
+        let .Some(ctx) = Output.allocate(1, MIDI_SIZE) else { assert false }
+        defer Output.release(ctx)
+        let .Some(p) = Output.allocate(1, 64) else { assert false }
+        defer Output.release(p)
+        let m = MidiInput { ctx: .Some(ctx), num: 125, den: 3, era: 9 }
+        let bytes: [u8; 40] = [2, 0, 0, 0,
+            3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 145, 60, 89, 62, 0, 0,
+            6, 0, 0, 0, 0, 0, 0, 0, 10, 0, 248, 0, 209, 119, 177, 74, 111, 225, 0, 64]
+        for i in 0..40 { p.write_at(i, bytes[i]) }
+        midi_input(.Some(std.ffi.Ptr.from_raw<u8>(p.raw())), .Some(ctx), .None)
+        let .Some(hit) = m.poll() else { assert false }
+        let .Some(off) = m.poll() else { assert false }
+        let .Some(pressure) = m.poll() else { assert false }
+        let .Some(slide) = m.poll() else { assert false }
+        let .Some(bend) = m.poll() else { assert false }
+        assert hit.generation == 9 && hit.status == 145 && hit.a == 60 && hit.b == 89 && hit.stamp_ns == 125
+        assert off.status == 145 && off.a == 62 && off.b == 0 && off.stamp_ns == 250
+        assert pressure.status == 209 && pressure.a == 119 && pressure.b == 0
+        assert slide.status == 177 && slide.a == 74 && slide.b == 111
+        assert bend.status == 225 && bend.a == 0 && bend.b == 64
+        assert m.poll().is_none() && m.dropped() == 0
+        midi_send(ctx.raw(), std.u64.MAX, 145)
+        let .Some(invalid) = m.poll() else { assert false }
+        assert invalid.status == 255 && m.dropped() == 1
+    }
+}
+
+test "MIDI loss atomically discards backlog and forces silence, disconnect resets era" {
+    provide { Output } {
+        let .Some(ctx) = Output.allocate(1, MIDI_SIZE) else { assert false }
+        let m = MidiInput { ctx: .Some(ctx), era: 4 }
+        for _ in 0..(MIDI_RING + 1) { midi_send(ctx.raw(), 1, 145) }
+        let .Some(panic) = m.poll() else { assert false }
+        assert panic.status == 255 && m.poll().is_none() && m.dropped() == 1
+        midi_send(ctx.raw(), 40, 211)
+        let .Some(recovered) = m.poll() else { assert false }
+        assert recovered.status == 211 && recovered.generation == 4
+        m.close()
+        let .Some(unplug) = m.poll() else { assert false }
+        assert unplug.status == 255 && m.dropped() == 1 && m.poll().is_none()
+    }
+}
+
+test "in-memory keyboard primes silently, rings, honors emergency cutoff and never touches guards" {
+    provide { Output, std.Unsafe } {
+        let .Some(c) = Output.allocate(1, KEY_BANK + std.mem.size_of<resonance.Synth>()) else { assert false }
+        defer Output.release(c)
+        let .Some(list) = Output.allocate(1, 24) else { assert false }
+        defer Output.release(list)
+        let .Some(out) = Output.allocate(258, 4) else { assert false }
+        defer Output.release(out)
+        let pcm = std.ffi.MutPtr.from_raw<f32>(out.raw())
+        pcm.write(9.0)
+        pcm.write_at(257, 9.0)
+        std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+        std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8).write(Plane { channels: 2, bytes: 1024, data: out.raw() + 4 })
+        put_word(c.raw(), CAP, 128)
+        put_word(c.raw(), CHANNELS, 2)
+        let init = [resonance.Synth.new(48000)]
+        let _ = Output.seed_keys(c.raw() + KEY_BANK, init, std.mem.size_of<resonance.Synth>())
+        let h = Keyboard { context: .Some(c) }
+        h.patch(resonance.VoicePatch { mode: 3 })
+        assert keys_render(.Some(c), .None, .None, 0, 128, .Some(list)) == 0
+        for i in 1..257 { assert pcm.read_at(i) == 0.0 }
+        assert h.midi(145, 57, 120)
+        assert keys_render(.Some(c), .None, .None, 0, 128, .Some(list)) == 0
+        let heard = false
+        for i in 1..257 {
+            let v = pcm.read_at(i)
+            assert std.f32.abs(v) <= 0.2f32
+            if v != 0.0 { heard = true }
+        }
+        assert heard
+        for _ in 0..KEY_SLOTS { assert h.midi(145, 50, 99) }
+        assert !h.midi(129, 57, 0)
+        assert keys_render(.Some(c), .None, .None, 0, 128, .Some(list)) == 0
+        for i in 1..257 { assert pcm.read_at(i) == 0.0 }
+        assert pcm.read() == 9.0 && pcm.read_at(257) == 9.0
+    }
+}
+
+test "MIDI holds future events in Mach ticks, preserves ties, bypasses future backlog for release and panic" {
+    provide { Output } {
+        let .Some(c) = Output.allocate(1, MIDI_SIZE) else { assert false }
+        defer Output.release(c)
+        let m = MidiInput { ctx: .Some(c), era: 7, num: 125, den: 3 }
+        midi_send(c.raw(), 120, 0x733991)
+        midi_send(c.raw(), 120, 0x5B3A91)
+        midi_send(c.raw(), 87, 0x003981)
+        assert poll_at(mut m, 86).is_none()
+        let .Some(release) = poll_at(mut m, 87) else { assert false }
+        assert release.status == 129 && release.stamp_ns == 3625 && release.generation == 7
+        assert poll_at(mut m, 119).is_none()
+        let .Some(first) = poll_at(mut m, 120) else { assert false }
+        let .Some(second) = poll_at(mut m, 120) else { assert false }
+        assert first.a == 57 && second.a == 58 && second.stamp_ns == 5000
+        midi_send(c.raw(), 200, 0x733991)
+        assert poll_at(mut m, 150).is_none()
+        midi_send(c.raw(), 300, 0x78B1)
+        let .Some(panic) = poll_at(mut m, 150) else { assert false }
+        assert panic.status == 255 && poll_at(mut m, 500).is_none()
+        midi_send(c.raw(), 900, 0x733991)
+        assert poll_at(mut m, 600).is_none()
+        m.discard()
+        let .Some(reset) = poll_at(mut m, 900) else { assert false }
+        assert reset.status == 255 && poll_at(mut m, 900).is_none()
+    }
+}
+
+test "MIDI scheduled heap is bounded, chronological, and overload purges future attacks" {
+    provide { Output } {
+        let .Some(c) = Output.allocate(1, MIDI_SIZE) else { assert false }
+        defer Output.release(c)
+        let m = MidiInput { ctx: .Some(c) }
+        for i in 0..MIDI_RING { midi_send(c.raw(), 1024 - i, 0x733991) }
+        assert poll_at(mut m, 512).is_none()
+        for i in 0..MIDI_RING {
+            let .Some(event) = poll_at(mut m, i + 513) else { assert false }
+            assert event.stamp_ns == i + 513
+        }
+        for i in 0..MIDI_RING { midi_send(c.raw(), 2048 + i, 0x733991) }
+        assert poll_at(mut m, 1536).is_none()
+        midi_send(c.raw(), 2000, 0x003981)
+        let .Some(overload) = poll_at(mut m, 2000) else { assert false }
+        assert overload.status == 255 && m.dropped() == 1 && poll_at(mut m, 5000).is_none()
+    }
+}

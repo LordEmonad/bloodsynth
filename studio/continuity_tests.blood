@@ -1,0 +1,110 @@
+namespace studio
+
+test "Studio menu and shortcuts reach the same tools without striking the instrument" {
+    let keys = [18u16, 19, 20, 21, 23, 22]
+    for w in [960.0f64, 1048.0, 1050.0, 1320.0] {
+        let l = layout(w, 640.0, false)
+        let b = key_box(l, .Tools)
+        assert hit_at(l, b) == .Tools && b.x + b.w < key_box(l, .Home).x
+        for n in 1..=8 {
+            let s = initial()
+            click_target(mut s, l, middle(b), 0.0)
+            assert s.launcher && !s.sound
+            let r = tool_box(l, n)
+            assert r.y > FOOT && r.x + r.w < l.w
+            click_target(mut s, l, middle(r), 1.0)
+            assert !s.launcher && !pressed(s.g) && s.g.count == 0
+            if n <= 6 {
+                let other = initial()
+                assert key_input(mut other, keys[n - 1], true, false, 0x100000, 1.0)
+                assert s.destination != 0 && s.destination == other.destination && s.shaping && other.shaping
+            } else if n == 7 { assert s.shaping } else { assert s.sourcing }
+        }
+    }
+}
+
+test "Studio keyboard navigation wraps, cancels and does not interrupt recording" {
+    let s = initial()
+    assert key_input(mut s, 40, true, false, 0x100000, 0.0) && s.launcher
+    assert key_input(mut s, 126, true, false, 0, 0.1) && s.tool == 22
+    assert key_input(mut s, 125, true, false, 0, 0.2) && s.tool == 1
+    assert key_input(mut s, 53, true, false, 0, 0.3) && !s.launcher && !s.shaping
+    record(mut s, 1.0)
+    assert key_input(mut s, 40, true, false, 0x100000, 1.1) && !s.launcher
+    assert key_input(mut s, 23, true, false, 0x100000, 1.2) && !s.shaping && s.take.recording
+}
+
+test "Shape retains edits and undo but invalidates stale delivery and collection permission for a new input" {
+    let s = session.Source.take(recipe_input())?
+    let .Some(q) = lab_model(s, patch(9)) else { assert false; return }
+    let memory = ShapeMemory {}
+    restore_lab(mut q, mut memory, "one")
+    lab_change(mut q, 12)
+    let modified = std.json.encode(q.p)
+    q.session_cut = .Some(Cut { total: 48000, end: 42000, cue: 241, dry: [], room: [], patch_key: modified.clone(), saved: "Delivery", rights: true })
+    park_lab(mut memory, mut q)
+    assert memory.changed && memory.patch_json == modified && q.session_cut.is_none()
+    restore_lab(mut q, mut memory, "one")
+    let .Some(a) = q.session_cut else { assert false; return }
+    assert a.rights && a.saved == "Delivery"
+    park_lab(mut memory, mut q)
+    restore_lab(mut q, mut memory, "two")
+    let .Some(b) = q.session_cut else { assert false; return }
+    assert b.patch_key.is_empty() && b.saved.is_empty() && !b.rights && b.cue == 241 && b.end == 42000
+    lab_revert(mut q)
+    park_lab(mut memory, mut q)
+    assert !memory.changed
+}
+
+test "Quit review finds gestures in inactive slots and distinguishes a saved cue sheet from an edit" {
+    let s = initial()
+    let work = Workspace {}
+    let c = cue_model()
+    work.desks.session_cues = .Some(cue_model())
+    assert pending_edits(s, work, false).is_empty()
+    record(mut s, 0.0)
+    record(mut s, 2.0)
+    choose(mut s, 1, 3.0)
+    assert pending_edits(s, work, false).contains("Gesture")
+    record(mut s, 4.0)
+    record(mut s, 5.0)
+    cue_edit(mut c, 8, false)
+    work.desks.session_cues = .Some(move c)
+    let warning = pending_edits(s, work, true)
+    assert warning.contains("Previous gesture") && warning.contains("Reserved phrase") && warning.contains("Cue sheet")
+}
+
+test "Director solo matches the original stereo layer exactly on a signed trimmed timeline" {
+    provide { std.sys.Host } {
+        let sheet = spot_example()
+        sheet.start = 4800
+        let .Some(out) = solo_layer(sheet, 0, "") else { assert false; return }
+        assert out.start == 0 && out.frames == sheet.frames && out.samples.len() == 38400
+        let single = FoleySheet { frames: sheet.frames, start: sheet.start, cues: [sheet.cues[0].clone()] }
+        let mix = spot_mix(single, "")?
+        for i in 0..out.samples.len() { assert out.samples[i] == mix[i] * 0.25f32 }
+        sheet.start = -1000
+        let .Some(hit) = solo_layer(sheet, 1, "") else { assert false; return }
+        assert hit.start == 25000 && hit.samples.len() == 96000
+        assert solo_layer(sheet, 5, "").is_none()
+        assert preview_position(100, 50, 200) == 0.75 && preview_position(0, 200, 200) < 1.0
+    }
+}
+
+test "Director layer save round trips without applying a proposal or changing printed samples" {
+    provide { std.sys.Host, Kit } {
+        let c = cue_model()
+        let d = DirectorRoom { source: std.json.encode(c.sheet) }
+        review_receive(mut d, direct(review_request(d, c, "A bright laser", false)))
+        assert pending_proposal(d, c)
+        let t = d.takes[d.selected].print
+        let .Some(bytes) = layer_file(t.sheet) else { assert false; return }
+        let sheet = std.json.decode<FoleySheet>(bytes.to_str()?)?
+        assert spot_mix(sheet, "")? == t.samples && c.undo.is_empty()
+        d.takes[d.selected].saved = true
+        assert !pending_proposal(d, c)
+        assert review_commit(mut d, mut c) && c.saved == std.json.encode(c.sheet)
+        assert room_key(1, true) == 45 && room_key(1, false) == 46 && room_key(35, false) == 47
+        assert room_peak(-1.5884) == "-1.588"
+    }
+}

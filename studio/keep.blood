@@ -1,0 +1,159 @@
+/// The controller owns a reservation independently of the rolling pages.
+/// Never write a Print until the user accepts a range.
+namespace studio
+
+priv struct Draft {
+    clip: session.Source
+    log: Vec<u8>
+    start: u64
+    generation: u64
+    events: u64
+    request: str
+    expected: u64
+    name: str
+    attempted: bool = false
+}
+
+priv struct Shelf {
+    home: str
+    revision: u64 = 0
+    index: u64 = 0
+    takes: Vec<session.Kept> = []
+    incomplete: u64 = 0
+    ready: bool = false
+    message: str = ""
+    confirming: u64 = 0
+    saved: u64 = 0
+    hover: u64 = 0
+    library: bool = false
+}
+
+// Use 10 ms stereo peaks. Split at 450 ms of quiet, keep an 80 ms
+// pre-roll and up to 300 ms of release. The handles always retain access
+// to the whole reservation, including low-level decays.
+priv fn phrase(samples: [f32], hz: u64) -> Option<session.Region> {
+    let n = samples.len / 2
+    if hz < 8000 || hz > 384000 || n == 0 || samples.len % 2 != 0 || n > session.PCM_MAX_FRAMES { return .None }
+    let step = hz / 100
+    let last = 0u64
+    let first = 0u64
+    let found = false
+    let width = 0u64
+    let i = n
+    while i > 0 {
+        let left = i - std.num.min(step, i)
+        let peak: f32 = 0.0
+        for j in left * 2..i * 2 {
+            let v = samples[j]
+            if !v.is_finite() { return .None }
+            peak = std.num.max(peak, v.abs())
+        }
+        if peak > 0.00012f32 {
+            if !found { last = i }
+            found = true
+            first = left
+            width = 0
+        } else if found {
+            width += i - left
+            if width >= hz * 45 / 100 { break }
+        }
+        i = left
+    }
+    if !found { return .None }
+    .Some(session.Region { first: first - std.num.min(first, hz * 8 / 100),
+        end: std.num.min(n, last + hz * 3 / 10) })
+}
+
+priv fn new_draft(move take: device.Keep, expected: u64, request: str, name: str) -> Option<Draft> {
+    if take.end <= take.first || take.end > std.i64.MAX.to_u64() || take.end - take.first != take.pcm.len() / 2 ||
+        take.rate < 8000 || take.rate > 384000 { return .None }
+    let .Ok(wav) = try resonance.stereo_wave(take.pcm.view_of(), take.rate.to_u32()) else { return .None }
+    let .Ok(clip) = try session.Source.take(move wav) else { return .None }
+    if phrase(take.pcm.view_of(), take.rate) is .Some(r) {
+        if (try clip.trim(r.first, r.end)).is_err() { return .None }
+    }
+    .Some(Draft { clip: move clip, start: take.first, generation: take.generation, events: take.events,
+        expected, request: request.clone(), name: name.clone(), log: move take.log })
+}
+
+priv fn refresh_shelf(mut shelf: Shelf) needs { std.sys.Fs } {
+    shelf.ready = false
+    if shelf.home.is_empty() { shelf.message = "Music folder unavailable"; return }
+    let result = try session.recover(shelf.home)
+    let .Ok(r) = move result else { shelf.message = "Cannot read Keeps. The reservation stays in memory."; return }
+    shelf.ready = true
+    shelf.revision = r.revision
+    shelf.incomplete = r.incomplete
+    shelf.index = if r.takes.is_empty() { 0 } else { r.takes.len() - 1 }
+    shelf.takes = move r.takes
+}
+
+// Persist strictly the selected samples and the corresponding checkpoint.
+// A retry must use the same request and content, even after an uncertain sync.
+priv fn commit_phrase(home: str, d: Draft) -> u64 needs { std.sys.Fs } fails { session.KeepError } {
+    let a = d.start + d.clip.state().first
+    let b = d.start + d.clip.state().end
+    let log = ""
+    if !d.log.is_empty() {
+        if device.trim_history(d.log.view_of(), a, b) is .Some(sub) {
+            if sub.len() <= 12582912 { log = std.enc.base64_str(sub.view_of(), .Standard) }
+        }
+    }
+    let .Ok(wav) = try d.clip.print_float(0) else { fail session.KeepError.InvalidPrint }
+    let k = session.Keep { request_id: d.request.clone(), expected: d.expected, name: d.name.clone(),
+        start: a.to_i64(), log: move log }
+    session.save_keep(home, k, wav.view_of())?
+}
+
+/// Only evidence from the reopened artifact counts. Reconstruct the entire
+/// retained interval before applying any later nondestructive project edit.
+pub fn recall_status(o: session.Opened) -> session.Verification needs { std.sys.Fs } {
+    if !o.keep.gap && o.keep.log.starts_with(SHAPE_PREFIX) { return check_shape(o) }
+    if o.keep.log.starts_with(SAMPLE_PREFIX) { return check_recipe(o) }
+    if o.keep.gap { return .Gap }
+    if o.missing_source || o.keep.start < 0 || o.keep.log.is_empty() { return .AudioOnly }
+    let .Ok(log) = try std.enc.base64_decode_vec(std.bytes.of_str(o.keep.log).view_of(), .Standard) else { return .AudioOnly }
+    let .Ok(clip) = try session.Source.open(o.wav.view_of()) else { return .Gap }
+    let first = o.keep.start.to_u64()
+    if log.len() < 48 || std.bytes.load_u64_le(log.view_of(), 8) != clip.rate().to_u64() ||
+        std.bytes.load_u64_le(log.view_of(), 24) != first || std.bytes.load_u64_le(log.view_of(), 32) != first + clip.frames() { return .AudioOnly }
+    let .Some(replay) = device.replay_history(log.view_of(), first, first + clip.frames()) else { return .AudioOnly }
+    let .Ok(canonical) = try resonance.stereo_wave(replay.view_of(), clip.rate()) else { return .AudioOnly }
+    session.verify_keep(o, canonical.view_of())
+}
+
+pub fn recall_label(v: session.Verification) -> str {
+    match v { .Verified => "Verified replay", .Gap => "Gap", .AudioOnly => "Audio only" }
+}
+
+priv fn library_clip(move o: session.Opened) -> Option<session.Source> {
+    let .Ok(clip) = try session.Source.take(move o.wav) else { return .None }
+    if (try clip.trim(o.first, o.end)).is_err() { return .None }
+    .Some(move clip)
+}
+
+priv fn draft_commit(mut shelf: Shelf, mut d: Draft) -> bool needs { std.sys.Fs } {
+    if !shelf.ready {
+        refresh_shelf(mut shelf)
+        if !shelf.ready { return false }
+    }
+    d.attempted = true
+    let result = try commit_phrase(shelf.home, d)
+    if result is .Err(err) {
+        shelf.message = "Pending · ${std.text.show(err)} · Retry or export"
+        if err == .Stale {
+            refresh_shelf(mut shelf)
+            if shelf.ready { d.expected = shelf.revision; d.attempted = false }
+        }
+        return false
+    }
+    let .Ok(rev) = result else { return false }
+    shelf.saved = rev
+    shelf.message = "Saved #$rev"
+    refresh_shelf(mut shelf)
+    if (try session.open_keep(shelf.home, rev)) is .Ok(opened) {
+        shelf.message = "Saved #$rev   ·   ${recall_label(recall_status(opened))}"
+    }
+    shelf.library = true
+    true
+}

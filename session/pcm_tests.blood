@@ -1,0 +1,155 @@
+namespace session
+
+// Independent 44-byte WAVE header. Fixtures are linked stereo sample pairs.
+priv fn raw_wave(rate: u32, tag: u16, bits: u16, data: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_str("RIFF")
+    out.push_u32_le(36 + data.len.to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(tag)
+    out.push_u16_le(2)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * (bits.to_u32() / 4))
+    out.push_u16_le(bits / 4)
+    out.push_u16_le(bits)
+    out.push_str("data")
+    out.push_u32_le(data.len.to_u32())
+    for b in data { out.push(b) }
+    out
+}
+
+priv fn pairs(rate: u32) -> Source fails { PcmError } {
+    let pcm: [u8; 24] = [0,0,0,0, 0,0,0,0, 0,64,0,0, 0,32,0,192, 0,16,0,224, 0,0,0,0]
+    Source.take(raw_wave(rate, 1, 16, pcm))?
+}
+
+test "linked trim, reverse, pan, bypass and undo preserve absolute source ranges" {
+    let s = pairs(44100)?
+    assert s.frames() == 6 && s.length() == 6 && s.bits() == 16 && !s.floating()
+    assert s.rate() == 44100 && s.attack() == .Some(2)
+    s.trim(1, 5)?
+    s.reverse()?
+    assert s.sample(0).left == 0.125 && s.sample(0).right == -0.25
+    assert s.sample(1).left == 0.25 && s.sample(1).right == -0.5
+    assert s.sample(4).left == 0.0 && s.sample(std.u64.MAX).right == 0.0
+    s.pan(-0.25)?
+    assert s.sample(1).left == 0.25 && s.sample(1).right == -0.375
+    assert (try s.print_native()) is .Err(.ActivePan)
+    s.bypass(true)?
+    let raw = s.print_native()?
+    let original = pairs(44100)?.print_native()?
+    assert raw.len() == 60
+    for i in 0..4 {
+        for c in 0..4 { assert raw[44 + i*4 + c] == original[44 + (4-i)*4 + c] }
+    }
+    assert s.state().first == 1 && s.state().end == 5 && s.state().reversed
+    assert s.undo() && s.sample(1).right == -0.375
+    assert s.undo() && s.sample(1).right == -0.5
+    assert s.undo() && s.attack() == .Some(1)
+    assert s.undo() && s.state().first == 0 && s.state().end == 6
+    assert !s.undo() && s.print_native()? == original
+}
+
+test "native bypass nulls every stored bit across integer and IEEE containers" {
+    let payload = Vec.new<u8>()
+    payload.push_u64_le(0x8000000000000000)
+    payload.push_u64_le(0x3fe0000000000001)
+    for bits in [8u16, 16u16, 24u16, 32u16, 64u16] {
+        for tag in [1u16, 3u16] {
+            if (tag == 1 && bits > 32) || (tag == 3 && bits < 32) { continue }
+            let data = raw_wave(96000, tag, bits, payload.view_of()[0..(bits.to_u64() / 4)])
+            let s = Source.open(data.view_of())?
+            s.pan(1.0)?
+            s.bypass(true)?
+            assert s.print_native()? == data
+            assert s.frames() == 1 && s.floating() == (tag == 3)
+            if bits == 64 { assert s.sample(0).right == 0.5 }
+        }
+    }
+}
+
+test "24-bit PCM minima, maxima, negative one and exact float print with tail" {
+    let bytes: [u8; 12] = [0,0,128, 255,255,127, 255,255,255, 1,0,0]
+    let s = Source.take(raw_wave(44100, 1, 24, bytes))?
+    assert s.sample(0).left == -1.0 && s.sample(0).right == 8388607.0 / 8388608.0
+    assert s.sample(1).left == -1.0 / 8388608.0 && s.sample(1).right == 1.0 / 8388608.0
+    let wave = s.print_float(9)?
+    assert wave.len() == 58 + 11 * 8
+    assert std.bytes.load_u32_le(wave.view_of(), 46) == 11
+    let reopened = Source.take(move wave)?
+    assert reopened.rate() == 44100 && reopened.floating() && reopened.bits() == 32
+    for i in 0..2 {
+        assert reopened.sample(i).left == s.sample(i).left
+        assert reopened.sample(i).right == s.sample(i).right
+    }
+    for i in 2..11 { assert reopened.sample(i).left == 0.0 && reopened.sample(i).right == 0.0 }
+}
+
+test "float32 preserves negative zero, headroom and the quietest retained tail" {
+    let pcm = Vec.new<u8>()
+    for x in [0x80000000u32, 0x3fc00000u32, 1u32, 0xbf010007u32] { pcm.push_u32_le(x) }
+    let s = Source.take(raw_wave(48000, 3, 32, pcm.view_of()))?
+    let out = s.print_float(0)?
+    for i in 0..pcm.len() { assert out[i + 58] == pcm[i] }
+    assert s.sample(0).right == 1.5
+}
+
+test "RIFF skips odd padded chunks and validates extensible PCM subformat and channel mask" {
+    let wav = Vec.new<u8>()
+    wav.push_str("RIFF")
+    wav.push_u32_le(76)
+    wav.push_str("WAVEJUNK")
+    wav.push_u32_le(1)
+    wav.push_u16_le(17)
+    wav.push_str("fmt ")
+    wav.push_u32_le(40)
+    wav.push_u16_le(65534)
+    wav.push_u16_le(2)
+    wav.push_u32_le(48000)
+    wav.push_u32_le(288000)
+    wav.push_u16_le(6)
+    wav.push_u16_le(24)
+    wav.push_u16_le(22)
+    wav.push_u16_le(24)
+    wav.push_u32_le(3)
+    let guid: [u8; 16] = [1,0,0,0,0,0,16,0,128,0,0,170,0,56,155,113]
+    for b in guid { wav.push(b) }
+    wav.push_str("data")
+    wav.push_u32_le(6)
+    wav.push_u24_le(0x400000)
+    wav.push_u24_le(0xc00000)
+    let s = Source.open(wav.view_of())?
+    assert s.sample(0).left == 0.5 && s.sample(0).right == -0.5
+    wav[50] = 4
+    assert (try Source.open(wav.view_of())) is .Err(.UnsupportedEncoding)
+    wav[50] = 3
+    wav[57] = 1
+    assert (try Source.open(wav.view_of())) is .Err(.UnsupportedEncoding)
+}
+
+test "malformed waves, nonfinite values, empty trims and excessive history fail atomically" {
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    let pcm: [u8; 8] = [0,0,128,127, 0,0,0,0]
+    assert (try Source.take(raw_wave(48000, 3, 32, pcm))) is .Err(.Nonfinite)
+    assert (try Source.take(raw_wave(48000, 6, 16, pcm))) is .Err(.UnsupportedEncoding)
+    assert (try Source.take(raw_wave(1, 1, 16, pcm))) is .Err(.Rate)
+    let wave = raw_wave(48000, 1, 16, pcm)
+    for cut in 0..wave.len() { assert (try Source.open(wave.view_of()[0..cut])) is .Err(.Malformed) }
+    wave[22] = 1
+    assert (try Source.open(wave.view_of())) is .Err(.NotStereo)
+    wave[22] = 2
+    wave[40] = 255
+    assert (try Source.open(wave.view_of())) is .Err(.Malformed)
+    let s = pairs(48000)?
+    assert (try s.trim(1,1)) is .Err(.BadRange)
+    assert (try s.trim(0,7)) is .Err(.BadRange)
+    assert (try s.pan(nan)) is .Err(.BadPan)
+    assert (try s.pan(-1.1)) is .Err(.BadPan)
+    s.pan(0.0)?
+    s.trim(0,6)?
+    assert !s.undo()
+    for _ in 0..1024 { s.reverse()? }
+    assert (try s.reverse()) is .Err(.UndoFull)
+    assert !s.state().reversed && s.undo() && s.state().reversed
+}

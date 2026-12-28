@@ -1,0 +1,295 @@
+/// Twenty-four stereo lanes. All mutable render state lives in one owner.
+namespace resonance
+
+pub const VOICES: u64 = 24
+
+@repr(C)
+@derive(Copy)
+pub struct VoicePatch {
+    pub color: f64 = 0.5
+    pub motion: f64 = 0.35
+    pub drive: f64 = 0.2
+    pub blend: f64 = 0.35
+    pub release: f64 = 0.4
+    pub spread: f64 = 0.4
+    pub mode: u64 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Keys {
+    age: u64 = 0
+    channel: u64 = 0
+    key: u64 = 0
+    velocity: f64 = 0.0
+    after: f64 = 0.0
+    down: bool = false
+    sustained: bool = false
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Channel {
+    bend: f64 = 0.0
+    pressure: f64 = 0.0
+    slide: f64 = 0.5
+    held: bool = false
+    wheel: f64 = 0.0
+    expression: f64 = 1.0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Tone {
+    phase: f64 = 0.0
+    detuned: f64 = 0.0
+    step: f64 = 0.0
+    target: f64 = 0.0
+    envelope: f64 = 0.0
+    low: f64 = 0.0
+    pole: f64 = 0.0
+    slide: f64 = 0.0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Operators {
+    a: f64 = 0.0
+    b: f64 = 0.0
+    c: f64 = 0.0
+    d: f64 = 0.0
+    force: f64 = 0.0
+    last: f64 = 0.0
+    ghost: f64 = 0.0
+    fade: u64 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct ColorState {
+    decay: f64 = 1.0
+    prior: f64 = 0.0
+    norm: f64 = 1.0
+    side: f64 = 0.0
+    old_side: f64 = 0.0
+    last_side: f64 = 0.0
+    pan: f64 = 0.0
+    expression: f64 = 1.0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Contour {
+    rise: f64 = 0.0
+    fall: f64 = 0.0
+    decay: f64 = 0.0
+    sustain: f64 = 0.0
+    smooth: f64 = 0.0
+    bandwidth: f64 = 0.0
+}
+
+/// Fixed-size storage permits a single host copy in and out per audio block.
+@repr(C)
+@derive(Copy)
+pub struct Synth {
+    priv rate: f64
+    priv keys: [Keys; 24]
+    priv tones: [Tone; 24]
+    priv ops: [Operators; 24]
+    priv channels: [Channel; 16]
+    priv color: [ColorState; 24]
+    priv sine: [f32; 513]
+    priv timbre: [MorphCell; 257]
+    priv current: VoicePatch = VoicePatch {}
+    priv params: VoicePatch = VoicePatch {}
+    priv base: f64 = 440.0
+    priv serial: u64 = 0
+    priv steals: u64 = 0
+    priv env: Contour = Contour {}
+    priv legato: bool = false
+    priv accurate: bool = false
+    priv pedals: bool = false
+    priv vibrato: f64 = 0.0
+    priv vibrato_step: f64
+}
+
+pub fn Synth.new(rate: u64) -> Synth {
+    let hz = supported_rate(rate.to_f64())
+    let s = Synth {
+        rate: hz, vibrato_step: 5.35 / hz, keys: [Keys {}; 24], tones: [Tone {}; 24], ops: [Operators {}; 24],
+        channels: [Channel {}; 16], color: [ColorState {}; 24],
+        sine: [0.0; 513], timbre: [MorphCell {}; 257]
+    }
+    for i in 0..512 { s.sine[i] = std.f64.sin(TURN * i.to_f64() / 512.0).to_f32() }
+    for i in 0..256 { s.timbre[i] = morph_cell(i.to_f64() / 256.0) }
+    s.timbre[256] = s.timbre[0]
+    s.patch(VoicePatch {})
+    s
+}
+
+priv fn sanitize_voice(p: VoicePatch) -> VoicePatch {
+    let d = normalized(p.release, 0.4)
+    VoicePatch { color: normalized(p.color, 0.5), motion: normalized(p.motion, 0.35),
+        drive: normalized(p.drive, 0.2), blend: normalized(p.blend, 0.35), release: d,
+        spread: normalized(p.spread, 0.4), mode: std.num.min(p.mode, 3u64) }
+}
+
+pub fn Synth.patch(mut s: Synth, next: VoicePatch) {
+    s.params = sanitize_voice(next)
+    let p = s.params
+    let d = p.release
+    let soft = 1.0 - p.motion
+    let voiced = p.mode <= 1
+    let attack = if voiced { 0.0014 + 0.058 * soft * soft * d } else { 0.00068 + 0.011 * soft * soft }
+    let decay = if voiced { 0.036 + 0.37 * d } else { 0.044 + 0.52 * d }
+    s.env = Contour {
+        rise: 1.0 - std.f64.exp(-1.0 / (s.rate * attack)),
+        decay: std.f64.exp(-1.0 / (s.rate * decay)),
+        sustain: 1.0 - (if voiced { 0.51 } else { 0.92 }) * p.motion,
+        fall: std.f64.exp(-1.0 / (s.rate * (0.009 + 0.61 * d * d))),
+        smooth: 1.0 - std.f64.exp(-240.0 / s.rate),
+        bandwidth: 48000.0 / s.rate
+    }
+    if s.serial == 0 || s.current.mode != p.mode { s.current = p }
+}
+
+pub fn Synth.scalar(mut s: Synth, enabled: bool) { s.accurate = enabled }
+pub fn Synth.legato(mut s: Synth, enabled: bool) { s.legato = enabled }
+pub fn Synth.stolen(s: Synth) -> u64 { s.steals }
+pub fn Synth.active(s: Synth) -> u64 {
+    let n = 0u64
+    for i in 0..VOICES { if s.keys[i].age != 0 { n += 1 } }
+    n
+}
+
+pub fn Synth.panic(mut s: Synth) {
+    for i in 0..VOICES {
+        s.keys[i] = Keys {}
+        s.tones[i] = Tone {}
+        s.ops[i] = Operators {}
+        s.color[i] = ColorState {}
+    }
+    s.current = s.params
+    s.pedals = false
+    s.vibrato = 0.0
+    for i in 0..16 { s.channels[i] = Channel {} }
+}
+
+/// Master on channel zero, member bends use ±48 semitones. Protocol values
+/// 0x2000 and 64 on the two control axes are exact centers.
+priv fn voice_step(s: Synth, note: u64, channel: u64) -> f64 {
+    let member = if channel == 0 { 0.0 } else { s.channels[channel].bend * 48.0 }
+    let semitones = note.to_f64() - 69.0 + member + 2.0 * s.channels[0].bend
+    std.num.min(0.45, s.base * std.f64.exp(semitones * 0.05776226504666211) / s.rate)
+}
+
+pub fn Synth.tune(mut s: Synth, a4: f64) {
+    if !a4.is_finite() || a4 < 400.0 || a4 > 480.0 { return }
+    s.base = a4
+    for i in 0..VOICES {
+        let k = s.keys[i]
+        if k.age != 0 { s.tones[i].target = voice_step(s, k.key, k.channel) }
+    }
+}
+
+priv fn select_lane(s: Synth, ch: u64, note: u64) -> u64 {
+    let empty = VOICES
+    let chosen = 0u64
+    let least = 5.0
+    for i in 0..VOICES {
+        let k = s.keys[i]
+        if k.age == 0 {
+            if empty == VOICES { empty = i }
+            continue
+        }
+        if k.channel == ch && k.down && (s.legato || k.key == note) { return i }
+        let rank = if k.down { 3.0 } else if k.sustained { 1.5 } else { 0.0 }
+        let weight = rank + s.tones[i].envelope
+        if weight < least || (weight == least && k.age < s.keys[chosen].age) {
+            least = weight
+            chosen = i
+        }
+    }
+    if empty != VOICES { empty } else { chosen }
+}
+
+priv fn start_note(mut s: Synth, ch: u64, key: u64, velocity: f64) {
+    let i = select_lane(s, ch, key)
+    let old = s.keys[i]
+    let glide = s.legato && old.down && old.channel == ch
+    let step = voice_step(s, key, ch)
+    if !glide {
+        let last = s.ops[i].last
+        let replacing = old.age != 0
+        if replacing && (old.key != key || ch != old.channel) { s.steals += 1 }
+        s.tones[i] = Tone { step, slide: s.channels[ch].slide }
+        s.ops[i] = Operators { ghost: last, fade: if replacing { 48 } else { 0 } }
+        let previous = if replacing { s.color[i].last_side } else { 0.0 }
+        s.color[i] = ColorState { old_side: previous, pan: ((key % 7).to_f64() - 3.0) * 0.036 }
+    }
+    s.tones[i].target = step
+    if s.serial == 0 { s.current = s.params }
+    s.serial += 1
+    s.keys[i] = Keys { age: s.serial, key, channel: ch, velocity, down: true }
+}
+
+priv fn release_channel(mut s: Synth, ch: u64, key: u64) {
+    for i in 0..VOICES {
+        let k = s.keys[i]
+        if k.age == 0 || (k.channel != ch && (key < 128 || ch != 0)) || (key < 128 && k.key != key) { continue }
+        s.keys[i].down = false
+        s.keys[i].sustained = s.channels[k.channel].held || s.channels[0].held
+    }
+}
+
+/// Raw MIDI 1.0 channel message. Caller chooses the exact sample boundary.
+pub fn Synth.midi(mut s: Synth, status: u8, a: u8, b: u8) {
+    if status == 255 { s.panic(); return }
+    if status < 128 || status >= 240 || a >= 128 || b >= 128 { return }
+    let ch = (status & 15).to_u64()
+    let op = status >> 4
+    let unit = b.to_f64() / 127.0
+    if op == 9 && b > 0 { start_note(mut s, ch, a.to_u64(), unit) }
+    else if op == 8 || op == 9 { release_channel(mut s, ch, a.to_u64()) }
+    else if op == 10 {
+        for i in 0..VOICES {
+            if s.keys[i].channel == ch && s.keys[i].key == a.to_u64() { s.keys[i].after = unit }
+        }
+    } else if op == 11 {
+        if a == 120 { s.panic() }
+        else if a == 1 { s.channels[ch].wheel = unit; s.pedals = true }
+        else if a == 11 { s.channels[ch].expression = unit; s.pedals = true }
+        else if a == 121 {
+            s.channels[ch] = Channel {}
+            for i in 0..VOICES {
+                let k = s.keys[i]
+                if k.age == 0 || (ch != 0 && k.channel != ch) { continue }
+                if k.channel == ch { s.keys[i].after = 0.0 }
+                if !k.down && !s.channels[k.channel].held && !s.channels[0].held { s.keys[i].sustained = false }
+                s.tones[i].target = voice_step(s, k.key, k.channel)
+            }
+        }
+        else if a == 123 { release_channel(mut s, ch, 128) }
+        else if a == 74 {
+            s.channels[ch].slide = if b <= 64 { b.to_f64() / 128.0 } else { 0.5 + (b.to_f64() - 64.0) / 126.0 }
+        }
+        else if a == 64 {
+            s.channels[ch].held = b >= 64
+            if b < 64 {
+                for i in 0..VOICES {
+                    let k = s.keys[i]
+                    if !k.down && !s.channels[k.channel].held && !s.channels[0].held {
+                        s.keys[i].sustained = false
+                    }
+                }
+            }
+        }
+    } else if op == 13 { s.channels[ch].pressure = a.to_f64() / 127.0 }
+    else if op == 14 {
+        s.channels[ch].bend = (a.to_f64() + 128.0 * b.to_f64() - 8192.0) / 8192.0
+        for i in 0..VOICES {
+            let k = s.keys[i]
+            if k.age != 0 && (ch == 0 || ch == k.channel) { s.tones[i].target = voice_step(s, k.key, k.channel) }
+        }
+    }
+}

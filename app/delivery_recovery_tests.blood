@@ -1,0 +1,121 @@
+namespace bloodsynth
+
+// Two genuine, same-duration exports. A stale stem cache can leave the old
+// PCM files and their correct file metadata beside the new edit and request.
+// No file checksums are modified or recalculated by this fixture.
+test "delivery collection rejects stale stem cache even when the new cut has the same master" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_wrong_cut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let project = "$base/edit.json"
+        let one = "$base/first"
+        let two = "$base/revision"
+        let transfer = "$base/offline"
+        let excerpt = "$base/monitor.wav"
+        let linked = "$base/clip.wav"
+        std.sys.Fs.write(linked, input_wave())?
+        let d = session.Delivery { start: -1, length: 16501, segment: 8300, clips: [
+            session.DeliveryClip { file: "clip.wav", rights: "owned", at: 8201, latency: 2, length: 2, tail: 1 }
+        ] }
+        std.sys.write_text(project, std.json.encode(d))?
+        let old = std.json.decode<session.DeliveryReceipt>(
+            delivery_command(["delivery", "collect", project.clone(), one.clone()])?)?
+        d.clips[0].bus = "room"
+        std.sys.write_text(project, std.json.encode(d))?
+        let current = delivery_command(["delivery", "collect", project.clone(), two.clone()])?
+        let fresh = std.json.decode<session.DeliveryReceipt>(current)?
+        assert old.request != fresh.request && old.spans == fresh.spans
+        assert old.files[3].blake3 == fresh.files[3].blake3 && old.files[4].blake3 != fresh.files[4].blake3
+        let manifest = "$base/first/manifest.json"
+        let timeline = "$base/first/timeline.json"
+        let updated = std.sys.Fs.read_text("$two/timeline.json")?
+        std.sys.write_text(timeline, updated)?
+        old.timeline = fresh.timeline.clone()
+        old.request = fresh.request.clone()
+        let mismatched = std.json.encode_pretty(old)
+        std.sys.write_text(manifest, mismatched)?
+        assert (try delivery_command(["delivery", "verify", one.clone()])) is .Err(.Corrupt)
+        assert (try delivery_command(["delivery", "collect", project.clone(), one.clone()])) is .Err(.Corrupt)
+        assert (try delivery_command(["delivery", "transfer", one.clone(), transfer.clone()])) is .Err(.Corrupt)
+        assert (try delivery_command(["delivery", "excerpt", one.clone(), "dry", "8190", "22", excerpt.clone()])) is .Err(.Corrupt)
+        assert !std.sys.Fs.exists(transfer)? && !std.sys.Fs.exists(excerpt)?
+        assert std.sys.Fs.read_text(manifest)? == mismatched && std.sys.Fs.read_text(timeline)? == updated
+        std.sys.Fs.remove(linked)?
+        assert delivery_command(["delivery", "transfer", two.clone(), transfer.clone()])? == current
+        std.sys.Fs.remove_tree(two)?
+        assert delivery_command(["delivery", "verify", transfer.clone()])? == current
+        let _ = delivery_command(["delivery", "excerpt", transfer.clone(), "room", "8190", "22", excerpt.clone()])?
+        let room = pcm_read(excerpt)?
+        assert room.sample(11).left == 0.25 && room.sample(12).right == -0.25
+    }
+}
+
+test "delivery dependency replacement blocks publication and retry while print-only review stays offline" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_patch_copy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let edit = "$base/edit.json"
+        let archive = "$base/collection"
+        let portable = "$base/receiver"
+        let print_only = "$base/reference"
+        let p = studio.patch(2)
+        p.draft.seed = 41
+        let original = std.json.encode(p)
+        p.draft.seed = 42
+        let replacement = std.json.encode(p)
+        assert original.len() == replacement.len() && original != replacement
+        std.sys.write_text("$base/patch.json", original)?
+        std.sys.Fs.write("$base/input.wav", input_wave())?
+        let d = session.Delivery { start: 0, length: 64, bwf: true, clips: [
+            session.DeliveryClip { file: "input.wav", rights: "owned", at: 19, length: 3 }
+        ], extras: [
+            session.DeliveryAsset { file: "patch.json", label: "shape.json", rights: "collect" }
+        ] }
+        std.sys.write_text(edit, std.json.encode(d))?
+        let approved = delivery_command(["delivery", "collect", edit.clone(), archive.clone()])?
+        let printed = delivery_command(["delivery", "print", edit.clone(), print_only.clone()])?
+        std.sys.Fs.remove("$base/input.wav")?
+        std.sys.Fs.remove("$base/patch.json")?
+        let transfer: Vec<str> = ["delivery", "transfer", archive.clone(), portable.clone()]
+        std.sys.write_text("$archive/shape.json", replacement)?
+        assert (try delivery_command(transfer)) is .Err(.ChangedMedia)
+        assert !std.sys.Fs.exists(portable)?
+        assert delivery_command(["delivery", "verify", print_only.clone()])? == printed
+        std.sys.write_text("$archive/shape.json", original)?
+        assert delivery_command(transfer)? == approved
+        std.sys.write_text("$portable/shape.json", replacement)?
+        assert (try delivery_command(transfer)) is .Err(.ChangedMedia)
+        assert std.sys.Fs.read_text("$portable/shape.json")? == replacement
+        assert std.sys.Fs.read_text("$archive/shape.json")? == original
+        std.sys.write_text("$portable/shape.json", original)?
+        assert delivery_command(transfer)? == approved
+    }
+}
+
+test "delivery refuses padded or mixed case denial on source and extra before printing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_permission")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let edit = "$base/edit.json"
+        let dest = "$base/print"
+        std.sys.Fs.write("$base/input.wav", input_wave())?
+        std.sys.write_text("$base/guide.json", "{}")?
+        let d = session.Delivery { start: 0, length: 10, clips: [
+            session.DeliveryClip { file: "input.wav", rights: "owned", at: 0, length: 3 }
+        ], extras: [
+            session.DeliveryAsset { file: "guide.json", label: "guide.json", rights: "owned" }
+        ] }
+        for marker in ["", "   ", " dEniEd ", "UNKNOWN", "\tdenied\n", "unknown\u{0}"] {
+            for clip in [false, true] {
+                d.clips[0].rights = if clip { marker.clone() } else { "owned" }
+                d.extras[0].rights = if clip { "owned" } else { marker.clone() }
+                std.sys.write_text(edit, std.json.encode(d))?
+                assert (try delivery_command(["delivery", "print", edit.clone(), dest.clone()])) is .Err(.MissingRights)
+                assert !std.sys.Fs.exists(dest)?
+            }
+        }
+    }
+}

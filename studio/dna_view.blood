@@ -1,0 +1,220 @@
+namespace studio
+
+priv fn dna_edge(l: Layout) -> f64 { l.w - std.num.clamp(l.w * 0.277, 274.0, 354.0) }
+priv fn dna_mid(l: Layout) -> f64 { ((l.h - 78.0) * 0.43 + 89.0).floor() }
+
+priv fn dna_box(l: Layout, id: u64) -> Rect {
+    let edge = dna_edge(l)
+    let top = l.h - 56.0
+    let mid = dna_mid(l)
+    if id == 21 || id == 22 {
+        let w = (edge - 60.0) * 0.5
+        return row(if id == 21 { 24.0 } else { 36.0 + w }, mid + 54.0, w, l.h - 153.0 - mid)
+    }
+    if id >= 31 && id < 38 {
+        let h = (l.h - 210.0) / 7.0
+        return row(edge + 25.0, l.h - 132.0 - h * (id - 30).to_f64(), l.w - edge - 50.0, h - 6.0)
+    }
+    match id {
+        1 => row(l.w - 90.0, top, 66.0, 32.0)
+        2 => row(l.w - 390.0, top, 78.0, 32.0)
+        3 => row(l.w - 304.0, top, 96.0, 32.0)
+        4 => row(l.w - 200.0, top, 102.0, 32.0)
+        5 => row(l.w - 478.0, top, 80.0, 32.0)
+        6 => row(24.0, 43.0, 104.0, 36.0)
+        7 => row(136.0, 43.0, 76.0, 36.0)
+        8 => row(220.0, 43.0, 74.0, 36.0)
+        9 => row(edge + 25.0, 34.0, 90.0, 32.0)
+        10 => row(edge + 124.0, 34.0, l.w - edge - 149.0, 32.0)
+        11 => row(24.0, mid - 14.0, 46.0, 32.0)
+        12 => row(edge - 70.0, mid - 14.0, 46.0, 32.0)
+        13 => row(edge - 119.0, 43.0, 95.0, 36.0)
+        30 => row(92.0, mid - 25.0, edge - 184.0, 57.0)
+        40 => row(24.0, 103.0, edge - 48.0, mid - 148.0)
+        _ => row(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn dna_hit(l: Layout, p: Pair) -> u64 {
+    for i in 1..38 {
+        let b = dna_box(l, i)
+        if b.w > 0.0 && inside(b, p.x, p.y) { return i }
+    }
+    0
+}
+
+priv fn dna_color(a: u64, b: u64, t: f64) -> u64 {
+    let r = dna_lerp(red(a), red(b), t)
+    let g = dna_lerp(green(a), green(b), t)
+    let v = dna_lerp(blue(a), blue(b), t)
+    ((r * 255.0).to_u64() << 16) | ((g * 255.0).to_u64() << 8) | (v * 255.0).to_u64()
+}
+
+// Draw each column from the loudest analyzed slice in that time bucket.
+// Ridges are plotted at their measured frequency above the residual bands.
+priv fn dna_spectrogram(c: Id, b: Rect, profile: DnaProfile, ink: u64) needs { Kit } {
+    let n = std.num.min(profile.slices.len(), (b.w / 2.5).to_u64())
+    let dx = b.w / n.to_f64()
+    let dy = b.h / DNA_BANDS.to_f64()
+    let edges = dna_edges()
+    let base = 0x14151au64
+    for j in 0..n {
+        let first = j * profile.slices.len() / n
+        let last = (j + 1) * profile.slices.len() / n
+        let index = first
+        let level = 0.0
+        for i in first..last {
+            let v = dna_level(profile.slices[i])
+            if v > level { level = v; index = i }
+        }
+        if level < 0.000001 { continue }
+        let s = profile.slices[index]
+        let x = b.x + j.to_f64() * dx
+        for k in 0..DNA_BANDS {
+            let value = std.num.min(0.88, 2.6 * std.f64.sqrt(level * dna_value(s.bands[k])))
+            if value < 0.025 { continue }
+            let y = b.y + k.to_f64() * dy
+            box(c, row(x, y, dx + 0.4, dy - 0.4), dna_color(base, ink, value))
+        }
+        for k in 0..s.peaks.len() {
+            let f = s.hz10[k].to_f64() * 0.1
+            let band = 0u64
+            while band < DNA_BANDS - 1 && f > edges[band + 1] { band += 1 }
+            let frac = std.num.clamp((f - edges[band]) / (edges[band + 1] - edges[band]), 0.0, 1.0)
+            let y = b.y + dy * (band.to_f64() + frac)
+            let value = std.num.min(1.0, 2.9 * std.f64.sqrt(level * dna_value(s.peaks[k])))
+            dye(c, if value > 0.87 { PAPER } else { ink }, value)
+            Kit.rect(c, row(x, y, dx + 0.5, 1.0 + 2.5 * value))
+        }
+    }
+}
+
+priv fn dna_card(c: Id, b: Rect, right: bool, hover: bool, profile: Option<view DnaProfile>) needs { Kit } {
+    let ink = if right { MINT } else { WARM }
+    let name = if right { "B" } else { "A" }
+    tile(c, b, 12.0, 0x14151a)
+    outline(c, inset(b, 0.5), 11.5, if hover { ink } else { 0x303139 }, 1.0)
+    let x = b.x + 15.0
+    let top = b.y + b.h - 24.0
+    mono("$name   /   SOURCE", x, top, 11.0, ink, 0)
+    words("Load WAV  ↗", b.x + b.w - 16.0, top, 12.0, 0.31, if hover { ink } else { PAPER }, false, 2)
+    let graph = row(x, b.y + 37.0, b.w - 30.0, b.h - 80.0)
+    for j in 0..5 {
+        box(c, row(x, graph.y + graph.h * j.to_f64() * 0.25, graph.w, 1.0), 0x22232a)
+    }
+    if profile is .Some(p) {
+        dna_spectrogram(c, graph, p, ink)
+        mono(seconds_text(p.frames.to_f64() / 48000.0), x, b.y + 18.0, 10.5, SUB, 0)
+        mono("${p.slices.len()} SLICES", b.x + b.w - 16.0, b.y + 18.0, 10.5, SUB, 2)
+    } else {
+        let o = middle(graph)
+        dot(c, o.x, o.y, 24.0, 0x24262d)
+        words("+", o.x, o.y + 1.0, 29.0, 0.2, ink, false, 1)
+        words("Choose a second sound to morph", o.x, b.y + 19.0, 12.0, 0.2, SUB, false, 1)
+    }
+}
+
+priv fn dna_trace_view(c: Id, l: Layout, d: DnaDesk, ctrl: DnaControls) needs { Kit } {
+    let b = dna_box(l, 40)
+    tile(c, b, 11.0, 0x131418)
+    let x = b.x + 15.0
+    let w = b.w - 30.0
+    let y = middle(b).y - 12.0
+    let h = (b.h - 62.0) * 0.5
+    let n = std.num.min(d.trace.len(), (w * 0.5).to_u64())
+    let ink = dna_color(WARM, MINT, ctrl.morph)
+    let head = if d.pcm.is_empty() { 0.0 } else { 2.0 * d.cursor.to_f64() / d.pcm.len().to_f64() }
+    box(c, row(x, y, w, 1.0), 0x36363c)
+    for j in 0..n {
+        let value = 0.0
+        for i in (j * d.trace.len() / n)..((j + 1) * d.trace.len() / n) { value = std.num.max(value, d.trace[i]) }
+        let f = j.to_f64() / n.to_f64()
+        let height = h * value
+        box(c, row(x + w * f, y - height, 1.5, 2.0 * height), if d.playing && f <= head { PAPER } else { ink })
+    }
+    if d.playing { box(c, row(x + w * head, y - h - 3.0, 1.5, 2.0 * h + 6.0), PAPER) }
+    let db = if d.peak > 0.0 { "${short_number(20.0 * d.peak.log10())} dBFS" } else { "SILENT" }
+    mono("RESYNTHESIS    /    48 kHz", x, b.y + b.h - 22.0, 11.0, ink, 0)
+    mono("$db    ·    ${seconds_text(d.pcm.len().to_f64() / 96000.0)}", x + w, b.y + b.h - 22.0, 11.0, SUB, 2)
+}
+
+priv fn dna_name(i: u64) -> str {
+    ["Morph", "Tone", "Noise", "Transient", "Decay", "Pitch", "Brightness", "Width"][i].clone()
+}
+
+priv fn dna_value_label(c: DnaControls, i: u64) -> str {
+    match i {
+        1 => pct(c.tone)
+        2 => pct(c.noise)
+        3 => pct(c.transient)
+        4 => "${short_number(c.decay)}×"
+        5 => "${short_number(c.pitch)} st"
+        6 => "${(c.brightness * 100.0).round().to_i64()}"
+        7 => pct(c.width)
+        _ => pct(c.morph)
+    }
+}
+
+priv fn dna_paint(panel: Id, l: Layout, d: DnaDesk) needs { Kit } {
+    let .Some(p) = d.patch else { return }
+    let area = row(0.0, 0.0, l.w, l.h)
+    let image = layer_at(area)
+    let c = context()
+    let edge = dna_edge(l)
+    let ctrl = p.controls
+    box(c, area, CANVAS)
+    box(c, row(edge, 0.0, l.w - edge, l.h - 78.0), 0x17171b)
+    box(c, row(0.0, l.h - 78.0, l.w, 1.0), EDGE)
+    editorial("Sound DNA", 80.0, l.h - 43.0, 36.0)
+    mono("RESYNTHESIS", 276.0, l.h - 33.0, 10.5, WARM, 0)
+    type_in(if d.unsaved { "Edited   ·   Save DNA" } else { "Self-contained patch" }, 276.0, l.h - 53.0, 12.0, SUB)
+    let labels = ["Back", "Open", "Save DNA", "⠿  WAV  ↗", "Demo", if d.playing { "Stop" } else { "▶    Play" },
+        "Loop", "Undo", "Reset", "New seed", "A", "B", "Swap A/B"]
+    for id in 1..14 {
+        let b = dna_box(l, id)
+        let hot = id == 4 || id == 6 || (id == 11 && ctrl.morph == 0.0) || (id == 12 && ctrl.morph == 1.0)
+        let disabled = ((id == 12 || id == 13) && p.b.is_none()) || (id == 8 && d.undo.is_empty())
+        let color = if hot { if id == 12 { MINT } else { WARM } }
+            else if id == 7 && d.looped { 0x27504c } else if d.hover == id { 0x393942 } else { 0x26262d }
+        tile(c, b, 7.0, color)
+        words(labels[id - 1], middle(b).x, middle(b).y, 12.5, 0.31,
+            if disabled { DIM } else if hot { CANVAS } else { PAPER }, false, 1)
+    }
+    dna_card(c, dna_box(l, 21), false, d.hover == 21, .Some(p.a))
+    if p.b is .Some(other) { dna_card(c, dna_box(l, 22), true, d.hover == 22, .Some(other)) }
+    else { dna_card(c, dna_box(l, 22), true, d.hover == 22, .None) }
+    mono("SYNTHESIS", edge + 25.0, l.h - 106.0, 11.0, WARM, 0)
+    mono("SEED  ${ctrl.seed % 1000000}", l.w - 25.0, l.h - 106.0, 10.5, SUB, 2)
+    for i in 0..8 {
+        let b = dna_box(l, 30 + i)
+        let y = middle(b).y + 11.0
+        let t = dna_fraction(ctrl, i)
+        let ink = if i == 0 { dna_color(WARM, MINT, t) } else if d.focus == i { WARM } else { MINT }
+        type_in(dna_name(i), b.x, y, 13.0, PAPER)
+        mono(dna_value_label(ctrl, i), b.x + b.w, y, 11.5, ink, 2)
+        let x = b.x + t * b.w
+        let base = if i == 5 || i == 6 { middle(b).x } else { b.x }
+        if i == 0 {
+            for j in 0..80 {
+                let u = j.to_f64() / 80.0
+                box(c, row(b.x + u * b.w, y - 24.0, b.w / 80.0 + 0.4, 4.0),
+                    if p.b.is_none() { EDGE } else { dna_color(WARM, MINT, u) })
+            }
+        } else {
+            box(c, row(b.x, y - 24.0, b.w, 3.0), 0x393a40)
+            box(c, row(std.num.min(base, x), y - 24.0, (x - base).abs(), 3.0), ink)
+            if i != 7 { box(c, row(middle(b).x, y - 27.0, 1.0, 9.0), DIM) }
+        }
+        let r = if i == 0 { 7.0 } else if d.hover == 30 + i { 5.5 } else { 4.0 }
+        dot(c, x, y - 22.5, r + 1.8, CANVAS)
+        dot(c, x, y - 22.5, r, ink)
+    }
+    dna_trace_view(c, l, d, ctrl)
+    let hint = if d.hover == 4 { "Drag the synthesized WAV into a DAW or click to save." }
+        else if d.hover == 21 || d.hover == 22 { "Analyze a mono or stereo WAV from 10 ms to 30 seconds." }
+        else if !d.message.is_empty() { d.message.clone() }
+        else { "Load a source    ·    Tab selects a control    ·    ← → adjust    ·    Space plays    ·    L loops" }
+    type_in(hint, 24.0, 18.0, 11.5, SUB)
+    complete(image, panel, area)
+    Kit.accessible_value(panel, text_id("Sound DNA. ${dna_name(d.focus)} ${dna_value_label(ctrl, d.focus)}. $hint"))
+}

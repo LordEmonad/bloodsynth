@@ -1,0 +1,123 @@
+namespace studio
+
+test "Rack keeps Play and Loop across sound, pitch, pattern and slider edits while idle stays silent" {
+    let d = rackdesk_model()
+    d.looped = true
+    rackdesk_action(mut d, 25)
+    assert !d.replace_pending && !d.playing && d.looped
+    d.playing = true
+    rackdesk_action(mut d, 26)
+    assert d.voice == 6 && d.playing && d.looped && d.replace_pending && rackdesk_retrigger(d)
+    let .Some(pcm) = rackdesk_monitor(d) else { assert false }
+    assert pcm.len() == d.frames * 2
+    for v in pcm.view_of() { assert v.abs() <= 0.251f32 }
+    d.replace_pending = false
+    rackdesk_arrow(mut d, 83)
+    assert d.voice == 7 && d.replace_pending && d.playing && d.looped
+    rackdesk_action(mut d, 64)
+    assert d.replace_pending && !rackdesk_retrigger(d)
+    d.replace_pending = false
+    rackdesk_arrow(mut d, 81)
+    assert d.pitch == 43 && d.replace_pending && d.playing && d.looped
+    d.replace_pending = false
+    rackdesk_change(mut d, 3, 0.1)
+    rackdesk_render(mut d)
+    assert d.playing && d.looped && d.replace_pending && !rackdesk_retrigger(d)
+    d.score = rackdesk_sketch(d)
+    rackdesk_action(mut d, 8)
+    d.replace_pending = false
+    d.cursor = 57
+    rackdesk_action(mut d, 20)
+    assert d.playing && d.looped && d.cursor == 57 && !d.replace_pending
+    rackdesk_action(mut d, 7)
+    rackdesk_action(mut d, 9)
+    assert rackdesk_monitor(d).is_none() && d.looped
+}
+
+priv fn desk_check_hits(d: RackDesk) {
+    for w in [960.0f64, 1320.0, 1920.0] {
+        let l = layout(w, w * 2.0 / 3.0, false)
+        for id in 1..76 {
+            let b = rackdesk_box(l, d, id)
+            if b.w == 0.0 { continue }
+            assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= l.w && b.y + b.h <= l.h
+            assert rackdesk_hit(l, d, middle(b)) == id
+        }
+    }
+}
+
+test "rackdesk: default isolated drum renders silently offline with visual controls at minimum size" {
+    let d = rackdesk_model()
+    assert !d.playing && !d.looped && !d.loaded && d.voice == 4
+    assert d.peak > 0.0 && d.cues == 1 && d.frames == 78240 && d.wav.len() > 44
+    assert !d.trace.is_empty()
+    let b = audio.decode_wav(d.wav.view_of())?
+    assert b.frames() == d.frames && b.all_finite()
+    desk_check_hits(d)
+    let f = std.json.decode<cinema.ScoreFile>(rackdesk_data(d))?
+    let mix = f.render()?
+    assert mix.master.samples == b.samples
+    rackdesk_action(mut d, 60)
+    assert d.steps[0] == 1 && d.cues == 1
+    let softer = std.json.decode<cinema.ScoreFile>(rackdesk_data(d))?
+    assert softer.tracks[0].notes[0].velocity < f.tracks[0].notes[0].velocity
+    rackdesk_action(mut d, 60)
+    assert d.cues == 0 && d.wav.is_empty() && d.trace.is_empty()
+    rackdesk_action(mut d, 63)
+    let late = rackdesk_sketch(d)
+    assert late.tracks[0].notes[0].at == 19286
+    assert d.frames == 138857
+    rackdesk_action(mut d, 10)
+    assert d.wav.len() > 44 && d.steps[0] == 2 && d.steps[3] == 0
+    rackdesk_arrow(mut d, 81)
+    assert d.pitch == 43 && !d.playing
+    rackdesk_arrow(mut d, 83)
+    assert d.voice == 5 && d.cues == 1 && !d.playing
+}
+
+test "rackdesk: save and reload JSON, preserve scratch, adjust loaded stem and return to sketch" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "synth_rackdesk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = "$root/isolated.json"
+        let d = rackdesk_model()
+        std.sys.write_text(path, rackdesk_data(d))?
+        let .Some(f) = rackdesk_decode(path) else { assert false; return }
+        d.score = move f
+        let first = d.wav.clone()
+        rackdesk_action(mut d, 8)
+        assert d.loaded && d.wav == first
+        desk_check_hits(d)
+        rackdesk_change(mut d, 1, 0.0)
+        rackdesk_change(mut d, 2, 0.0)
+        rackdesk_action(mut d, 10)
+        assert d.score.tracks[0].solo
+        let b = audio.decode_wav(d.wav.view_of())?
+        for i in 0..b.frames() { assert b.samples[i * 2 + 1] == 0.0 }
+        assert d.peak > 0.0
+        rackdesk_action(mut d, 9)
+        assert d.peak == 0.0 && d.score.tracks[0].mute
+        rackdesk_action(mut d, 7)
+        assert !d.loaded && d.wav == first
+        std.sys.write_text("$root/bad.json", "{}")?
+        assert rackdesk_decode("$root/bad.json").is_none()
+    }
+}
+
+test "rackdesk: all 23 voice choices route to their own instrument and accepted bounded controls" {
+    let d = rackdesk_model()
+    let instruments = cinema.score_instruments()
+    for k in 0..23 {
+        d.voice = k
+        for v in [0.0f64, 0.5, 1.0] {
+            for i in 0..6 {
+                rackdesk_change(mut d, i, v)
+                assert (rackdesk_fraction(d, i) - v).abs() < 0.01
+            }
+            let f = rackdesk_sketch(d)
+            let plan = f.validate()?
+            assert plan.cues == 1 && f.tracks[0].instrument == instruments[k]
+        }
+    }
+}

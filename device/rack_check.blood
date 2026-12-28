@@ -1,0 +1,28 @@
+namespace device
+
+/// Exercise alternating Rack lengths through a single muted output unit.
+/// A fully resident, nonzero test signal makes silence flags observable.
+priv fn rack_check() -> u8 needs { Output, std.sys.Stdio } fails { std.sys.IoError } {
+    let t = Transport.new()
+    let short = Vec.filled<f32>(2 * 733, 0.125)
+    let long = Vec.filled<f32>(2 * 1931, -0.0625)
+    if !transport_start(mut t, short.view_of(), true, true, true) { return 1u8 }
+    defer t.close()
+    let unit = t.unit
+    for i in 0..48 {
+        let accepted = if i % 2 == 0 { t.replace_print(long.view_of(), true) }
+            else { t.replace_print(short.view_of(), false) }
+        if !accepted { return 2u8 }
+        for _ in 0..100 {
+            if !t.pending() { break }
+            if Output.pause(3000) != 0 { return 3u8 }
+        }
+        if t.pending() || unit != t.unit || t.progress().error != 0 { return 4u8 }
+        if Output.pause(21000) != 0 { return 5u8 }
+    }
+    let end = t.progress()
+    t.close()
+    std.sys.Stdio.write_out("${std.json.encode(end)}\n")?
+    if t.code != 0 || !end.muted || !end.energized || end.wraps == 0 || end.callbacks < 48 ||
+        end.length != 733 || end.error != 0 || end.late != 0 { 6u8 } else { 0u8 }
+}

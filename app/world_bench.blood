@@ -1,0 +1,52 @@
+namespace bloodsynth
+
+@derive(Copy, std.Json)
+priv struct WorldTiming {
+    scene: resonance.World
+    frames: u64 = 48000
+    block: u64 = 128
+    passes: u64 = 7
+    median_ns: u64
+    max_ns: u64
+    peak: f64
+    rms: f64
+}
+
+// Report elapsed time for the complete second, excluding voice preparation,
+// pitch analysis, storage allocation, metering and file I/O.
+priv fn time_worlds() -> Vec<WorldTiming> fails { resonance.WorldError } {
+    let input = Vec.with_capacity<f32>(96000)
+    for i in 0..48000 {
+        let t = i.to_f64() / 48000.0
+        let x = 0.40 * std.f64.sin(6.283185307179586 * (180.0 * t + 130.0 * t * t))
+        input.push(x.to_f32())
+        input.push((-0.8 * x).to_f32())
+    }
+    let samples = Vec.filled<f32>(96000, 0.0)
+    let results = Vec.new<WorldTiming>()
+    for scene in [resonance.World.Scrape, .Roll, .Stick, .Tear, .Break, .Engine, .Gear, .Wind, .Water, .Fire, .Cloud, .Creature] {
+        let times = Vec.new<u64>()
+        let p = resonance.Shape {}
+        for pass in 0..8 {
+            let v = resonance.WorldVoice.new(input, 48000, scene)?
+            let start = std.perf.now_ns()
+            for block in 0..375 {
+                let at = 256 * block
+                if !v.render(input, p, .Mix, mut samples.items.slice_mut(at, at + 256)) { fail .Range }
+            }
+            let elapsed = std.perf.now_ns() - start
+            if pass > 0 { times.push(elapsed) }
+        }
+        let peak = 0.0
+        let power = 0.0
+        for x in samples {
+            if !x.is_finite() { fail .Range }
+            peak = std.num.max(peak, x.to_f64().abs())
+            power += x.to_f64() * x.to_f64()
+        }
+        if peak == 0.0 || peak > 0.901 { fail .Range }
+        times.sort()
+        results.push(WorldTiming { scene, median_ns: times[3], max_ns: times[6], peak, rms: std.f64.sqrt(power / 96000.0) })
+    }
+    results
+}

@@ -1,0 +1,326 @@
+/// Synthetic host vtables. All audio remains in guarded scratch memory.
+namespace vst
+
+priv extern service Mock {
+    @c_symbol("bsv_test_count") priv fn count() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bsv_test_event") priv fn event() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>
+    @c_symbol("bsv_test_queue") priv fn queue() -> std.ffi.CFn<fn(u64, i32) -> u64>
+    @c_symbol("bsv_test_point") priv fn point() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> i32>
+    @c_symbol("bsv_test_id") priv fn id() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bsv_test_stream") priv fn stream() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> i32>
+}
+
+@c_fn("bsv_test_count")
+pub fn mock_count(obj: u64) -> i32 {
+    provide { std.Unsafe } { get32(obj + 8) }
+}
+
+@c_fn("bsv_test_event")
+pub fn mock_event(obj: u64, index: i32, e: u64) -> i32 {
+    provide { std.Unsafe } {
+        if index != 0 { return 1 }
+        put32(e, 0)
+        put32(e + 4, get32(obj + 12))
+        put32(e + 16, 0)
+        put32(e + 24, 69 * 65536 + 1)
+        std.ffi.MutPtr.from_raw<f32>(e + 32).write(1.0)
+        0
+    }
+}
+
+@c_fn("bsv_test_queue")
+pub fn mock_queue(obj: u64, _index: i32) -> u64 { obj + 96 }
+
+@c_fn("bsv_test_id")
+pub fn mock_id(_obj: u64) -> i32 { 6 }
+
+@c_fn("bsv_test_point")
+pub fn mock_point(_obj: u64, _index: i32, at: u64, x: u64) -> i32 {
+    provide { std.Unsafe } {
+        put32(at, 127)
+        put(x, 0)
+        0
+    }
+}
+
+@c_fn("bsv_test_stream")
+pub fn mock_stream(obj: u64, data: u64, size: i32, count: u64) -> i32 {
+    provide { std.Unsafe } {
+        if size != 80 { return 1 }
+        for i in 0..10 {
+            let slot = obj + 64 + i * 8
+            if word(obj + 8) == 0 { put(slot, word(data + i * 8)) }
+            else { put(data + i * 8, word(slot)) }
+        }
+        put32(count, size)
+        0
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_render(obj: u64, block: u64) -> i32 needs { Host, Native, std.Unsafe } {
+    render(obj, block)
+}
+
+priv fn mock_block(b: u64, precision: i32) needs { Mock, std.Unsafe } {
+    put32(b + 4, precision)
+    put32(b + 8, 128)
+    put32(b + 16, 1)
+    put(b + 32, b + 80)
+    put32(b + 80, 2)
+    put(b + 96, b + 104)
+    put(b + 104, b + 1024)
+    put(b + 112, b + 2304)
+    let events = b + 128
+    put(events, events + 16)
+    put32(events + 8, 1)
+    put32(events + 12, 32)
+    put(events + 40, Mock.count().raw())
+    put(events + 48, Mock.event().raw())
+    let list = b + 256
+    put(list, list + 16)
+    put32(list + 8, 1)
+    put(list + 40, Mock.count().raw())
+    put(list + 48, Mock.queue().raw())
+    let queue = list + 96
+    put(queue, queue + 16)
+    put32(queue + 8, 1)
+    put(queue + 40, Mock.id().raw())
+    put(queue + 48, Mock.count().raw())
+    put(queue + 56, Mock.point().raw())
+}
+
+test "VST3 factory IDs and interface lifetimes are independent" {
+    provide { Native, std.Unsafe } {
+        let f = factory()
+        assert f != 0 && classes(f) == 2
+        let mem = Native.alloc(1, 1024)
+        assert mem != 0
+        defer Native.drop(mem)
+        assert describe_two(f, 0, mem) == 0
+        uid(mem + 512, 0xE831FF31F2D54301, 0x928EBBEE25697802)
+        assert instance(f, mem, mem + 512, mem + 544) == 0
+        let obj = word(mem + 544)
+        assert obj != 0
+        uid(mem + 512, 0x42043F99B7DA453C, 0xA569E79D9AAEC33D)
+        assert query(obj, mem + 512, mem + 544) == 0
+        let processor = word(mem + 544)
+        assert owner(processor) == obj
+        assert release(f) == 0
+        assert release(obj) == 1
+        assert release(processor) == 0
+    }
+}
+
+test "VST3 32 and 64 bit planes preserve guards, event offsets and linear automation without allocation" {
+    provide { Native, Vtable, std.Unsafe, Mock } {
+        provide { Host } {
+            for bits in [0i32, 1i32] {
+                let p = create(1)
+                let b = Native.alloc(1, 4096)
+                assert p != 0 && b != 0
+                defer Native.drop(p)
+                defer Native.drop(b)
+                let cfg = b + 640
+                put32(cfg + 4, bits)
+                put32(cfg + 8, 128)
+                put(cfg + 16, 48000.0f64.to_bits())
+                assert setup(p + 16, cfg) == 0
+                mock_block(b, bits)
+                let step = if bits == 0 { 4u64 } else { 8u64 }
+                let left = b + 1024
+                put(left - 8, 42)
+                put(left + 128 * step, 24)
+                assert budget_render(p, b) == 0
+                assert word(b + 88) == 3
+                put(b + 56, b + 128)
+                put(b + 40, b + 256)
+                assert budget_render(p, b) == 0
+                assert word(b + 88) == 0
+                assert value(p, 6) == 0.0
+                let s = resonance.Synth.new(48000)
+                s.patch(resonance.voice_preset(0, 0))
+                let heard = false
+                for i in 0..128 {
+                    if i == 32 { s.midi(145, 69, 127) }
+                    let expected = s.frame().left.to_f64() * 0.85 * (127 - i).to_f64() / 128.0
+                    let actual = if bits == 0 { std.ffi.Ptr.from_raw<f32>(left).read_at(i).to_f64() }
+                        else { std.ffi.Ptr.from_raw<f64>(left).read_at(i) }
+                    assert (expected - actual).abs() < 0.000001
+                    if actual != 0.0 { heard = true }
+                }
+                assert heard && word(left - 8) == 42 && word(left + 128 * step) == 24
+                put(b + 40, 0)
+                set_value(p, 6, 1.0)
+                let context = b + 768
+                put(b + 72, context)
+                put32(context, 2)
+                assert budget_render(p, b) == 0 && word(b + 88) == 0
+                put32(context, 0)
+                put32(b + 136, 0)
+                assert budget_render(p, b) == 0 && word(b + 88) == 3
+                put32(b + 136, 1)
+                assert budget_render(p, b) == 0 && word(b + 88) == 0
+                put32(b + 136, 4097)
+                assert budget_render(p, b) == 0
+                assert word(b + 88) == 3
+                put32(b + 136, 0)
+                assert budget_render(p, b) == 0
+                assert word(b + 88) == 3
+            }
+        }
+    }
+}
+
+test "VST3 instances isolate voices and automation and reject incomplete output before consuming a note" {
+    provide { Native, Vtable, std.Unsafe, Mock } {
+        provide { Host } {
+            let a = create(1)
+            let b = create(1)
+            let mem = Native.alloc(1,4096)
+            assert a != 0 && b != 0 && mem != 0
+            defer Native.drop(a)
+            defer Native.drop(b)
+            defer Native.drop(mem)
+            let cfg = mem+640
+            put32(cfg+8,128)
+            put(cfg+16,48000.0f64.to_bits())
+            assert setup(a+16,cfg) == 0 && setup(b+16,cfg) == 0
+            mock_block(mem,0)
+            put(mem+56,mem+128)
+            put(mem+40,mem+256)
+            put(mem+112,0)
+            assert budget_render(a,mem) != 0
+            assert value(a,6) == value(b,6)
+            put(mem+112,mem+2304)
+            assert budget_render(a,mem) == 0 && word(mem+88) == 0
+            assert value(a,6) == 0.0 && value(b,6) > 0.0
+            put(mem+40,0)
+            put(mem+56,0)
+            assert budget_render(b,mem) == 0 && word(mem+88) == 3
+            set_value(a,6,0.5)
+            assert budget_render(a,mem) == 0 && word(mem+88) == 0
+            reset_voices(a)
+            assert budget_render(a,mem) == 0 && word(mem+88) == 3
+        }
+    }
+}
+
+test "VST3 controller maps each MPE channel and restores a versioned stream transactionally" {
+    provide { Native, Vtable, std.Unsafe, Mock } {
+        let c = create(2)
+        let mem = Native.alloc(1, 512)
+        assert c != 0 && mem != 0
+        defer Native.drop(c)
+        defer Native.drop(mem)
+        for ch in 0..16 {
+            for i in 0..CONTROLLERS.len {
+                assert mapping(c + 16, 0, ch.to_i16(), CONTROLLERS[i], mem) == 0
+                assert get32(mem) == (PUBLIC + ch * CONTROLLERS.len + i).to_i32()
+            }
+        }
+        assert mapping(c + 16, 0, 16, 1, mem) != 0
+        put(mem, mem + 16)
+        put(mem + 40, Mock.stream().raw())
+        put(mem + 48, Mock.stream().raw())
+        assert change(c, 1, 0.927) == 0
+        assert save(c, mem) == 0
+        put(mem + 8, 1)
+        assert change(c, 1, 0.333) == 0
+        assert load(c, mem) == 0 && get_value(c, 1) == 0.927
+        assert change(c, 1, 0.25) == 0
+        put(mem + 136, 0x7FF8000000000000)
+        assert load(c, mem) != 0 && get_value(c, 1) == 0.25
+    }
+}
+
+test "VST3 quarter-note sync follows negative preroll and resets on stop or missing tempo" {
+    provide { Native, std.Unsafe } {
+        let ctx = Native.alloc(1, 128)
+        assert ctx != 0
+        defer Native.drop(ctx)
+        put32(ctx, 1538)
+        put(ctx + 40, (-1.5f64).to_bits())
+        put(ctx + 72, 120.0f64.to_bits())
+        let beat = beat_at(ctx, 48000)
+        assert pulse(beat, 1.0, 0).abs() < 0.00001
+        assert pulse(beat, 1.0, 12000) > 0.99999
+        put32(ctx, 1536)
+        assert pulse(beat_at(ctx, 48000), 1.0, 0) == 1.0
+        put32(ctx, 514)
+        assert pulse(beat_at(ctx, 48000), 1.0, 0) == 1.0
+    }
+}
+
+test "all twelve VST3 preset files bind the processor class and restore both chunks" {
+    provide { Native, Vtable, std.Unsafe, Mock } {
+        let c = create(2)
+        let mem = Native.alloc(1, 512)
+        assert c != 0 && mem != 0
+        defer Native.drop(c)
+        defer Native.drop(mem)
+        put(mem, mem + 16)
+        put(mem + 8, 1)
+        put(mem + 40, Mock.stream().raw())
+        let body = std.ffi.MutPtr.from_raw<u8>(mem + 64)
+        for mode in 0..4 {
+            for variant in 0..3 {
+                let original = resonance.voice_preset(mode, variant)
+                let file = preset_file(mode, variant)
+                let bytes = file.view_of()
+                assert bytes.len == 256
+                assert (std.text.from_utf8_slice(bytes[0..4]) ?? "") == "VST3"
+                assert (std.text.from_utf8_slice(bytes[8..40]) ?? "") == "2B47E8C65D124AB8903118A7DD025441"
+                assert bytes[40] == 208 && (std.text.from_utf8_slice(bytes[208..212]) ?? "") == "List"
+                assert bytes[212] == 2
+                assert (std.text.from_utf8_slice(bytes[216..220]) ?? "") == "Comp"
+                assert (std.text.from_utf8_slice(bytes[236..240]) ?? "") == "Cont"
+                for i in 0..2 {
+                    let offset = bytes[220 + 20 * i].to_u64()
+                    assert offset == 48 + 80 * i && bytes[228 + 20 * i] == 80
+                    for j in 0..80 { body.write_at(j, bytes[offset + j]) }
+                    assert load(c, mem) == 0
+                    assert get_value(c, 0) == mode.to_f64() / 3.0
+                    assert get_value(c, 1) == original.color
+                    assert get_value(c, 2) == original.motion
+                    assert get_value(c, 3) == original.drive
+                    assert get_value(c, 4) == original.release
+                    assert get_value(c, 5) == original.spread
+                }
+            }
+        }
+    }
+}
+
+test "VST3 fixed Cocoa views retain controller, constrain size and release component handlers" {
+    provide { Native, Vtable, Feedback, std.Unsafe } {
+        let h = Native.alloc(1, 512)
+        assert h != 0
+        defer Native.drop(h)
+        fake_handler(h)
+        let c = create(2)
+        assert c != 0 && handler(c, h) == 0 && word(h + 56) == 2
+        assert handler(c, h) == 0 && word(h + 56) == 2
+        assert view(c, h + 272) == 0
+        let a = view(c, h + 256)
+        let b = view(c, h + 256)
+        assert a != 0 && b != 0 && a != b
+        assert gui_supports(a, h + 272) == 0 && gui_supports(a, h + 256) != 0
+        let iid = h + 320
+        uid(iid, 0x5BC32507D06049EA, 0xA6151B522B755B29)
+        assert query(a, iid, h + 352) == 0 && word(h + 352) == a
+        assert gui_close(a) == 1
+        let rect = h + 368
+        assert gui_size(a, rect) == 0 && gui_resizable(a) != 0
+        assert gui_on_size(a, rect) == 0
+        put32(rect, -8)
+        assert gui_on_size(a, rect) != 0 && gui_constraint(a, rect) == 0
+        assert gui_on_size(a, rect) == 0 && get32(rect + 8) == WIDTH - 8
+        provide { Host } { stage(c, 0, 1.0); stage(c, 1, 0.5) }
+        assert word(h + 72) == 2 && word(h + 64) == 0
+        assert word(h + 88) == 1.0f64.to_bits() && word(h + 96) == 0.5f64.to_bits()
+        assert gui_close(a) == 0 && word(c + FIRST_VIEW) == b && word(b + NEXT_VIEW) == 0
+        assert release(c) == 1 && word(h + 56) == 2
+        assert gui_close(b) == 0 && word(h + 56) == 1
+    }
+}

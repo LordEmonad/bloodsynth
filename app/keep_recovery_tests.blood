@@ -1,0 +1,50 @@
+namespace bloodsynth
+
+test "a moved Shape source relinks only by original bytes and exact replay, inherits trim and leaves its predecessor unchanged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let root = "$base/archives"
+        let original = "$base/first.wav"
+        let moved = "$base/moved.wav"
+        let samples = Vec.new<f32>()
+        for i in 0..7200 {
+            let x = std.f64.sin(i.to_f64() * 0.118)
+            samples.push((x * 0.24).to_f32())
+            samples.push((-x * 0.12).to_f32())
+        }
+        let bytes = resonance.stereo_wave(samples, 48000)?
+        std.sys.Fs.write(original, bytes)?
+        let source = pcm_read(original)?
+        source.link_path = original.clone()
+        source.trim(400, 6400)?
+        source.reverse()?
+        let patch = studio.patch(9)
+        assert studio.keep_shape(root, "initial", 0, source, patch)? == 1
+        assert session.trim_keep(root, "trim", 1, 1, 17, 5600)? == 2
+        let initial = std.sys.Fs.read("$root/r1.bkeep")?
+        std.sys.Fs.remove(original)?
+        let before = session.open_keep(root, 1)?
+        assert before.missing_source && studio.recall_status(before) == .AudioOnly
+        let changed = bytes.clone()
+        changed[58] ^= 1
+        std.sys.Fs.write(moved, changed)?
+        let request: Vec<str> = ["keeps", "relink", root.clone(), "repair", "2", "1", moved.clone()]
+        let bad: Option<str> = try keeps_apply(request)
+        assert bad.is_none() && session.recover(root)?.revision == 2
+        std.sys.Fs.write(moved, bytes)?
+        let refused = try session.relink_keep(root, "no", 2, 1, moved) { _ => .AudioOnly }
+        assert refused is .Err(.InvalidPrint)
+        assert keeps_apply(request)? == "Committed revision 3"
+        let copy = session.open_keep(root, 3)?
+        assert copy.first == 17 && copy.end == 5600 && copy.wav == before.wav
+        assert copy.keep.log == before.keep.log && studio.recall_status(copy) == .Verified
+        assert std.sys.Fs.read("$root/r1.bkeep")? == initial
+        assert session.open_keep(root, 1)?.missing_source
+        assert session.undo_keep(root, "undo", 3)? == 4
+        assert session.open_keep(root, 1)?.first == 0 && session.open_keep(root, 3)?.first == 17
+        assert keeps_apply(request)? == "Committed revision 3"
+        assert session.recover(root)?.revision == 4
+    }
+}

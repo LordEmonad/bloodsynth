@@ -1,0 +1,117 @@
+namespace au
+
+priv extern service Listener {
+    @c_symbol("bsau_event_probe") priv fn probe() -> std.ffi.CFn<fn(u64, u64, u64, u64, f32) -> ()>
+    priv fn create(cb: u64, data: u64, loop_id: u64, mode: u64, interval: f32, granularity: f32, mut listener: u64) -> i32 = "AUEventListenerCreate"
+    priv fn subscribe(listener: u64, sender: u64, @ptr event: [u64]) -> i32 = "AUEventListenerAddEventType"
+    priv fn dispose(listener: u64) -> i32 = "AUListenerDispose"
+    priv fn run(mode: Obj, duration: f64, once: u8) -> i32 = "CFRunLoopRunInMode"
+}
+
+@c_fn("bsau_event_probe")
+pub fn probe_action(data: u64, _sender: u64, event: u64, _host_time: u64, _value: f32) {
+    provide { Native, std.Unsafe } {
+        if event == 0 || data == 0 { return }
+        let msg = std.ffi.Ptr.from_raw<u32>(event)
+        let kind = msg.read().to_u64()
+        let key = msg.read_at(4).to_u64()
+        if kind < 3 && key < 8 { put(data + kind * 64 + key * 8, 1) }
+    }
+}
+
+// Request the published property and instantiate the Cocoa view with the
+// same messages a host would send. No window is ordered on screen.
+priv fn check_editor(component: u64) needs { Probe, CF, Ui, Listener, Native, std.sys.Stdio } fails { std.sys.IoError } {
+    let pool = Ui.pool()
+    defer Ui.drain(pool)
+    let _ = Ui.shared(Ui.app())
+    let unit = 0u64
+    assert Probe.create(component, mut unit) == 0 && unit != 0
+    defer { assert Probe.dispose(unit) == 0 }
+    let data = Native.alloc(24, 8)
+    assert data != 0
+    defer Native.free(data)
+    let listener = 0u64
+    let mode = title("kCFRunLoopDefaultMode")
+    let code = Listener.create(Listener.probe().raw(), data, Ui.current(), mode.raw, 0.025, 0.025, mut listener)
+    if code != 0 { std.sys.Stdio.eprintln("Audio Unit event listener returned $code") }
+    assert code == 0
+    defer { assert Listener.dispose(listener) == 0 }
+    for action in 0..3 {
+        for id in 0..8 {
+            assert Listener.subscribe(listener, 0, [action, unit, id, 0u64]) == 0
+        }
+    }
+    for pass in 0..3 {
+        let local = Ui.pool()
+        defer Ui.drain(local)
+        let n = 0u32
+        let writable = 0u8
+        assert Probe.info(unit, 31, 0, 0, mut n, mut writable) == 0 && n == 16 && writable == 0
+        let info = [0u64; 2]
+        assert Probe.get(unit, 31, 0, 0, mut info, mut n) == 0 && info[0] != 0 && info[1] != 0
+        defer CF.release(info[0])
+        defer CF.release(info[1])
+        let .Some(bundle) = Ui.bundle(Ui.package(), Obj { raw: info[0] }) else { assert false; return }
+        assert Ui.load(bundle)
+        let name = Obj { raw: info[1] }
+        let .Some(k) = Ui.principal(bundle) else { assert false; return }
+        let .Some(found) = Ui.runtime_class(name) else { assert false; return }
+        assert k.raw == found.raw
+        if Ui.named_class(bundle, name) is .Some(direct) { assert direct.raw == k.raw }
+        let .Some(base) = Ui.protocol(c"AUCocoaUIBase") else { assert false; return }
+        assert Ui.conforms(k, base)
+        let maker = Ui.init(Ui.alloc(k))
+        defer Ui.release(maker)
+        assert Ui.version(maker) == 0
+        let size = Preferred { w: 580.0, h: 374.0 }
+        if pass == 1 { assert Probe.start(unit) == 0 }
+        let .Some(view) = Ui.create(maker, unit, size) else { assert false; return }
+        let .Some(other) = Ui.create(maker, unit, size) else { assert false; return }
+        assert view.raw != other.raw
+        let panel = Ui.init_panel(Ui.alloc(Ui.panel()), box(0.0, 0.0, 580.0, 374.0), 0, 2, true)
+        defer Ui.release(panel)
+        Ui.content(panel, .Some(other))
+        defer Ui.content(panel, .None)
+        assert !Ui.visible(panel)
+        let sel = Ui.selector(c"adjustBloodsynth:")
+        for i in 0..8 {
+            let .Some(control) = Ui.by_tag(view, i + 100) else { assert false; return }
+            let .Some(target) = Ui.owner(control) else { assert false; return }
+            if i == 0 { Ui.select(control, 2) }
+            else { Ui.level(control, 0.125) }
+            assert Ui.send(control, sel, target)
+            let x = 0.0f32
+            assert Probe.value(unit, i.to_u32(), 0, 0, mut x) == 0
+            assert x == if i == 0 { 2.0f32 } else { 0.125f32 }
+        }
+        if pass == 0 {
+            for _ in 0..20 {
+                let _ = Listener.run(mode, 0.02, 0)
+                let complete = true
+                for i in 0..24 { if get(data + i * 8) == 0 { complete = false } }
+                if complete { break }
+            }
+            for i in 0..24 { assert get(data + i * 8) == 1 }
+        }
+        let .Some(menu) = Ui.by_tag(view, 108) else { assert false; return }
+        let .Some(action) = Ui.owner(menu) else { assert false; return }
+        for j in 0..12 {
+            Ui.select(menu, j + 1)
+            assert Ui.send(menu, sel, action)
+            let v = resonance.voice_preset(j / 3, j % 3)
+            let x = 0.0f32
+            assert Probe.value(unit, 1, 0, 0, mut x) == 0 && x == v.color.to_f32()
+        }
+        let .Some(slider) = Ui.by_tag(other, 101) else { assert false; return }
+        let new_level = if pass == 1 { 0.5f32 } else { 0.75f32 }
+        assert Probe.param(unit, 1, 0, 0, new_level, 0) == 0
+        for _ in 0..30 {
+            let _ = Listener.run(mode, 0.02, 0)
+            if Ui.read(slider) == new_level.to_f64() { break }
+        }
+        assert Ui.read(slider) == new_level.to_f64() && !Ui.visible(panel)
+        if pass == 1 { assert Probe.stop(unit) == 0 }
+    }
+    std.sys.Stdio.write_out("Audio Unit editor passed. Six Cocoa views, eight parameter controls with begin, value and end events, twelve presets and host refresh.\n")?
+}

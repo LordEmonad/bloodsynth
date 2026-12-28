@@ -1,0 +1,281 @@
+namespace studio
+// Construct local AppKit values without posting any events to the desktop.
+priv extern service TestEvents {
+    @objc_class("NSEvent") fn event_class() -> Id
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    fn mouse(kind: Id, action: u64, move at: Pair, flags: u64, time: f64, number: i64, context: Option<Id>, index: i64, clicks: i64, pressure: f32) -> Id
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    fn key(kind: Id, action: u64, move at: Pair, flags: u64, time: f64, number: i64, context: Option<Id>, chars: Id, unmodified: Id, repeated: bool, code: u16) -> Id
+}
+
+@derive(Copy)
+@repr(C)
+priv struct TextRange { start: u64, length: u64 }
+
+priv extern service WindowProof {
+    @objc("writeObjects:") fn put_objects(v: Id, objects: Id) -> bool
+    @objc("item") fn drag_writer(item: Id) -> Id
+    @objc("accessibilityValue") fn value(view: Id) -> Option<Id>
+    @objc("firstResponder") fn current(win: Id) -> Option<Id>
+    @objc("setMarkedText:selectedRange:replacementRange:") fn mark(v: Id, text: Id, move sel: TextRange, move replace: TextRange)
+    @objc("insertText:replacementRange:") fn commit(v: Id, text: Id, move replace: TextRange)
+    @objc("saveGraphicsState") fn save(k: Id)
+    @objc("restoreGraphicsState") fn restore(k: Id)
+    @objc("graphicsContextWithCGContext:flipped:") fn graphics(k: Id, c: Id, flipped: bool) -> Id
+    @objc("setCurrentContext:") fn use_context(k: Id, v: Id)
+    fn scale(c: Id, x: f64, y: f64) = "CGContextScaleCTM"
+    @objc_class("NSPasteboard") fn board_class() -> Id
+    @objc("pasteboardWithUniqueName") fn new_board(k: Id) -> Id
+    @objc("setString:forType:") fn put(v: Id, text: Id, kind: Id) -> bool
+    @objc("releaseGlobally") fn clear(v: Id)
+    @objc("temporaryDirectory") fn temporary(fm: Id) -> Id
+    @objc("URLByAppendingPathComponent:") fn append(base: Id, name: Id) -> Id
+    @objc("absoluteString") fn absolute(url: Id) -> Id
+    @objc_class("NSUUID") fn uuid_class() -> Id
+    @objc("UUID") fn uuid(k: Id) -> Id
+    @objc("UUIDString") fn uuid_string(v: Id) -> Id
+    @objc("removeItemAtURL:error:") fn remove(fm: Id, url: Id, err: Option<std.ffi.Ptr<u8>>) -> bool
+    @objc("draggingEntered:") fn enter(v: Id, info: Id) -> u64
+    @objc("prepareForDragOperation:") fn prepare(v: Id, info: Id) -> bool
+    @objc("performDragOperation:") fn drop(v: Id, info: Id) -> bool
+    fn install_board(k: Id, sel: Id, imp: std.ffi.CFn<fn(Id, Id) -> Id>, enc: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("bloodsynth_probe_board") fn board_imp() -> std.ffi.CFn<fn(Id, Id) -> Id>
+}
+
+// A local sender for the dragging destination. Never read the general
+// pasteboard and never post a mouse, keyboard or drag event to the desktop.
+@c_fn("bloodsynth_probe_board")
+pub fn probe_board(view: Id, sel: Id) -> Id {
+    provide { Kit } { return Kit.attached(view, sel) ?? view }
+}
+
+priv fn check_drop(view: Id, mut s: Studio) -> bool needs { Kit, WindowProof } {
+    let board = WindowProof.new_board(WindowProof.board_class())
+    defer WindowProof.clear(board)
+    let .Some(k) = Kit.new_class(Kit.image_view_class(), c"BloodsynthLocalDrag", 0) else { return false }
+    let selector = Kit.selector(c"draggingPasteboard")
+    if !WindowProof.install_board(k, selector, WindowProof.board_imp(), c"@@:") { return false }
+    Kit.register(k)
+    let sender = Kit.init_frame(Kit.alloc(k), row(0.0, 0.0, 1.0, 1.0))
+    defer Kit.release(sender)
+    Kit.attach(sender, selector, .Some(board), 1)
+    let manager = Kit.files(Kit.files_class())
+    let token = WindowProof.uuid_string(WindowProof.uuid(WindowProof.uuid_class()))
+    let url = WindowProof.append(WindowProof.temporary(manager), text_id("Bloodsynth ${native_text(token)}.bloodtake"))
+    if !write_take(s.take, url) { return false }
+    defer { let _ = WindowProof.remove(manager, url, .None) }
+    let before = encoded_take(s.take)
+    choose(mut s, 1, 2.0)
+    if !WindowProof.put(board, WindowProof.absolute(WindowProof.temporary(manager)), text_id("public.file-url")) { return false }
+    if WindowProof.enter(view, sender) != 0 || WindowProof.drop(view, sender) { return false }
+    if !WindowProof.put(board, WindowProof.absolute(url), text_id("public.file-url")) { return false }
+    if WindowProof.enter(view, sender) != 1 || !WindowProof.prepare(view, sender) || !WindowProof.drop(view, sender) { return false }
+    if !pending_file(view, mut s, 3.0) || pending_file(view, mut s, 3.5) { return false }
+    if s.pattern != 3 || s.take.playing || encoded_take(s.take) != before { return false }
+    let .Some(data) = Kit.as_data(text_id("{}"), 4) else { return false }
+    if !Kit.write_data(data, url, true) || !WindowProof.drop(view, sender) { return false }
+    pending_file(view, mut s, 4.0) && s.notice == "Could not open gesture" && encoded_take(s.take) == before
+}
+
+priv fn probe_key(code: u16, mods: u64) -> Id needs { Kit, TestEvents } {
+    let ch = text_id(" ")
+    TestEvents.key(TestEvents.event_class(), 10, Pair { x: 0.0, y: 0.0 }, mods, 0.0, 0, .None, ch, ch, false, code)
+}
+
+priv fn check_text(win: Id, field: Id, l: Layout, mut s: Studio) -> bool needs { Kit, TestEvents, WindowProof } {
+    if !route_window(probe_key(37, 0x100000), win, field, mut s, l, 1.0) { return false }
+    let .Some(editor) = Kit.editor(field) else { return false }
+    let .Some(first) = WindowProof.current(win) else { return false }
+    if first.raw != editor.raw { return false }
+    let current = TextRange { start: 9223372036854775807, length: 0 }
+    WindowProof.mark(editor, text_id("ひびき"), TextRange { start: 3, length: 0 }, current)
+    if !Kit.marked(editor) || route_window(probe_key(36, 0), win, field, mut s, l, 1.1) { return false }
+    if route_window(probe_key(15, 0), win, field, mut s, l, 1.2) || s.take.recording { return false }
+    WindowProof.commit(editor, text_id("響き"), current)
+    if Kit.marked(editor) || !route_window(probe_key(36, 0), win, field, mut s, l, 1.3) { return false }
+    if Kit.editor(field) is .Some(_) || s.take.name != "響き" { return false }
+    let x = s.g.x
+    route_window(probe_key(124, 0), win, field, mut s, l, 1.4) && s.g.x > x && !s.take.playing
+}
+
+priv fn draw_proof(mut pixels: [u32], l: Layout, s: Studio, scale: u64, pressure: f64) -> bool needs { Kit, WindowProof } {
+    let w = l.w.to_u64() * scale
+    let h = l.h.to_u64() * scale
+    let rgb = Kit.silk_rgb()
+    defer Kit.silk_free_rgb(rgb)
+    let .Some(bitmap) = Kit.silk_bitmap(mut pixels, w, h, 8, 4 * w, rgb, 0x2002) else { return false }
+    defer Kit.silk_free_bitmap(bitmap)
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let k = Kit.graphics_class()
+    WindowProof.save(k)
+    defer WindowProof.restore(k)
+    WindowProof.scale(bitmap, scale.to_f64(), scale.to_f64())
+    WindowProof.use_context(k, WindowProof.graphics(k, bitmap, false))
+    let g = s.g
+    g.pressure = pressure
+    let cache = SilkCache {}
+    let r = Response {}
+    box(context(), cloth(l), CANVAS)
+    field(l, s, g, r, mut cache)
+    contact(l, s, g, 0.0, r)
+    true
+}
+
+priv fn check_scale(l: Layout, s: Studio, scale: u64) -> u64 needs { Kit, WindowProof } {
+    let n = l.w.to_u64() * l.h.to_u64() * scale * scale
+    let a = Vec.filled<u32>(n, 0)
+    let b = Vec.filled<u32>(n, 0)
+    if !draw_proof(mut a.items.slice_mut(0, n), l, s, scale, 0.0) { return 0 }
+    if !draw_proof(mut b.items.slice_mut(0, n), l, s, scale, s.g.pressure) { return 0 }
+    let changed_pixels: u64 = 0
+    for i in 0..n {
+        if a[i] != b[i] { changed_pixels += 1 }
+    }
+    changed_pixels
+}
+
+priv fn outbound_proof(win: Id, down: Id, drag: Id, up: Id) -> bool needs { Kit, WindowProof } {
+    let panel = export_plane(Kit.content(win), "Test print")
+    defer Kit.detach(panel)
+    Kit.frame(panel, Kit.view_bounds(Kit.content(win)))
+    let notice = Kit.selector(c"bloodsynthPreparingPrint")
+    if export_event(panel, down, 1, 4, 0, 4).is_some() || export_event(panel, down, 6, 4, 4, 4).is_some() { return false }
+    if Kit.attached(panel, notice).is_some() { return false }
+    let .Some(first) = export_event(panel, drag, 6, 0, 4, 4) else { return false }
+    if first.raw != down.raw || Kit.attached(panel, notice).is_none() { return false }
+    let board = WindowProof.new_board(WindowProof.board_class())
+    defer WindowProof.clear(board)
+    let url = Kit.location_url(Kit.url_class(), text_id("/private/tmp/Bloodsynth 桜 & Ice.wav"))
+    let .Some(item) = make_drag_item(url, Kit.location(first), "Cues", "wav") else { return false }
+    defer Kit.release(item)
+    if !WindowProof.put_objects(board, Kit.array_one(Kit.array_class(), WindowProof.drag_writer(item))) { return false }
+    let .Some(value) = Kit.read_type(board, text_id("public.file-url")) else { return false }
+    let _ = export_event(panel, up, 2, 0, 4, 4)
+    if Kit.attached(panel, notice).is_some() { return false }
+    native_text(value) == native_text(WindowProof.absolute(url)) && export_event(panel, drag, 6, 0, 4, 4).is_none()
+}
+
+priv fn window_check() -> u8 needs { Kit, std.sys.Stdio, TestEvents, WindowProof } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let app = Kit.app(Kit.app_class())
+    let _ = Kit.policy(app, 1)
+    Kit.launch(app)
+    let .Some(win) = Kit.window(Kit.alloc(Kit.window_class()), row(0.0, 0.0, WIDTH, HEIGHT), 32783, 2, false) else { return 1 }
+    Kit.release_on_close(win, false)
+    defer Kit.release(win)
+    defer Kit.close(win)
+    let p = install(Kit.content(win))
+    Kit.show(win, app)
+    let _ = Kit.responder(win, .None)
+    let cache = Cache {}
+    let s = initial()
+    display(p, mut cache, geometry(win, false), s, 0.0, Kit.scale(win))
+    if Kit.editor(p.name) is .Some(_) || native_text(Kit.get_text(p.name)) != "Spiral" { return 12 }
+    if !route_window(probe_key(11, 0), win, p.name, mut s, geometry(win, false), 0.0) || !s.comparing { return 13 }
+    s.comparing = false
+    let fresh = initial()
+    let large = geometry(win, false)
+    if !route_window(probe_key(40, 0), win, p.name, mut fresh, large, 0.0) ||
+        !fresh.keeping || fresh.sound || fresh.armed { return 14 }
+    fresh.keeping = false
+    if !route_window(probe_key(4, 0), win, p.name, mut fresh, large, 0.2) ||
+        fresh.attempt_id.len() != 32 || exercise(fresh, true).is_some() { return 15 }
+    if !route_window(probe_key(49, 0), win, p.name, mut fresh, large, 0.3) { return 16 }
+    for i in 1..=10 {
+        let now = 0.3 + i.to_f64() * 0.13
+        if !route_window(probe_key(124, 0), win, p.name, mut fresh, large, now) { return 17 }
+    }
+    if !route_window(probe_key(2, 0), win, p.name, mut fresh, large, 1.9) { return 18 }
+    let .Some(report) = exercise(fresh, true) else { return 19 }
+    if !report.synthetic || !report.completed || report.slide_seconds < 1.0 || pressed(fresh.g) || fresh.sound { return 20 }
+    std.sys.Stdio.eprintln("Synthetic local K opened unarmed. H exercise completed with a release and no audio.")
+    Kit.resize(win, Pair { x: MIN_W, y: MIN_H })
+    let l = geometry(win, false)
+    display(p, mut cache, l, s, 0.0, Kit.scale(win))
+    if l.w != MIN_W || l.h != MIN_H || Kit.view_bounds(p.overlay).w != MIN_W { return 2 }
+    let .Some(start) = WindowProof.value(p.overlay) else { return 3 }
+    std.sys.Stdio.eprintln("Resize to ${l.w} × ${l.h} at host scale ${Kit.scale(win)}. AX ${native_text(start)}")
+    let down = TestEvents.mouse(TestEvents.event_class(), 1, Pair { x: l.cx, y: l.cy }, 0, 0.0, 0, .None, 1, 1, 0.75)
+    if !route_window(down, win, p.name, mut s, l, 0.0) || !s.g.contact || s.captured != .Surface { return 4 }
+    display(p, mut cache, l, s, 0.0, Kit.scale(win))
+    let .Some(end) = WindowProof.value(p.overlay) else { return 5 }
+    std.sys.Stdio.eprintln("AX ${native_text(end)}")
+    if !native_text(end).contains("Pressure 75%") || percent(s.g.pressure) != 75 { return 6 }
+    let single = check_scale(l, s, 1)
+    let double = check_scale(l, s, 2)
+    std.sys.Stdio.eprintln("Native pressure delta at 1x = ${single} pixels, at 2x = ${double} pixels.")
+    if single < 25 || double < 2 * single { return 7 }
+    let outside = Pair { x: -32.0, y: l.cy }
+    let drag = TestEvents.mouse(TestEvents.event_class(), 6, outside, 0, 0.1, 0, .None, 2, 1, 0.25)
+    if !route_window(drag, win, p.name, mut s, l, 0.1) || !s.g.contact || s.g.x != -1.0 || percent(s.g.pressure) != 25 { return 8 }
+    let up = TestEvents.mouse(TestEvents.event_class(), 2, outside, 0, 0.2, 0, .None, 3, 1, 0.0)
+    if !route_window(up, win, p.name, mut s, l, 0.2) || s.g.contact || s.captured != .None || s.g.pressure != 0.0 { return 9 }
+    std.sys.Stdio.eprintln("Captured drag beyond window and released.")
+    if !check_text(win, p.name, l, mut s) { return 10 }
+    std.sys.Stdio.eprintln("Field editor marked ひびき, committed ${s.take.name}, then released keyboard focus.")
+    if !check_drop(p.overlay, mut s) { return 11 }
+    if !outbound_proof(win, down, drag, up) { return 22 }
+    std.sys.Stdio.eprintln("Outgoing AppKit drag writer preserved the stereo file URL on a private pasteboard.")
+    std.sys.Stdio.eprintln("Private file URL drop round-tripped ${s.take.points.len()} points. Invalid replacement rejected.")
+    if !check_creative_tools(win,p.name,l) { return 23 }
+    std.sys.Stdio.eprintln("Forge, Sound DNA and Finish shortcuts, accessible values and minimum-size drawing passed.")
+    if !check_shape_window(win, p.name) { return 21 }
+    std.sys.Stdio.eprintln("Shape and Arrange painted at minimum size. P, pin, vary, undo, accessible values and contact marker passed.")
+    return 0
+}
+
+priv fn check_creative_tools(win: Id,field: Id,l: Layout) -> bool needs { Kit, TestEvents, WindowProof } {
+    let s = initial()
+    if !route_window(probe_key(26,0x100000),win,field,mut s,l,1.0) || s.destination != 94 { return false }
+    s = initial()
+    if !route_window(probe_key(28,0x100000),win,field,mut s,l,1.0) || s.document != 10 { return false }
+    s = initial()
+    if !route_window(probe_key(25,0x100000),win,field,mut s,l,1.0) || s.document != 21 { return false }
+    let panel = export_plane(Kit.content(win),"Studio check")
+    defer Kit.detach(panel)
+    let f = forge_model()
+    forge_paint(panel,l,f)
+    let .Some(forge) = WindowProof.value(panel) else { return false }
+    if !native_text(forge).contains("1000 patches") { return false }
+    let p = dna_example() ?? return false
+    let d = dna_restore(std.json.encode(p)) ?? return false
+    dna_paint(panel,l,d)
+    let .Some(dna) = WindowProof.value(panel) else { return false }
+    if !native_text(dna).contains("Sound DNA") { return false }
+    let fx = finish_preset(1)
+    fx.input = 3
+    let preview = DnaDesk {}
+    if !finish_refresh(mut preview,d.pcm.view_of(),fx,false) { return false }
+    finish_draw(panel,l,fx,preview,false)
+    let .Some(finish) = WindowProof.value(panel) else { return false }
+    native_text(finish).contains("Finish. Sound DNA.") && !s.armed && !s.sound
+}
+
+priv fn check_shape_window(win: Id, field: Id) -> bool needs { Kit, TestEvents, WindowProof } {
+    let s = initial()
+    let l = geometry(win, false)
+    if !route_window(probe_key(35, 0), win, field, mut s, l, 0.0) || !s.shaping || s.sound || s.armed { return false }
+    let .Some(bytes) = render_take(s) else { return false }
+    let .Ok(clip) = try session.Source.take(move bytes) else { return false }
+    let .Some(q) = lab_model(clip, patch(16)) else { return false }
+    let panel = plane(Kit.content(win), "Shape and Arrange check")
+    defer Kit.detach(panel)
+    let pin = shape_key(q, 35, 0)
+    lab_change(mut q, pin)
+    let vary = shape_key(q, 9, 0)
+    lab_change(mut q, vary)
+    if q.p.draft.seed == q.p.pin.seed { return false }
+    lab_revert(mut q)
+    if q.p.draft.seed != q.p.pin.seed || q.p.pin.model != 16 { return false }
+    shape_paint(panel, l, q)
+    let .Some(ax) = WindowProof.value(panel) else { return false }
+    if !native_text(ax).contains("Creature") || q.playing || q.midi { return false }
+    let .Some(a) = arrange_mix(q.input.view_of(), q.p) else { return false }
+    a.at = 4800
+    shot_edit(mut a, shot_key(46))
+    shot_paint(panel, l, mut a)
+    let .Some(value) = WindowProof.value(panel) else { return false }
+    native_text(value).contains("Contact 4800") && !a.playing && !a.rights
+}

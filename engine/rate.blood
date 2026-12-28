@@ -1,0 +1,111 @@
+/// Stateless stereo sample-rate conversion on an absolute output clock.
+namespace engine
+
+priv const RATE_PI: f64 = 3.141592653589793
+priv const RATE_PHASES: u64 = 512
+
+pub struct RateBank {
+    priv src: u64
+    priv radius: u64
+    priv dst: u64
+    priv phases: u64
+    priv bank: Vec<f64>
+}
+
+@derive(Copy)
+pub struct RateFrame {
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+}
+
+priv fn rate_phases(src: u64, dst: u64) -> u64 {
+    let i = src
+    let j = dst
+    while j != 0 {
+        let next = i % j
+        i = j
+        j = next
+    }
+    dst / i
+}
+
+priv fn rate_filter(src: u64, dst: u64, phases: u64, radius: u64) -> Vec<f64> {
+    let width = 2 * radius
+    let bank = Vec.filled<f64>(width * (phases + 1), 0.0)
+    let cutoff = 0.94 * std.num.min(1.0, dst.to_f64() / src.to_f64())
+    for p in 0..(phases + 1) {
+        let offset = p.to_f64() / phases.to_f64()
+        let sum = 0.0
+        for j in 0..width {
+            let t = (j + 1).to_f64() - radius.to_f64() - offset
+            let a = RATE_PI * t / radius.to_f64()
+            let window = 0.42 + 0.50 * std.f64.cos(a) + 0.08 * std.f64.cos(2.0 * a)
+            let impulse = if t == 0.0 { cutoff } else { std.f64.sin(RATE_PI * t * cutoff) / (RATE_PI * t) }
+            let coefficient = window * impulse
+            bank[p * width + j] = coefficient
+            sum += coefficient
+        }
+        for j in 0..width { bank[p * width + j] /= sum }
+    }
+    bank
+}
+
+/// Build on the control thread. Rational phases are exact for common rates.
+/// Coprime odd rates interpolate adjacent banks, never an unbounded table.
+priv fn rate_bank(from_hz: u32, to_hz: u32, radius: u64) -> Option<RateBank> {
+    if from_hz < 8000 || from_hz > 384000 || to_hz < 8000 || to_hz > 384000 { return .None }
+    let src = from_hz.to_u64()
+    let dst = to_hz.to_u64()
+    if src == dst { return .Some(RateBank { src, dst, radius, phases: 0, bank: [] }) }
+    let phases = std.num.min(rate_phases(src, dst), RATE_PHASES)
+    .Some(RateBank { src, dst, radius, phases, bank: rate_filter(src, dst, phases, radius) })
+}
+
+/// Compact 80-tap kernel for two-way device conversion.
+pub fn RateBank.new(from_hz: u32, to_hz: u32) -> Option<RateBank> {
+    rate_bank(from_hz, to_hz, 40)
+}
+
+/// Higher rejection for offline placement. Increase width in proportion to
+/// the input rate when downsampling to keep the transition band narrow.
+pub fn RateBank.offline(from_hz: u32) -> Option<RateBank> {
+    let radius = std.num.max(64u64, (from_hz.to_u64() * 64 + 47999) / 48000)
+    rate_bank(from_hz, 48000, radius)
+}
+
+pub fn RateBank.radius(r: RateBank) -> u64 { r.radius }
+
+// Sinc overshoot on extreme but finite IEEE sources must not produce infinity.
+// Do not limit nominal levels or over-unity headroom.
+priv fn rate_float(v: f64) -> f32 {
+    std.num.clamp(v, -3.4028234663852886e38, 3.4028234663852886e38).to_f32()
+}
+
+/// Read a frame at output offset i. origin is the absolute input frame of
+/// data[0]. Supply the whole input or a tile with radius frames of halo.
+/// Extend both ends of the supplied span. Invalid spans give silence.
+pub fn RateBank.frame(r: RateBank, data: [f32], origin: u64, i: u64) -> RateFrame {
+    let frames = data.len / 2
+    if frames == 0 || data.len % 2 != 0 || i > std.u64.MAX / r.src { return RateFrame {} }
+    let tick = i * r.src
+    let position = tick / r.dst
+    if position < origin || position - origin >= frames { return RateFrame {} }
+    let center = position - origin
+    if r.src == r.dst { return RateFrame { left: data[2 * center], right: data[2 * center + 1] } }
+    let radius = r.radius
+    let width = 2 * radius
+    let phase = (tick % r.dst) * r.phases
+    let first = (phase / r.dst) * width
+    let blend = (phase % r.dst).to_f64() / r.dst.to_f64()
+    let left = 0.0
+    let right = 0.0
+    for j in 0..width {
+        let t = center + j + 1
+        let frame = if t < radius { 0u64 } else { std.num.min(t - radius, frames - 1) }
+        let weight = r.bank[first + j]
+        if blend != 0.0 { weight += blend * (r.bank[first + width + j] - weight) }
+        left += data[2 * frame].to_f64() * weight
+        right += data[2 * frame + 1].to_f64() * weight
+    }
+    RateFrame { left: rate_float(left), right: rate_float(right) }
+}

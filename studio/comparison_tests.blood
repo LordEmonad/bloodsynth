@@ -1,0 +1,56 @@
+namespace studio
+
+priv extern service ClipTest {
+    @objc("sound:didFinishPlaying:") fn notify(delegate: Id, sound: Id, ok: bool)
+}
+
+// Install the production weak delegate on a real, decoded NSSound. Dispatch
+// its selector ourselves. No play request or desktop input occurs here.
+test "only successful clip callbacks can complete an audition" {
+    provide { Kit, ClipTest } {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let q = comparison(0, .Preference, 123, 0)?
+        for key in 1..=2 {
+            let .Some(sound) = arm_clip(mut q, key) else { assert false; return }
+            let .Some(observer) = Kit.clip_delegate(sound) else { assert false; return }
+            poll_clip(mut q, 2.5, true)
+            assert q.busy == key && !ready_to_vote(q)
+            ClipTest.notify(observer, sound, true)
+            poll_clip(mut q, 2.6, true)
+            assert q.busy == 0 && !q.failed
+        }
+        assert q.completed == "AB" && vote(mut q, .Tie, true)
+    }
+}
+
+test "unsuccessful, missing, premature and unfocused clip completions fail closed" {
+    provide { Kit, ClipTest } {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        for i in 0..4 {
+            let q = comparison(0, .Abx, 321, i)?
+            let .Some(sound) = arm_clip(mut q, 1) else { assert false; return }
+            let .Some(observer) = Kit.clip_delegate(sound) else { assert false; return }
+            if i != 1 { ClipTest.notify(observer, sound, i != 0) }
+            if i == 0 { ClipTest.notify(observer, sound, true) }
+            let now = if i == 1 { 5.1 } else if i == 2 { 0.4 } else { 2.3 }
+            poll_clip(mut q, now, i != 3)
+            assert q.failed && q.busy == 0 && q.player is .None
+            assert q.completed.is_empty() && !lab_enabled(q, 4) && !vote(mut q, .A, true)
+        }
+    }
+}
+
+test "compare keyboard shortcuts do not bypass recording or label gates" {
+    let s = initial()
+    assert key_input(mut s, 11, true, false, 0, 0.0) && s.comparing
+    s.comparing = false
+    record(mut s, 1.0)
+    assert key_input(mut s, 11, true, false, 0, 1.5) && !s.comparing
+    let q = comparison(2, .Preference, 654, 0)?
+    assert lab_key(0) == 1 && lab_key(11) == 2 && lab_key(7) == 3
+    assert !lab_enabled(q, lab_key(7)) && !lab_enabled(q, lab_key(18))
+    assert !lab_enabled(q, lab_key(1)) && lab_enabled(q, lab_key(53))
+    assert lab_key(13) == 7 && lab_key(35) == 8 && lab_key(45) == 9
+}

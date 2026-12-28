@@ -1,0 +1,162 @@
+namespace studio
+
+pub fn studio_example(file: str) -> bool needs { std.sys.Fs } {
+    let w = Workspace {}
+    let rack = rackdesk_model()
+    rack.voice = 12
+    rack.pitch = 58
+    rackdesk_action(mut rack,64)
+    rackdesk_action(mut rack,70)
+    rack.looped = true
+    w.desks.rack_state = .Some(move rack)
+    let c = cue_model()
+    c.layout = game_layout(c.sheet,c.layout) ?? return false
+    w.desks.session_cues = .Some(move c)
+    w.field.patch_json = std.json.encode(patch(9))
+    let f = forge_model()
+    // Glasshouse uses the same drawn volume curve as the distributed session.
+    // Retain the full precision of the 65 editable control points for replay.
+    forge_select(mut f,70)
+    forge_star(mut f,70)
+    f.book.patch.macros[3] = 0.036
+    f.book.patch.curves[5] = [
+        0.0,0.0,0.0,0.0,0.03292181069958847,0.11989026063100136,
+        0.19615946967162504,0.20500235194040317,0.1570936194184636,0.07959381440222,0.015110835040916315,0.004138625042892034,
+        0.06698601139006767,0.1974809055744189,0.3822095996031421,0.6032580243337062,0.8399999999999997,0.83,
+        0.8200000000000001,0.81,0.8,0.79,0.78,0.77,
+        0.76,0.75,0.74,0.6584474875594212,0.4444679286971353,0.25958076824381215,
+        0.11797127138821903,0.029711168344776138,0.0,0.02884997505942016,0.11123005588032057,0.23764436529363048,
+        0.3950826032863421,0.5682492015923768,0.62,0.61,0.6,0.59,
+        0.5800000000000001,0.5700000000000001,0.56,0.55,0.54,0.53,
+        0.52,0.36195481460022494,0.22221488349019924,0.11122487785225947,0.036537824394582204,0.0022631784640674956,
+        0.0088387710145139,0.05313543104324052,0.1288730162779192,0.22729940316482067,0.3380620647532254,0.41000000000000003,
+        0.4,0.39,0.38,0.37,0.36
+    ]
+    w.desks.forge = .Some(move f)
+    let fx = Finish { knobs: [0.15,0.31,0.0,0.36,0.04,0.09,0.28,0.35,0.58,0.85] }
+    fx.input = 2
+    fx.level = 1
+    w.finish = .Some(move fx)
+    let p = dna_example() ?? return false
+    w.dna = dna_restore(std.json.encode(p)) ?? return false
+    let bytes = project_bytes(initial(),w,.None) ?? return false
+    if project_decode(bytes.view_of(),"").is_none() { return false }
+    shot_save_file(file,bytes.view_of())
+}
+
+priv fn project_read(path: str, cache: str) -> Option<LoadedStudio> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read_regular_bounded_nofollow(path,PROJECT_MAX) ?? return .None
+    project_decode(file.view_of(),cache)
+}
+
+pub fn studio_check_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let doc = project_read(path,"") ?? return .None
+    let d = doc.work.desks
+    let labels = Vec.new<str>()
+    labels.push("Gesture")
+    if doc.audio.is_some() { labels.push("Source") }
+    if !doc.work.field.patch_json.is_empty() { labels.push("Shape") }
+    if doc.work.field.cut.is_some() || doc.work.source.cut.is_some() { labels.push("Arrange") }
+    if doc.work.dna.patch.is_some() { labels.push("Sound DNA") }
+    if doc.work.finish.is_some() { labels.push("Finish") }
+    if d.forge.is_some() { labels.push("Forge") }
+    if d.rack_state.is_some() { labels.push("Rack") }
+    if d.session_mix.is_some() { labels.push("Mix") }
+    if d.session_cues.is_some() { labels.push("Cues") }
+    if d.direction.is_some() { labels.push("Director") }
+    if d.performance.channels > 0 { labels.push("MIDI") }
+    .Some(std.text.join(labels,"  ·  "))
+}
+
+priv fn project_sound(root: str, label: str, source: session.Source, memory: ShapeMemory) -> bool needs { std.sys.Fs } {
+    if memory.patch_json.is_empty() { return true }
+    let p = load_patch(memory.patch_json) ?? return false
+    let samples = lab_input(source) ?? return false
+    let wav = shape_wav(samples.view_of(),p,.Draft) ?? return false
+    if !shot_save_file("$root/$label.wav",wav.view_of()) { return false }
+    if memory.cut is .Some(edit) {
+        let cut = arrange_mix(samples.view_of(),p) ?? return false
+        cut.total = edit.total
+        cut.cue = edit.cue
+        cut.extra_cue = edit.extra_cue
+        cut.extra = edit.extra.clone()
+        cut.motion = edit.motion.clone()
+        let mix = shot_print(cut,0,cut.total) ?? return false
+        if !shot_save_file("$root/$label Arrangement.wav",mix.view_of()) { return false }
+    }
+    true
+}
+
+priv fn project_outputs(mut doc: LoadedStudio, root: str) -> bool needs { std.sys.Fs } {
+    let gesture = render_take(doc.s) ?? return false
+    if !shot_save_file("$root/Gesture.wav",gesture.view_of()) { return false }
+    let field = session.Source.take(move gesture) ?? return false
+    if !project_sound(root,"Shape",field,doc.work.field) { return false }
+    if doc.audio is .Some(src) {
+        let wave = effect_render(src,doc.work.effect) ?? return false
+        if !shot_save_file("$root/Source.wav",wave.view_of()) || !project_sound(root,"Source Shape",src,doc.work.source) { return false }
+    }
+    if doc.work.dna.patch.is_some() {
+        let wave = dna_wav(doc.work.dna) ?? return false
+        if !shot_save_file("$root/Sound DNA.wav",wave.view_of()) { return false }
+    }
+    if doc.work.finish is .Some(fx) {
+        let src = finish_source(doc.s,doc.work,doc.audio,fx.input) ?? return false
+        let pcm = finish_render(src.view_of(),fx) ?? return false
+        if !dir_audio(root,"Finish.wav",pcm) { return false }
+        let r = audio.measure_lufs(pcm.view_of(),48000)
+        let report = "Bloodsynth Finish\nIntegrated loudness  ${short_number(r.integrated_lufs.to_f64())} LUFS\nTrue peak  ${short_number(r.true_peak_dbtp.to_f64())} dBTP\nClipped samples  ${r.clipped_samples}\n"
+        if !dir_write(root,"Finish levels.txt",report) { return false }
+    }
+    let desks = std.mem.replace(mut doc.work.desks,Desks {})
+    if desks.forge is .Some(f) {
+        let wave = forge_wav(f.book.patch) ?? return false
+        if !shot_save_file("$root/Forge.wav",wave.view_of()) { return false }
+    }
+    if desks.performance.channels > 0 {
+        let midi = perform_midi(desks.performance) ?? return false
+        if !shot_save_file("$root/Performance.mid",midi.view_of()) { return false }
+    }
+    if desks.rack_state is .Some(r) {
+        if !r.wav.is_empty() && !shot_save_file("$root/Rack.wav",r.wav.view_of()) { return false }
+        if rack_midi(r) is .Some(midi) { if !shot_save_file("$root/Rack.mid",midi.view_of()) { return false } }
+    }
+    if desks.session_cues is .Some(c) {
+        let wav = cue_wav(c) ?? return false
+        if !shot_save_file("$root/Cues.wav",wav.view_of()) || !export_shot(c.sheet,c.root,"$root/Bloodshot") { return false }
+        let _ = game_export(c.sheet,c.root,"$root/Game",c.layout) ?? return false
+    }
+    if desks.direction is .Some(room) {
+        for j in 0..room.takes.len() {
+            if !dir_audio(root,"Director ${j+1}.wav",room.takes[j].print.samples) { return false }
+        }
+    }
+    let mix = std.mem.replace(mut desks.session_mix,Option<MixDesk>.None)
+    if mix is .Some(saved) {
+        let d = move saved
+        let p = load_patch(doc.work.field.patch_json) ?? patch(9)
+        let q = lab_model(field,move p) ?? return false
+        q.desks = move desks
+        let which = d.source
+        if !desk_route(mut d,mut q,which) || !mixdesk_render(mut d) || !dir_audio(root,"Mix.wav",d.print) { return false }
+    }
+    true
+}
+
+pub fn studio_bounce(path: str, dest: str) -> bool needs { std.sys.Fs } {
+    if dest.is_empty() || dest.ends_with("/") || dest.contains("\0") || (std.sys.Fs.exists(dest) ?? return false) { return false }
+    let (pid,key) = std.sys.Fs.temp_seed("bounce")
+    let tmp = std.path.join(std.path.parent(dest) ?? ".",".bloodstudio-$pid-$key")
+    std.sys.Fs.create_dir_mode(tmp,448u32) ?? return false
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let out = "$tmp/Out"
+    std.sys.Fs.create_dir_mode(out,448u32) ?? return false
+    let doc = project_read(path,"$tmp/Media") ?? return false
+    if !project_outputs(mut doc,out) { return false }
+    std.sys.Fs.create_dir_mode(dest,448u32) ?? return false
+    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(out),std.path.OsPath.from_str(dest))).is_err() {
+        std.sys.Fs.remove(dest) ?? return false
+        return false
+    }
+    true
+}

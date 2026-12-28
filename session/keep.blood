@@ -1,0 +1,258 @@
+/// Durable, revisioned Keep archive for the studio and the command line.
+namespace session
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Keep {
+    pub request_id: str
+    pub expected: u64
+    pub name: str
+    pub start: i64
+    pub log: str
+    pub source: str = ""
+    pub gap: bool = false
+    pub legacy_project: str = ""
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Kept {
+    pub revision: u64
+    pub request_id: str
+    pub name: str
+    pub start: i64
+    pub frames: u64
+    pub first: u64
+    pub end: u64
+    pub rate: u32
+    pub missing_source: bool
+    pub gap: bool
+}
+
+@derive(std.Json, Eq)
+pub struct Recovery {
+    pub revision: u64 = 0
+    pub incomplete: u64 = 0
+    pub pending: Vec<str> = []
+    pub takes: Vec<Kept> = []
+}
+
+pub struct Opened {
+    pub keep: Keep
+    pub wav: Vec<u8>
+    pub first: u64
+    pub end: u64
+    pub missing_source: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Verification { Verified, AudioOnly, Gap }
+
+@derive(Copy, Eq, Show)
+pub enum KeepError {
+    Invalid, InvalidPrint, TooLarge, Unsupported, Stale, ReusedRequest, Corrupt,
+    Missing, Io, DiskFull, Concurrent, Pending, NothingToUndo
+}
+
+priv const MAX_LOG: u64 = 16777216
+priv const MAX_HEADER: u64 = 33554432
+priv const MAX_REVISIONS: u64 = 4096
+
+@derive(Copy, Eq, std.Json)
+priv enum Operation { Save, Trim, Undo }
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Record {
+    schema: u32 = 2
+    parent: str = ""
+    operation: Operation
+    keep: Keep
+    target: u64 = 0
+    first: u64 = 0
+    end: u64 = 0
+    audio: str
+}
+
+@derive(Copy)
+priv struct TrimState {
+    index: u64
+    first: u64
+    end: u64
+}
+
+priv struct Archive {
+    report: Recovery = Recovery {}
+    ids: Vec<str> = []
+    digests: Vec<str> = []
+    link_keys: Vec<str> = []
+    undo: Vec<TrimState> = []
+    opened: Option<Opened> = .None
+    blocked: bool = false
+}
+
+priv fn print_format(wav: [u8]) -> Wave fails { KeepError } {
+    if wav.len > PCM_MAX_BYTES { fail .TooLarge }
+    let w = inspect_wave(wav) catch { _ => fail .InvalidPrint }
+    if !w.floating || w.bits != 32 { fail .InvalidPrint }
+    w
+}
+
+priv fn keep_position(takes: Vec<Kept>, revision: u64) -> u64 fails { KeepError } {
+    for i in 0..takes.len() {
+        if takes[i].revision == revision { return i }
+    }
+    fail .Missing
+}
+
+priv fn missing(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let .Ok(stat) = try std.sys.Fs.stat(path) else { return true }
+    stat.kind != .File
+}
+
+priv fn check_save(k: Keep, wav: [u8]) -> Wave fails { KeepError } {
+    if k.log.len() > MAX_LOG { fail .TooLarge }
+    if k.name.trim().is_empty() || k.name.len() > 512 || k.source.len() > 4096 ||
+        k.source.contains("\u{0}") { fail .Invalid }
+    let w = print_format(wav)?
+    if !k.legacy_project.is_empty() {
+        let p = legacy_project(k.legacy_project, w)?
+        if p.take.id != k.name || p.take.print.start_sample != k.start || !k.log.is_empty() { fail .Invalid }
+    }
+    let _ = k.start.checked_add(w.frames.to_i64()) catch { _ => fail .Invalid }
+    w
+}
+
+// Both validation before publication and reconstruction after a restart use
+// the same reducer. A drag stores its final range once, on pointer release.
+priv fn apply_record(mut a: Archive, rec: Record, wav: [u8]) needs { std.sys.Fs } fails { KeepError } {
+    let k = rec.keep
+    if rec.schema != 2 { fail .Unsupported }
+    if !valid_id(k.request_id) { fail .Invalid }
+    if k.expected != a.report.revision { fail .Stale }
+    if rec.operation == .Save {
+        if rec.first != 0 || rec.end != 0 { fail .Invalid }
+        let w = check_save(k, wav)?
+        let key = link_key(k, rec.audio)
+        let first: u64 = 0
+        let end = w.frames
+        if rec.target != 0 {
+            // A linked copy inherits the active handles at the point of the
+            // transaction. Later edits on either take have separate histories.
+            let parent = keep_position(a.report.takes, rec.target)?
+            let old = a.report.takes[parent]
+            if key.is_empty() || key != a.link_keys[parent] || old.name != k.name ||
+                old.start != k.start || old.frames != w.frames || old.rate != w.rate { fail .Invalid }
+            first = old.first
+            end = old.end
+        }
+        a.link_keys.push(move key)
+        a.report.takes.push(Kept {
+            revision: k.expected + 1, request_id: k.request_id.clone(), name: k.name.clone(),
+            start: k.start, frames: w.frames, first, end, rate: w.rate,
+            missing_source: missing(k.source), gap: k.gap
+        })
+    } else {
+        if wav.len != 0 || !k.name.is_empty() || k.start != 0 || !k.log.is_empty() ||
+            !k.source.is_empty() || !k.legacy_project.is_empty() || k.gap { fail .Invalid }
+        if rec.operation == .Trim {
+            let index = keep_position(a.report.takes, rec.target)?
+            let t = a.report.takes[index]
+            if rec.first >= rec.end || rec.end > t.frames { fail .Invalid }
+            a.undo.push(TrimState { index, first: t.first, end: t.end })
+            a.report.takes[index].first = rec.first
+            a.report.takes[index].end = rec.end
+        } else {
+            if rec.first != 0 || rec.end != 0 || rec.target != 0 { fail .Invalid }
+            let old = a.undo.pop() ?? fail .NothingToUndo
+            a.report.takes[old.index].first = old.first
+            a.report.takes[old.index].end = old.end
+        }
+    }
+    a.report.revision += 1
+}
+
+pub fn recover(root: str) -> Recovery needs { std.sys.Fs } fails { KeepError } {
+    let a = scan_archive(root, 0)?
+    move a.report
+}
+
+pub fn open_keep(root: str, revision: u64) -> Opened needs { std.sys.Fs } fails { KeepError } {
+    let a = scan_archive(root, revision)?
+    if a.blocked && revision > a.report.revision { fail .Corrupt }
+    let i = keep_position(a.report.takes, revision)?
+    let view = a.report.takes[i]
+    let .Some(item) = move a.opened else { fail .Missing }
+    item.first = view.first
+    item.end = view.end
+    move item
+}
+
+/// Compare both channels for every frame, including the parts hidden by a trim.
+/// Pass an empty slice if no fresh reconstruction is available.
+pub fn verify_keep(opened: Opened, replay: [u8]) -> Verification {
+    if opened.keep.gap { return .Gap }
+    if opened.missing_source || opened.keep.log.trim().is_empty() { return .AudioOnly }
+    let .Ok(a) = try print_format(opened.wav.view_of()) else { return .AudioOnly }
+    let .Ok(b) = try print_format(replay) else { return .AudioOnly }
+    if a.rate != b.rate || a.frames != b.frames { return .AudioOnly }
+    for i in 0..(a.frames * 8) {
+        if opened.wav[a.data + i] != replay[b.data + i] { return .AudioOnly }
+    }
+    .Verified
+}
+
+priv fn save_record(k: Keep, wav: [u8]) -> Record {
+    Record { operation: .Save, keep: k.clone(), audio: keep_hash(wav) }
+}
+
+pub fn save_keep(root: str, k: Keep, wav: [u8]) -> u64 needs { std.sys.Fs } fails { KeepError } {
+    if wav.len > PCM_MAX_BYTES || k.log.len() > MAX_LOG { fail .TooLarge }
+    commit_record(root, save_record(k, wav), wav, .None)?
+}
+
+priv fn edit_key(request_id: str, expected: u64) -> Keep {
+    Keep { request_id: request_id.clone(), expected, name: "", start: 0, log: "" }
+}
+
+pub fn trim_keep(root: str, request_id: str, expected: u64, revision: u64, first: u64, end: u64) -> u64
+    needs { std.sys.Fs } fails { KeepError }
+{
+    let rec = Record { operation: .Trim, keep: edit_key(request_id, expected),
+        target: revision, first, end, audio: keep_hash([]) }
+    commit_record(root, move rec, [], .None)?
+}
+
+pub fn undo_keep(root: str, request_id: str, expected: u64) -> u64 needs { std.sys.Fs } fails { KeepError } {
+    let rec = Record { operation: .Undo, keep: edit_key(request_id, expected), audio: keep_hash([]) }
+    commit_record(root, move rec, [], .None)?
+}
+
+// Schema 1 never recorded the reconstruction state. Import the document as
+// provenance, separate from the replay log, and leave its bytes untouched.
+priv fn legacy_project(text: str, w: Wave) -> Project fails { KeepError } {
+    if text.len() > MAX_LOG { fail .TooLarge }
+    let p = std.json.decode<Project>(text) catch { _ => fail .Invalid }
+    if p.schema != 1 { fail .Unsupported }
+    if p.cues.len() > MAX_REVISIONS || p.instrument.layers.len() > MAX_REVISIONS { fail .TooLarge }
+    p.validate() catch { _ => fail .Invalid }
+    if w.rate != 48000 || p.take.print.frames != w.frames.to_i64() { fail .InvalidPrint }
+    move p
+}
+
+pub fn migrate_keep(root: str, request_id: str, expected: u64, project_path: str, wav: [u8]) -> u64
+    needs { std.sys.Fs } fails { KeepError }
+{
+    let fd = std.sys.Fs.open(project_path, .ReadNonBlock) catch { err => fail io_fault(err) }
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) catch { err => fail io_fault(err) }
+    if info.kind != .File { fail .Invalid }
+    if info.len > MAX_LOG { fail .TooLarge }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len) catch { err => fail io_fault(err) }
+    let text = bytes.to_str() catch { _ => fail .Invalid }
+    let p = legacy_project(text, print_format(wav)?)?
+    let k = Keep { request_id: request_id.clone(), expected, name: p.take.id.clone(),
+        start: p.take.print.start_sample, log: "", legacy_project: move text }
+    save_keep(root, k, wav)?
+}

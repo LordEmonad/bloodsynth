@@ -1,0 +1,83 @@
+/// Direct at ordinary session rates. For low-rate hosts, decimate a
+/// higher rate voice stream through a windowed sinc. Above 192 kHz interpolate
+/// between adjacent frames from the closest power-of-two divisor.
+namespace clap
+
+@derive(Copy)
+@repr(C)
+priv struct Converter {
+    factor: u64 = 1
+    position: u64 = 0
+    coefficients: u64 = 0
+    up: bool = false
+}
+
+priv fn converter(p: u64) -> std.ffi.MutPtr<Converter> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Converter>(p + BANK + std.mem.size_of<resonance.Synth>())
+}
+
+priv fn initialize_audio(p: u64, hz: u64) needs { std.Unsafe, Native } {
+    let factor = if hz < 2000 { 32u64 } else if hz < 4000 { 16u64 } else if hz < 8000 { 8u64 } else if hz < 16000 || hz > 384000 { 4u64 } else if hz < 32000 || hz > 192000 { 2u64 } else { 1u64 }
+    let up = hz > 192000
+    let inner = if up { (hz + factor / 2) / factor } else { hz * factor }
+    let rate = converter(p)
+    let bank = rate.raw() + std.mem.size_of<Converter>()
+    rate.write(Converter { factor, up, coefficients: bank })
+    let _ = Native.clear(bank, 0, 1024)
+    if !up && factor > 1 {
+        let fc = 0.92 / factor.to_f64()
+        let sum = 0.0
+        let taps = std.ffi.MutPtr.from_raw<f64>(bank)
+        for i in 0..63 {
+            let x = 3.141592653589793 * (i.to_f64() - 31.0)
+            let w = 0.42 + 0.5 * std.f64.cos(x / 31.0) + 0.08 * std.f64.cos(2.0 * x / 31.0)
+            let k = if i == 31 { fc } else { w * std.f64.sin(x * fc) / x }
+            taps.write_at(i, k)
+            sum += k
+        }
+        for i in 0..63 { taps.write_at(i, taps.read_at(i) / sum) }
+    }
+    std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK).write(resonance.Synth.new(inner))
+}
+
+// Clear delay samples, preserving the precomputed filter coefficients.
+// Render holds the converter by value until the end of the block.
+priv fn clear_history(mut c: Converter) needs { Native } {
+    c.position = 0
+    if c.factor != 1 { let _ = Native.clear(c.coefficients + 512, 0, 512) }
+}
+
+priv fn reset_filter(p: u64) needs { std.Unsafe, Native } {
+    let ptr = converter(p)
+    let c = ptr.read()
+    clear_history(mut c)
+    ptr.write(c)
+}
+
+priv fn convert(mut c: Converter, mut s: resonance.Synth) -> resonance.Stereo needs { std.Unsafe } {
+    let history = std.ffi.MutPtr.from_raw<resonance.Stereo>(c.coefficients + 512)
+    if c.up {
+        if c.position == 0 {
+            history.write(history.read_at(1))
+            history.write_at(1, s.frame())
+        }
+        let a = history.read()
+        let b = history.read_at(1)
+        let x = (c.position + 1).to_f32() / c.factor.to_f32()
+        c.position = (c.position + 1) % c.factor
+        return resonance.Stereo { left: a.left + x * (b.left - a.left), right: a.right + x * (b.right - a.right) }
+    }
+    for _ in 0..c.factor {
+        history.write_at(c.position, s.frame())
+        c.position = (c.position + 1) % 64
+    }
+    let taps = std.ffi.Ptr.from_raw<f64>(c.coefficients)
+    let l = 0.0
+    let r = 0.0
+    for i in 0..63 {
+        let v = history.read_at((c.position + 63 - i) % 64)
+        l += taps.read_at(i) * v.left.to_f64()
+        r += taps.read_at(i) * v.right.to_f64()
+    }
+    resonance.Stereo { left: l.to_f32(), right: r.to_f32() }
+}

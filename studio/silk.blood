@@ -1,0 +1,253 @@
+namespace studio
+
+@derive(Copy)
+priv struct SilkKnot {
+    horizontal: f64
+    height: f64
+    envelope: f64
+    offset: f64
+    power: f64
+}
+
+// Retained by the window, independent of transport state. The base geometry
+// depends only on the visual mode and tension. Contact and time remain live.
+priv struct SilkCache {
+    mode: u64 = 9
+    tension: f64 = -1.0
+    knots: Vec<SilkKnot> = []
+    data: Vec<u32> = []
+    palette: Vec<u32> = []
+    idle_width: u64 = 0
+    idle_height: u64 = 0
+}
+
+priv const SILK_STRANDS: u64 = 125
+priv const SILK_STEPS: u64 = 142
+priv fn silk_peak(z: f64) -> f64 {
+    let t = 1.0 + z * z
+    return 1.0 / (t * t)
+}
+
+// The surface is a ruled sheet. A strand runs from left to right as u moves
+// from zero to one. v selects a strand from back to front. Also used by the
+// foreground renderer to place highlights on exactly the same moving folds.
+priv fn silk_base(mode: u64, tension: f64, u: f64, v: f64, power: f64) -> SilkKnot {
+    let s = v * 2.0 - 1.0
+    let t = (u - 0.5) * 2.0
+    let env = 1.0 - t * t
+    let drift = tension - 0.43
+    let q = t + 0.164 * s + 0.062 * std.f64.sin(5.0 * t - 2.7 * s)
+    let h: f64 = 0.0
+    let offset: f64 = 0.0
+    if mode == 1 {
+        h = 0.265 * std.f64.sin(5.4 * t + 2.6 * s + drift)
+        h += 0.145 * std.f64.sin(9.8 * t - 2.9 * s) + 0.041 * std.f64.cos(16.8 * t + 2.3 * s)
+        offset = 0.098 * std.f64.cos(6.9 * t + 3.4 * s)
+    } else {
+        let a = 7.7 * q + 2.4 * s + 1.44 * std.f64.sin(4.7 * t - 1.71 * s) + drift * s
+        if mode == 2 {
+            let w = std.f64.cos(1.43 * s + 2.4 * t)
+            h = 0.2 * std.f64.cos(12.7 * t - 2.8 * s + 1.2 * w)
+            h += 0.12 * std.f64.cos(a + 0.22) + 0.076 * std.f64.sin(5.7 * t + 3.9 * s)
+            offset = 0.052 * std.f64.sin(a + 2.8 * s)
+        } else {
+            h = 0.44 * silk_peak((q + 0.26) * 5.2) - 0.248 * silk_peak((t - 0.127 - 0.13 * s) * 4.1)
+            h += 0.133 * std.f64.sin(a - 0.7) + 0.087 * std.f64.cos(12.1 * t + 2.18 * s)
+            h += 0.088 * s + 0.034 * std.f64.sin(20.3 * q - s * 3.7)
+            offset = 0.10 * std.f64.cos(a + 0.37) + 0.044 * std.f64.sin(8.4 * q - 2.1 * s)
+        }
+    }
+    let back = silk_peak((s + 0.66) * 5.5)
+    h += back * (0.107 * std.f64.sin(11.0 * t - 3.2 * s) + 0.074 * std.f64.cos(16.8 * q - 1.9))
+    offset += 0.065 * back * std.f64.sin(14.9 * t + 2.3 * s)
+    h *= env
+    let horizontal = u + offset * env
+    return SilkKnot { horizontal, height: h, envelope: env, offset: s * 1.24, power }
+}
+
+priv fn silk_warp(b: Rect, p: SilkKnot, x: f64, y: f64, wave: f64, energy: f64, tension: f64, decay: f64) -> Pair {
+    let h = p.height
+    let horizontal = p.horizontal
+    let env = p.envelope
+    if energy > 0.0 {
+        let dist = 2.0 * horizontal - 1.0 - x
+        let weight = silk_peak(dist / (0.19 + 0.15 * decay))
+        let phase = 15.0 * (dist * dist + 0.0025).sqrt() - wave * (7.5 + tension * 13.0)
+        h += energy * (0.14 * std.f64.cos(phase + p.offset) * env + weight * (0.38 * y - 0.6 * h))
+    }
+    let dy = h / (1.0 + 10.0 * h * h * h * h).sqrt()
+    return Pair { x: b.x + b.w * horizontal, y: b.y + b.h * (0.50 + dy) }
+}
+
+priv fn silk_mark(mut pixels: [u32], w: u64, x: f64, y: f64, power: f64) {
+    let ix = x.floor()
+    let iy = y.floor()
+    let offset = iy.to_u64() * w + ix.to_u64()
+    let dx = x - ix
+    let dy = y - iy
+    let a = power * (1.0 - dy)
+    let b = power * dy
+    pixels[offset] += (a * (1.0 - dx)).to_u32()
+    pixels[offset + 1] += (a * dx).to_u32()
+    pixels[offset + w] += (b * (1.0 - dx)).to_u32()
+    pixels[offset + w + 1] += (b * dx).to_u32()
+}
+
+priv fn silk_ch(n: f64) -> u32 {
+    return std.num.clamp(n, 0.0, 255.0).to_u32()
+}
+
+priv fn silk_color(mode: u64, t: f64) -> u32 {
+    let r = 11.0 + 1.74 * t
+    let g = 11.0 + t * (0.279 + t * 0.00101)
+    let b = 14.0 + t * (0.156 + t * 0.00070)
+    if mode == 1 {
+        r = 11.0 + t * (0.15 + t * 0.00105)
+        g = 11.0 + 1.54 * t
+        b = 14.0 + 1.38 * t
+    }
+    if mode == 2 {
+        g = 11.0 + 0.73 * t
+        b = 14.0 + t * (0.075 + t * 0.00076)
+    }
+    return 0xff000000 | (silk_ch(r) << 16) | (silk_ch(g) << 8) | silk_ch(b)
+}
+
+// Core Graphics borrows the packed BGRA storage until the image and bitmap
+// have both been released. The backing array stays owned by the caller.
+
+priv fn silk_buffer(c: Id, b: Rect, mut buf: [u32], w: u64, h: u64) needs { Kit } {
+    let space = Kit.silk_space(c)
+    let rgb = space ?? Kit.silk_rgb()
+    defer { if space is .None { Kit.silk_free_rgb(rgb) } }
+    let .Some(bm) = Kit.silk_bitmap(mut buf, w, h, 8, 4 * w, rgb, 0x2002) else { return }
+    defer Kit.silk_free_bitmap(bm)
+    let .Some(img) = Kit.silk_image(bm) else { return }
+    defer Kit.silk_free_image(img)
+    Kit.save(c)
+    Kit.silk_blend(c, 17)
+    Kit.silk_blit(c, b, img)
+    Kit.restore(c)
+}
+
+priv fn silk_point(b: Rect, mode: u64, x: f64, y: f64, wave: f64, energy: f64, tension: f64, decay: f64, u: f64, v: f64) -> Pair {
+    let knot = silk_base(mode, tension, u, v, 0.0)
+    return silk_warp(b, knot, x, y, wave, energy, tension, decay)
+}
+
+priv fn silk_prepare(mut cache: SilkCache, mode: u64, tension: f64) {
+    if !cache.knots.is_empty() && cache.mode == mode && cache.tension == tension { return }
+    cache.knots.clear()
+    cache.idle_width = 0
+    cache.palette.clear()
+    for i in 0..640 { cache.palette.push(silk_color(mode, i.to_f64())) }
+    for i in 0..SILK_STRANDS {
+        let v = i.to_f64() / (SILK_STRANDS - 1).to_f64()
+        let strength = 0.5 + 0.5 * std.f64.cos(v * 18.8 + 0.7)
+        let bright = 65.0 + 152.0 * strength * strength + 42.0 * std.f64.sin(i.to_f64() * 2.74)
+        let flicker = 7.3 * v + 1.3 * std.f64.sin(14.0 * v)
+        for j in 0..=SILK_STEPS {
+            let u = j.to_f64() / SILK_STEPS.to_f64()
+            let edge = 4.0 * u * (1.0 - u)
+            let ember = std.f64.cos(24.0 * u + flicker)
+            let power = (bright + 10.0) * edge * edge * (0.76 + 0.55 * ember)
+            cache.knots.push(silk_base(mode, tension, u, v, power))
+        }
+    }
+    cache.mode = mode
+    cache.tension = tension
+}
+
+priv fn silk(c: Id, b: Rect, mode: u64, x: f64, y: f64, wave: f64, energy: f64, tension: f64, decay: f64, mut cache: SilkCache) needs { Kit } {
+    if b.w < 1.0 || b.h < 1.0 { return }
+    let w = std.num.clamp((b.w * 2.0).floor(), 16.0, 3584.0).to_u64()
+    let h = std.num.clamp((b.h * 2.0).floor(), 16.0, 2048.0).to_u64()
+    silk_raster(w, h, mode, x, y, wave, energy, tension, decay, mut cache)
+    let packed = cache.data.items.slice_mut(0, w * h)
+    silk_buffer(c, b, mut packed, w, h)
+}
+
+priv fn silk_raster(w: u64, h: u64, mode: u64, x: f64, y: f64, wave: f64, energy: f64, tension: f64, decay: f64, mut cache: SilkCache) {
+    silk_prepare(mut cache, mode, tension)
+    // Before the next strike, pointer motion alone leaves the cloth intact.
+    if energy <= 0.0 && cache.idle_width == w && cache.idle_height == h {
+        return
+    }
+    cache.idle_width = if energy <= 0.0 { w } else { 0 }
+    cache.idle_height = h
+    if cache.data.len() < w * h {
+        cache.data = Vec.filled<u32>(w * h, 0)
+    } else {
+        for i in 0..(w * h) { cache.data[i] = 0 }
+    }
+    let pixels = cache.data.items.slice_mut(0, w * h)
+    let palette = cache.palette.view_of()
+    let knots = cache.knots.view_of()
+    // Diffuse light on a coarse grid padded for bilinear sampling.
+    let gw = w / 16 + 4
+    let gh = h / 16 + 4
+    let radiance = Vec.filled<u32>(gw * gh, 0)
+    let haze = radiance.items.slice_mut(0, gw * gh)
+    let area = row(1.0, 1.0, w.to_f64() - 3.0, h.to_f64() - 3.0)
+    for i in 0..SILK_STRANDS {
+        let begin = i * (SILK_STEPS + 1)
+        let last = silk_warp(area, knots[begin], x, y, wave, energy, tension, decay)
+        for j in 1..=SILK_STEPS {
+            let k = knots[begin + j]
+            let p = silk_warp(area, k, x, y, wave, energy, tension, decay)
+            let power = k.power
+            let dx = p.x - last.x
+            let dy = last.y - p.y
+            let length = (dx * dx + dy * dy).sqrt()
+            let steps = std.num.max(dx.abs(), dy.abs()).floor().to_u64() + 1
+            let dt = 1.0 / steps.to_f64()
+            silk_mark(mut haze, gw, 1.0 + p.x / 16.0, 1.0 + (h.to_f64() - p.y) / 16.0, power * length * 0.25)
+            // Every weighted pixel increment would round down to zero.
+            if power < 1.0 {
+                last = p
+                continue
+            }
+            for k in 0..steps {
+                let f = k.to_f64() * dt
+                silk_mark(mut pixels, w, last.x + dx * f, h.to_f64() - last.y + dy * f, power)
+            }
+            last = p
+        }
+    }
+    for pass in 0..6 {
+        for k in (gw + 1)..(gw * (gh - 1)) {
+            haze[k] = (haze[k] * 2 + haze[k - 1] + haze[k + 1] + haze[k + gw] + haze[k - gw]) / 6
+        }
+    }
+    for yy in 0..h {
+        let j = (1 + yy / 16) * gw + 1
+        let t = (yy % 16).to_u32()
+        let distance_to_edge = std.num.min(yy, h - yy - 1)
+        let fade = std.num.min((distance_to_edge * 4096 / h).to_u32(), 256)
+        for xx in 0..(1 + w / 16) {
+            let k = j + xx
+            let a = (haze[k] * (16 - t) + haze[k + gw] * t) >> 4
+            let d = (haze[k + 1] * (16 - t) + haze[k + 1 + gw] * t) >> 4
+            let first = a * fade >> 8
+            let next = d * fade >> 8
+            let edge = std.num.min(w, xx * 16 + 16)
+            // The blend is monotonic. If both endpoints fall in the same
+            // bucket, every interpolated value must quantize to that level.
+            if (first >> 7) == (next >> 7) {
+                let glow = first >> 7
+                for px in (xx * 16)..edge {
+                    let i = yy * w + px
+                    let level = pixels[i] + glow
+                    pixels[i] = palette[if level < 640 { level.to_u64() } else { 639 }]
+                }
+                continue
+            }
+            for px in (xx * 16)..edge {
+                let t0 = (px % 16).to_u32()
+                let i = yy * w + px
+                let level = pixels[i] + ((first * (16 - t0) + next * t0) >> 11)
+                pixels[i] = palette[if level < 640 { level.to_u64() } else { 639 }]
+            }
+        }
+    }
+}

@@ -1,0 +1,93 @@
+namespace bloodsynth
+
+priv fn delivery_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  delivery endurance WORKDIR          Verify 4 hours in temporary batches (~29 GB total writes)\n")?
+    std.sys.Stdio.write_out("  delivery check EDIT.json [--collect]    Validate signed 48 kHz timing, rights, media and sizes\n")?
+    std.sys.Stdio.write_out("  delivery print EDIT.json NEW_DIR [--budget BYTES]    Verified masters, dry and room WAVs\n")?
+    std.sys.Stdio.write_out("  delivery collect EDIT.json NEW_DIR [--budget BYTES]  Also copy authorized editable sources\n")?
+    std.sys.Stdio.write_out("  delivery verify DIR                   Reopen and validate the whole delivery\n")?
+    std.sys.Stdio.write_out("  delivery transfer DIR NEW_DIR         Stage and verify an offline copy before publication\n")?
+    std.sys.Stdio.write_out("  delivery excerpt DIR BUS FIRST LENGTH NEW.wav    Extract a delivered master, dry or room region\n")?
+    std.sys.Stdio.write_out("    Paths in EDIT.json are absolute or relative to the edit file. See docs/Delivery.md\n")?
+}
+
+priv fn load_delivery(path: str) -> session.Delivery needs { std.sys.Fs } fails { session.DeliveryError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 33554432) ?? fail .MissingMedia
+    let text = raw.to_str() ?? fail .Invalid
+    let d = std.json.decode<session.Delivery>(text) ?? fail .Invalid
+    let resolved = std.sys.Fs.resolve(path) ?? fail .MissingMedia
+    let parent = std.path.parent(resolved) ?? fail .Invalid
+    for c in mut d.clips { c.file = delivery_path(parent, c.file)? }
+    for c in mut d.extras { c.file = delivery_path(parent, c.file)? }
+    d
+}
+
+priv fn delivery_path(parent: str, leaf: str) -> str needs { std.sys.Fs } fails { session.DeliveryError } {
+    if leaf.is_empty() || leaf.contains("\u{0}") || leaf.starts_with("//") { fail .Invalid }
+    if leaf.starts_with("/") { return leaf.clone() }
+    if leaf == ".." || leaf.starts_with("../") || std.path.normalize(leaf) != leaf { fail .Invalid }
+    let candidate = std.path.join(parent, leaf)
+    let actual = std.sys.Fs.resolve(candidate) ?? fail .MissingMedia
+    if actual != candidate { fail .Invalid }
+    candidate
+}
+
+priv fn delivery_command(args: Vec<str>) -> str needs { std.sys.Fs } fails { session.DeliveryError } {
+    let n = args.len()
+    if n < 3 { fail .Invalid }
+    let op = args[1]
+    if op == "verify" && n == 3 { return std.json.encode_pretty(session.verify_delivery(args[2])?) }
+    if op == "transfer" && n == 4 {
+        return std.json.encode_pretty(session.transfer_delivery(args[2], args[3])?)
+    }
+    if op == "excerpt" && n == 7 {
+        let first = std.num.parse_u64(args[4]) ?? fail .Range
+        let length = std.num.parse_u64(args[5]) ?? fail .Range
+        let wave = session.delivery_excerpt(args[2], args[3], first, length)?
+        pcm_save(args[6], wave.view_of()) catch { err => {
+            if err.kind == .Exists { fail .Exists }
+            fail .Io
+        } }
+        return "Extracted $length verified frames starting at $first."
+    }
+    if op == "check" && (n == 3 || (n == 4 && args[3] == "--collect")) {
+        let d = load_delivery(args[2])?
+        return std.json.encode_pretty(session.check_delivery(d, n == 4)?)
+    }
+    if (op != "print" && op != "collect") || (n != 4 && n != 6) { fail .Invalid }
+    let collect = op == "collect"
+    let d = load_delivery(args[2])?
+    if n == 6 {
+        if args[4] != "--budget" { fail .Invalid }
+        let bytes = std.num.parse_u64(args[5]) ?? fail .Invalid
+        return std.json.encode_pretty(session.deliver_with_budget(d, args[3], collect, bytes)?)
+    }
+    std.json.encode_pretty(session.deliver(d, args[3], collect)?)
+}
+
+priv fn delivery_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 1 || args[1] == "--help" { delivery_help()?; return 0u8 }
+    let report = delivery_dispatch(args) catch { err => {
+        let hint = match err {
+            .MissingRights => "Set rights on every clip. Collect accepts owned or collect."
+            .MissingMedia => "Check local source paths and permissions."
+            .ChangedMedia => "A source differs from the pinned file."
+            .SourceFormat => "Supply stereo PCM or float WAV at 48000 Hz."
+            .Clipping => "Reduce clip gain or disable the integer BWF mirrors."
+            .Exists => "Choose a fresh destination. The prior project was preserved."
+            .DiskFull => "Check free space and the optional media budget."
+            .Pending => "Verify the destination before retrying."
+            .Corrupt => "Verification failed. Preserve the original and use a new destination."
+            _ => "See delivery --help and docs/Delivery.md."
+        }
+        std.sys.Stdio.eprintln("Delivery failed (${std.text.show(err)}). $hint")
+        return 2u8
+    } }
+    std.sys.Stdio.write_out("$report\n")?
+    0u8
+}
+
+priv fn delivery_dispatch(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { session.DeliveryError } {
+    if args.len() == 3 && args[1] == "endurance" { return delivery_endurance(args[2])? }
+    delivery_command(args)?
+}

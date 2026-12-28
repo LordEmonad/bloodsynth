@@ -1,0 +1,249 @@
+namespace engine
+
+@derive(Copy)
+priv struct Stereo { l: f64 = 0.0, r: f64 = 0.0 }
+
+priv fn scale_pair(x: Stereo, k: f64) -> Stereo { Stereo { l: x.l * k, r: x.r * k } }
+priv fn sum_pair(a: Stereo, b: Stereo) -> Stereo { Stereo { l: a.l + b.l, r: a.r + b.r } }
+priv fn blend_pair(a: Stereo, b: Stereo, u: f64) -> Stereo {
+    sum_pair(scale_pair(a, 1.0 - u), scale_pair(b, u))
+}
+
+priv struct FilterCell {
+    legacy: bool
+    u: Stereo = Stereo {}
+    v: Stereo = Stereo {}
+    peak: f64 = 0.0
+    primed: bool = false
+    c: f64 = 0.0
+    q: f64 = 0.0
+    taps: Vec<f64> = []
+}
+
+priv fn filter_cell(n: Node, legacy: bool) -> FilterCell {
+    let s = FilterCell { legacy }
+    if n.op == .Mask || n.op == .DynamicEq {
+        let w = 6.283185307179586 * n.hz / 48000.0
+        if n.op == .Mask && !n.bypass {
+            // Even, Hann-windowed cosine with unity response at the requested
+            // center. Add/subtract this band from the 64-frame delayed input.
+            let norm = 0.0
+            for j in 0..129 {
+                let t = j.to_f64() - 64.0
+                let tone = std.f64.cos(w * t)
+                let coefficient = tone * (0.5 + 0.5 * std.f64.cos(3.141592653589793 * t / 64.0))
+                norm += coefficient * tone
+                s.taps.push(coefficient)
+            }
+            if !legacy && n.hz >= 540.0 { norm = center_band(mut s.taps, w) }
+            for tap in mut s.taps { tap /= norm }
+        }
+        s.c = std.f64.cos(w)
+        s.q = std.f64.sin(w) / (if !legacy && n.op == .Mask { 4.5 } else { 3.0 })
+    } else if n.op == .Room && !legacy {
+        for delay in ROOM_DELAYS { s.taps.push(std.f64.pow(0.001, delay.to_f64() / 60000.0)) }
+    } else if n.op == .Motion {
+        s.c = 1.0 - std.f64.exp(-6.283185307179586 * (250.0 + 10000.0 * (1.0 - n.occlusion)) / 48000.0)
+    } else if n.op == .LoFi { s.c = std.f64.exp2(n.value - 1.0) }
+    s
+}
+
+priv fn delay_pair(mut bank: [Stereo], area: Span, t: u64, value: Stereo) -> Stereo {
+    if area.count == 0 { return value }
+    let index = area.base + t % area.count
+    let old = bank[index]
+    bank[index] = value
+    old
+}
+
+priv fn lookback(bank: [Stereo], area: Span, t: u64, offset: u64) -> Stereo {
+    bank[area.base + (t + area.count - offset) % area.count]
+}
+
+priv fn masked(n: Node, mut s: FilterCell, mut bank: [Stereo], area: Span, t: u64, input: Stereo) -> Stereo {
+    bank[area.base + t % area.count] = input
+    let dry = lookback(bank, area, t, 64)
+    if n.bypass || n.value == 0.0 { return dry }
+    if !s.legacy && n.hz < 540.0 { return sum_pair(dry, scale_pair(selected_band(mut s, dry), n.value)) }
+    let band = Stereo {}
+    for i in 0..129 {
+        let x = lookback(bank, area, t, i)
+        band = sum_pair(band, scale_pair(x, s.taps[i]))
+    }
+    if !s.legacy && n.hz < 900.0 { band = blend_pair(selected_band(mut s, dry), band, (n.hz - 540.0) / 360.0) }
+    sum_pair(dry, scale_pair(band, n.value))
+}
+
+priv fn detector(mut s: FilterCell, x: Stereo) -> f64 {
+    let v = std.num.max(x.l.abs(), x.r.abs())
+    let release = if s.legacy { 0.0008 } else { 0.00025 + 0.00055 * (1.0 - std.num.min(1.0, s.peak)) }
+    s.peak += (v - s.peak) * (if v > s.peak { 0.25 } else { release })
+    s.peak
+}
+
+// Linked gain reduction with a 4:1 slope above the threshold.
+priv fn reduction(peak: f64, threshold: f64, legacy: bool) -> f64 {
+    if !legacy && peak > threshold * 0.7079457843841379 && peak < threshold * 1.4125375446227544 {
+        let width = 0.6907755278982137
+        let knee = std.f64.ln(peak / threshold) + 0.5 * width
+        return std.f64.exp(-0.375 * knee * knee / width)
+    }
+    if peak <= threshold { 1.0 } else { std.f64.pow(threshold / peak, 0.75) }
+}
+
+priv fn selected_band(mut s: FilterCell, x: Stereo) -> Stereo {
+    // Transposed direct form II bandpass. The envelope follows only this band.
+    let y = scale_pair(sum_pair(scale_pair(x, s.q), s.u), 1.0 / (1.0 + s.q))
+    s.u = sum_pair(scale_pair(y, 2.0 * s.c), s.v)
+    s.v = sum_pair(scale_pair(x, -s.q), scale_pair(y, s.q - 1.0))
+    y
+}
+
+priv fn dynamic_band(n: Node, mut s: FilterCell, x: Stereo) -> Stereo {
+    let y = selected_band(mut s, x)
+    let peak = detector(mut s, y)
+    sum_pair(x, scale_pair(y, n.value * (reduction(peak, 0.1, s.legacy) - 1.0)))
+}
+
+priv fn perspective(n: Node, mut s: FilterCell, mut bank: [Stereo], area: Span, t: u64, x: Stereo) -> Stereo {
+    let u = if n.samples == 0 { 0.0 } else { std.num.min(t, n.samples).to_f64() / n.samples.to_f64() }
+    let d = n.value * (1.0 - u) + n.to_metres * u
+    let pan = n.pan * (1.0 - u) + n.to_pan * u
+    let distance = d * 48000.0 / 343.0
+    let nearest = std.f64.round(distance)
+    if (distance - nearest).abs() < 1.0e-9 { distance = nearest }
+    let at = distance.to_u64()
+    bank[area.base + t % area.count] = x
+    let y = blend_pair(lookback(bank, area, t, at), lookback(bank, area, t, at + 1), distance - at.to_f64())
+    s.u = blend_pair(s.u, y, s.c)
+    let z = blend_pair(y, s.u, n.occlusion)
+    let level = (1.0 - 0.60 * n.occlusion) / (1.0 + d)
+    Stereo { l: z.l * level * (1.0 - pan).sqrt(), r: z.r * level * (1.0 + pan).sqrt() }
+}
+
+// Two asymmetric early images excite four mutually coupled delay lines.
+// Householder scattering preserves energy before the damped feedback gain.
+priv fn diffuse(n: Node, mut s: FilterCell, mut bank: [Stereo], area: Span, t: u64, x: Stereo) -> Stereo {
+    let early = Span { base: area.base, count: 512 }
+    bank[area.base + t % 512] = x
+    let a = lookback(bank, early, t, 193)
+    let b = lookback(bank, early, t, 307)
+    let echoes = Stereo { l: 0.34 * a.l + 0.13 * b.r, r: 0.12 * a.l + 0.37 * b.r }
+    let sizes: [u64; 4] = [817, 1171, 1601, 2017]
+    let ix: [u64; 4] = [0; 4]
+    let start = area.base + 512
+    let sum = Stereo {}
+    for j in 0..4 {
+        ix[j] = start + t % sizes[j]
+        start += sizes[j]
+        sum = sum_pair(sum, bank[ix[j]])
+    }
+    let mix = scale_pair(sum, 0.5)
+    s.u = blend_pair(s.u, mix, 0.72)
+    for j in 0..4 {
+        let reflected = sum_pair(s.u, scale_pair(bank[ix[j]], -1.0))
+        bank[ix[j]] = sum_pair(scale_pair(x, 0.17), scale_pair(reflected, 0.72))
+    }
+    sum_pair(x, scale_pair(sum_pair(echoes, s.u), n.value))
+}
+
+// A 32-frame direct head, followed by contributions scheduled into future
+// output slots. No artificial block latency, including for tap zero.
+priv fn convolution(ir: [f32], mut bank: [Stereo], area: Span, t: u64, x: Stereo) -> Stereo {
+    let count = ir.len / 2
+    let head = Span { base: area.base, count: 32 }
+    bank[area.base + t % 32] = x
+    let tail = area.base + 32
+    let ix = tail + t % count
+    let y = bank[ix]
+    bank[ix] = Stereo {}
+    for k in 0..std.num.min(32u64, count) {
+        let h = lookback(bank, head, t, k)
+        y.l += h.l * ir[k * 2].to_f64()
+        y.r += h.r * ir[k * 2 + 1].to_f64()
+    }
+    if count > 32 {
+        for k in 32..count {
+            let at = tail + (t + k) % count
+            bank[at].l += x.l * ir[k * 2].to_f64()
+            bank[at].r += x.r * ir[k * 2 + 1].to_f64()
+        }
+    }
+    y
+}
+
+priv fn process_node(n: Node, mut s: FilterCell, mut bank: [Stereo], area: Span,
+    t: u64, x: Stereo, key: Stereo, ir: [f32]) -> Stereo
+{
+    if n.op == .Delay { return delay_pair(mut bank, area, t, x) }
+    if n.op == .Mask { return masked(n, mut s, mut bank, area, t, x) }
+    if n.bypass { return x }
+    match n.op {
+        .Input | .Delay | .Mask => x
+        .Gain => scale_pair(x, n.value)
+        .Mix => sum_pair(x, scale_pair(key, n.value))
+        .Feedback => scale_pair(bank[area.base + t % area.count], n.value)
+        .Envelope => {
+            let v = detector(mut s, x)
+            Stereo { l: v, r: v }
+        }
+        .Compressor => scale_pair(x, 1.0 + n.value * (reduction(key.l, 0.1, s.legacy) - 1.0))
+        .DynamicEq => dynamic_band(n, mut s, x)
+        .Saturate => {
+            if !s.legacy { return filtered_drive(n, mut s, x) }
+            let drive = 1.0 + 7.0 * n.value
+            let clipped = Stereo { l: std.f64.tanh(x.l * drive), r: std.f64.tanh(x.r * drive) }
+            blend_pair(x, clipped, n.value)
+        }
+        .LoFi => {
+            if t % std.num.max(n.samples, 1u64) == 0 {
+                s.u = Stereo { l: std.f64.round(x.l * s.c) / s.c, r: std.f64.round(x.r * s.c) / s.c }
+            }
+            s.u
+        }
+        .Motion => if s.legacy { perspective(n, mut s, mut bank, area, t, x) } else { travel(n, mut s, mut bank, area, t, x) }
+        .Room => if s.legacy { diffuse(n, mut s, mut bank, area, t, x) } else { stereo_room(n, s, mut bank, area, t, x) }
+        .Convolve => convolution(ir, mut bank, area, t, x)
+    }
+}
+
+priv fn graph_tick(mut p: SignalPlan, input: Stereo) -> Stereo {
+    let t = p.cursor
+    let bank = p.bank.items.slice_mut(0, p.bank.len())
+    for step in p.steps {
+        let index = step.index
+        let n = p.nodes[index]
+        if n.op == .Input { p.outputs[index] = input; continue }
+        let x = delay_pair(mut bank, step.left, t, p.outputs[n.a])
+        let key = delay_pair(mut bank, step.right, t, p.outputs[n.b])
+        let phase = if n.op == .Motion || n.op == .LoFi { t - std.num.min(t, step.age) } else { t }
+        let out = process_node(n, mut p.cells[index], mut bank, step.state, phase, x, key, p.response.view_of())
+        // Bound recurrent paths even for deliberately unstable user gains.
+        p.outputs[index] = Stereo { l: std.num.clamp(out.l, -3.4028234663852886e38, 3.4028234663852886e38), r: std.num.clamp(out.r, -3.4028234663852886e38, 3.4028234663852886e38) }
+    }
+    for step in p.steps {
+        let n = p.nodes[step.index]
+        if n.op == .Feedback { bank[step.state.base + t % step.state.count] = p.outputs[n.a] }
+    }
+    p.cursor += 1
+    p.outputs[p.output]
+}
+
+priv fn valid_stereo(input: [f32]) -> bool {
+    if input.len % 2 != 0 { return false }
+    for x in input { if !x.is_finite() { return false } }
+    true
+}
+
+/// No edits or allocations here. A rejected block leaves the timeline and
+/// output untouched. Non-neutral timeline transforms require graph_render.
+pub fn SignalPlan.block(mut p: SignalPlan, input: [f32], mut output: [f32]) -> bool {
+    if p.offline || input.len != output.len || !valid_stereo(input) ||
+        p.cursor > std.u64.MAX - 1000000 - input.len / 2 { return false }
+    for i in 0..(input.len / 2) {
+        let v = graph_tick(mut p, Stereo { l: input[2 * i].to_f64(), r: input[2 * i + 1].to_f64() })
+        output[2 * i] = v.l.to_f32()
+        output[2 * i + 1] = v.r.to_f32()
+    }
+    true
+}

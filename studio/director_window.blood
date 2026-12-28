@@ -1,0 +1,399 @@
+namespace studio
+
+priv fn room_submit(mut d: DirectorRoom, cues: CueDesk, brief: str, now: f64, remote: bool) needs { Kit, std.sys.Fs } {
+    if d.busy { return }
+    if brief.trim().is_empty() || brief.len() > 3000 { d.status = "Describe a sound or an edit in up to 3000 UTF-8 bytes."; return }
+    let r = review_request(d, cues, brief.trim(), remote)
+    let .Some(j) = job_start(r, now) else { d.status = "Director could not start. Check the app and available storage."; return }
+    d.request = r.brief.clone()
+    d.waiting = if !r.provider.is_empty() { "Waiting for ${r.selection}   ·   Measurements only" }
+        else if remote { "Waiting for ${d.provider}…" } else { "Rendering and listening to the layers…" }
+    d.job = .Some(move j)
+    d.busy = true
+    if r.model { d.remote = false; d.picker.active = "" }
+    d.status = ""
+}
+
+priv fn room_poll(mut d: DirectorRoom, now: f64, cancel: bool) -> bool needs { Kit, std.sys.Fs } {
+    let .Some(j) = std.mem.replace(mut d.job, Option<DirectionJob>.None) else { return false }
+    if Kit.director_running(j.task) {
+        let limit = if director_provider(d.picker.active) { 270.0 } else { 90.0 }
+        let stop = (cancel || now > j.start + limit) && !j.cancel
+        if stop { j.cancel = true; d.waiting = "Stopping…"; Kit.director_stop(j.task) }
+        d.job = .Some(move j)
+        return stop
+    }
+    defer job_cleanup(j)
+    d.held = 0
+    d.busy = false
+    d.waiting = ""
+    if !d.picker.pending.is_empty() {
+        picker_finish(mut d.picker, j, j.cancel || cancel)
+        return true
+    }
+    if j.cancel || cancel { d.status = "Stopped. Your takes are unchanged."; return true }
+    if Kit.director_status(j.task) == 0 {
+        if job_read(j.dir) is .Some(take) { review_receive(mut d, move take); return true }
+    }
+    d.status = "Could not read a complete take. Your cues are unchanged."
+    true
+}
+
+priv fn room_key(key: u16, command: bool) -> u64 {
+    if command { return match key { 29 => 48, 36 | 76 => 5, 1 => 45, 6 => 26, 14 => 4, 18 => 2, 20 => 3, 21 => 9, _ => 0 } }
+    match key {
+        53 => 1
+        49 => 6
+        18 => 7
+        19 => 8
+        37 => 11
+        1 => 46
+        35 => 47
+        126 => 12
+        125 => 13
+        15 => 14
+        36 | 76 => 18
+        33 => 50
+        30 => 51
+        _ => 0
+    }
+}
+
+priv fn room_field(win: Id, prompt: str) -> Id needs { Kit } {
+    let field = name_field(Kit.content(win))
+    Kit.accessible_label(field, text_id("Direction"))
+    Kit.accessible_help(field, text_id("Describe a scene, request an edit or ask a question. Press Return for local processing."))
+    Kit.set_font(field, Kit.font(Kit.font_class(), 16.0, 0.12))
+    Kit.placeholder(field, text_id("Describe a sound, refine a layer or ask for feedback…"))
+    Kit.set_text(field, text_id(prompt))
+    Kit.hidden(field, false)
+    field
+}
+
+priv fn room_shortcut(field: Id, win: Id, key: u16) -> bool needs { Kit } {
+    let .Some(v) = Kit.editor(field) else { return false }
+    match key {
+        0 => Kit.director_all(v, win)
+        7 => Kit.director_cut(v, win)
+        8 => Kit.director_copy(v, win)
+        9 => Kit.director_paste(v, win)
+        _ => return false
+    }
+    true
+}
+
+priv fn room_reference(mut d: DirectorRoom) needs { Kit } {
+    if d.reference.is_some() { d.reference = .None; d.status = "Using the brief’s targets"; return }
+    let .Some(s) = source_pick() else { return }
+    let .Some(pcm) = lab_input(s) else { d.status = "Choose a reference up to 60 seconds long."; return }
+    let .Some(m) = ear_measure(pcm.view_of()) else { d.status = "Could not measure that WAV."; return }
+    if m.lufs <= -70.0 { d.status = "The reference is below the loudness gate."; return }
+    d.reference = .Some(director_reference(m))
+    d.status = "Reference loaded locally. Choose Refine to match its measured qualities."
+}
+
+priv fn room_undo(mut d: DirectorRoom, mut c: CueDesk) {
+    if d.applied == 0 || c.undo.is_empty() || d.source != std.json.encode(c.sheet) || d.root != c.root {
+        d.status = "No reversible change to the current sheet."
+        return
+    }
+    cue_undo(mut c)
+    d.applied -= 1
+    d.source = std.json.encode(c.sheet)
+    if d.root != c.root { d.applied = 0; d.takes = []; d.locks = []; d.selected = 0; d.layer = c.selected }
+    d.root = c.root.clone()
+    d.status = "Undone in Cues. Use take to reapply the proposal."
+}
+
+priv fn room_control(mut d: DirectorRoom, mut c: CueDesk, id: u64, now: f64, field: Id) needs { Kit, std.sys.Fs } {
+    if id == 19 {
+        d.picker.open = true
+        let tab = if d.picker.active.is_empty() { 1u64 } else { picker_tab(d.picker.active) }
+        picker_select(mut d.picker, tab)
+        d.held = 0
+        d.hover = 0
+        d.status = ""
+    } else if id == 15 || id == 16 || id == 18 {
+        let text = if id == 15 { "Listen" } else if id == 16 { "Refine" } else { d.prompt.clone() }
+        room_submit(mut d, c, text, now, id == 18 && d.remote)
+    } else if id == 25 { room_reference(mut d) }
+    else if id == 26 { room_undo(mut d, mut c) }
+    else if id == 29 || (id >= 20 && id <= 24) {
+        let examples = ["A colossal mechanical creature waking under a frozen lake", "A heavy airlock sealing in 4 seconds",
+            "A crystal UI notification", "Make it wider", "A wider variation"]
+        if id != 29 { d.prompt = examples[id - 20].clone() }
+        else if !d.takes.is_empty() { d.prompt = d.takes[d.selected].brief.clone() }
+        Kit.set_text(field, text_id(d.prompt))
+        d.status = "Edit the brief or press Return to direct."
+    } else if !d.takes.is_empty() {
+        let n = d.takes.len()
+        let layers = d.takes[d.selected].print.sheet.cues.len()
+        if id == 5 { let _ = review_commit(mut d, mut c) }
+        if id == 11 { review_lock(mut d) }
+        if id == 12 { d.layer = (d.layer + layers - 1) % layers }
+        if id == 13 { d.layer = (d.layer + 1) % layers }
+        if id == 14 { d.review = !d.review; d.scroll = 0 }
+        if d.review && id == 27 && d.scroll > 0 { d.scroll -= 1 }
+        if d.review && id == 28 { d.scroll += 1 }
+        if id >= 30 && id < 30 + n { review_pick(mut d, id - 30) }
+        if id == 50 || id == 51 {
+            let index = (d.selected + (if id == 50 { n - 1 } else { 1 })) % n
+            review_pick(mut d, index)
+        }
+    }
+}
+
+priv fn room_events(app: Id, win: Id, mut d: DirectorRoom, mut c: CueDesk, mut deck: device.Transport) -> u64
+    needs { Kit, std.sys.Fs, device.Output }
+{
+    let panel = export_plane(Kit.content(win), "Director. Space auditions, S solos the selected layer, P loops, 1 and 2 compare. Command S saves editable layers. Up and down select a layer, L locks it. Command Return applies. Escape returns to the previous window.")
+    defer Kit.detach(panel)
+    Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+    defer Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+    let field = room_field(win, d.prompt)
+    defer Kit.detach(field)
+    defer deck.close()
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let width = -1.0
+    let height = -1.0
+    let dirty = true
+    let watch = DeckWatch {}
+    let origin = 0u64
+    let timeline = 0u64
+    if d.takes.is_empty() { room_submit(mut d, c, "Listen", Kit.uptime(clock), false) }
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let now = Kit.uptime(clock)
+        let l = geometry(win, false)
+        let active = Kit.key_window(win)
+        if !active || l.w != width || l.h != height { d.held = 0 }
+        if d.busy && room_poll(mut d, now, false) {
+            if !d.picker.open && d.status.is_empty() && d.prompt.trim() == d.request && Kit.editor(field) is .None {
+                d.prompt = ""
+                Kit.set_text(field, text_id(""))
+            }
+            dirty = true
+        }
+        if deck.active() {
+            let t = deck.progress()
+            d.position = preview_position(origin, t.position, timeline)
+            if !active || deck_done(mut watch, t, now) {
+                deck.close()
+                d.position = 0.0
+                d.solo = false
+                if active && (t.position < t.length || t.error != 0) { d.status = "Preview interrupted" }
+            }
+            dirty = true
+        }
+        if dirty || width != l.w || height != l.h {
+            d.playing = deck.active()
+            Kit.hidden(field, d.picker.open)
+            room_paint(panel, l, d)
+            Kit.frame(field, room_box(l, 17))
+            Kit.update(app)
+            dirty = false
+            width = l.w
+            height = l.h
+        }
+        let delay = if deck.active() { 0.033 } else if d.busy { 0.05 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), delay), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        let command = typ == 10 && (Kit.modifiers(e) & 0x100000) != 0
+        if command && (Kit.key(e) == 13 || Kit.key(e) == 12) { return 0 }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if d.picker.open {
+            if typ == 10 || typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+                let previous = d.hover
+                picker_event(mut d, l, typ, e, now)
+                if typ != 5 || previous != d.hover { dirty = true }
+            } else { Kit.dispatch(app, e) }
+            continue
+        }
+        let id = 0u64
+        if typ == 10 {
+            let key = Kit.key(e)
+            if Kit.editor(field) is .Some(editor) {
+                if command && room_shortcut(field, win, key) { continue }
+                if Kit.marked(editor) || (key != 36 && key != 76 && key != 53 && !(command && key == 1)) { Kit.dispatch(app, e); continue }
+                let _ = Kit.responder(win, .None)
+                if key == 53 { continue }
+            }
+            id = room_key(key, command)
+            if id == 18 && d.busy { continue }
+            if id == 18 && d.remote { d.status = "Click the Send button to confirm this request."; dirty = true; continue }
+            if key == 48 { Kit.select_text(field, win); continue }
+            if Kit.repeat_key(e) && id != 12 && id != 13 { continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let p = Kit.location(e)
+            if !p.x.is_finite() || !p.y.is_finite() { continue }
+            let hit = room_hit(l, p)
+            if export_event(panel, e, typ, hit, d.held, 4) is .Some(first) {
+                d.held = 0
+                d.hover = 0
+                dirty = true
+                if !d.busy && !d.takes.is_empty() {
+                    let t = d.takes[d.selected].print
+                    d.status = drag_print(panel, first, "Take", (try resonance.stereo_wave(t.samples.view_of(), 48000)).ok())
+                }
+                continue
+            }
+            if d.hover != hit {
+                d.hover = hit
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hit == 10 { Kit.cross(k) } else if hit == 0 || hit == 17 { Kit.arrow(k) } else { Kit.hand(k) })
+                dirty = true
+            }
+            if typ == 5 { continue }
+            if typ == 1 {
+                if hit == 0 || hit == 17 { Kit.dispatch(app, e); continue }
+                let _ = Kit.responder(win, .None)
+                d.held = hit
+            }
+            if d.held == 10 && !d.busy {
+                deck.close()
+                d.solo = false
+                let b = room_box(l, 10)
+                d.position = std.num.clamp((p.x - b.x) / b.w, 0.0, 0.99999)
+                dirty = true
+            }
+            if typ == 2 {
+                if hit == d.held && hit != 10 { id = hit }
+                d.held = 0
+            }
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        d.prompt = native_text(Kit.get_text(field))
+        if id <= 3 || id == 48 { return id }
+        dirty = true
+        if d.busy {
+            if id == 18 { let _ = room_poll(mut d, now, true) }
+            continue
+        }
+        if id == 47 {
+            d.looping = !d.looping
+            deck.repeat(d.looping)
+            continue
+        }
+        let running = deck.active()
+        let solo = d.solo
+        deck.close()
+        d.solo = false
+        if solo { d.position = 0.0 }
+        if id == 45 && !d.takes.is_empty() {
+            let sheet = d.takes[d.selected].print.sheet
+            let result = save_layers(sheet, d.root)
+            d.status = layer_receipt(result)
+            if result == 1 {
+                if std.json.encode(sheet) == d.source && c.root == d.root { c.saved = d.source.clone() }
+                d.takes[d.selected].saved = true
+            }
+        } else if id == 46 && !d.takes.is_empty() {
+            if running && solo { continue }
+            let .Some(take) = solo_layer(d.takes[d.selected].print.sheet, d.layer, d.root) else {
+                d.status = "Could not solo this layer. Check the linked WAVs."
+                continue
+            }
+            d.comparing = false
+            origin = take.start
+            timeline = take.frames
+            watch = DeckWatch {}
+            d.solo = deck.play(take.samples.view_of(), d.looping)
+            d.status = if d.solo { "" } else { "Preview unavailable" }
+        } else if id >= 4 && id <= 9 && id != 5 {
+            if d.takes.is_empty() { continue }
+            let t = d.takes[d.selected].print
+            if id == 4 {
+                let .Ok(wav) = try resonance.stereo_wave(t.samples.view_of(), 48000) else { d.status = "Cannot encode this take."; continue }
+                d.status = match save_wav("Take.wav", wav.view_of()) { 1 => "Saved the unattenuated B take.", 2 => "Write failed.", _ => "Cancelled" }
+            } else if id == 9 {
+                let pcm = if d.comparing { t.original.clone() } else { t.samples.clone() }
+                let .Some(scope) = scope_build(move pcm, "Director") else { d.status = "Analysis unavailable"; continue }
+                Kit.hidden(field, true)
+                if !scope_events(app, win, mut scope) { return 0 }
+                Kit.hidden(field, false)
+            } else {
+                if id == 6 && running { d.position = 0.0; continue }
+                if id == 7 || id == 8 {
+                    if t.original.is_empty() { continue }
+                    d.comparing = id == 7
+                    if !running && typ != 10 { continue }
+                }
+                let pcm = review_audio(t, d.comparing)
+                let start = (d.position * (pcm.len() / 2).to_f64()).to_u64() * 2
+                origin = start / 2
+                timeline = pcm.len() / 2
+                watch = DeckWatch {}
+                d.status = ""
+                if !deck.play(pcm.view_of()[start..pcm.len()], d.looping) { d.status = "Preview unavailable" }
+            }
+        } else if id >= 40 && id < 45 && !d.takes.is_empty() {
+            let n = room_rows(l)
+            let layer = d.layer / n * n + id - 40
+            if layer < d.takes[d.selected].print.sheet.cues.len() { d.layer = layer }
+        } else { room_control(mut d, mut c, id, now, field) }
+    }
+    0
+}
+
+priv fn replace_review(d: DirectorRoom) -> bool needs { Kit, std.sys.Fs } {
+    let .Some(alert) = Kit.object_init(Kit.alloc(Kit.alert_class())) else { return false }
+    defer Kit.release(alert)
+    Kit.alert_message(alert, text_id("Cues changed. Save the selected Director layers before clearing the previous auditions?"))
+    let _ = Kit.alert_button(alert, text_id("Cancel"))
+    let _ = Kit.alert_button(alert, text_id("Save layers"))
+    let _ = Kit.alert_button(alert, text_id("Discard auditions"))
+    let answer = Kit.save_modal(alert)
+    if answer != 1001 { return answer == 1002 }
+    let result = save_layers(d.takes[d.selected].print.sheet, d.root)
+    if result > 1 {
+        if Kit.object_init(Kit.alloc(Kit.alert_class())) is .Some(error) {
+            defer Kit.release(error)
+            Kit.alert_message(error, text_id(layer_receipt(result)))
+            let _ = Kit.save_modal(error)
+        }
+    }
+    result == 1
+}
+
+priv fn director_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, std.sys.Env, device.Output } {
+    q.deck.close()
+    let c = std.mem.replace(mut q.desks.session_cues, Option<CueDesk>.None) ?? cue_model()
+    let d = std.mem.replace(mut q.desks.direction, Option<DirectorRoom>.None) ?? DirectorRoom {}
+    let source = std.json.encode(c.sheet)
+    if d.source != source || d.root != c.root {
+        if pending_proposal(d, c) {
+            if !replace_review(d) {
+                q.desks.session_cues = .Some(move c)
+                q.desks.direction = .Some(move d)
+                return true
+            }
+        }
+        d = DirectorRoom { source: source.clone(), root: c.root.clone(), layer: c.selected }
+    }
+    d.provider = director_model_name()
+    let id = room_events(app, win, mut d, mut c, mut q.deck)
+    if d.job is .Some(j) { job_cleanup(j) }
+    d.job = .None
+    d.busy = false
+    d.playing = false
+    d.solo = false
+    d.picker.open = false
+    d.picker.pending = ""
+    if d.picker.active == "audio" { d.picker.active = "" }
+    d.remote = director_provider(d.picker.active)
+    d.held = 0
+    d.hover = 0
+    q.desks.session_cues = .Some(move c)
+    q.desks.direction = .Some(move d)
+    if id == 48 { q.desks.project_ai = true }
+    if id == 2 { return cues_window(app, win, mut q) }
+    if id == 3 {
+        let desk = std.mem.replace(mut q.desks.session_mix, Option<MixDesk>.None) ?? MixDesk {}
+        desk.source = 1
+        q.desks.session_mix = .Some(move desk)
+        return mixdesk_window(app, win, mut q)
+    }
+    id != 0
+}

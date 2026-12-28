@@ -1,0 +1,130 @@
+/// Bounded single-event rendering. Nothing in this file runs on a device thread.
+/// Except for anticipation, the first frame is the cue. The anticipatory ramp
+/// ends at the exclusive right boundary so it can precede an aligned impact.
+namespace cinema
+
+pub fn effect_name(index: u64) -> str {
+    let names = ["Impact", "Riser", "Wood", "Glass", "Metal", "Bell", "Felt", "Clatter",
+        "Friction", "Whoosh", "Latch", "Stamp", "Sub drop", "Tick", "Page", "Key", "Gong",
+        "Bow", "Brass", "Choir", "Bronze", "Drum", "Swell", "Glide", "Sweep", "Harmonic",
+        "Sample hit", "Grain scan", "Tape", "Chorus", "De-click", "Vocoder", "Reflections", "Master"]
+    if index < names.len() { names[index].clone() } else { "" }
+}
+
+@derive(Copy)
+pub struct Hit {
+    pub color: f64 = 0.6
+    pub speed: f64 = 0.4
+    pub span: f64 = 0.5
+    pub pitch: f64 = 0.5
+    pub pan: f64 = 0.5
+    pub seed: u64 = 41
+    pub fit: bool = false
+}
+
+priv fn material(i: u64) -> audio.sfx.ModalMaterial {
+    match i { 2 => .Wood, 3 => .Glass, 4 => .Metal, 5 => .Bell, _ => .Felt }
+}
+
+/// Hit is mono-positioned only when panned. At centre the original stereo
+/// image is untouched. This also preserves a sound's own trajectory.
+pub fn position(mut data: [f32], pan: f64, gain: f64) {
+    let l = (gain * std.f64.sqrt(1.0 - std.num.max(pan, 0.0))).to_f32()
+    let r = (gain * std.f64.sqrt(1.0 + std.num.min(pan, 0.0))).to_f32()
+    for i in 0..(data.len / 2) {
+        data[2 * i] *= l
+        data[2 * i + 1] *= r
+    }
+}
+
+/// Calibrated effects with no native tuning input use the same bandlimited
+/// converter as recording import. For pickups the right edge stays fixed.
+pub fn tune_event(mut data: Vec<f32>, frames: u64, pitch: f64, pickup: bool) {
+    if pitch == 1.0 || frames == 0 || frames > data.len() / 2 ||
+        !pitch.is_finite() || pitch < 0.25 || pitch > 4.0 { return }
+    let rate = (48000.0 * pitch + 0.5).to_u32()
+    let converter = audio.PolyphaseResampler.new(rate, 48000)
+    let extent = audio.resampled_frames(frames, rate, 48000)
+    let count = std.num.min(frames, extent)
+    let dest = if pickup { frames - count } else { 0u64 }
+    let skip = if pickup { extent - count } else { 0u64 }
+    let result = Vec.filled<f32>(data.len(), 0.0)
+    for j in 0..count {
+        let (l, r) = converter.sample_stereo(data.view_of(), 0, frames, skip + j)
+        let edge = if pickup { j } else { count - 1 - j }
+        let gain = std.num.min(1.0, edge.to_f64() / 48.0).to_f32()
+        result[2 * (dest + j)] = l * gain
+        result[2 * (dest + j) + 1] = r * gain
+    }
+    data = move result
+}
+
+pub fn effect(id: u64, frames: u64, h: Hit) -> Option<audio.Buffer> {
+    if id > 25 || frames == 0 || frames > 2880000 { return .None }
+    for v in [h.color, h.speed, h.span, h.pitch, h.pan] {
+        if !v.is_finite() || v < 0.0 || v > 1.0 { return .None }
+    }
+    let span_ms = 45.0 + 2955.0 * h.span * h.span
+    let length = std.num.min(2880000u64, std.num.max(64u64, (span_ms * 48.0).to_u64()))
+    let amount = if h.fit { frames } else { std.num.min(frames, length) }
+    let pitch = std.f64.pow(2.0, 4.0 * h.pitch - 2.0)
+    let hz = 220.0 * pitch
+    let high = 1600.0 + 9600.0 * h.color
+    let low = 90.0 + 260.0 * h.pitch
+    let pan = 2.0 * h.pan - 1.0
+    let intensity = 0.12 + h.color * 0.85
+    let t = audio.sfx.Track.new(audio.frame_to_ns(frames, 48000), 48000)
+    if t.frames() != frames { return .None }
+    t.rng = std.rand.splitmix_word(h.seed, id) | 1
+    if id >= 17 && id <= 21 {
+        let .Some(voice) = ensemble_one(id - 17, hz, std.num.max(64u64, amount), intensity) else { return .None }
+        for i in 0..(amount * 2) { t.samples[i] = voice.samples[i] }
+    } else if id >= 2 && id <= 6 {
+        let roots = [360.0f64, 790.0, 520.0, 330.0, 170.0]
+        t.strike(0, material(id), roots[id - 2] * pitch, span_ms, h.color, 0.0, 0.48)
+    } else {
+        let dur = amount.to_f64() / 48.0
+        let side = (h.speed * 2.0 - 1.0).to_f32()
+        match id {
+            0 => { t.add_cinema_impact(0.0, pitch, -6.0) }
+            1 => { t.add_anticipation_riser(amount.to_f64() / 48000.0, dur / 1000.0, -9.0) }
+            7 => { t.clack(0, 2 + (h.speed * 22.0).to_u32(), dur, 0.0, 0.28) }
+            8 => { t.friction(0, dur, low, high, -side, side, 0.27) }
+            9 => { t.whoosh(0, dur, low, high, -side, side, .Hero) }
+            10 => { t.lock_hit(0, hz * 5.0, 0.0, .Hero) }
+            11 => { t.proof_stamp(0, .Hero) }
+            12 => { t.sub_lock(0, hz * 0.6, 25.0 + 38.0 * h.color, dur, 0.52) }
+            13 => { t.ticker_tick(0, pitch, 0.28) }
+            14 => { t.page_flip(0, 0.0, 0.48) }
+            15 => { t.key_press(0, 0.0, .Hero) }
+            16 => { t.add_bronze_gong(0, 0.28) }
+            22 => {
+                t.add_velvet_swell(0, audio.sfx.VelvetCue { dur_s: dur / 1000.0,
+                    hit_s: dur * (0.16 + 0.65 * h.speed) / 1000.0, bass_level: 0.3, sub_level: 0.36, gong_level: 0.48 * h.color })
+            }
+            23 => { t.glide_tone(0, dur, hz * 0.5, hz * (0.6 + 2.8 * h.color), -side, side, 0.23) }
+            24 => { t.sweep(0, dur, high, low, 1.0 + h.color * 4.0, -side, side, 0.24) }
+            25 => { t.add_harmonic_tick(0.0, hz * 4.0, 0.0, -11.0) }
+            _ => { return .None }
+        }
+    }
+    if id == 1 || id == 7 || id == 11 || (id >= 14 && id <= 16) || id == 22 {
+        tune_event(mut t.samples, if id == 1 { amount } else { frames }, pitch, id == 1)
+    }
+    // Common damping and dynamic shape act even on fixed calibrated cues.
+    let left = 0.0
+    let right = 0.0
+    let cutoff = 0.025 + h.color * 0.965
+    let release = 1.0 - (1.0 - h.span) * 0.00008
+    let gain = 0.46 + 0.54 * h.speed
+    for i in 0..frames {
+        left += cutoff * (t.samples[2 * i].to_f64() - left)
+        right += cutoff * (t.samples[2 * i + 1].to_f64() - right)
+        t.samples[2 * i] = (left * gain).to_f32()
+        t.samples[2 * i + 1] = (right * gain).to_f32()
+        gain *= release
+        if gain < 0.00000000001 { gain = 0.0 }
+    }
+    position(mut t.samples[0..(frames * 2)], pan, 1.0)
+    .Some(t.to_buffer())
+}

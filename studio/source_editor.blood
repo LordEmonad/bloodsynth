@@ -1,0 +1,280 @@
+namespace studio
+
+priv fn source_read(url: Id) -> Option<session.Source> needs { Kit } {
+    if !Kit.is_file(url) { return .None }
+    if Kit.host_of(url) is .Some(h) {
+        let host = native_text(h)
+        if !host.is_empty() && host != "localhost" { return .None }
+    }
+    let .Some(path) = Kit.path_of(url) else { return .None }
+    let .Some(attrs) = Kit.attributes(Kit.files(Kit.files_class()), path, .None) else { return .None }
+    let count = Kit.file_size(attrs)
+    if native_text(Kit.file_type(attrs)) != "NSFileTypeRegular" || count < 44 || count > session.PCM_MAX_BYTES { return .None }
+    let .Some(file) = Kit.reader(Kit.handle_class(), url, .None) else { return .None }
+    let data = Kit.read_bytes(file, count + 1, .None)
+    if !Kit.close_file(file, .None) { return .None }
+    let .Some(bytes) = data else { return .None }
+    if Kit.length(bytes) != count { return .None }
+    let out = Vec.filled<u8>(count, 0)
+    Kit.copy_bytes(bytes, mut out.items.slice_mut(0, count), count)
+    let .Ok(s) = try session.Source.take(move out) else { return .None }
+    s.link_path = native_text(path)
+    .Some(move s)
+}
+
+priv fn source_pick() -> Option<session.Source> needs { Kit } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let .Some(panel) = Kit.open_panel(Kit.open_class()) else { return .None }
+    Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("wav")))
+    if Kit.save_modal(panel) != 1 { return .None }
+    let .Some(url) = Kit.save_url(panel) else { return .None }
+    let result = source_read(url)
+    if result.is_none() {
+        if Kit.object_init(Kit.alloc(Kit.alert_class())) is .Some(alert) {
+            defer Kit.release(alert)
+            Kit.alert_message(alert, text_id("Could not read this file. Choose a stereo PCM or float WAV up to 128 MiB and 16,777,216 frames."))
+            let _ = Kit.save_modal(alert)
+        }
+    }
+    result
+}
+
+priv fn source_stop(mut q: SourceUi) needs { Kit } {
+    if q.sound is .Some(sound) {
+        Kit.set_clip_delegate(sound, .None)
+        let _ = Kit.clip_stop(sound)
+        Kit.release(sound)
+        q.sound = .None
+    }
+    q.progress = 0.0
+}
+
+// The only output request in the editor comes from the explicit Play button.
+priv fn source_play(s: session.Source, mut q: SourceUi, clock: Id) -> bool needs { Kit } {
+    let .Some(wave) = effect_render(s, q.effect) else { return false }
+    let .Some(data) = Kit.save_data(Kit.data_class(), wave.view_of(), wave.len()) else { return false }
+    let .Some(sound) = Kit.clip_data(Kit.alloc(Kit.clip_class()), data) else { return false }
+    if !track_completion(sound) { Kit.release(sound); return false }
+    let peak: f32 = 1.0
+    for b in q.bins {
+        peak = std.num.max(peak, std.num.max(b.left.hi, -b.left.lo))
+        peak = std.num.max(peak, std.num.max(b.right.hi, -b.right.lo))
+    }
+    if q.effect > 0 {
+        let .Ok(rendered) = try session.Source.take(move wave) else { Kit.release(sound); return false }
+        for i in 0..rendered.length() {
+            let sample = rendered.sample(i)
+            peak = std.num.max(peak, std.num.max(sample.left.abs(), sample.right.abs()))
+        }
+    }
+    Kit.source_volume(sound, 0.25 / peak)
+    q.sound = .Some(sound)
+    q.started = Kit.uptime(clock)
+    if !Kit.clip_play(sound) { source_stop(mut q); return false }
+    true
+}
+
+priv fn source_poll(mut q: SourceUi, now: f64, focused: bool) needs { Kit } {
+    let .Some(sound) = q.sound else { return }
+    let elapsed = Kit.source_time(sound)
+    let span = Kit.clip_duration(sound)
+    if !focused || !elapsed.is_finite() || !span.is_finite() || span <= 0.0 || now - q.started > span + 2.0 {
+        source_stop(mut q)
+        return
+    }
+    if Kit.attached(sound, Kit.selector(c"sound:didFinishPlaying:")) is .Some(done) {
+        if !Kit.bool_value(done) { q.message = "Preview interrupted" }
+        source_stop(mut q)
+        return
+    }
+    q.progress = std.num.clamp(elapsed / span, 0.0, 1.0)
+}
+
+priv fn source_key(key: u16, modifiers: u64) -> u64 {
+    if (modifiers & 0x100000) != 0 {
+        return match key { 6 => 6, 0 => 7, 14 => 10, 31 => 11, _ => 0 }
+    }
+    if (modifiers & 0xc0000) != 0 { return 0 }
+    match key {
+        18 => 16
+        19 => 17
+        20 => 18
+        21 => 19
+        23 => 20
+        22 => 21
+        26 => 22
+        35 => 24
+        40 => 23
+        53 => 12
+        15 => 5
+        11 => 8
+        123 => 13
+        124 => 14
+        48 => 15
+        _ => 0
+    }
+}
+
+priv fn source_action(mut s: session.Source, mut q: SourceUi, action: u64, clock: Id) needs { Kit } {
+    let was_playing = q.sound.is_some()
+    source_stop(mut q)
+    q.message = ""
+    if action >= 16 && action <= 22 {
+        q.effect = action - 16
+    } else if action == 9 {
+        if !was_playing && !source_play(s, mut q, clock) { q.message = "Preview unavailable" }
+    } else if action == 10 {
+        let .Some(wave) = effect_render(s, q.effect) else { q.message = "Render unavailable. Try a shorter selection."; return }
+        let status = save_wav("Bloodsynth - ${effect_name(q.effect)}.wav", wave.view_of())
+        if status == 1 { q.message = "Saved stereo float WAV at ${s.rate()} Hz" }
+        if status == 2 { q.message = "Save failed. Choose another path." }
+    } else if action == 11 {
+        if source_pick() is .Some(next) {
+            s = move next
+            q = source_model(s)
+        }
+    } else if action == 15 { q.edge = 3 - q.edge }
+    else {
+        if (try source_edit(mut s, q, action)) is .Err { q.message = "Edit unavailable. Try Undo." }
+    }
+    q.edit = s.state()
+}
+
+priv fn source_run(app: Id, win: Id, mut s: session.Source, surface: u64, mut work: Workspace, library: bool) -> bool needs { Kit, std.sys.Fs, std.sys.Env, device.Output, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe } {
+    let panel = export_plane(Kit.content(win), "Source editor. Drag either trim handle. Tab switches edges, arrows nudge a frame, R reverses, B toggles pan bypass. Keys 1 to 7 select a treatment. Escape closes.")
+    defer Kit.detach(panel)
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let q = source_model(s)
+    if !library { q.effect = work.effect; q.edge = work.edge }
+    defer { if !library { work.effect = q.effect; work.edge = q.edge } }
+    defer source_stop(mut q)
+    let dirty = true
+    let width = -1.0
+    let height = -1.0
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        let card = source_card(l)
+        let focused = Kit.key_window(win)
+        let resized = l.w != width || l.h != height
+        if (resized || !focused) && q.held != 0 {
+            q.held = 0
+            q.edit = s.state()
+            dirty = true
+        }
+        if q.sound.is_some() { source_poll(mut q, Kit.uptime(clock), focused); dirty = true }
+        if dirty || resized {
+            source_paint(panel, l, s, q, surface)
+            Kit.update(app)
+            width = l.w
+            height = l.h
+            dirty = false
+        }
+        let wait = if q.sound.is_some() { 0.033 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), wait), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        let action: u64 = 0
+        if typ == 10 {
+            let id = source_key(Kit.key(e), Kit.modifiers(e))
+            if q.held != 0 && id == 12 { q.held = 0; q.edit = s.state(); dirty = true; continue }
+            if q.held == 0 && (!Kit.repeat_key(e) || id == 13 || id == 14) { action = id }
+        } else if typ == 5 || typ == 1 || typ == 2 || typ == 6 {
+            let p = Kit.location(e)
+            if !p.x.is_finite() || !p.y.is_finite() { continue }
+            let hit = source_hit(card, q, p)
+            if export_event(panel, e, typ, hit, q.held, 10) is .Some(first) {
+                q.held = 0
+                q.hover = 0
+                dirty = true
+                q.message = drag_print(panel, first, "Source", effect_render(s, q.effect))
+                continue
+            }
+            if q.hover != hit {
+                q.hover = hit
+                dirty = true
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hit == 0 { Kit.arrow(k) } else if hit == 3 { Kit.cross(k) }
+                    else if hit <= 4 { Kit.horizontal(k) } else { Kit.hand(k) })
+            }
+            if typ == 1 {
+                q.held = hit
+                if hit >= 1 && hit <= 4 {
+                    source_stop(mut q)
+                    let strip = source_strip(card)
+                    q.anchor = source_at(strip, p.x, q.total)
+                    q.grab = if hit == 1 { p.x - source_x(strip, q.edit.first, q.total) }
+                        else if hit == 2 { p.x - source_x(strip, q.edit.end, q.total) } else { 0.0 }
+                    source_drag(mut q, card, p.x)
+                    dirty = true
+                } else if hit == 0 && !inside(card, p.x, p.y) { Kit.dispatch(app, e) }
+            }
+            if (typ == 6 || typ == 2) && q.held >= 1 && q.held <= 4 {
+                source_drag(mut q, card, p.x)
+                dirty = true
+            }
+            if typ == 2 {
+                if q.held == hit || (q.held >= 1 && q.held <= 4) { action = q.held }
+                q.held = 0
+            }
+        } else { Kit.dispatch(app, e) }
+        if action == 12 { return true }
+        if action == 24 {
+            source_stop(mut q)
+            if !shape_window(app, win, s, q.effect == 5, mut work.source, mut work.desks) { return false }
+            if work.desks.project_ai { return true }
+            dirty = true
+            continue
+        }
+        if action == 23 {
+            source_stop(mut q)
+            q.message = "Saving ${effect_name(q.effect)}…"
+            source_paint(panel, l, s, q, surface)
+            Kit.update(app)
+            source_keep(s, mut q)
+            dirty = true
+            continue
+        }
+        if action != 0 {
+            if action != 9 && action != 10 && action != 15 { q.request = "" }
+            source_action(mut s, mut q, action, clock)
+            dirty = true
+        }
+    }
+    false
+}
+
+priv fn source_editor(app: Id, win: Id, mut clip: Option<session.Source>, mode_index: u64, mut work: Workspace) -> bool
+    needs { Kit, std.sys.Fs, std.sys.Env, device.Output, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
+{
+    if clip.is_none() { clip = source_pick() }
+    let current = std.mem.replace(mut clip, Option<session.Source>.None)
+    let .Some(s) = move current else { return true }
+    let keep = source_run(app, win, mut s, mode_index, mut work, false)
+    clip = .Some(move s)
+    keep
+}
+
+priv fn source_keep(s: session.Source, mut q: SourceUi) needs { Kit, std.sys.Fs, std.sys.Env } {
+    let shelf = make_shelf()
+    refresh_shelf(mut shelf)
+    if !shelf.ready { q.message = shelf.message.clone(); return }
+    if q.request.is_empty() {
+        q.request = "source-${Kit.draw_seed()}-${Kit.draw_seed()}-${Kit.draw_seed()}-${Kit.draw_seed()}"
+        q.expected = shelf.revision
+    }
+    let result = try save_recipe(shelf.home, q.request, q.expected, s, q.effect)
+    if result is .Err(err) {
+        if err == .Stale { q.request = "" }
+        q.message = "Could not save (${std.text.show(err)}). K retries."
+        return
+    }
+    if result is .Ok(rev) {
+        q.request = ""
+        q.message = if s.link_path.is_empty() { "Saved #$rev   ·   Audio only" } else { "Saved #$rev   ·   Print and linked source settings" }
+    }
+}

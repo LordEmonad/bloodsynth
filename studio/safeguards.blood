@@ -1,0 +1,82 @@
+namespace studio
+
+priv fn confirm_loss(message: str, action: str) -> bool needs { Kit } {
+    let .Some(alert) = Kit.object_init(Kit.alloc(Kit.alert_class())) else { return false }
+    defer Kit.release(alert)
+    Kit.alert_message(alert, text_id(message))
+    let _ = Kit.alert_button(alert, text_id("Cancel"))
+    let _ = Kit.alert_button(alert, text_id(action))
+    Kit.save_modal(alert) == 1001
+}
+
+priv fn allow_replacement(s: Studio) -> bool needs { Kit } {
+    if !s.previous.unsaved || !has_take(s) { return true }
+    confirm_loss("Replace the previous unsaved gesture “${s.previous.name}”? To save it first, cancel and press ⌘Z, then ⌘S.", "Replace gesture")
+}
+
+priv fn pending_proposal(d: DirectorRoom, c: CueDesk) -> bool {
+    if d.takes.is_empty() { return false }
+    let t = d.takes[d.selected]
+    if t.saved || t.print.info.action == "critique" { return false }
+    let json = std.json.encode(t.print.sheet)
+    json != c.saved && json != std.json.encode(c.sheet)
+}
+
+priv fn pending_edits(s: Studio, work: Workspace, reserved: bool) -> str {
+    let items = Vec.new<str>()
+    if work.dna.unsaved { items.push("Sound DNA  ·  Save patch") }
+    if work.desks.forge is .Some(f) { if forge_dirty(f) { items.push("Forge patch  ·  Studio → Forge then ⌘S") } }
+    if reserved { items.push("Reserved phrase  ·  K") }
+    if s.take.unsaved || s.kept.unsaved { items.push("Gesture  ·  7 then ⌘S") }
+    if s.previous.unsaved { items.push("Previous gesture  ·  ⌘Z then ⌘S") }
+    if work.desks.session_cues is .Some(c) {
+        if !c.layout.paths.is_empty() && std.json.encode(c.layout) != c.spatial_saved { items.push("Spatial layout  ·  ⌘1 then 3") }
+        if std.json.encode(c.sheet) != c.saved { items.push("Cue sheet  ·  ⌘1 then S") }
+        if work.desks.direction is .Some(d) {
+            if pending_proposal(d, c) { items.push("Selected Director take  ·  ⌘5 then ⌘S") }
+        }
+    }
+    if work.desks.performance.unsaved { items.push("MIDI performance  ·  P then ⌘M") }
+    if work.field.changed { items.push("Gesture patch  ·  P then ⌘S") }
+    if work.source.changed { items.push("Source patch  ·  I then P then ⌘S") }
+    std.text.join(items, "\n")
+}
+
+// Cue sheets use relative leaf names. A successful save must be reopenable
+// with the same media bindings and within the reader's size limit.
+priv fn layer_file(sheet: FoleySheet) -> Option<Vec<u8>> {
+    if !spot_valid(sheet) { return .None }
+    let raw = std.json.encode_pretty(sheet)
+    if raw.len() > 1048576 { raw = std.json.encode(sheet) }
+    if raw.len() > 1048576 { return .None }
+    .Some(std.bytes.of_str(raw))
+}
+
+priv fn save_layers(sheet: FoleySheet, root: str) -> u64 needs { Kit, std.sys.Fs } {
+    let .Some(bytes) = layer_file(sheet) else { return 2 }
+    let .Some(panel) = Kit.save_panel(Kit.save_panel_class()) else { return 2 }
+    Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("json")))
+    Kit.save_name(panel, text_id("Cues.json"))
+    if Kit.save_modal(panel) != 1 { return 0 }
+    let .Some(url) = Kit.save_url(panel) else { return 2 }
+    let .Some(p) = Kit.path_of(url) else { return 2 }
+    let path = native_text(p)
+    let parent = std.path.parent(path) ?? return 2
+    let name = std.path.file_name(path) ?? return 2
+    for cue in sheet.cues {
+        if cue.body.is_empty() { continue }
+        let dest = std.sys.Fs.resolve(parent) ?? return 3
+        let src = std.sys.Fs.resolve(root) ?? return 3
+        if dest != src || name == cue.body || name == cue.edge { return 3 }
+    }
+    write_wav(url, bytes.view_of())
+}
+
+priv fn layer_receipt(result: u64) -> str {
+    match result {
+        1 => "Saved editable layers. Open the JSON in Cues with O."
+        2 => "Could not save the cue sheet. Your edit is unchanged."
+        3 => "Save the JSON beside the linked WAVs, using a separate filename."
+        _ => "Save cancelled"
+    }
+}

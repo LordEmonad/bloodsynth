@@ -1,0 +1,51 @@
+namespace device
+
+priv fn restart_ok(t: Trace) -> bool {
+    t.coherent == 1 && t.muted == 1 && t.energized == 1 && t.nonzero == 0
+        && t.faults == 0 && t.callbacks >= 3 && t.foreign == 1
+        && t.submitted == 1 && t.retired == 1 && t.dropped == 0 && t.cutoff == t.ack
+        && t.cutoff != 0 && t.allocs == 0 && t.copies == 0 && t.late == 0
+}
+
+priv fn restarts(count: u64) -> u8 needs { Output, std.sys.Stdio } fails { std.sys.IoError } {
+    if count < 1 || count > 100 { return 2u8 }
+    std.sys.Stdio.write_out("cycle,opened,open_ns,close_ns,status,pass,${trace_header()}\n")?
+    let result = 0u8
+    for i in 0..count {
+        let h = Live.new()
+        let start = std.perf.now_ns()
+        let opened = h.open_muted()
+        let open_ns = std.perf.now_ns() - start
+        let accepted = false
+        if opened {
+            h.update(i % 3, 0.42, 0.56, -0.25, 0.35, true)
+            accepted = h.pulse(-0.25, 0.35, 0.75)
+            // Startup may outlast the observation window. Confirm that the
+            // callback actually consumed the strike before issuing a cutoff.
+            let queued = std.perf.now_ns()
+            let _ = Output.pause(80_000u32)
+            for _ in 0..270 {
+                let s = h.snapshot()
+                if s.faults > 0 || (s.coherent == 1 && s.retired == 1 && s.energized == 1) { break }
+                if std.perf.now_ns() - queued >= 350_000_000 { break }
+                let _ = Output.pause(1_000u32)
+            }
+            h.damp()
+            for _ in 0..100 {
+                let s = h.snapshot()
+                if s.faults > 0 || (s.coherent == 1 && s.cutoff == s.ack && s.callbacks >= 3 && h.settled()) { break }
+                let _ = Output.pause(1_000u32)
+            }
+        }
+        let t = h.snapshot()
+        let quiet = h.settled()
+        let stop = std.perf.now_ns()
+        h.close()
+        let close_ns = std.perf.now_ns() - stop
+        let pass = opened && accepted && quiet && h.error() == 0 && restart_ok(t)
+        std.sys.Stdio.write_out("${i + 1},$opened,$open_ns,$close_ns,${h.error()},$pass,${t.csv()}\n")?
+        if !pass { result = 1u8 }
+        if !opened || h.error() != 0 { break }
+    }
+    result
+}

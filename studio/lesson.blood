@@ -1,0 +1,88 @@
+namespace studio
+
+// No automatic logging or permission changes. Practice is a local
+// checklist of real input actions. Gesture playback cannot advance it.
+@derive(Copy, Eq)
+priv enum Step { Off, Strike, Slide, Damp, Done, Timeout }
+
+@derive(Copy)
+priv struct Lesson {
+    step: Step = .Off
+    began: f64 = 0.0
+    touched: f64 = 0.0
+    elapsed: f64 = 0.0
+    last: f64 = 0.0
+    distance: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    moving: bool = false
+}
+
+priv fn lesson_active(step: Step) -> bool {
+    step == .Strike || step == .Slide || step == .Damp
+}
+
+priv fn lesson_text(p: Lesson) -> str {
+    match p.step {
+        .Strike => "1 / 3     Click the field or press Space"
+        .Slide => "2 / 3     Keep sliding for one second"
+        .Damp => "3 / 3     Click Damp or press D"
+        .Done => "Complete in ${seconds_text(p.elapsed)}     ·     J exports   H dismisses"
+        .Timeout => "One minute elapsed     ·     J exports   H retries"
+        .Off => ""
+    }
+}
+
+priv fn lesson_start(mut s: Studio, now: f64) {
+    if s.take.recording { return }
+    if s.lesson.step == .Off || s.lesson.step == .Timeout {
+        stop_motion(mut s, now)
+        s.silences += 1
+        s.captured = .None
+        s.focus = false
+        s.attempt_id = ""
+        s.lesson = Lesson { step: .Strike, began: now }
+    } else { s.lesson = Lesson {} }
+    s.notice = ""
+    s.revision += 1
+}
+
+priv fn lesson_tick(mut s: Studio, now: f64) -> bool {
+    if !lesson_active(s.lesson.step) || now < s.lesson.began + 60.0 { return false }
+    s.lesson.step = .Timeout
+    s.revision += 1
+    true
+}
+
+priv fn lesson_input(mut p: Lesson, g: Gesture, now: f64) {
+    if !lesson_active(p.step) { return }
+    if now >= p.began + 60.0 { p.step = .Timeout; return }
+    if !pressed(g) { p.moving = false; return }
+    if p.step == .Strike { p.step = .Slide }
+    if p.step != .Slide { return }
+    if !p.moving || now - p.last > 0.35 {
+        p.touched = now
+        p.moving = true
+        p.distance = 0.0
+    } else {
+        let dx = g.x - p.x
+        let dy = g.y - p.y
+        let d = (dx * dx + dy * dy).sqrt()
+        if d == 0.0 { return }
+        p.distance += d
+        if p.distance >= 0.30 && now - p.touched >= 1.0 { p.step = .Damp }
+    }
+    p.x = g.x
+    p.y = g.y
+    p.last = now
+}
+
+priv fn lesson_damp(mut s: Studio, now: f64) {
+    if lesson_tick(mut s, now) { return }
+    s.lesson.moving = false
+    if s.lesson.step == .Damp {
+        s.lesson.step = .Done
+        s.lesson.elapsed = now - s.lesson.began
+        s.revision += 1
+    }
+}

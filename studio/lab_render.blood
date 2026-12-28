@@ -1,0 +1,160 @@
+namespace studio
+
+pub fn lab_input(s: session.Source) -> Option<Vec<f32>> {
+    let rate = s.rate().to_u64()
+    if s.length() == 0 || s.length() > rate * 60 { return .None }
+    let input = stereo_selection(s)
+    if rate == 48000 { return .Some(move input) }
+    let .Some(bank) = engine.RateBank.offline(s.rate()) else { return .None }
+    let frames = std.num.max(1u64, (s.length() * 48000 + rate / 2) / rate)
+    let pcm = Vec.with_capacity<f32>(frames * 2)
+    for i in 0..frames {
+        let f = bank.frame(input.view_of(), 0, i)
+        pcm.push(f.left)
+        pcm.push(f.right)
+    }
+    .Some(move pcm)
+}
+
+priv fn world_kind(i: u64) -> resonance.World {
+    match i {
+        5 => .Scrape
+        6 => .Roll
+        7 => .Stick
+        8 => .Tear
+        9 => .Break
+        10 => .Engine
+        11 => .Gear
+        12 => .Wind
+        13 => .Water
+        14 => .Fire
+        15 => .Cloud
+        _ => .Creature
+    }
+}
+
+priv fn lab_dry(input: [f32], t: Tone, legacy: bool) -> Option<Vec<f32>> {
+    let raw = if t.residual { resonance.treat(input, 48000, .Residual) ?? return .None }
+        else { [v for v in input] }
+    if t.model == 0 { return .Some(move raw) }
+    if t.model >= 17 { return cinema_dry(raw.view_of(), t) }
+    if legacy && t.model <= 4 { return resonance.performance_legacy(raw.view_of(), 48000, t.note.to_u8(), 0.77, input.len / 2, voice_patch(t)) }
+    if t.model <= 4 { return resonance.performance(raw.view_of(), 48000, t.note.to_u8(), 0.77, input.len / 2, voice_patch(t)) }
+    let p = resonance.Shape {
+        seed: t.seed, motion: t.motion, grain: t.grain, color: t.color, pitch: t.tuning,
+        breath: t.air, voice: t.blend, answer: t.answer, protect: t.protect
+    }
+    if legacy { return (try resonance.world_legacy(raw.view_of(), 48000, world_kind(t.model), p)).ok() }
+    (try resonance.world(raw.view_of(), 48000, world_kind(t.model), p)).ok()
+}
+
+// Gesture gain is linear between points in source time, independent of pitch
+// or stretch. A single held point is a constant gain.
+priv fn apply_stroke(mut dry: Vec<f32>, stroke: Vec<Stroke>) {
+    if stroke.is_empty() { return }
+    let j = 0u64
+    let count = dry.len() / 2
+    for i in 0..count {
+        let t = i.to_f64() / std.num.max(1u64, count - 1).to_f64()
+        while j + 1 < stroke.len() && stroke[j + 1].at <= t { j += 1 }
+        let a = stroke[j]
+        let g = a.gain
+        if j + 1 < stroke.len() && t > a.at {
+            let b = stroke[j + 1]
+            g += (b.gain - a.gain) * (t - a.at) / (b.at - a.at)
+        }
+        dry[2 * i] *= g.to_f32()
+        dry[2 * i + 1] *= g.to_f32()
+    }
+}
+
+// Only the chosen instance changes. Both sides start from the same input,
+// and attack/release ramps are entirely inside the half-open interval.
+priv fn splice_answer(mut b: Vec<f32>, a: Vec<f32>, p: Patch) -> bool {
+    let n = b.len() / 2
+    let lo = std.f64.round(p.first * n.to_f64()).to_u64()
+    let hi = std.f64.round(p.end * n.to_f64()).to_u64()
+    if hi <= lo || hi > n || a.len() != b.len() { return false }
+    let edge = std.num.min(240u64, (hi - lo) / 2)
+    for i in 0..n {
+        if i < lo || i >= hi {
+            b[2 * i] = a[2 * i]
+            b[2 * i + 1] = a[2 * i + 1]
+            continue
+        }
+        let distance = std.num.min(i - lo, hi - 1 - i)
+        if distance >= edge { continue }
+        let x = (distance + 1).to_f64() / (edge + 1).to_f64()
+        let w = (x * x * (3.0 - 2.0 * x)).to_f32()
+        for k in 0..2 {
+            let j = 2 * i + k
+            b[j] = a[j] + w * (b[j] - a[j])
+        }
+    }
+    true
+}
+
+@derive(Copy)
+pub enum Listen { Pin, Draft, Difference, MatchedPin, MatchedDraft }
+
+priv fn lab_print(input: [f32], p: Patch, pin: bool) -> Option<Vec<f32>> {
+    let .Some(dry) = lab_dry(input, if pin { p.pin } else { p.draft }, p.schema == 1) else { return .None }
+    if pin { apply_stroke(mut dry, p.pinned_stroke) } else { apply_stroke(mut dry, p.stroke) }
+    if p.punch && !pin {
+        let .Some(a) = lab_dry(input, p.pin, p.schema == 1) else { return .None }
+        apply_stroke(mut a, p.pinned_stroke)
+        if !splice_answer(mut dry, a, p) { return .None }
+    }
+    let g = shape_plan(if pin && !p.punch { p.pin } else { p.draft })
+    if p.schema == 1 { return (try engine.graph_render_legacy(g, dry.view_of())).ok() }
+    let .Ok(rendered) = try engine.graph_render(g, dry.view_of()) else { return .None }
+    let t = if pin && !p.punch { p.pin } else { p.draft }
+    if t.model != 50 { return .Some(move rendered) }
+    let .Some(master) = cinema.master_preview(rendered.view_of(), (18.0 * t.color - 30.0).to_f32(),
+        (2.0 * t.motion - 3.0).to_f32()) else { return .None }
+    .Some(move master.samples)
+}
+
+priv fn levels(pcm: Vec<f32>) -> (f64, f64) {
+    let peak = 0.0
+    let power = 0.0
+    for v in pcm {
+        peak = std.num.max(peak, v.to_f64().abs())
+        power += v.to_f64() * v.to_f64()
+    }
+    (peak, std.f64.sqrt(power / pcm.len().to_f64()))
+}
+
+pub fn shape_render(input: [f32], p: Patch, mode: Listen) -> Option<Vec<f32>> {
+    if !p.valid() || input.len == 0 || input.len > 5760000 || input.len % 2 != 0 { return .None }
+    if mode is .Pin { return lab_print(input, p, true) }
+    let .Some(b) = lab_print(input, p, false) else { return .None }
+    if mode is .Draft { return .Some(move b) }
+    let .Some(a) = lab_print(input, p, true) else { return .None }
+    if mode is .Difference {
+        let len = std.num.max(a.len(), b.len())
+        let out = Vec.with_capacity<f32>(len)
+        for i in 0..len {
+            let x = if i < a.len() { a[i] } else { 0.0f32 }
+            let y = if i < b.len() { b[i] } else { 0.0f32 }
+            if !(y - x).is_finite() { return .None }
+            out.push(y - x)
+        }
+        return .Some(move out)
+    }
+    // Never boost the quieter side. A silent side remains silent.
+    let (pa, ra) = levels(a)
+    let (pb, rb) = levels(b)
+    let goal = std.num.min(ra, rb)
+    let gain = if mode is .MatchedPin { if goal > 0.0 { goal / ra } else { 1.0 } }
+        else if goal > 0.0 { goal / rb } else { 1.0 }
+    let out = if mode is .MatchedPin { move a } else { move b }
+    let scale = (gain / std.num.max(1.0, std.num.max(pa, pb))).to_f32()
+    for v in mut out { v *= scale }
+    .Some(move out)
+}
+
+pub fn shape_wav(input: [f32], p: Patch, mode: Listen) -> Option<Vec<u8>> {
+    let .Some(out) = shape_render(input, p, mode) else { return .None }
+    (try resonance.stereo_wave(out.view_of(), 48000)).ok()
+}

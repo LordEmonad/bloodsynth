@@ -1,0 +1,102 @@
+namespace studio
+
+priv struct AccountRoute {
+    model: str = ""
+    issue: str = ""
+}
+
+priv fn account_route(accounts: Accounts, provider: str, wanted: str) -> AccountRoute {
+    if !director_provider(provider) { return AccountRoute { issue: "Choose ChatGPT, Claude or Fortytwo." } }
+    let row = account_find(accounts, provider)
+    if !row.note.is_empty() { return AccountRoute { issue: row.note.clone() } }
+    if row.models.is_empty() { return AccountRoute { issue: "Refresh the model list first." } }
+    let name = if wanted.is_empty() { row.models[0].clone() } else { wanted.clone() }
+    if !account_model(provider, name) || !row.models.contains(name) {
+        return AccountRoute { issue: "The selected model is unavailable. Refresh and choose again." }
+    }
+    AccountRoute { model: move name }
+}
+
+priv fn account_resolve(provider: str, wanted: str) -> AccountRoute needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !director_provider(provider) || (!wanted.is_empty() && !account_model(provider, wanted)) {
+        return AccountRoute { issue: "Check your provider and exact model ID." }
+    }
+    let accounts = account_catalog()
+    account_route(accounts, provider, wanted)
+}
+
+priv fn account_prompt(brief: str, sheet: FoleySheet, meter: EarReport, locked: Vec<str>, make: bool,
+    critique: bool, ticket: u64, selected: u64) -> Option<str>
+{
+    if brief.is_empty() || brief.len() > 3000 || brief.contains("\u{0}") || meter.frames != sheet.frames ||
+        (!make && sheet.cues.len() > 64) || (!sheet.cues.is_empty() && !spot_valid(sheet)) ||
+        (sheet.cues.is_empty() && !critique) { return .None }
+    let .Some(controls) = model_controls(sheet, locked, make) else { return .None }
+    let instruction = model_instructions(make, critique, true)
+    let layer = if make || selected >= sheet.cues.len() { 0u64 } else { selected + 1 }
+    let prompt = "$instruction\nTicket $ticket. Full render measurements ${std.json.encode(meter)}."
+    prompt.push("\nCurrent draft controls ${std.json.encode(controls)}. Selected layer $layer (0 means none).")
+    if !make && !critique { prompt.push(" The local engine may already have edited this draft. Preserve precise edits, never change locked layers.") }
+    prompt.push("\nSound design brief ${std.json.encode(brief)}")
+    .Some(move prompt)
+}
+
+priv fn account_events(raw: str) -> Option<str> {
+    if raw.len() > 1048576 { return .None }
+    let answer = ""
+    for line in raw.lines() {
+        if line.trim().is_empty() { continue }
+        let cursor = std.json.Cursor.new(line)
+        let tag = try { cursor.field("type")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if tag == "text" {
+            let part = try { cursor.field("part")?.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+            if answer.len() + part.len() > MODEL_REPLY_LIMIT { return .None }
+            answer.push(part)
+        } else if tag == "step_finish" {
+            let reason = try { cursor.field("part")?.field("reason")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+            if reason != "stop" { return .None }
+        } else if tag == "error" || tag.starts_with("tool") || tag == "permission" { return .None }
+    }
+    let clean = answer.trim()
+    if clean.starts_with("```json") && clean.ends_with("```") && clean.len() >= 10 {
+        return .Some(clean[7..clean.len()-3].trim())
+    }
+    if clean.is_empty() { return .None }
+    .Some(move clean)
+}
+
+priv fn account_run(model: str, prompt: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let exe = account_bin("opencode")
+    if exe.is_empty() { return (false, "Install OpenCode v2. See Director-providers.md.") }
+    let .Some(dir) = account_dir() else { return (false, "Cannot start a private model session.") }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    if model.starts_with("claude-agent/") && !account_claude(dir) {
+        return (false, "Claude requires a Claude Code subscription login. Use Connect.")
+    }
+    let cmd = account_command(exe, dir, model, ["run", "--standalone", "--format", "json", "--archived",
+        "--agent", "bloodsynth-director", "--title", "Bloodsynth direction", "--model", model.clone()])
+    std.sys.timeout(mut cmd, 180000000000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) ?? return (false, "OpenCode did not start.")
+    child.write_all(prompt) catch { std.sys.IoError { .. } => {
+        child.abort()
+        return (false, "The provider closed the request.")
+    } }
+    let out = child.close() ?? return (false, "Provider timed out or stopped. Check the selected account.")
+    if !(out.status is .Code { code: 0 }) {
+        return (false, "Provider request failed. Check sign-in, credits and model availability.")
+    }
+    let .Some(answer) = account_events(out.stdout) else { return (false, "Provider returned no usable text. Check your model and credits.") }
+    (true, move answer)
+}
+
+priv fn account_propose(model: str, brief: str, sheet: FoleySheet, report: EarReport, locked: Vec<str>,
+    make: bool, critique: bool, selected: u64) -> ModelReply needs { std.sys.Process, std.sys.Fs, std.sys.Env, Kit }
+{
+    let ticket = 100000u64 + Kit.draw_seed().to_u64() % 900000
+    let .Some(prompt) = account_prompt(brief, sheet, report, locked, make, critique, ticket, selected) else {
+        return model_reject("Review your brief and the 64-layer limit.")
+    }
+    let (ok, text) = account_run(model, prompt)
+    if !ok { return model_reject(text) }
+    model_validate(text, sheet, locked, make, critique, ticket)
+}

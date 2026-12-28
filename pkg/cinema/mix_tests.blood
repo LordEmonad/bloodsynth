@@ -1,0 +1,34 @@
+namespace cinema
+
+test "cinema leading short key ducks both channels and releases without advancing output" {
+    let bed = audio.Buffer.silent(48000, 36000)
+    for i in 0..36000 { bed.samples[2*i] = 0.25; bed.samples[2*i+1] = -0.125 }
+    let voice = audio.Buffer.silent(44100, 441)
+    for i in 0..112 { voice.samples[i*2+1] = 0.8 }
+    duck_by_lookahead(mut bed, voice, -12.0, 10.0, 3.0, 80.0, -34.0)
+    assert bed.samples[0] < 0.10
+    assert bed.samples[1] == -bed.samples[0] * 0.5f32
+    assert bed.samples[70000] > 0.249 && bed.samples.len() == 72000
+}
+
+test "cinema stem capture sums to the identical mastered mix across a flushed room tail" {
+    let g = MixGraph.new(ms(500), 48000)
+    g.early_reflections_mix = 0.0
+    g.set_reverb_sends(0.07, 0.12, 0.34)
+    g.reverb.tail_s = 0.2
+    g.add_music(synthesize_sine_stereo(44100, 0.5, 641.0, 0.2), 0, 0, ms(500), 0.0)
+    g.add_voice(synthesize_sine_stereo(48000, 0.15, 997.0, 0.2), ms(140), 0, ms(150), 0.0)
+    g.foley.samples[3000] = 0.4
+    let rendered = g.bounce_stems()
+    let .Some(b) = rendered.stems else { assert false; return }
+    let frames = rendered.buffer.frames()
+    assert frames == 33600 && b.foley.frames() == frames && b.room.frames() == frames
+    assert b.music.frames() == frames && b.voice.frames() == frames
+    assert measure_rms_f64(b.room.samples.view_of(), 24200, 27000) > 0.0001
+    let manual = audio.Buffer.silent(48000, frames)
+    for i in 0..manual.samples.len() {
+        manual.samples[i] = b.foley.samples[i] + b.music.samples[i] + b.voice.samples[i] + b.room.samples[i]
+    }
+    let reference = audio.master_buffer_lufs(manual, -16.5, -1.6)
+    for i in 0..manual.samples.len() { assert reference.samples[i].to_bits() == rendered.buffer.samples[i].to_bits() }
+}

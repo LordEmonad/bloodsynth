@@ -1,0 +1,129 @@
+namespace picture
+
+test "guide movie retains VFR samples, bounded cancellation and exact display drops" {
+    provide { std.sys.Host, Reader, Media, GuideMedia, std.Unsafe } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "guide")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/test.mp4"
+        std.sys.Fs.write(path, movie_bytes())?
+        assert (try movie_guide(path, Atomic.new(false), 1)) is .Err(.Cancelled)
+        let g = read_guide(path, Atomic.new(false))?
+        assert g.frames.len() == 4 && g.at(1601) == .Some(0) && g.at(1602) == .Some(1)
+        assert g.frames[2].at == 4805 && g.frames[3].end == 11211
+        assert g.frames[0].pixels[7300] == 0 && g.frames[3].pixels[7300] == 255
+        let clock = GuideClock {}
+        assert clock.present(g, 0).frame == .Some(0)
+        let now = clock.present(g, 4812)
+        assert now.dropped == 1 && now.offset == 7 && now.frame == .Some(2)
+        clock.seek()
+        assert clock.present(g, 11211).frame.is_none() && clock.dropped == 1
+    }
+}
+
+test "guide PNG proxy handles sorted presentation, cancellation and explicit gaps" {
+    provide { std.sys.Host, Reader, Media, GuideMedia, std.Unsafe } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "guide")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = "${dir.path()}/test.png"
+        let path = "${dir.path()}/guide.json"
+        std.sys.Fs.write(first, still(90))?
+        let proxy = PngGuide { scale: 24, frames: [
+            PngExposure { file: "test.png", at: 2, duration: 1 },
+            PngExposure { file: "test.png", at: -1, duration: 1 }] }
+        std.sys.write_text(path, std.json.encode(proxy))?
+        assert (try read_guide(path, Atomic.new(true))) is .Err(.Cancelled)
+        let g = read_guide(path, Atomic.new(false))?
+        assert g.frames.len() == 2 && g.frames[0].at == -2000
+        assert g.frames[0].pixels[7200 + 80] > 0 && g.at(0).is_none() && g.at(4000) == .Some(1)
+    }
+}
+
+priv fn patch_test(y: u64, level: u8, i: i64) -> GuideFrame {
+    let pixels = Vec.filled<u8>(GW * GH, level)
+    if y >= 5 {
+        for j in 0..7 {
+            for k in 0..7 {
+                pixels[(y + j - 3) * GW + 77 + k] = ((j * 67 + k * 43 + j * k) % 255).to_u8()
+            }
+        }
+    }
+    GuideFrame { pts: session.Time { ticks: i, scale: 24 }, at: i * 2000, end: (i + 1) * 2000, pixels: move pixels }
+}
+
+test "guide evidence tracks a textured crossing, ignores a flash and stops across a cut" {
+    let g = Guide { frames: [
+        patch_test(28, 20, 0), patch_test(31, 20, 1), patch_test(34, 20, 2),
+        patch_test(0, 210, 3), patch_test(0, 210, 4), patch_test(0, 12, 5), patch_test(0, 210, 6)
+    ] }
+    let target = Target { x: 80, y: 28, line: 30 }
+    let events = g.evidence("proxy", 1, .Some(target), Atomic.new(false))?
+    assert events.len() == 2
+    assert events[0].kind == .Track && events[0].time.samples()? == 2000
+    assert events[0].x == 80 && events[0].y == 31
+    assert events[1].kind == .Shot && events[1].time.samples()? == 6000
+    assert (try g.evidence("proxy", 1, .None, Atomic.new(true))) is .Err(.Cancelled)
+}
+
+test "guide transients preserve stereo onset times and reject a fast duplicate" {
+    let frames = 3600u32
+    let bytes = Vec.new<u8>()
+    bytes.push_str("RIFF")
+    bytes.push_u32_le(36 + 4 * frames)
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(16)
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(2)
+    bytes.push_u32_le(44100)
+    bytes.push_u32_le(176400)
+    bytes.push_u16_le(4)
+    bytes.push_u16_le(16)
+    bytes.push_str("data")
+    bytes.push_u32_le(4 * frames)
+    for i in 0..frames.to_u64() {
+        bytes.push_u16_le(if i == 441 { 4000u16 } else { 0u16 })
+        bytes.push_u16_le(if i == 882 || i == 3528 { 30000u16 } else { 0u16 })
+    }
+    let audio = session.Source.take(move bytes)?
+    let e = guide_audio(audio, "recorder", 3, Atomic.new(false))?
+    assert e.len() == 2 && e[0].time.ticks == 441 && e[0].time.samples()? == 480
+    assert e[1].time.samples()? == 3840 && e[1].time.scale == 44100 && e[1].revision == 3
+    assert (try guide_audio(audio, "recorder", 3, Atomic.new(true))) is .Err(.Cancelled)
+}
+
+test "guide VFR stepping and wrap account for every exposure including partial endpoints" {
+    let g = Guide { frames: [patch_test(0, 0, 0), patch_test(0, 0, 1), patch_test(0, 0, 3), patch_test(0, 0, 5)] }
+    g.frames[1].end = 4751
+    g.frames[2].end = 10000
+    assert g.step(2000, true) == .Some(6000) && g.step(6000, false) == .Some(2000)
+    assert g.step(5999, false) == .Some(2000) && g.step(6001, false) == .Some(6000)
+    assert g.step(std.i64.MIN, false).is_none() && g.step(std.i64.MAX, true).is_none()
+    let clock = GuideClock.new()
+    clock.begin(g, 1200)
+    let late = clock.present(g, 5300)
+    assert late.frame.is_none() && late.dropped == 2
+    // Two wraps at [1200, 10000). One remaining image, three in the
+    // entirely missed loop, one more before landing in the second image.
+    clock.wrap(g, 1200, 10000, 2)
+    let tick = clock.present(g, 2017)
+    assert tick.frame == .Some(1) && tick.dropped == 7 && tick.offset == 17
+    assert clock.present(g, 2017).dropped == 7
+    clock.seek()
+    assert clock.present(g, 10000).dropped == 7
+    clock.wrap(g, 0, 12000, std.u64.MAX)
+    assert clock.dropped == std.u64.MAX
+}
+
+test "guide numeric rounded CMTime survives while indefinite and corrupt timestamps fail" {
+    assert stamp_sample(Stamp { value: 1001, flags: 3 })? == 1602
+    assert (try stamp_sample(Stamp { value: 1, flags: 17 })) is .Err(.Time)
+    assert (try stamp_sample(Stamp { value: 1, scale: 0 })) is .Err(.Time)
+    let g = Guide { frames: [patch_test(0, 0, 2), patch_test(0, 0, 0)] }
+    g.frames[0].end = std.i64.MIN
+    g.frames[1].end = std.i64.MIN
+    finish_guide(mut g, 7272, Atomic.new(false))?
+    assert g.frames[0].end == 4000 && g.frames[1].end == 7272
+    g.frames[0].end = 4001
+    assert (try finish_guide(mut g, 7272, Atomic.new(false))) is .Err(.Overlap)
+    g.frames[1].at = 0
+    assert (try finish_guide(mut g, 7272, Atomic.new(false))) is .Err(.Duplicate)
+}

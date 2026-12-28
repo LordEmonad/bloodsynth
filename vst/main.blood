@@ -1,0 +1,81 @@
+/// Assemble the developer bundle. Signing is a separate release step.
+namespace vst
+
+priv fn manifest() -> str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.bloodsynth.vst3</string>
+<key>CFBundleName</key><string>Bloodsynth</string>
+<key>CFBundleExecutable</key><string>Bloodsynth</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+</dict></plist>"#
+}
+
+/// Host-importable presets carry independent component and controller
+/// chunks. Their initial state is identical, with no captured input.
+priv fn preset_file(mode: u64, variant: u64) -> std.bytes.Bytes {
+    let voice = resonance.voice_preset(mode, variant)
+    let x = [mode.to_f64() / 3.0, voice.color, voice.motion, voice.drive, voice.release,
+        voice.spread, initial_value(6), 0.0, 0.0]
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    bytes.push_str("VST3")
+    bytes.push_u32_le(1)
+    bytes.push_str("2B47E8C65D124AB8903118A7DD025441")
+    bytes.push_u64_le(208)
+    for _ in 0..2 {
+        bytes.push_u64_le(STATE_TAG)
+        for i in 0..PUBLIC { bytes.push_u64_le(x[i].to_bits()) }
+    }
+    bytes.push_str("List")
+    bytes.push_u32_le(2)
+    bytes.push_str("Comp")
+    bytes.push_u64_le(48)
+    bytes.push_u64_le(80)
+    bytes.push_str("Cont")
+    bytes.push_u64_le(128)
+    bytes.push_u64_le(80)
+    bytes
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            if args.len() != 1 || args[0] != "--editor-check" { return 2u8 }
+            if !editor_check() { return 1u8 }
+            std.sys.Stdio.write_out("VST3 Cocoa editor passed. Two views and 219 balanced host gestures.\n")?
+            return 0u8
+        }
+        let target = "target/Bloodsynth.vst3/Contents"
+        let exe = "target/vst.dylib"
+        if !std.sys.Fs.exists(exe)? || std.sys.Fs.stat(exe)?.len == 0 {
+            std.sys.Stdio.eprintln("Build vst into target/vst.dylib first.")
+            return 1u8
+        }
+        std.sys.Fs.make_dir_all("$target/MacOS")?
+        if std.sys.Fs.copy_file_with(exe, "$target/MacOS/Bloodsynth", std.sys.CopyOptions {})? == 0 { return 1u8 }
+        let own = "$target/Resources/Licenses/Bloodsynth"
+        std.sys.Fs.make_dir_all(own)?
+        if std.sys.Fs.copy_file_with("LICENSE", "$own/LICENSE", std.sys.CopyOptions {})? == 0 { return 1u8 }
+        let dest = "$target/Resources/Licenses/Blood"
+        std.sys.Fs.make_dir_all(dest)?
+        for name in ["LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"] {
+            if std.sys.Fs.copy_file_with("docs/licenses/blood/$name", "$dest/$name", std.sys.CopyOptions {})? == 0 { return 1u8 }
+        }
+        let presets = "$target/Resources/Presets"
+        std.sys.Fs.make_dir_all(presets)?
+        for mode in 0..4 {
+            for variant in 0..3 {
+                let name = resonance.voice_name(mode, variant)
+                let preset = preset_file(mode, variant)
+                std.sys.Fs.write("$presets/$name.vstpreset", std.bytes.Bytes.into_vec(move preset))?
+            }
+        }
+        std.sys.write_text("$target/Info.plist", manifest())?
+        std.sys.Stdio.write_out("Created target/Bloodsynth.vst3\n")?
+        0u8
+    }
+}

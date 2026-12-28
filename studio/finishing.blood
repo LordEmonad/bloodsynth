@@ -1,0 +1,153 @@
+/// Stereo finishing chain. All state belongs to one offline render, including
+/// the tape delay and the cross-fed echoes. Nothing runs on the audio callback.
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Finish {
+    input: u64 = 0
+    level: u64 = 0
+    knobs: Vec<f64> = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.5,1.0]
+}
+
+priv fn finish_valid(f: Finish) -> bool {
+    if f.level > 3 || f.input > 5 || f.knobs.len() != 10 { return false }
+    for v in f.knobs { if !v.is_finite() || v < 0.0 || v > 1.0 { return false } }
+    true
+}
+
+priv fn finish_preset(i: u64) -> Finish {
+    let f = Finish {}
+    if i == 1 { f.knobs = [0.48,0.26,0.16,0.64,0.27,0.0,0.0,0.07,0.59,0.85] }
+    if i == 2 { f.knobs = [0.02,0.22,0.45,0.0,0.18,0.69,0.0,0.33,0.72,0.72] }
+    if i == 3 { f.knobs = [0.15,0.31,0.0,0.36,0.09,0.09,0.88,0.57,0.93,0.85] }
+    f
+}
+
+priv fn finish_source(s: Studio,w: Workspace,src: Option<session.Source>,i: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if i == 1 {
+        let .Some(r) = w.desks.rack_state else { return .None }
+        let b = audio.decode_wav(r.wav.view_of()) ?? return .None
+        return .Some(move b.samples)
+    }
+    if i == 2 {
+        let .Some(f) = w.desks.forge else { return .None }
+        return forge_render(f.book.patch)
+    }
+    if i == 3 && w.dna.patch.is_some() { return .Some(w.dna.pcm.clone()) }
+    if i == 4 {
+        let .Some(c) = w.desks.session_cues else { return .None }
+        let samples = spot_mix(c.sheet,c.root) ?? return .None
+        return .Some(move samples)
+    }
+    if i == 5 {
+        let .Some(a) = src else { return .None }
+        return lab_input(a)
+    }
+    if i != 0 { return .None }
+    let wave = render_take(s) ?? return .None
+    let a = session.Source.take(move wave) ?? return .None
+    lab_input(a)
+}
+
+priv fn finish_target(level: u64) -> f32 {
+    match level { 1 => -18.0f32, 2 => -23.0, 3 => -14.0, _ => 0.0 }
+}
+
+priv fn finish_render(raw: [f32],f: Finish) -> Option<Vec<f32>> {
+    let processed = finish_chain(raw,f) ?? return .None
+    if f.level == 0 { return .Some(move processed) }
+    let mastered = audio.master_buffer_lufs(audio.Buffer { sample_rate: 48000, samples: move processed },
+        finish_target(f.level),-1.5f32)
+    if !mastered.all_finite() { return .None }
+    .Some(move mastered.samples)
+}
+
+priv fn finish_chain(raw: [f32],f: Finish) -> Option<Vec<f32>> {
+    if !finish_valid(f) || raw.len == 0 || raw.len % 2 != 0 || raw.len > 5760000 { return .None }
+    for x in raw { if !x.is_finite() || x.abs() > 16.0 { return .None } }
+    let k = f.knobs
+    if k[9] == 0.0 || k == (Finish {}).knobs { return .Some([v for v in raw]) }
+    let frames = raw.len / 2
+    let end = frames + (if k[7] > 0.0 { 96000u64 } else { 0u64 })
+    let out = Vec.with_capacity<f32>(end*2)
+    let tape = Vec.filled(512,0.0f64)
+    let echoes = Vec.filled(24000,0.0f64)
+    let low = [0.0f64,0.0]
+    let high = [0.0f64,0.0]
+    let env = [0.0f64,0.0,0.0]
+    let bands = Vec.filled(6,0.0f64)
+    let fast = 0.0
+    let slow = 0.0
+    let y = [0.0f64,0.0]
+    for i in 0..end {
+        let peak = 0.0
+        for ch in 0..2 {
+            let x = if i < frames { raw[2*i+ch].to_f64() } else { 0.0 }
+            peak = std.num.max(peak,x.abs())
+            low[ch] += 0.020726 * (x-low[ch])
+            high[ch] += 0.324768 * (x-high[ch])
+            bands[ch] = low[ch]
+            bands[ch+2] = high[ch]-low[ch]
+            bands[ch+4] = x-high[ch]
+            y[ch] = 0.0
+        }
+        fast += 0.022*(peak-fast)
+        slow += 0.0009*(peak-slow)
+        let attack = 1.0 + k[3]*std.num.clamp((fast-slow)/(0.04+slow),-0.4,2.0)
+        for b in 0..3 {
+            let a = std.num.max(bands[2*b].abs(),bands[2*b+1].abs())
+            env[b] += (if a > env[b] { 0.007 } else { 0.00023 })*(a-env[b])
+            let g = (1.0+0.4*k[b])/(1.0+4.0*k[b]*std.num.max(0.0,env[b]-0.08))
+            for ch in 0..2 { y[ch] += g * bands[2*b+ch] }
+        }
+        let t = i.to_f64()
+        let lag = 92.0 + 64.0*std.f64.sin(t*0.000173) + 7.0*std.f64.sin(t*0.001087)
+        let index = (i+256-lag.to_u64())%256
+        let alpha = lag-lag.to_u64().to_f64()
+        for ch in 0..2 {
+            let x = y[ch]*attack
+            let v = x*(1.0+4.0*k[4])/(1.0+6.0*k[4]*x.abs())
+            tape[(i%256)*2+ch] = v
+            let delayed = tape[index*2+ch]*(1.0-alpha)+tape[((index+255)%256)*2+ch]*alpha
+            y[ch] = v + k[5]*(delayed-v)
+            if k[6] > 0.0 && i < frames {
+                // Two interleaved 100 ms reverse grains with complementary triangular windows.
+                let reversed = 0.0
+                for n in 0..2 {
+                    let phase = (i+n*2400)%4800
+                    let weight = 1.0-(phase.to_f64()/2400.0-1.0).abs()
+                    let j = i+4799
+                    if j >= 2*phase && j-2*phase < frames { reversed += weight*raw[(j-2*phase)*2+ch].to_f64() }
+                }
+                y[ch] += k[6]*(reversed-y[ch])
+            }
+        }
+        let j = i%12000 * 2
+        let left = echoes[j]
+        let right = echoes[j+1]
+        echoes[j] = y[0]+right*0.48
+        echoes[j+1] = y[1]+left*0.48
+        y[0] += right*k[7]
+        y[1] += left*k[7]
+        let side = (y[0]-y[1])*(k[8]-0.5)
+        for ch in 0..2 {
+            let wet = y[ch]+(if ch == 0 { side } else { -side })
+            let dry = if i < frames { raw[2*i+ch].to_f64() } else { 0.0 }
+            let tail = if i >= frames { std.num.min(1.0,(end-i-1).to_f64()/2400.0) } else { 1.0 }
+            let value = (dry+k[9]*(wet-dry))*tail
+            let over = std.num.max(0.0,value.abs()-0.84)
+            let limit = 0.84+over/(1.0+8.0*over)
+            out.push(std.num.clamp(value,-limit,limit).to_f32())
+        }
+    }
+    .Some(move out)
+}
+
+priv fn finish_read(path: str) -> Option<Finish> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,8192) ?? return .None
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    let f = std.json.decode<Finish>(text) ?? return .None
+    if !finish_valid(f) { return .None }
+    .Some(move f)
+}

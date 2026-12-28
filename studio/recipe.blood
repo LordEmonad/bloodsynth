@@ -1,0 +1,105 @@
+/// A Source Keep captures the actual print and a versioned description of
+/// the exact edited input. Only explicit verification opens a linked WAV.
+namespace studio
+
+priv const SAMPLE_PREFIX: str = "sample/v1 "
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct SampleRecipe {
+    blake3: str
+    rate: u32
+    first: u64
+    end: u64
+    reversed: bool
+    balance: f64
+    bypass: bool
+    effect: u64
+    algorithm: str
+    speed: f64
+    passes: u64
+    crossfade: u64
+    grain: u64
+    duration: u64
+    overlap: u64
+    seed: u64
+    spread: f64
+    scan: bool
+    window: u64
+    hop: u64
+    ridges: u64
+}
+
+// Pin the v1 Source presets, including the effective values of auto-sized
+// windows. A different implementation must use a new version or replay v1.
+priv fn sample_recipe(s: session.Source, effect: u64) -> SampleRecipe {
+    let r = s.state()
+    let n = s.length()
+    let hz = s.rate().to_u64()
+    let p = resonance.Playback {}
+    let loops = effect == 1
+    let grains = effect == 2
+    let fit = effect >= 3
+    SampleRecipe {
+        blake3: s.byte_version(), rate: s.rate(), first: r.first, end: r.end,
+        reversed: r.reversed, balance: r.pan, bypass: r.bypass, effect,
+        algorithm: "source-v1/${effect_name(effect)}", speed: p.speed,
+        passes: if loops { p.loops } else { 1 },
+        crossfade: if loops { std.num.min(hz / 100, n / 4) } else { 0 },
+        grain: if grains { std.num.min(hz / 12, std.num.max(p.overlap, n / 2)) } else { 0 },
+        duration: if grains { n } else { 0 },
+        overlap: if grains { p.overlap } else { 0 }, seed: if grains { p.seed } else { 0 },
+        spread: if grains { p.spread } else { 0.0 }, scan: grains && p.freeze.is_none(),
+        window: if fit { 1024 } else { 0 }, hop: if fit { 256 } else { 0 }, ridges: if fit { 16 } else { 0 }
+    }
+}
+
+priv fn recipe_path(path: str) -> bool {
+    path.len() <= 4096 && path.starts_with("/") && !path.starts_with("//") &&
+        !path.contains("\u{0}") && std.path.normalize(path) == path
+}
+
+priv fn save_recipe(root: str, id: str, expected: u64, s: session.Source, effect: u64)
+    -> u64 needs { std.sys.Fs } fails { session.KeepError }
+{
+    let .Some(wav) = effect_render(s, effect) else { fail session.KeepError.InvalidPrint }
+    let linked = recipe_path(s.link_path)
+    let log = if linked { "$SAMPLE_PREFIX${std.json.encode(sample_recipe(s, effect))}" } else { "" }
+    let k = session.Keep {
+        request_id: id.clone(), expected, name: "Source / ${effect_name(effect)}",
+        start: 0, source: if linked { s.link_path.clone() } else { "" }, log: move log
+    }
+    session.save_keep(root, k, wav.view_of())?
+}
+
+priv fn linked_sample(path: str) -> Option<session.Source> needs { std.sys.Fs } {
+    if !recipe_path(path) { return .None }
+    let stat = std.sys.Fs.stat(path) ?? return .None
+    if stat.kind != .File || stat.len < 44 || stat.len > session.PCM_MAX_BYTES { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd) ?? return .None
+    if opened.kind != .File || opened.len != stat.len || opened.file_id() != stat.file_id() { return .None }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, opened.len) ?? return .None
+    let after = std.sys.Fs.stat(path) ?? return .None
+    if after.kind != .File || after.len != opened.len || after.file_id() != opened.file_id() { return .None }
+    (try session.Source.take(move bytes)).ok()
+}
+
+priv fn check_recipe(o: session.Opened) -> session.Verification needs { std.sys.Fs } {
+    if o.keep.gap { return .Gap }
+    let log = o.keep.log
+    if o.missing_source || o.keep.start != 0 || log.len() > 4096 || !log.starts_with(SAMPLE_PREFIX) { return .AudioOnly }
+    let payload = log[SAMPLE_PREFIX.len()..log.len()]
+    let r = std.json.decode<SampleRecipe>(payload) ?? return .AudioOnly
+    if r.effect > 6 || r.blake3.len() != 64 || r.algorithm != "source-v1/${effect_name(r.effect)}" { return .AudioOnly }
+    let .Some(s) = linked_sample(o.keep.source) else { return .AudioOnly }
+    if (try s.trim(r.first, r.end)).is_err() || (try s.pan(r.balance)).is_err() ||
+        (try s.bypass(r.bypass)).is_err() { return .AudioOnly }
+    if r.reversed && (try s.reverse()).is_err() { return .AudioOnly }
+    // Accept only the exact canonical recipe emitted by the supported preset.
+    // This also detects changed source bytes outside the audible selection.
+    if std.json.encode(sample_recipe(s, r.effect)) != payload { return .AudioOnly }
+    let .Some(fresh) = effect_render(s, r.effect) else { return .AudioOnly }
+    session.verify_keep(o, fresh.view_of())
+}

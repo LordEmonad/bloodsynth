@@ -1,0 +1,173 @@
+namespace studio
+
+priv fn desk_strip(l: Layout, i: u64) -> Rect {
+    let pitch = (l.w - 314.0) / 3.0
+    row(24.0 + i.to_f64() * pitch, 94.0, pitch - 10.0, l.h - 180.0)
+}
+
+priv fn desk_box(l: Layout, id: u64) -> Rect {
+    let x = l.w - 284.0
+    if id == 34 { return row(l.w - 406.0, l.h - 58.0, 87.0, 34.0) }
+    if id >= 31 { return row(223.0 + (id - 31).to_f64() * 83.0, l.h - 58.0, 76.0, 34.0) }
+    if id < 8 {
+        return match id {
+            1 => row(l.w - 90.0, l.h - 58.0, 66.0, 34.0)
+            2 => row(24.0, 36.0, 102.0, 37.0)
+            3 => row(137.0, 36.0, 96.0, 37.0)
+            4 => row(l.w - 223.0, l.h - 58.0, 123.0, 34.0)
+            5 => row(l.w - 309.0, l.h - 58.0, 76.0, 34.0)
+            6 => row(x, 36.0, 167.0, 37.0)
+            _ => row(x + 177.0, 36.0, 83.0, 37.0)
+        }
+    }
+    if id >= 19 && id <= 22 { return row(x + 16.0, 110.0 + (22-id).to_f64()*53.0, 228.0, 46.0) }
+    if id == 8 || id == 9 || id >= 29 {
+        let r = desk_strip(l, if id < 10 { id-7 } else { id-28 })
+        return row(r.x + r.w - (if id < 10 { 115.0 } else { 42.0 }), l.h - 129.0, if id < 10 { 68.0 } else { 28.0 }, 27.0)
+    }
+    if id >= 23 {
+        let r = desk_strip(l, (id-23)%3)
+        return row(r.x + (if id < 26 { 16.0 } else { r.w*0.5 + 4.0 }), 111.0, r.w*0.5-20.0, 31.0)
+    }
+    let r = desk_strip(l, (id-10)%3)
+    if id < 13 { return row(middle(r).x - 53.0, 258.0, 97.0, l.h - 462.0) }
+    row(r.x+17.0, if id < 16 { 204.0 } else { 151.0 }, r.w-34.0, 46.0)
+}
+
+priv fn desk_hit(l: Layout, p: Pair) -> u64 {
+    for id in 1..35 { if inside(desk_box(l,id), p.x, p.y) { return id } }
+    0
+}
+
+priv fn desk_button(c: Id, l: Layout, d: MixDesk, id: u64, name: str, on: bool, ink: u64) needs { Kit } {
+    let b = desk_box(l,id)
+    tile(c, b, 6.0, if on { ink } else if d.hover == id { 0x414149 } else { 0x2b2b32 })
+    words(name, middle(b).x, middle(b).y, 12.0, 0.27, if on { CANVAS } else { PAPER }, false, 1)
+}
+
+priv fn desk_slide(c: Id, l: Layout, d: MixDesk, id: u64, name: str, value: str, ink: u64) needs { Kit } {
+    let r = desk_box(l,id)
+    let x = r.x + 6.0
+    let y = r.y + 10.0
+    let w = r.w - 12.0
+    let stop = x + w * desk_value(d,id)
+    let active = d.focus == id || d.hover == id
+    type_in(name, r.x, y+21.0, 12.0, if active { PAPER } else { SUB })
+    mono(value, r.x+r.w, y+21.0, 11.0, ink, 2)
+    tile(c,row(x,y-1.5,w,3.0),1.5,0x404046)
+    let start = if id >= 13 && id <= 15 { middle(r).x } else { x }
+    box(c,row(std.num.min(start,stop),y-1.5,(start-stop).abs(),3.0),ink)
+    dot(c, stop, y, if active { 6.0 } else { 4.5 }, if active { PAPER } else { ink })
+}
+
+priv fn desk_meter(c: Id, r: Rect, peak: f64, ink: u64) needs { Kit } {
+    let n = (r.h/5.0).to_u64()
+    let fill = (cinema.linear_to_db(peak).to_f64()+48.0)/60.0
+    for i in 0..n {
+        let f = (i.to_f64()+0.5)/n.to_f64()
+        let color = if f > fill { 0x303037 } else if f > 0.8 { HOT } else if f > 0.7 { WARM } else { ink }
+        box(c,row(r.x,r.y+i.to_f64()*5.0,r.w,3.6),color)
+    }
+}
+
+priv fn desk_lane(c: Id, l: Layout, d: MixDesk, i: u64, name: str, color: u64) needs { Kit } {
+    let r = desk_strip(l,i)
+    let a = d.lanes[i]
+    let lit = desk_active(d,i)
+    let ink = if lit { color } else { DIM }
+    let left = r.x+17.0
+    tile(c,r,11.0,if d.selected == i { 0x202025 } else { 0x19191d })
+    if d.selected == i { outline(c,r,11.0, color,1.0) }
+    title(name,left,l.h-115.0,18.0,color)
+    if i > 0 {
+        desk_button(c,l,d,7+i,if a.audio.is_empty() { "+ WAV" } else { "Replace" },false,color)
+        desk_button(c,l,d,28+i,"×",false,color)
+    } else { mono(match d.source { 1 => "CUES", 2 => "RACK", _ => "SHAPE" },r.x+r.w-18.0,l.h-115.0,10.0,WARM,2) }
+    let status = if a.audio.is_empty() { "No source" } else { seconds_text(a.audio.len().to_f64()/96000.0) }
+    mono(status,left,l.h-145.0,11.0,SUB,0)
+    mono("${short_number(a.gain)} dB",r.x+r.w-17.0,l.h-145.0,12.0,ink,2)
+    box(c,row(left,l.h-164.0,r.w-34.0,1.0),EDGE)
+    let f = desk_box(l,10+i)
+    let lo = f.y+14.0
+    let span = f.h-28.0
+    let x = middle(f).x + 4.0
+    tile(c,row(x-5.0,lo-10.0,10.0,span+20.0),5.0,0x09090c)
+    for k in 0..21 {
+        let y = lo + span * k.to_f64()/20.0
+        let mark = k%4 == 0
+        let w = if mark { 11.0 } else { 5.0 }
+        box(c,row(x-27.0-w,y,w,1.0),if k == 16 { color } else { 0x56565e })
+        if mark { mono("${k.to_i64()*3-48}", x-44.0,y,10.0,if k == 16 { color } else { SUB },2) }
+    }
+    let (lp,rp) = desk_levels(d,i)
+    desk_meter(c,row(x+38.0,lo,6.0,span),lp,ink)
+    desk_meter(c,row(x+46.0,lo,6.0,span),rp,ink)
+    let y = lo+span*desk_value(d,10+i)
+    tile(c,row(x-23.0,y-15.0,46.0,28.0),4.0,0x0f0f11)
+    tile(c,row(x-22.0,y-12.0,44.0,26.0),4.0,if d.focus == 10+i || d.hover == 10+i { PAPER } else { 0xa9a8ae })
+    box(c,row(x-22.0,y-2.0,44.0,4.0),0x24242a)
+    box(c,row(x-22.0,y-0.75,44.0,1.5),color)
+    let side = if a.pan < 0.0 { "L" } else { "R" }
+    let balance = if a.pan.abs() < 0.005 { "C" } else { "$side ${(a.pan.abs()*100.0).round().to_u64()}" }
+    desk_slide(c,l,d,13+i,"Balance",balance,ink)
+    desk_slide(c,l,d,16+i,"Room send","${(a.send*100.0).round().to_u64()}%",ink)
+    desk_button(c,l,d,23+i,"Mute",a.mute,HOT)
+    desk_button(c,l,d,26+i,"Solo",a.solo,color)
+}
+
+priv fn mixdesk_paint(panel: Id, l: Layout, d: MixDesk) needs { Kit } {
+    let area = row(0.0,0.0,l.w,l.h)
+    let image = layer_at(area)
+    let c = context()
+    box(c,area,0x101013)
+    editorial("Mix", 48.0,l.h-41.0,36.0)
+    mono("FOLEY FROM",130.0,l.h-42.0,11.0,WARM,0)
+    desk_button(c,l,d,31,"Shape",d.source == 0,WARM)
+    desk_button(c,l,d,32,"Cues",d.source == 1,WARM)
+    desk_button(c,l,d,33,"Rack",d.source == 2,WARM)
+    desk_button(c,l,d,34,"Inspect",false,MINT)
+    desk_button(c,l,d,1,"Back",false,WARM)
+    desk_button(c,l,d,2,if d.playing { "Stop" } else { "▶   Play" },true,WARM)
+    desk_button(c,l,d,3,"Measure",false,WARM)
+    desk_button(c,l,d,4,"⠿  WAV  ↗",true,PAPER)
+    desk_button(c,l,d,5,"Reset",false,PAPER)
+    desk_button(c,l,d,6,if d.impulse.is_empty() { "+  Room IR" } else { "Replace room IR" },!d.impulse.is_empty(),MINT)
+    desk_button(c,l,d,7,"Clear IR",false,PAPER)
+    desk_lane(c,l,d,0,"Foley",WARM)
+    desk_lane(c,l,d,1,"Voice",MINT)
+    desk_lane(c,l,d,2,"Bed",0xb9b3ed)
+    let x = l.w-268.0
+    tile(c,row(x-16.0,94.0,260.0,l.h-180.0),11.0,0x19191d)
+    title("Master",x,l.h-115.0,18.0,PAPER)
+    let loud = "—"
+    let peak = "—"
+    let count = d.print.len()/2
+    if d.report is .Some(r) {
+        loud = short_number(r.integrated_lufs.to_f64())
+        peak = short_number(r.true_peak_dbtp.to_f64())
+    }
+    mono(if count > 0 { "MEASURED" } else { "PENDING" },x+228.0,l.h-115.0,10.0,if count > 0 { MINT } else { WARM },2)
+    mono(loud,x,l.h-163.0,23.0,PAPER,0)
+    mono(peak,x+119.0,l.h-163.0,23.0,PAPER,0)
+    mono("LUFS · INT",x,l.h-187.0,10.0,SUB,0)
+    mono("dBTP",x+119.0,l.h-187.0,10.0,SUB,0)
+    let bar = row(x,336.0,228.0,l.h-552.0)
+    tile(c,bar,6.0,0x111115)
+    if count > 0 {
+        for k in 0..76 {
+            let h = 1.0 + d.envelope[k].to_f64().sqrt()*(bar.h-12.0)
+            box(c,row(x+1.0+k.to_f64()*3.0,middle(bar).y-h*0.5,2.0,h),if d.playing && k*count <= d.position*76 { WARM } else { MINT })
+        }
+    } else { mono("RETURN TO MEASURE",middle(bar).x,middle(bar).y,11.0,SUB,1) }
+    desk_slide(c,l,d,19,"Duck under voice","${short_number(d.duck)} dB",MINT)
+    desk_slide(c,l,d,20,"Room decay",if d.impulse.is_empty() { "${short_number(d.decay)} s" } else { "IR active" },MINT)
+    desk_slide(c,l,d,21,"Target","${short_number(d.target)} LUFS",WARM)
+    desk_slide(c,l,d,22,"Ceiling","${short_number(d.ceiling)} dBTP",WARM)
+    let time = if count == 0 { desk_frames(d) } else { count }
+    mono("${seconds_text(d.position.to_f64()/48000.0)}   /   ${seconds_text(time.to_f64()/48000.0)}",252.0,55.0,11.0,PAPER,0)
+    mono(if d.playing { "BUS  /  50 ms" } else { "BUS  /  PEAK" },l.w-313.0,55.0,10.0,SUB,2)
+    let hint = if d.hover == 4 { "Drag the master to a DAW or Finder    ·    Click to save its WAV" } else if d.message.is_empty() { "Space plays   ·   Tab selects   ·   Arrows adjust   ·   1 / 2 / 3 choose bus   ·   M mute   ·   S solo   ·   Double-click resets   ·   Escape back" } else { d.message.clone() }
+    type_in(hint,24.0,15.0,12.0,SUB)
+    complete(image,panel,area)
+    Kit.accessible_value(panel,text_id("Mix. Integrated $loud LUFS, peak $peak dBTP. $hint"))
+}

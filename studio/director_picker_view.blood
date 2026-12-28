@@ -1,0 +1,88 @@
+namespace studio
+
+priv fn picker_button(c: Id, l: Layout, d: DirectorRoom, i: u64, label: str, enabled: bool) needs { Kit } {
+    let b = picker_box(l, i)
+    let hover = d.hover == i && enabled
+    let bright = enabled && i == 9
+    let bg = if bright { if hover { 0xffa284 } else { 0xff805f } } else if hover { 0x3e3d45 } else { 0x27272e }
+    tile(c, b, 8.0, bg)
+    let p = middle(b)
+    words(label, p.x, p.y, if i > 9 { 19.0 } else { 13.0 }, 0.3, if bright { CANVAS } else if enabled { PAPER } else { DIM }, false, 1)
+}
+
+priv fn picker_caption(tab: u64) -> str {
+    match tab {
+        1 => "Use your ChatGPT subscription through OpenCode. Sign in with ChatGPT. Mixed OpenAI key and subscription logins are blocked."
+        2 => "Use Claude Code with a Claude subscription. Connect opens the official sign-in in Terminal, then links Claude Agent."
+        3 => "Use your Fortytwo credits. Enter your Fortytwo API key in Terminal through OpenCode. Keep it out of the brief."
+        4 => "Send an excerpt with your brief and measurements to a separately configured audio API. Linked recordings may be audible."
+        _ => "Create sounds and revise layers with the built-in planner. Director renders and measures the entire take locally."
+    }
+}
+
+priv fn picker_paint(c: Id, l: Layout, d: DirectorRoom) needs { Kit } {
+    let p = d.picker
+    let b = picker_panel(l)
+    let x = b.x + 252.0
+    let y = b.y
+    let selected = picker_id(p.tab)
+    let row_data = account_find(p.accounts, selected)
+    let named = director_provider(selected)
+    let ready = if named { p.choice < row_data.models.len() } else { selected.is_empty() || d.provider != "Off" }
+    dye(c, 0x030306, 0.76)
+    Kit.rect(c, row(0.0, 0.0, l.w, l.h))
+    tile(c, b, 18.0, 0x151519)
+    outline(c, inset(b, 0.5), 17.5, 0x43434b, 1.0)
+    room_mark(c, b.x + 40.0, y + 409.0)
+    editorial("AI models", b.x + 68.0, y + 409.0, 31.0)
+    mono("DIRECTOR    /    CONNECTIONS", x, y + 409.0, 10.5, SUB, 0)
+    picker_button(c, l, d, 6, if d.busy { "Stop" } else { "Close" }, true)
+    box(c, row(b.x + 1.0, y + 376.0, b.w - 2.0, 1.0), EDGE)
+    box(c, row(b.x + 228.0, y + 1.0, 1.0, 375.0), EDGE)
+    let kinds = ["On this Mac", "Subscription", "Claude Code", "API credits", "WAV excerpt"]
+    for i in 0..5 {
+        let id = picker_id(i)
+        let r = picker_box(l, i + 1)
+        let chosen = i == p.tab
+        if chosen || d.hover == i + 1 { tile(c, r, 9.0, if chosen { 0x3c241f } else { EDGE }) }
+        let linked = if i == 0 { true } else if i == 4 { d.provider != "Off" } else { !account_find(p.accounts, id).models.is_empty() }
+        dot(c, r.x + 15.0, r.y + 26.0, 3.4, if linked { MINT } else { 0x61616c })
+        title(account_label(id), r.x + 31.0, r.y + 34.0, 14.5, if chosen { WARM } else { PAPER })
+        type_in(kinds[i], r.x + 31.0, r.y + 15.0, 11.5, SUB)
+        if p.active == id { mono("✓", r.x + r.w - 15.0, r.y + 26.0, 13.0, MINT, 2) }
+    }
+    mono("↑ ↓   Provider     ← →   Model", b.x + 23.0, y + 40.0, 10.0, DIM, 0)
+    title(account_label(selected), x, y + 339.0, 25.0, PAPER)
+    let lines = room_lines(picker_caption(p.tab), 458.0)
+    for i in 0..std.num.min(lines.len(), 3u64) { type_in(lines[i], x, y + 309.0 - 18.0 * i.to_f64(), 13.0, SUB) }
+    let count = if named && ready { "   /   ${p.choice + 1} OF ${row_data.models.len()}" } else { "" }
+    mono("MODEL$count", x, y + 254.0, 10.5, DIM, 0)
+    let model = if named {
+        if ready { row_data.models[p.choice].clone() } else if p.accounts.rows.is_empty() { "Refresh to check your account" } else { "No model selected" }
+    } else if selected == "audio" { if ready { d.provider.clone() } else { "Audio API not configured" } } else { "Local planner   ·   48 kHz" }
+    let span = if named { 373.0 } else { 464.0 }
+    tile(c, row(x, y + 201.0, span, 38.0), 8.0, 0x0f0f13)
+    let names = room_lines(model, span - 25.0)
+    if !names.is_empty() { type_in(names[0], x + 12.0, y + 220.0, 13.0, if ready { PAPER } else { DIM }) }
+    if named {
+        let change = row_data.models.len() > 1 && !d.busy
+        picker_button(c, l, d, 10, "‹", change)
+        picker_button(c, l, d, 11, "›", change)
+    }
+    let shared = if named { "Brief, measurements and layer controls   ·   No WAV" }
+        else if selected == "audio" { "Brief, measurements, controls and up to 6 seconds of audio" }
+        else { "Stays on this Mac   ·   No account needed" }
+    mono("REQUEST", x, y + 175.0, 10.5, DIM, 0)
+    type_in(shared, x, y + 152.0, 13.0, MINT)
+    let note = if !p.notice.is_empty() && (p.accounts.rows.is_empty() || !p.notice.starts_with("Updated") || ready) { p.notice.clone() }
+        else if named && !ready { row_data.note.clone() }
+        else if named { "Click Send for each direction. Your provider’s usage limits apply." }
+        else if selected == "audio" { "Audio is shared only when you click Send audio." } else { "Listen and Refine always use the local engine." }
+    let details = room_lines(note, 462.0)
+    for i in 0..std.num.min(3u64, details.len()) { type_in(details[i], x, y + 119.0 - 18.0 * i.to_f64(), 13.0, if ready { SUB } else { WARM }) }
+    if named {
+        picker_button(c, l, d, 7, "Connect  ↗", !d.busy)
+        picker_button(c, l, d, 8, "Refresh", !d.busy)
+    }
+    picker_button(c, l, d, 9, "Use ${account_label(selected)}", ready && !d.busy)
+}

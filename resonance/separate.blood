@@ -1,0 +1,118 @@
+namespace resonance
+
+/// Statistics apply to sums of the rendered float stems, before any mix edits.
+@derive(Copy, std.Json)
+pub struct NullReport {
+    pub left_relative_rms: f64
+    pub right_relative_rms: f64
+    pub peaks: u64
+    pub attacks: u64
+}
+
+pub struct Separation {
+    priv attack: Vec<f32>
+    priv tone: Vec<f32>
+    priv remainder: Vec<f32>
+    priv ridges: Vec<Ridge>
+    pub report: NullReport
+}
+
+pub fn Separation.points(s: Separation) -> u64 { s.ridges.len() }
+pub fn Separation.point(s: Separation, i: u64) -> Option<Ridge> {
+    if i >= s.ridges.len() { return .None }
+    .Some(s.ridges[i])
+}
+
+// A short high-frequency surprise relative to the previous 8 ms attacks a
+// shared stereo mask. Look back before the peak, then decay smoothly into the bed.
+priv fn transients(input: [f32], rate: u32, mut events: u64) -> Vec<f32> {
+    let n = input.len / 2
+    let mask = Vec.filled<f64>(n, 0.0)
+    let left = 0.0
+    let right = 0.0
+    let slow = 0.0
+    let ahead = rate.to_u64() / 2000
+    let hold = rate.to_u64() / 800
+    let fall = rate.to_u64() / 125
+    let alpha = 1.0 / fall.to_f64()
+    let ready: u64 = 0
+    for i in 0..n {
+        let l = input[2 * i].to_f64()
+        let r = input[2 * i + 1].to_f64()
+        let high = (l - left) * (l - left) + (r - right) * (r - right)
+        left = l
+        right = r
+        if i >= ready && high > 36.0 * slow + 1e-28 {
+            let start = std.num.max(i, ahead) - ahead
+            let stop = std.num.min(n, i + hold + fall)
+            for j in start..stop {
+                let distance = if j < i { (i - j).to_f64() / ahead.to_f64() }
+                    else if j <= i + hold { 0.0 }
+                    else { (j - i - hold).to_f64() / fall.to_f64() }
+                let weight = 0.5 + 0.5 * std.f64.cos(std.f64.PI * distance)
+                mask[j] = std.num.max(mask[j], weight)
+            }
+            ready = i + hold + fall / 2
+            events += 1
+        }
+        slow += (high - slow) * alpha
+    }
+    let layer = Vec.with_capacity<f32>(input.len)
+    for i in 0..input.len { layer.push((input[i].to_f64() * mask[i / 2]).to_f32()) }
+    layer
+}
+
+priv fn null_ratio(energy: f64, delta: f64) -> f64 fails { SampleError } {
+    if delta == 0.0 { return 0.0 }
+    if energy == 0.0 || !(delta < energy * 1e-10) { fail .Null }
+    std.f64.sqrt(delta / energy)
+}
+
+/// Stem gains can be zero for mute, negative for polarity inversion.
+pub fn Separation.mix(s: Separation, attack: f64, tone: f64, rest: f64) -> Vec<f32> fails { SampleError } {
+    if !attack.is_finite() || !tone.is_finite() || !rest.is_finite() { fail .Nonfinite }
+    let out = Vec.with_capacity<f32>(s.attack.len())
+    for i in 0..s.attack.len() {
+        let x = s.attack[i].to_f64() * attack + s.tone[i].to_f64() * tone + s.remainder[i].to_f64() * rest
+        if !x.to_f32().is_finite() { fail .Nonfinite }
+        out.push(x.to_f32())
+    }
+    out
+}
+
+pub fn Separation.solo(s: Separation, mode: Treatment, inverted: bool) -> Vec<f32> fails { SampleError } {
+    let g = if inverted { -1.0 } else { 1.0 }
+    match mode {
+        .Transient => s.mix(g, 0.0, 0.0)?,
+        .Partials => s.mix(0.0, g, 0.0)?,
+        .Residual => s.mix(0.0, 0.0, g)?,
+        .Rebuild => s.mix(g, g, g)?,
+        _ => fail .Component
+    }
+}
+
+/// Offline only. Form the literal aligned remainder from the two rounded stems
+/// and check the reconstructed float32 output independently on each microphone.
+pub fn separate(input: [f32], rate: u32) -> Separation fails { SampleError } {
+    check_audio(input, rate, SAMPLE_LIMIT)?
+    let attacks: u64 = 0
+    let attack = transients(input, rate, mut attacks)
+    let ridges = Vec.new<Ridge>()
+    let tone = tonal(input, attack, rate, mut ridges)
+    let remainder = Vec.with_capacity<f32>(input.len)
+    let energy: [f64; 2] = [0.0; 2]
+    let delta: [f64; 2] = [0.0; 2]
+    for i in 0..input.len {
+        let x = input[i].to_f64()
+        let pair = attack[i].to_f64() + tone[i].to_f64()
+        let tail = (x - pair).to_f32()
+        let error = (pair + tail.to_f64()).to_f32().to_f64() - x
+        if !error.is_finite() { fail .Nonfinite }
+        energy[i % 2] += x * x
+        delta[i % 2] += error * error
+        remainder.push(tail)
+    }
+    let report = NullReport { left_relative_rms: null_ratio(energy[0], delta[0])?,
+        right_relative_rms: null_ratio(energy[1], delta[1])?, peaks: ridges.len(), attacks }
+    Separation { attack: move attack, tone: move tone, remainder: move remainder, ridges: move ridges, report }
+}

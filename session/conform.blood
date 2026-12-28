@@ -1,0 +1,175 @@
+/// Picture-occurrence anchors. Sequence and source clocks stay rational until
+/// a complete crossing has been resolved to the signed 48 kHz project clock.
+namespace session
+
+@derive(Copy, Show, Eq)
+pub enum ConformError {
+    Range, Clock, Invalid, Duplicate, Missing, Ambiguous, Stale, Reused,
+    Evidence, AlreadyReviewed, Blocked, NothingToUndo, Limits
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Pin { pub at: i64, pub media: i64 }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Cut {
+    pub id: str
+    pub source: str
+    pub scale: u32
+    pub source_scale: u32
+    pub pins: Vec<Pin>
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum SpotKind { Source, Cut, Sequence }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Spot {
+    pub id: str
+    pub kind: SpotKind
+    pub cut: str = ""
+    pub source: str = ""
+    pub time: Time = Time { ticks: 0, scale: 1 }
+    pub crossing: u64 = 0
+    pub offset: i64 = 0
+    pub lead: u64 = 0
+    pub protected: bool = false
+    pub file: str
+    pub rights: str
+    pub first: u64 = 0
+    pub length: u64
+    pub tail: u64 = 0
+    pub ring: bool = true
+    pub bus: str = "dry"
+    pub version: str = ""
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Crossing {
+    pub attack: i64
+    pub end: i64
+    pub direction: i64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ResolvedSpot {
+    pub attack: i64
+    pub start: i64
+    pub length: u64
+    pub tail: u64
+    pub direction: i64
+}
+
+priv fn absolute(t: i64, scale: u32) -> i64 fails { ConformError } {
+    Time { ticks: t, scale }.samples() ?? fail .Clock
+}
+
+priv fn validate_cuts(cuts: Vec<Cut>) fails { ConformError } {
+    if cuts.len() > 4096 { fail .Limits }
+    let total: u64 = 0
+    for i in 0..cuts.len() {
+        let c = cuts[i]
+        total += c.pins.len()
+        if total > 32768 { fail .Limits }
+        if !valid_id(c.id) || !valid_id(c.source) || c.scale == 0 || c.source_scale == 0 || c.pins.len() < 2 { fail .Invalid }
+        for j in 0..i { if c.id == cuts[j].id { fail .Duplicate } }
+        for j in 1..c.pins.len() {
+            if absolute(c.pins[j].at, c.scale)? <= absolute(c.pins[j - 1].at, c.scale)? { fail .Clock }
+        }
+    }
+}
+
+priv fn divisor(a: i64, b: i64) -> i64 {
+    let i = a
+    let j = b
+    while j != 0 { let r = i % j; i = j; j = r }
+    i
+}
+
+priv fn times(a: i64, b: i64) -> i64 fails { ConformError } { a.checked_mul(b) ?? fail .Range }
+priv fn plus(a: i64, b: i64) -> i64 fails { ConformError } { a.checked_add(b) ?? fail .Range }
+priv fn minus(a: i64, b: i64) -> i64 fails { ConformError } { a.checked_sub(b) ?? fail .Range }
+
+// Reduce the interpolation before multiplying in the sequence timebase.
+// A map outside checked i64 arithmetic is rejected rather than approximated.
+priv fn interpolation(c: Cut, a: Pin, b: Pin, num: i64, den: i64) -> i64 fails { ConformError } {
+    let g = divisor(num, den)
+    let span = minus(b.at, a.at)?
+    let h = divisor(span, den / g)
+    let d = den / g / h
+    let point = plus(times(a.at, d)?, times(span / h, num / g)?)?
+    let scale = times(d, c.scale.to_i64())?
+    let base = times(point / scale, RATE)?
+    let rate_gcd = divisor(scale, RATE)
+    let rem = times(point % scale, RATE / rate_gcd)?
+    let reduced = scale / rate_gcd
+    let bias = if rem < 0 { -(reduced / 2) } else { reduced / 2 }
+    plus(base, plus(rem, bias)? / reduced)?
+}
+
+priv fn source_hits(c: Cut, time: Time, end: i64, mut hits: Vec<Crossing>) fails { ConformError } {
+    let g = divisor(c.source_scale.to_i64(), time.scale.to_i64())
+    let den = time.scale.to_i64() / g
+    let target = times(time.ticks, c.source_scale.to_i64() / g)?
+    for i in 1..c.pins.len() {
+        let a = c.pins[i - 1]
+        let b = c.pins[i]
+        let left = times(a.media, den)?
+        let right = times(b.media, den)?
+        let hold = left == right
+        let reverse = left > right
+        if hold && target != left { continue }
+        if !hold && (if reverse { target > left || target <= right } else { target < left || target >= right }) { continue }
+        // A held frame fires on entry once, including adjoining held runs.
+        if target == left && i > 1 && c.pins[i - 2].media == a.media { continue }
+        let pos = if target == left { absolute(a.at, c.scale)? }
+            else if reverse { interpolation(c, a, b, minus(left, target)?, minus(left, right)?)? }
+            else { interpolation(c, a, b, minus(target, left)?, minus(right, left)?)? }
+        hits.push(Crossing { attack: pos, end, direction: if hold { 0i64 } else if reverse { -1i64 } else { 1i64 } })
+    }
+}
+
+priv fn choices(cuts: Vec<Cut>, s: Spot) -> Vec<Crossing> fails { ConformError } {
+    if !valid_id(s.id) || s.time.scale == 0 || s.length == 0 || s.lead >= s.length ||
+        s.first > PCM_MAX_FRAMES || s.length > PCM_MAX_FRAMES || s.tail > PCM_MAX_FRAMES ||
+        s.first + s.length + s.tail > PCM_MAX_FRAMES { fail .Invalid }
+    let hits = Vec.new<Crossing>()
+    if s.kind == .Sequence {
+        hits.push(Crossing { attack: s.time.samples() ?? fail .Clock, end: std.i64.MAX, direction: 1 })
+        return hits
+    }
+    if !valid_id(s.cut) || (s.kind == .Source && !valid_id(s.source)) { fail .Invalid }
+    for c in cuts {
+        if c.id != s.cut || (s.kind == .Source && c.source != s.source) { continue }
+        let end = absolute(c.pins[c.pins.len() - 1].at, c.scale)?
+        if s.kind == .Cut {
+            hits.push(Crossing { attack: absolute(c.pins[0].at, c.scale)?, end, direction: 1 })
+        } else { source_hits(c, s.time, end, mut hits)? }
+    }
+    hits
+}
+
+priv fn resolve_spot(s: Spot, hits: Vec<Crossing>) -> ResolvedSpot fails { ConformError } {
+    if hits.is_empty() || s.crossing > hits.len() { fail .Missing }
+    if hits.len() > 1 && s.crossing == 0 { fail .Ambiguous }
+    let hit = hits[if s.crossing == 0 { 0u64 } else { s.crossing - 1 }]
+    let attack = plus(hit.attack, s.offset)?
+    let start = minus(attack, s.lead.to_i64())?
+    let total = s.length + s.tail
+    let end = plus(start, total.to_i64())?
+    let frames = total
+    if !s.ring && end > hit.end {
+        if attack >= hit.end { fail .Missing }
+        frames = minus(hit.end, start)?.to_u64()
+    }
+    let length = std.num.min(s.length, frames)
+    ResolvedSpot { attack, start, length, tail: frames - length, direction: hit.direction }
+}
+
+pub fn resolve_picture(cuts: Vec<Cut>, spot: Spot) -> ResolvedSpot fails { ConformError } {
+    validate_cuts(cuts)?
+    resolve_spot(spot, choices(cuts, spot)?)?
+}

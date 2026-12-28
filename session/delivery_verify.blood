@@ -1,0 +1,174 @@
+namespace session
+
+priv const DELIVERY_META: u64 = 33554432
+
+priv fn delivery_text(path: str) -> str needs { std.sys.Fs } fails { DeliveryError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, DELIVERY_META) ?? fail .Corrupt
+    bytes.to_str() ?? fail .Corrupt
+}
+
+priv fn delivery_digest(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for ch in s.chars() {
+        if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn project_key(hash: str, collected: bool) -> str {
+    keep_hash("bloodsynth/delivery/v1/$collected/$hash")
+}
+
+priv fn reopen_track(root: str, report: DeliveryReceipt, index: u64, slot: u64, stream: u64, bwf: bool)
+    -> std.os.Fd needs { std.sys.Fs } fails { DeliveryError }
+{
+    let file = report.files[slot + stream]
+    let name = delivery_name(index, stream, bwf)
+    let size = if bwf { bwf_length() + 6 * report.spans[index].length } else { 58 + 8 * report.spans[index].length }
+    if file.file != name || file.bytes != size || !delivery_digest(file.blake3) { fail .Corrupt }
+    let path = std.path.join(root, name)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .Corrupt
+    let check = try std.sys.Fs.stat_fd(fd)
+    let .Ok(info) = check else { std.sys.close_quiet(move fd); fail .Corrupt }
+    if info.kind != .File || info.len != size { std.sys.close_quiet(move fd); fail .Corrupt }
+    move fd
+}
+
+priv fn read_header(fd: std.os.Fd, report: DeliveryReceipt, span: DeliverySpan, file: DeliveryFile, bwf: bool)
+    -> std.hash.Blake3 needs { std.sys.Fs } fails { DeliveryError }
+{
+    let expected = delivery_header(span, bwf, file.file, report.created, report.request)
+    let actual = std.sys.Fs.read_exact_at(fd, 0, expected.len()) ?? fail .Corrupt
+    if expected != actual { fail .Corrupt }
+    let digest = std.hash.Blake3.new()
+    digest.update(actual.view_of())
+    digest
+}
+
+priv fn read_tile(fd: std.os.Fd, at: u64, bytes: u64, mut digest: std.hash.Blake3)
+    -> Vec<u8> needs { std.sys.Fs } fails { DeliveryError }
+{
+    let data = std.sys.Fs.read_exact_at(fd, at, bytes) ?? fail .Corrupt
+    digest.update(data.view_of())
+    data
+}
+
+priv fn read_scalar(bytes: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) }
+
+priv fn verify_three(root: str, r: DeliveryReceipt, index: u64, slot: u64, sources: Option<FrozenMix>, mut expected: MixTile)
+    needs { std.sys.Fs } fails { DeliveryError }
+{
+    let span = r.spans[index]
+    let main = reopen_track(root, r, index, slot, 0, false)?
+    defer std.sys.close_quiet(move main)
+    let dry = reopen_track(root, r, index, slot, 1, false)?
+    defer std.sys.close_quiet(move dry)
+    let room = reopen_track(root, r, index, slot, 2, false)?
+    defer std.sys.close_quiet(move room)
+    let a = read_header(main, r, span, r.files[slot], false)?
+    let b = read_header(dry, r, span, r.files[slot + 1], false)?
+    let c = read_header(room, r, span, r.files[slot + 2], false)?
+    let peaks: [f64; 3] = [0.0; 3]
+    let at: u64 = 0
+    while at < span.length {
+        let n = std.num.min(DELIVERY_BLOCK, span.length - at)
+        let combined = read_tile(main, 58 + 8 * at, 8 * n, mut a)?
+        let direct = read_tile(dry, 58 + 8 * at, 8 * n, mut b)?
+        let wet = read_tile(room, 58 + 8 * at, 8 * n, mut c)?
+        if sources is .Some(f) { fill_tile(f, span.start + at.to_i64(), n, mut expected) }
+        for j in 0..(2 * n) {
+            let x = read_scalar(direct.view_of(), j)
+            let y = read_scalar(wet.view_of(), j)
+            let z = read_scalar(combined.view_of(), j)
+            if sources.is_some() && (expected.dry[j].to_f32().to_bits() != x.to_bits() ||
+                expected.room[j].to_f32().to_bits() != y.to_bits()) { fail .Corrupt }
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() || (x + y).to_bits() != z.to_bits() { fail .Corrupt }
+            peaks[0] = std.num.max(peaks[0], z.to_f64().abs())
+            peaks[1] = std.num.max(peaks[1], x.to_f64().abs())
+            peaks[2] = std.num.max(peaks[2], y.to_f64().abs())
+        }
+        at += n
+    }
+    for i in 0..3 { if r.files[slot + i].peak != peaks[i] { fail .Corrupt } }
+    if std.enc.hex_32(a.finish()) != r.files[slot].blake3 || std.enc.hex_32(b.finish()) != r.files[slot + 1].blake3 ||
+        std.enc.hex_32(c.finish()) != r.files[slot + 2].blake3 { fail .Corrupt }
+}
+
+// Check every PCM24 word against the reopened float32 master or stem.
+// The dither counter spans segments, including the midnight split.
+priv fn verify_bwf(root: str, r: DeliveryReceipt, index: u64, slot: u64, stream: u64)
+    needs { std.sys.Fs } fails { DeliveryError }
+{
+    let span = r.spans[index]
+    let file = r.files[slot + 3 + stream]
+    let fd = reopen_track(root, r, index, slot + 3, stream, true)?
+    defer std.sys.close_quiet(move fd)
+    let reference = reopen_track(root, r, index, slot, stream, false)?
+    defer std.sys.close_quiet(move reference)
+    let digest = read_header(fd, r, span, file, true)?
+    let at: u64 = 0
+    while at < span.length {
+        let n = std.num.min(DELIVERY_BLOCK, span.length - at)
+        let bytes = read_tile(fd, bwf_length() + 6 * at, 6 * n, mut digest)?
+        let floats = std.sys.Fs.read_exact_at(reference, 58 + 8 * at, 8 * n) ?? fail .Corrupt
+        let base = 2 * ((span.start - r.spans[0].start).to_u64() + at)
+        for j in 0..(2 * n) {
+            let source = read_scalar(floats.view_of(), j)
+            if pcm_word(source, base + j, stream)? != std.bytes.load_u24_le(bytes.view_of(), 3 * j) { fail .Corrupt }
+        }
+        at += n
+    }
+    if std.enc.hex_32(digest.finish()) != file.blake3 || file.peak != r.files[slot + stream].peak { fail .Corrupt }
+}
+
+/// No external source is needed or opened for Print verification. Collected
+/// dependencies are local, single-component filenames derived from their hash.
+pub fn verify_delivery(root: str) -> DeliveryReceipt needs { std.sys.Fs } fails { DeliveryError } {
+    let dir = std.sys.Fs.stat(root) ?? fail .Corrupt
+    if dir.kind != .Dir { fail .Corrupt }
+    let report = delivery_text(std.path.join(root, "manifest.json"))?
+    let r = std.json.decode<DeliveryReceipt>(report) ?? fail .Corrupt
+    let stamp = std.time.parse_rfc3339(r.created) ?? fail .Corrupt
+    if r.version != 1 || r.rate != 48000 || std.time.format_rfc3339(stamp) != r.created { fail .Corrupt }
+    let text = delivery_text(std.path.join(root, "timeline.json"))?
+    if keep_hash(text) != r.timeline || r.request != project_key(r.timeline, r.collected) { fail .Corrupt }
+    let d = std.json.decode<Delivery>(text) ?? fail .Corrupt
+    let spans = d.spans()?
+    let streams = if d.bwf { 6u64 } else { 3u64 }
+    if spans != r.spans || r.frames != d.head + d.length + d.tail || r.files.len() != streams * spans.len() { fail .Corrupt }
+    let bwf = d.bwf
+    let sources = verify_sources(root, move d, r.collected)?
+    let expected = tile()
+    for i in 0..r.spans.len() {
+        verify_three(root, r, i, i * streams, sources, mut expected)?
+        if bwf { for bus in 0..3 { verify_bwf(root, r, i, i * streams, bus)? } }
+    }
+    r
+}
+
+// Gain and routing revisions can leave the same master and internally
+// consistent file records. Reconstruct both stems from the actual packaged
+// sources. Validate every local member name before opening any dependency.
+priv fn verify_sources(root: str, move d: Delivery, collected: bool)
+    -> Option<FrozenMix> needs { std.sys.Fs } fails { DeliveryError }
+{
+    for c in mut d.clips {
+        if !delivery_digest(c.version) { fail .Corrupt }
+        if !collected { continue }
+        if !delivery_rights(c, true) || c.file != media_name(c.version) { fail .Corrupt }
+        c.file = std.path.join(root, c.file)
+    }
+    check_assets(d, collected)?
+    for item in mut d.extras {
+        if !delivery_digest(item.version) { fail .Corrupt }
+        if !collected { continue }
+        if item.file != item.label { fail .Corrupt }
+        item.file = std.path.join(root, item.label)
+    }
+    if !collected { return .None }
+    let frozen = delivery_plan(d, true) catch { err => {
+        if err == .Range { fail .Corrupt }
+        fail err
+    } }
+    .Some(move frozen)
+}

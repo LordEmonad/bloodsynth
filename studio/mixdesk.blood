@@ -1,0 +1,217 @@
+/// Offline desk. Only the Play action is allowed to start an output device.
+namespace studio
+
+priv struct MixLane {
+    audio: Vec<f32> = []
+    gain: f64 = 0.0
+    pan: f64 = 0.0
+    send: f64 = 0.0
+    mute: bool = false
+    solo: bool = false
+    left_peak: f64 = 0.0
+    right_peak: f64 = 0.0
+}
+
+priv struct MixDesk {
+    lanes: Vec<MixLane> = [MixLane {}, MixLane {}, MixLane {}]
+    impulse: Vec<f32> = []
+    duck: f64 = 8.0
+    target: f64 = -16.5
+    ceiling: f64 = -1.6
+    decay: f64 = 1.8
+    source: u64 = 0
+    selected: u64 = 0
+    focus: u64 = 10
+    held: u64 = 0
+    hover: u64 = 0
+    report: Option<cinema.AudioReport> = .None
+    print: Vec<f32> = []
+    envelope: Vec<f32> = []
+    message: str = ""
+    playing: bool = false
+    position: u64 = 0
+}
+
+priv fn desk_invalidate(mut d: MixDesk) {
+    d.report = .None
+    d.print = []
+    d.envelope = []
+    d.position = 0
+    d.message = ""
+}
+
+priv fn mixdesk_set(mut d: MixDesk, lane: u64, move samples: Vec<f32>) {
+    let (left,right) = desk_peaks(samples.view_of(),0,samples.len()/2)
+    d.lanes[lane].audio = move samples
+    d.lanes[lane].left_peak = left
+    d.lanes[lane].right_peak = right
+    if d.lanes[lane].audio.is_empty() { d.lanes[lane].solo = false; d.lanes[lane].mute = false }
+    desk_invalidate(mut d)
+}
+
+priv fn desk_active(d: MixDesk, i: u64) -> bool {
+    let v = d.lanes[i]
+    if v.mute || v.audio.is_empty() { return false }
+    if v.solo { return true }
+    for other in d.lanes { if other.solo && !other.audio.is_empty() { return false } }
+    true
+}
+
+priv fn desk_frames(d: MixDesk) -> u64 {
+    let n = 0u64
+    for v in d.lanes { n = std.num.max(n, v.audio.len() / 2) }
+    n
+}
+
+priv fn mixdesk_render(mut d: MixDesk) -> bool {
+    if d.report.is_some() { return true }
+    let n = desk_frames(d)
+    if n == 0 || n > 5856000 { d.message = "Choose a shorter sound first"; return false }
+    let g = cinema.MixGraph.new(audio.frame_to_ns(n, 48000), 48000)
+    g.target_lufs = d.target.to_f32()
+    g.max_dbtp = d.ceiling.to_f32()
+    g.early_reflections_mix = 0.0
+    g.reverb.decay_s = d.decay.to_f32()
+    g.music_duck.depth_db = -d.duck.to_f32()
+    g.duck.depth_db = -d.duck.to_f32()
+    g.set_reverb_sends(d.lanes[1].send.to_f32(), d.lanes[2].send.to_f32(), d.lanes[0].send.to_f32())
+    if !d.impulse.is_empty() {
+        g.set_reverb_ir(audio.Buffer { sample_rate: 48000, samples: d.impulse.clone() })
+    }
+    for i in 0..3 {
+        if !desk_active(d, i) { continue }
+        let v = d.lanes[i]
+        let gain = cinema.db_to_linear(v.gain.to_f32()).to_f64()
+        let left = gain * (1.0 - v.pan).sqrt()
+        let right = gain * (1.0 + v.pan).sqrt()
+        for j in 0..(v.audio.len()/2) {
+            let k = 2*j
+            let a = (v.audio[k].to_f64() * left).to_f32()
+            let b = (v.audio[k+1].to_f64() * right).to_f32()
+            if !a.is_finite() || !b.is_finite() || a.abs() > 65536.0 || b.abs() > 65536.0 {
+                d.message = "Source level too high. Reduce gain."
+                return false
+            }
+            if i == 0 { g.foley.samples[k] = a; g.foley.samples[k+1] = b }
+            if i == 1 { g.voice.samples[k] = a; g.voice.samples[k+1] = b }
+            if i == 2 { g.music.samples[k] = a; g.music.samples[k+1] = b }
+        }
+    }
+    let rendered = g.bounce_report()
+    let r = rendered.report.audio
+    if !rendered.buffer.all_finite() || !r.integrated_lufs.is_finite() || !r.true_peak_dbtp.is_finite() ||
+        r.clipped_samples > 0 || r.true_peak_dbtp > g.max_dbtp || r.frames > 6000000 {
+        d.message = "Check source levels and room tail"
+        return false
+    }
+    d.print = move rendered.buffer.samples
+    for k in 0..76 {
+        let start = r.frames * k / 76
+        let end = std.num.max(start+1,r.frames * (k+1) / 76)
+        let (left,right) = desk_peaks(d.print.view_of(),start,end)
+        d.envelope.push(std.num.max(left,right).to_f32())
+    }
+    d.report = .Some(r)
+    d.message = ""
+    true
+}
+
+priv fn desk_source(q: Lab, which: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if which == 0 { return shape_render(q.input.view_of(), q.p, .Draft) }
+    if which == 1 {
+        let .Some(c) = q.desks.session_cues else { return .None }
+        return (try spot_mix(c.sheet, c.root)).ok()
+    }
+    let .Some(r) = q.desks.rack_state else { return .None }
+    if r.frames == 0 || r.frames > 5856000 { return .None }
+    let .Some(b) = if r.loaded { rackdesk_print(r.score) } else { rackdesk_print(rackdesk_sketch(r)) } else { return .None }
+    .Some(move b.samples)
+}
+
+// Replace only after a successful render. Keep both imported lanes intact.
+priv fn desk_route(mut d: MixDesk, mut q: Lab, which: u64) -> bool needs { std.sys.Fs } {
+    if which == 1 && q.desks.session_cues.is_none() { q.desks.session_cues = .Some(cue_model()) }
+    if which == 2 && q.desks.rack_state.is_none() { q.desks.rack_state = .Some(rackdesk_model()) }
+    let .Some(samples) = desk_source(q, which) else {
+        d.message = match which {
+            1 => "Check Cues and its linked WAVs"
+            2 => "Choose a playable Rack score up to 122 seconds"
+            _ => "Shape could not render"
+        }
+        return false
+    }
+    d.source = which
+    mixdesk_set(mut d, 0, move samples)
+    true
+}
+
+priv fn mixdesk_model(q: Lab) -> Option<MixDesk> {
+    let .Some(foley) = shape_render(q.input.view_of(), q.p, .Draft) else { return .None }
+    let d = MixDesk {}
+    mixdesk_set(mut d, 0, move foley)
+    let _ = mixdesk_render(mut d)
+    .Some(move d)
+}
+
+priv fn desk_reset(mut d: MixDesk) {
+    for lane in mut d.lanes {
+        lane.gain = 0.0
+        lane.pan = 0.0
+        lane.send = 0.0
+        lane.solo = false
+        lane.mute = false
+    }
+    d.duck = 8.0
+    d.target = -16.5
+    d.ceiling = -1.6
+    d.decay = 1.8
+    desk_invalidate(mut d)
+}
+
+// Controls 10–12 are vertical faders, 13–15 balance, 16–18 send,
+// then ducking, decay, programme target and true-peak ceiling.
+priv fn desk_value(d: MixDesk, id: u64) -> f64 {
+    if id < 13 { return (d.lanes[id-10].gain + 48.0) / 60.0 }
+    if id < 16 { return (d.lanes[id-13].pan + 1.0) * 0.5 }
+    if id < 19 { return d.lanes[id-16].send }
+    if id == 19 { return d.duck / 24.0 }
+    if id == 20 { return (d.decay - 0.2) / 2.6 }
+    if id == 21 { return (d.target + 30.0) / 20.0 }
+    (d.ceiling + 6.0) / 5.5
+}
+
+priv fn desk_adjust(mut d: MixDesk, id: u64, fraction: f64) {
+    let x = std.num.clamp(fraction, 0.0, 1.0)
+    d.focus = id
+    if id < 19 { d.selected = (id-10)%3 }
+    if id < 13 { d.lanes[id-10].gain = x * 60.0 - 48.0 }
+    else if id < 16 { d.lanes[id-13].pan = x * 2.0 - 1.0 }
+    else if id < 19 { d.lanes[id-16].send = x }
+    else if id == 19 { d.duck = x * 24.0 }
+    else if id == 20 { d.decay = x * 2.6 + 0.2 }
+    else if id == 21 { d.target = x * 20.0 - 30.0 }
+    else { d.ceiling = x * 5.5 - 6.0 }
+    desk_invalidate(mut d)
+}
+
+priv fn desk_peaks(pcm: [f32], first: u64, end: u64) -> (f64,f64) {
+    let l = 0.0f32
+    let r = 0.0f32
+    for i in first..std.num.min(end,pcm.len/2) {
+        l = std.num.max(l,pcm[i*2].abs())
+        r = std.num.max(r,pcm[i*2+1].abs())
+    }
+    (l.to_f64(),r.to_f64())
+}
+
+// Meter the signal feeding the sidechain and reverb, not the monitor gain.
+priv fn desk_levels(d: MixDesk, i: u64) -> (f64,f64) {
+    if !desk_active(d,i) { return (0.0,0.0) }
+    let a = d.lanes[i]
+    let (l,r) = if !d.playing { (a.left_peak,a.right_peak) } else {
+        let last = std.num.max(d.position,2400u64)
+        desk_peaks(a.audio.view_of(),last-2400,last)
+    }
+    let gain = cinema.db_to_linear(a.gain.to_f32()).to_f64()
+    (l*gain*(1.0-a.pan).sqrt(),r*gain*(1.0+a.pan).sqrt())
+}

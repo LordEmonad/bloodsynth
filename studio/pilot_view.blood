@@ -1,0 +1,239 @@
+namespace studio
+
+priv fn pilot_box(l: Layout, id: u64) -> Rect {
+    let top = l.h - 54.0
+    let edge = room_side(l)
+    let wide = (l.w-85.0)/6.0
+    if id >= 30 && id < 42 {
+        let n = id-30
+        return row(28.0+(n%6).to_f64()*(wide+5.0),l.h-126.0-(n/6).to_f64()*32.0,wide,27.0)
+    }
+    match id {
+        1 => row(l.w-95.0,top,67.0,32.0)
+        2 => row(l.w-208.0,top,104.0,32.0)
+        3 => row(l.w-353.0,top,136.0,32.0)
+        4 => row(l.w-458.0,top,96.0,32.0)
+        5 => row(28.0,25.0,111.0,30.0)
+        6 => row(146.0,25.0,106.0,30.0)
+        7 => row(259.0,25.0,132.0,30.0)
+        8 => row(398.0,25.0,132.0,30.0)
+        9 => row(537.0,25.0,129.0,30.0)
+        10 => row(673.0,25.0,100.0,30.0)
+        11 => row(27.0,166.0,83.0,32.0)
+        12 => row(117.0,166.0,96.0,32.0)
+        13 => row(220.0,166.0,96.0,32.0)
+        14 => row(323.0,166.0,68.0,32.0)
+        15 => row(edge-179.0,166.0,151.0,32.0)
+        16 => row(edge+20.0,166.0,108.0,32.0)
+        17 => row(42.0,84.0,l.w-242.0,24.0)
+        18 => row(l.w-175.0,76.0,147.0,40.0)
+        19 => row(l.w-159.0,166.0,60.0,32.0)
+        20 => row(l.w-92.0,166.0,64.0,32.0)
+        21 => row(l.w-180.0,25.0,152.0,30.0)
+        _ => row(0.0,0.0,0.0,0.0)
+    }
+}
+
+priv fn pilot_hit(l: Layout, p: Pair) -> u64 {
+    for id in 1..42 {
+        let b = pilot_box(l,id)
+        if b.w > 0.0 && inside(b,p.x,p.y) { return id }
+    }
+    0
+}
+
+priv fn pilot_button(c: Id, l: Layout, d: DirectorRoom, id: u64, label: str, on: bool = false) needs { Kit } {
+    let b = pilot_box(l,id)
+    let hot = d.hover == id
+    let action = id == 18 || id == 2
+    let bg = if action { if hot { 0xffaa86 } else if id == 2 { PAPER } else { 0xff7956 } }
+        else if hot { 0x414147 } else if on { 0x422820 } else { 0x26262c }
+    tile(c,b,7.0,bg)
+    words(label,middle(b).x,middle(b).y,12.5,0.2,if action { CANVAS } else if on { WARM } else { PAPER },false,1)
+}
+
+priv fn pilot_number(x: f64) -> str {
+    if x == x.floor() { return "${x.to_i64()}" }
+    "$x"
+}
+
+priv fn pilot_title(key: str) -> str {
+    match key {
+        "forge" => "Forge", "dna" => "Sound DNA", "finish" => "Finish", "shape" => "Shape",
+        "cue" => "Cue", "cues" => "Cues", "space" => "Spatial", "mix" => "Mix", "rack" => "Rack",
+        "score" => "Score", "midi" => "MIDI", "gesture" => "Gesture", "rig" => "Rig",
+        "arrange" => "Arrange", "director" => "Director", "source" => "Source", "take" => "Take",
+        "cassette" => "Cassette", "punch" => "Punch", "rewind" => "Rewind", "reset" => "Reset",
+        "lfo_target" => "LFO target", "lfo_hz" => "LFO rate", "lfo_depth" => "LFO depth",
+        "delay_ms" => "delay", "length_ms" => "length", "a4" => "A4", "edo" => "EDO",
+        _ => key.replace("_"," ")
+    }
+}
+
+priv fn pilot_label(a: PilotStep) -> str {
+    let op = a.op
+    let pair = op.split(".")
+    if pair.len() != 2 { return op.clone() }
+    let tool = pilot_title(pair[0])
+    if op == "forge.preset" && a.index > 0 && a.index <= FORGE_COUNT {
+        return "Forge · ${forge_name(a.index-1)} (preset ${a.index})"
+    }
+    if op == "shape.model" { return "Shape · ${model_name(a.index)} on ${if a.input == "source" { "Source" } else { "Gesture" }}" }
+    if op == "dna.to_forge" { return "Sound DNA → Forge" }
+    if op == "finish.input" { return "Finish · input from ${pilot_title(a.input)}" }
+    let label = "$tool ·"
+    if pair[1] != "set" { label.push(" ${pair[1].replace("_"," ")}") }
+    if !a.name.is_empty() {
+        let name = if op == "cue.new" || op == "cue.copy" || op == "cue.add" || op == "cue.print" || op == "cue.start_print" { a.name.clone() } else { pilot_title(a.name) }
+        label.push(" $name")
+    }
+    if !a.input.is_empty() { label.push(" ← ${a.input}") }
+    let indexed = match op {
+        "cue.set" | "cue.remove" | "cue.copy" | "cue.link" | "cue.sync" | "space.reset" | "space.path" | "space.lfe" => a.text.is_empty()
+        "score.mix" | "score.remove" | "score.tone" | "score.automation" | "mix.route" | "mix.lane" |
+        "shape.preset" | "shape.macro" | "rack.step" => true
+        _ => a.index != 0
+    }
+    if indexed { label.push(if pair[0] == "midi" { " · channel ${a.index}" } else { " · index ${a.index}" }) }
+    if !a.text.is_empty() { label.push(" · ${a.text}") }
+    let scalar = match op {
+        "forge.set" => a.name != "lfo_target"
+        "cue.set" => a.name != "sound"
+        "arrange.set" => a.values.is_empty()
+        "finish.set" | "shape.set" | "shape.macro" | "shape.bypass" | "dna.set" | "space.lfe" |
+        "mix.lane" | "mix.master" | "rack.step" | "rack.control" | "gesture.surface" | "gesture.loop" |
+        "source.effect" | "source.reverse" | "source.bypass" | "source.pan" => true
+        _ => a.value != 0.0
+    }
+    if scalar {
+        let unit = if a.name == "target" && a.value != 0.0 { " LUFS" }
+            else if a.name == "a4" || a.name == "lfo_hz" || a.name == "frequency" { " Hz" }
+            else if a.name.ends_with("_ms") { " ms" } else { "" }
+        label.push(" → ${pilot_number(a.value)}$unit")
+    }
+    if !a.values.is_empty() {
+        let parts = Vec.new<str>()
+        for x in a.values { parts.push(pilot_number(x)) }
+        label.push(" · [${std.text.join(parts,", ")}]")
+    }
+    label
+}
+
+priv fn pilot_notes(mut v: PilotReview, span: f64) needs { Kit } {
+    if v.span == span { return }
+    v.span = span
+    v.lines = []
+    if !pilot_ready(v) { return }
+    let choice = v.report.choices[v.selected]
+    if !v.assessment.is_empty() {
+        for line in room_lines(v.assessment,span) { v.lines.push(line.clone()) }
+        v.lines.push("—")
+    }
+    for line in room_lines(choice.note,span) { v.lines.push(line.clone()) }
+    let advice = ear_critique(choice.after)
+    if choice.note != advice { for line in room_lines(advice,span) { v.lines.push(line.clone()) } }
+    for i in 0..choice.steps.len() {
+        let label = "${i+1}. ${pilot_label(choice.steps[i])}"
+        for line in room_lines(label,span) { v.lines.push(line.clone()) }
+    }
+}
+
+priv fn pilot_wave(c: Id, l: Layout, d: DirectorRoom, v: PilotReview) needs { Kit } {
+    let edge = room_side(l)
+    let b = row(29.0,261.0,edge-57.0,l.h-485.0)
+    let choice = v.report.choices[v.selected]
+    let a = if d.comparing { v.report.before.clone() } else { choice.after.clone() }
+    let name = if d.comparing { "A    /    ${v.before}" } else { "B    /    ${choice.listen}" }
+    title(name,28.0,l.h-198.0,21.0,PAPER)
+    mono("${short_number(a.frames.to_f64()/48000.0)} s   ·   ${short_number(a.lufs)} LUFS   ·   ${short_number(a.true_peak)} dBTP",edge-28.0,l.h-198.0,11.0,SUB,2)
+    for i in 0..25 { box(c,row(b.x+b.w*i.to_f64()/24.0,b.y,0.8,b.h),if i%4==0 { EDGE } else { 0x19191e }) }
+    for i in 0..v.trace.len() {
+        let u = i.to_f64()/720.0
+        let x = b.x+u*b.w
+        let height = std.num.max(0.6,v.trace[i]*b.h*0.47)
+        let tint = if d.comparing { 0xa5a6cfu64 } else if u < 0.5 { 0xff7857u64 } else { 0xf1ad85u64 }
+        box(c,row(x,middle(b).y-height,b.w/720.0+0.2,height*2.0),if u < d.position { DIM } else { tint })
+    }
+    if d.playing { box(c,row(b.x+d.position*b.w,b.y,1.5,b.h),PAPER) }
+    mono("Weight   ${pct(a.weight)}     Brightness   ${pct(a.brightness)}     Width   ${pct(a.width)}     Clips   ${a.clipped}",28.0,231.0,11.0,SUB,0)
+}
+
+priv fn pilot_paint(panel: Id, l: Layout, d: DirectorRoom, mut v: PilotReview) needs { Kit } {
+    let area = row(0.0,0.0,l.w,l.h)
+    let image = layer_at(area)
+    let c = context()
+    let edge = room_side(l)
+    box(c,area,CANVAS)
+    box(c,row(edge,146.0,l.w-edge,l.h-319.0),SIDE)
+    for y in [145.0f64,l.h-173.0,l.h-72.0] { box(c,row(0.0,y,l.w,1.0),EDGE) }
+    room_mark(c,44.0,l.h-38.0)
+    editorial("Director",72.0,l.h-38.0,36.0)
+    mono("PROJECT   /   ${account_label(d.picker.active)}",218.0,l.h-38.0,11.0,if d.remote { WARM } else { MINT },0)
+    pilot_button(c,l,d,1,"Back")
+    pilot_button(c,l,d,4,"AI models",d.remote)
+    let ready = pilot_ready(v)
+    let conflict = pilot_conflict(v)
+    if ready && conflict.is_empty() && !v.report.choices[v.selected].steps.is_empty() && !d.busy {
+        pilot_button(c,l,d,2,"Use edits")
+        pilot_button(c,l,d,3,"Use + bounce")
+    }
+    let info = if d.remote { "FOCUS    /    Send shares brief + controls + levels${if d.picker.active == "audio" { " + up to 6s of selected audio" } else { "" }}${if v.share { " + history" } else { "" }}" }
+        else { "FOCUS    /    Select the signal to measure before editing" }
+    mono(info,28.0,l.h-86.0,10.5,if d.remote { WARM } else { DIM },0)
+    mono("${v.frozen.len()} FROZEN",l.w-28.0,l.h-86.0,10.5,SUB,2)
+    for i in 0..12 {
+        let name = PILOT_TRACKS[i]
+        pilot_button(c,l,d,i+30,if v.frozen.contains(name) { "$name   ·   locked" } else { name.clone() },i == v.focus)
+    }
+    let x = edge+22.0
+    let w = l.w-edge-48.0
+    pilot_notes(mut v,w)
+    if ready {
+        pilot_wave(c,l,d,v)
+        let n = v.report.choices.len()
+        pilot_button(c,l,d,11,if d.playing { "Stop" } else { "▶    Play" })
+        pilot_button(c,l,d,12,"A   Before",d.comparing)
+        pilot_button(c,l,d,13,"B   After",!d.comparing)
+        pilot_button(c,l,d,14,"Loop",d.looping)
+        pilot_button(c,l,d,15,"Proposal   ${v.selected+1} / $n   ›")
+        pilot_button(c,l,d,16,"Save plan…")
+        pilot_button(c,l,d,19,"↑")
+        pilot_button(c,l,d,20,"↓")
+        let count = v.report.choices[v.selected].steps.len()
+        mono("REVIEW   /   $count EDITS",x,l.h-198.0,11.0,MINT,0)
+        mono("${d.scroll+1} / ${v.lines.len()}",l.w-28.0,l.h-198.0,10.0,DIM,2)
+        for i in d.scroll..v.lines.len() {
+            let y = l.h-227.0-(i-d.scroll).to_f64()*19.0
+            if y < 217.0 { break }
+            type_in(v.lines[i],x,y,13.0,if i == 0 { PAPER } else { SUB })
+        }
+    } else {
+        editorial("Direct the whole project",28.0,l.h-224.0,31.0)
+        let texts = ["Write a direction below or open a saved plan.", "Try “Forge glass pulse with cassette finish” locally.", "Choose Variations to compare up to three proposals.", "Use edits to keep one. Undo with ⌥⌘Z."]
+        for i in 0..texts.len() { type_in(texts[i],29.0,l.h-274.0-i.to_f64()*31.0,14.0,SUB) }
+        mono("ACROSS THE STUDIO",x,l.h-218.0,11.0,MINT,0)
+        let lines = room_lines("Choose AI models for free-form requests across the project. Freeze any tools you want left alone. Local plans work offline. Your session stays unchanged until you accept a proposal.",w)
+        for i in 0..lines.len() { type_in(lines[i],x,l.h-251.0-i.to_f64()*20.0,13.0,SUB) }
+    }
+    tile(c,row(28.0,75.0,l.w-218.0,42.0),8.0,SIDE)
+    let action = if d.busy { "Cancel" } else if d.picker.active == "audio" { "Send audio · ${PILOT_TRACKS[v.focus]}" } else if d.remote { "Send to ${account_label(d.picker.active)}" } else { "Propose" }
+    pilot_button(c,l,d,18,action)
+    pilot_button(c,l,d,5,"Open plan…")
+    pilot_button(c,l,d,6,"Variations",v.variations)
+    let frozen = v.frozen.contains(PILOT_TRACKS[v.focus])
+    pilot_button(c,l,d,7,if frozen { "Unfreeze focus" } else { "Freeze focus" },frozen)
+    if ready { pilot_button(c,l,d,8,if v.chain { "From proposal" } else { "From project" },v.chain) }
+    pilot_button(c,l,d,9,"Share history",v.share)
+    pilot_button(c,l,d,10,"Recall")
+    pilot_button(c,l,d,21,"Measure locally")
+    let hint = if d.busy { d.waiting.clone() } else if !d.status.is_empty() { d.status.clone() }
+        else if !conflict.is_empty() { conflict.clone() }
+        else if d.remote { "Send shares the brief, controls and measurements${if d.picker.active == "audio" { " + up to 6s audio" } else { "" }}${if v.share { " + recent briefs" } else { "" }}." }
+        else if ready { "Space   Play     ·     1 / 2   Compare     ·     [ ]   Proposals     ·     ↑ ↓   Review     ·     ⌘ Return   Apply" }
+        else { "Local processing    ·    Tab to type    ·    Return to propose    ·    Esc to go back" }
+    let lines = room_lines(hint,l.w-60.0)
+    if !lines.is_empty() { type_in(lines[0],29.0,132.0,12.0,if d.remote || !d.status.is_empty() { WARM } else { SUB }) }
+    if d.picker.open { picker_paint(c,l,d) }
+    complete(image,panel,area)
+    Kit.accessible_value(panel,text_id("Project Director. $hint. ${std.text.join(v.lines," ")}"))
+}

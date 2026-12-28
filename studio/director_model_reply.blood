@@ -1,0 +1,152 @@
+namespace studio
+
+@derive(std.Json)
+priv struct ModelText { role: str, content: str }
+
+@derive(std.Json)
+priv struct ModelChoice { message: ModelText, finish_reason: str }
+
+@derive(std.Json)
+priv struct ModelEnvelope { choices: Vec<ModelChoice> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ModelEdit {
+    layer: u64
+    pitch: Option<f64> = .None
+    color: Option<f64> = .None
+    force: Option<f64> = .None
+    pan: Option<f64> = .None
+    gain_db: Option<f64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ModelLayer {
+    sound: str
+    offset: u64
+    length: u64
+    pitch: f64 = 0.5
+    color: f64 = 0.6
+    force: f64 = 0.65
+    pan: f64 = 0.0
+    gain_db: f64 = -14.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ModelAnswer {
+    ticket: u64
+    analysis: str
+    frames: u64 = 0
+    edits: Vec<ModelEdit> = []
+    layers: Vec<ModelLayer> = []
+}
+
+priv fn model_build(sheet: FoleySheet, reply: ModelAnswer) -> Option<FoleySheet> {
+    if reply.frames < 12000 || reply.frames > 576000 || reply.layers.is_empty() ||
+        reply.layers.len() > 16 || !reply.edits.is_empty() { return .None }
+    let layers = Vec.new<SpotSound>()
+    let sum = 0u64
+    for i in 0..reply.layers.len() {
+        let c = reply.layers[i]
+        let .Some(id) = spot_type(c.sound) else { return .None }
+        if !spot_generated(id) || c.offset >= reply.frames || c.length < 128 || c.length > 288000 ||
+            c.gain_db > 0.0 || c.gain_db < -60.0 { return .None }
+        sum += c.length
+        if sum > 2304000 { return .None }
+        layers.push(SpotSound { id: "model-${i + 1}", sound: c.sound.clone(),
+            at: session.Time { ticks: sheet.start + c.offset.to_i64(), scale: 48000 },
+            length: c.length, pitch: c.pitch, color: c.color, force: c.force, pan: c.pan,
+            gain_db: c.gain_db, seed: std.rand.splitmix_word(9137, i + 1) })
+    }
+    let draft = FoleySheet { start: sheet.start, frames: reply.frames, cues: move layers }
+    if !spot_valid(draft) { return .None }
+    .Some(move draft)
+}
+
+// Operate on a private copy by index. A rejected field invalidates the
+// whole batch. File links and contact positions cannot be assigned here.
+priv fn model_change(sheet: FoleySheet, edits: Vec<ModelEdit>, locked: Vec<str>) -> Option<FoleySheet> {
+    if edits.is_empty() || edits.len() > 8 || !spot_valid(sheet) { return .None }
+    let draft = sheet.clone()
+    for i in 0..edits.len() {
+        let e = edits[i]
+        if e.layer == 0 || e.layer > draft.cues.len() { return .None }
+        for j in 0..i { if edits[j].layer == e.layer { return .None } }
+        let n = e.layer - 1
+        if model_protected(locked, draft.cues[n].id) { return .None }
+        if e.pitch is .Some(v) { draft.cues[n].pitch = v }
+        if e.color is .Some(v) { draft.cues[n].color = v }
+        if e.force is .Some(v) { draft.cues[n].force = v }
+        if e.pan is .Some(v) { draft.cues[n].pan = v }
+        if e.gain_db is .Some(v) {
+            if v > 0.0 || v > draft.cues[n].gain_db + 6.0 { return .None }
+            draft.cues[n].gain_db = v
+        }
+        if std.json.encode(draft.cues[n]) == std.json.encode(sheet.cues[n]) { return .None }
+    }
+    if !spot_valid(draft) { return .None }
+    .Some(move draft)
+}
+
+priv fn model_parse(raw: str, sheet: FoleySheet, locked: Vec<str>, make: bool, critique: bool, ticket: u64) -> ModelReply {
+    if raw.len() > MODEL_REPLY_LIMIT { return model_reject("Model reply exceeded 64 KiB.") }
+    let body = std.json.decode<ModelEnvelope>(raw) ?? return model_reject("Expected a chat-completions reply with text.")
+    if body.choices.len() != 1 || body.choices[0].finish_reason != "stop" || body.choices[0].message.role != "assistant" {
+        return model_reject("Incomplete or ambiguous model response.")
+    }
+    let text = body.choices[0].message.content.trim()
+    model_validate(text, sheet, locked, make, critique, ticket)
+}
+
+priv fn model_validate(text: str, sheet: FoleySheet, locked: Vec<str>, make: bool, critique: bool, ticket: u64) -> ModelReply {
+    if text.len() > MODEL_REPLY_LIMIT { return model_reject("Model reply exceeded 64 KiB.") }
+    let response = std.json.decode<ModelAnswer>(text) ?? return model_reject("Invalid proposal format. No changes made.")
+    if ticket != response.ticket { return model_reject("Response belongs to another request.") }
+    let note = response.analysis.trim()
+    if note.is_empty() || note.len() > 1200 { return model_reject("Expected a brief listening note.") }
+    for c in note.chars() {
+        if c < 32 && c != '\n' && c != '\r' && c != '\t' || (c >= 127 && c <= 159) || c >= 0x202a && c <= 0x202e ||
+            c >= 0x2066 && c <= 0x2069 { return model_reject("Control characters in listening note.") }
+    }
+    let message = note.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    if critique || (!make && response.edits.is_empty() && response.frames == 0 && response.layers.is_empty()) {
+        return ModelReply { ok: true, message }
+    }
+    let proposal: Option<FoleySheet> = if make && locked.is_empty() { model_build(sheet, response) }
+        else if !make && response.frames == 0 && response.layers.is_empty() { model_change(sheet, response.edits, locked) }
+        else { .None }
+    if proposal.is_none() { return model_reject("Invalid or protected change. Your current sheet is intact.") }
+    ModelReply { ok: true, message, proposal: move proposal }
+}
+
+priv fn model_call(brief: str, sheet: FoleySheet, samples: [f32], report: EarReport, critique: bool,
+    make: bool, locked: Vec<str>) -> ModelReply needs { Kit, std.sys.Env }
+{
+    let .Some(config) = model_environment() else { return model_reject("Set the Director model and connection first.") }
+    let ticket = 100000u64 + Kit.draw_seed().to_u64() % 900000
+    let .Some(json) = model_request_body(config.name, brief, sheet, samples, report, locked, make, critique, ticket)
+        else { return model_reject("Review the print, brief and 64-layer limit.") }
+    let (ok, text) = model_post(config.url, config.key, json, 35.0)
+    if !ok { return model_reject(text) }
+    model_parse(text, sheet, locked, make, critique, ticket)
+}
+
+pub fn director_model(brief: str, sheet: FoleySheet, samples: [f32], report: EarReport, critique: bool)
+    -> ModelReply needs { Kit, std.sys.Env }
+{
+    model_call(brief, sheet, samples, report, critique, false, [])
+}
+
+pub fn director_model_locked(brief: str, sheet: FoleySheet, samples: [f32], report: EarReport,
+    critique: bool, locked: Vec<str>) -> ModelReply needs { Kit, std.sys.Env }
+{
+    model_call(brief, sheet, samples, report, critique, false, locked)
+}
+
+pub fn director_model_create(brief: str, sheet: FoleySheet, samples: [f32], report: EarReport)
+    -> ModelReply needs { Kit, std.sys.Env }
+{
+    model_call(brief, sheet, samples, report, false, true, [])
+}

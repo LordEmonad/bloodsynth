@@ -1,0 +1,105 @@
+namespace studio
+
+// A gesture is portable between surfaces. Keep parameter and device state
+// outside the file, just as when switching built-in gestures.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct GestureFile {
+    format: str
+    name: str
+    points: Vec<Knot>
+}
+
+priv const FILE_LIMIT: u64 = 2097152
+
+priv fn valid_title(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > 128 { return false }
+    if name.contains("/") || name.contains(":") || name.contains("\n") || name.contains("\r") || name.contains("\0") { return false }
+    true
+}
+
+priv fn encoded_take(t: Take) -> str {
+    std.json.encode(GestureFile { format: "Bloodsynth/1", name: t.name.clone(), points: t.points.slice(0, t.points.len()) })
+}
+
+priv fn decoded_take(bytes: str) -> Option<Take> {
+    if bytes.len() > FILE_LIMIT { return .None }
+    let file = std.json.decode<GestureFile>(bytes) catch { std.json.Bad { .. } => { return .None } }
+    let n = file.points.len()
+    if file.format != "Bloodsynth/1" || !valid_title(file.name) || n < 2 || n > TAKE_MAX_POINTS { return .None }
+    if file.points[0].at != 0.0 || file.points[n - 1].down { return .None }
+    let end = 0.0
+    for p in file.points {
+        if !p.at.is_finite() || p.at < end || p.at > TAKE_MAX_SECONDS ||
+           !p.x.is_finite() || !p.y.is_finite() || p.x * p.x + p.y * p.y > 1.000000001 ||
+           !p.pressure.is_finite() || p.pressure < 0.0 || p.pressure > 1.0 || (!p.down && p.pressure != 0.0) { return .None }
+        end = p.at
+    }
+    if end <= 0.0 { return .None }
+    .Some(Take { name: file.name, duration: end, points: file.points })
+}
+
+priv fn adopt_take(mut s: Studio, move t: Take, now: f64) {
+    lost_focus(mut s, now)
+    if s.pattern == 3 { s.previous = std.mem.replace(mut s.take, Take {}) }
+    else if !s.kept.points.is_empty() { s.previous = std.mem.replace(mut s.kept, Take {}) }
+    s.take = move t
+    s.pattern = 3
+    s.saved = 0
+    s.showing_take = false
+    s.revision += 1
+}
+
+priv fn read_take(url: Id) -> Option<Take> needs { Kit } {
+    if !local_take(url) { return .None }
+    let .Some(path) = Kit.path_of(url) else { return .None }
+    let .Some(attrs) = Kit.attributes(Kit.files(Kit.files_class()), path, .None) else { return .None }
+    if native_text(Kit.file_type(attrs)) != "NSFileTypeRegular" || Kit.file_size(attrs) > FILE_LIMIT { return .None }
+    let .Some(f) = Kit.reader(Kit.handle_class(), url, .None) else { return .None }
+    let data = Kit.read_bytes(f, FILE_LIMIT + 1, .None)
+    let _ = Kit.close_file(f, .None)
+    let .Some(bytes) = data else { return .None }
+    if Kit.length(bytes) != Kit.file_size(attrs) { return .None }
+    let .Some(text) = Kit.as_text(Kit.alloc(Kit.string_class()), bytes, 4) else { return .None }
+    defer Kit.release(text)
+    let json = native_text(text)
+    if json.len() != Kit.length(bytes) { return .None }
+    decoded_take(json)
+}
+
+priv fn write_take(t: Take, url: Id) -> bool needs { Kit } {
+    if t.recording || t.duration <= 0.0 || !local_take(url) { return false }
+    let .Some(data) = Kit.as_data(text_id(encoded_take(t)), 4) else { return false }
+    Kit.length(data) <= FILE_LIMIT && Kit.write_data(data, url, true)
+}
+
+priv fn apply_file(mut s: Studio, url: Id, now: f64) needs { Kit } {
+    let .Some(take) = read_take(url) else { s.notice = "Could not open gesture"; return }
+    if !allow_replacement(s) { return }
+    adopt_take(mut s, move take, now)
+    s.notice = "Gesture opened   ·   Return to play"
+}
+
+priv fn pending_file(view: Id, mut s: Studio, now: f64) -> bool needs { Kit } {
+    let key = Kit.selector(c"bloodsynthPendingFile")
+    let .Some(url) = Kit.attached(view, key) else { return false }
+    apply_file(mut s, url, now)
+    Kit.attach(view, key, .None, 1)
+    true
+}
+
+priv fn file_panel(mut s: Studio, save: bool, now: f64) needs { Kit } {
+    let panel = if save { Kit.save_panel(Kit.save_panel_class()) } else { Kit.open_panel(Kit.open_class()) }
+    let .Some(p) = panel else { s.notice = "File panel unavailable"; return }
+    Kit.file_types(p, Kit.array_one(Kit.array_class(), text_id("bloodtake")))
+    if save { Kit.save_name(p, text_id("${s.take.name}.bloodtake")) }
+    if Kit.save_modal(p) != 1 { return }
+    let .Some(url) = Kit.save_url(p) else { return }
+    if save {
+        if write_take(s.take, url) {
+            s.take.unsaved = false
+            s.notice = "Gesture saved"
+        } else { s.notice = "Gesture save failed" }
+    }
+    else { apply_file(mut s, url, now) }
+}

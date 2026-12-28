@@ -1,0 +1,142 @@
+namespace bloodsynth
+
+priv fn director_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  director project guide                   List reversible project operations\n  director project inspect PROJECT         Read current controls\n  director project run PROJECT NEW_FOLDER --plan FILE | --brief TEXT\n    [--focus SIGNAL] [--lock DESK] [--variants] [--bounce] [--history]\n    [--provider chatgpt|claude|fortytwo|audio] [--model-id PROVIDER/MODEL]\n  director new BRIEF FOLDER                Direct a layered sound\n  director edit SHEET BRIEF FOLDER         Propose a revision\n  director refine SHEET FOLDER             Measure and optimize a sound\n  director listen WAV_OR_SHEET             Read-only listening report\n    --seed N  --passes 0..12  --takes 1..5  --layer N  --lock ID  --reference WAV\n    --provider chatgpt|claude|fortytwo [--model-id PROVIDER/MODEL]  Send text and measurements only\n  director providers                    Refresh available models\n  director connect PROVIDER             Sign in through OpenCode in Terminal\n    --model  Send brief, measurements and an audio excerpt to your configured model\n")?
+}
+
+priv fn direct_pcm(file: str) -> Vec<f32> needs { std.sys.Fs } fails { UsageFault } {
+    let s = pcm_read(file) ?? fail .Option
+    studio.lab_input(s) ?? fail .Option
+}
+
+priv fn direct_parse(args: Vec<str>, mut r: studio.Direction, mut count: u64, first: u64)
+    needs { std.sys.Fs } fails { UsageFault }
+{
+    let i = first
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--model" { if r.model { fail .Option }; r.model = true; continue }
+        if i >= args.len() { fail .Option }
+        if arg == "--provider" {
+            if !r.provider.is_empty() || !studio.director_provider(args[i]) { fail .Option }
+            r.provider = args[i].clone()
+        } else if arg == "--model-id" {
+            if !r.selection.is_empty() || args[i].is_empty() { fail .Option }
+            r.selection = args[i].clone()
+        } else if r.mode == "critique" { fail .Option }
+        else if arg == "--reference" {
+            let raw = direct_pcm(args[i])?
+            let m = studio.ear_measure(raw.view_of()) ?? fail .Option
+            if m.lufs <= -70.0 { fail .Option }
+            r.reference = .Some(studio.director_reference(m))
+        } else if arg == "--lock" {
+            let known = for cue in r.sheet.cues { if cue.id == args[i] { break true } } else { false }
+            if !known || r.locks.contains(args[i]) { fail .Option }
+            r.locks.push(args[i].clone())
+        } else {
+            let n = number(args, i) ?? fail .Number
+            if arg == "--passes" && n <= 12 { r.passes = n }
+            else if arg == "--seed" && n <= 999999995 { r.seed = n }
+            else if arg == "--takes" && n > 0 && n <= 5 { count = n }
+            else if arg == "--layer" && n >= 1 && n <= r.sheet.cues.len() { r.selected = n - 1 }
+            else { fail .Option }
+        }
+        i += 1
+    }
+    if (r.model || !r.provider.is_empty()) && count > 1 || r.model && !r.provider.is_empty() ||
+        !r.selection.is_empty() && r.provider.is_empty() { fail .Option }
+}
+
+priv fn direction_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, studio.Kit } fails { UsageFault } {
+    if args.len() < 3 { fail .Option }
+    let mode = args[1]
+    let listen = mode == "listen"
+    let edit = mode == "edit"
+    let new = mode == "new"
+    if !new && !listen && !edit && mode != "refine" { fail .Option }
+    let pos = if listen { 3u64 } else if edit { 5u64 } else { 4u64 }
+    if args.len() < pos { fail .Option }
+    let brief = if new { args[2].clone() } else if edit { args[3].clone() }
+        else if listen { "Critique this sound. What could be improved?" } else { "Listen and refine" }
+    let r = studio.Direction { brief, sheet: studio.spot_example(),
+        mode: if new { "create" } else if listen { "critique" } else { mode.clone() } }
+    if !new {
+        if studio.director_snapshot(args[2]) is .Some(sheet) {
+            let resolved = std.sys.Fs.resolve(args[2]) ?? fail .Option
+            r.root = std.path.parent(resolved) ?? fail .Option
+            r.sheet = move sheet
+        } else if listen {
+            let pcm = direct_pcm(args[2])?
+            let single = 1u64
+            direct_parse(args, mut r, mut single, pos)?
+            let notes = studio.director_listen(r.brief, pcm.view_of(), r.model, r.provider, r.selection) ?? fail .Option
+            if notes.action == "error" { return "Error: ${notes.feedback}" }
+            return std.json.encode_pretty(notes)
+        } else { fail .Option }
+    }
+    let count = 1u64
+    direct_parse(args, mut r, mut count, pos)?
+    let root = if listen { "" } else { args[pos - 1].clone() }
+    if !listen && (root.is_empty() || (std.sys.Fs.exists(root) ?? true)) { fail .Option }
+    let first_seed = r.seed
+    let path = std.path.parent(root) ?? "."
+    let (pid, tag) = std.sys.Fs.temp_seed("direction")
+    let staged = std.path.join(path, ".bloodsynth-direction-$pid-$tag")
+    let created = false
+    defer { if created { let _ = try std.sys.Fs.remove_tree(staged) } }
+    let receipt = ""
+    for i in 0..count {
+        r.seed = first_seed + i
+        let take = studio.direct(r)
+        if take.info.action == "critique" || take.info.action == "help" { return std.json.encode_pretty(take.info) }
+        if take.samples.is_empty() { return "Error: ${take.info.message}" }
+        if !created {
+            std.sys.Fs.create_dir_mode(staged, 448u32) ?? fail .Option
+            created = true
+        }
+        let nested = "$staged/Take-${i + 1}"
+        let folder = if count == 1 { staged } else { nested }
+        if count != 1 { std.sys.Fs.create_dir_mode(folder, 448u32) ?? fail .Option }
+        if !studio.director_write(folder, take, true) { fail .Option }
+        // Each folder contains an independently replayable snapshot. Only
+        // linked sibling recordings already validated by the renderer travel.
+        let copied = Vec.new<str>()
+        for c in take.sheet.cues {
+            for leaf in [c.body.clone(), c.edge.clone()] {
+                if leaf.is_empty() || copied.contains(leaf) { continue }
+                let file = std.path.join(r.root, leaf)
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, session.PCM_MAX_BYTES) ?? fail .Option
+                pcm_save(std.path.join(folder, leaf), bytes.view_of()) ?? fail .Option
+                copied.push(leaf.clone())
+            }
+        }
+        let snapshot = studio.spot_mix(take.sheet, folder) ?? fail .Option
+        if snapshot != take.samples { fail .Option }
+        if i > 0 { receipt.push(",\n") }
+        receipt.push(std.json.encode_pretty(take.info))
+    }
+    std.sys.Fs.create_dir_mode(root, 448u32) ?? fail .Option
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(staged), std.path.OsPath.from_str(root)) catch { _ => {
+        std.sys.Fs.remove(root) ?? fail .Option
+        fail .Option
+    } }
+    created = false
+    if count == 1 { receipt } else { "[$receipt]" }
+}
+
+priv fn director_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, studio.Kit }
+    fails { std.sys.IoError }
+{
+    if args.len() < 2 || args[1] == "--help" { director_help()?; return 0 }
+    if args[1] == "project" { return studio.project_director_cli(args)? }
+    if args.len() == 2 && args[1] == "providers" { std.sys.Stdio.write_out("${studio.director_accounts()}\n")?; return 0 }
+    if args.len() == 3 && args[1] == "connect" { return studio.director_login(args[2]) }
+    let result = direction_command(args) catch { _ => {
+        std.sys.Stdio.eprintln("Check the brief, sheet, linked samples, options and unused output folder. See director --help.")
+        return 2u8
+    } }
+    if result.starts_with("Error: ") { std.sys.Stdio.eprintln(result); return 1 }
+    std.sys.Stdio.write_out("$result\n")?
+    0u8
+}

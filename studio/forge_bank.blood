@@ -1,0 +1,155 @@
+/// Two periodic tables and four time envelopes. All lanes contain 65 normalized
+/// points so the file remains self-contained when a factory sound changes.
+namespace studio
+
+pub const FORGE_COUNT: u64 = 1000
+priv const FORGE_TURN: f64 = 6.283185307179586
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ForgePatch {
+    pub schema: u64 = 1
+    pub slot: u64
+    pub note: u64
+    pub duration_ms: u64
+    pub macros: Vec<f64>
+    pub curves: Vec<Vec<f64>>
+    pub modulation: ForgeMod = ForgeMod {}
+}
+
+pub fn ForgePatch.valid(p: ForgePatch) -> bool {
+    if p.schema != 1 || !forge_mod_valid(p.modulation) || p.slot >= FORGE_COUNT || p.note < 24 || p.note > 96 ||
+        p.duration_ms < 100 || p.duration_ms > 8000 || p.macros.len() != 8 || p.curves.len() != 6 { return false }
+    for v in p.macros { if !v.is_finite() || v < 0.0 || v > 1.0 { return false } }
+    for j in 0..6 {
+        let a = p.curves[j]
+        if a.len() != 65 || (j < 2 && a[0] != a[64]) { return false }
+        for v in a { if !v.is_finite() || v < 0.0 || v > 1.0 { return false } }
+    }
+    true
+}
+
+pub fn forge_decode(raw: str) -> Option<ForgePatch> {
+    if raw.len() > 32768 { return .None }
+    let p = std.json.decode<ForgePatch>(raw) ?? return .None
+    if p.valid() { .Some(move p) } else { .None }
+}
+
+priv fn forge_family(i: u64) -> str {
+    let names = ["Glass", "Brass", "Bass", "Reed", "Strings", "Chime", "Choir", "Machine", "Drum", "Air"]
+    names[i % 10].clone()
+}
+
+priv fn forge_motion(i: u64) -> str {
+    let names = ["Bloom", "Strike", "Swell", "Flicker", "Fall", "Ripple", "Sweep", "Pulse", "Bend", "Drift"]
+    names[i % 10].clone()
+}
+
+priv fn forge_space(i: u64) -> str {
+    let names = ["Moonlit", "Ember", "Frost", "Velvet", "Copper", "Deep", "Wired", "Tidal", "Dust", "Solar"]
+    names[i % 10].clone()
+}
+
+pub fn forge_name(slot: u64) -> str {
+    "${forge_space(slot % 10)} ${forge_family(slot / 100)} ${forge_motion(slot / 10)}"
+}
+
+priv fn forge_unit(x: f64) -> f64 { std.num.clamp(x, 0.0, 1.0) }
+
+priv fn forge_basis(kind: u64, phase: f64, edge: f64, b: bool) -> f64 {
+    let t = phase * FORGE_TURN
+    let sin = std.f64.sin(t)
+    let even = std.f64.sin(2.0 * t)
+    let odd = std.f64.sin(3.0 * t)
+    let high = std.f64.sin(5.0 * t)
+    let x = if b { 0.85 + edge * 0.6 } else { 0.16 + edge * 0.32 }
+    let y = match kind {
+        0 => sin * 0.71 + 0.26 * x * std.f64.sin(4.0 * t + 0.38 * even) + 0.13 * x * std.f64.sin(9.0 * t)
+        1 => std.f64.sin(t + x * 0.92 * sin) * 0.69 + 0.31 * x * std.f64.sin(t * 2.0 + x * odd)
+        2 => 0.58 * sin + 0.49 * std.f64.sin(t + x * 1.74 * even) + x * 0.08 * high
+        3 => 0.78 * sin + x * (0.28 * odd + 0.2 * high + 0.13 * std.f64.sin(7.0 * t))
+        4 => 0.56 * sin + x * (0.31 * even + 0.19 * odd + 0.16 * std.f64.sin(4.0 * t) + 0.09 * high)
+        5 => 0.66 * sin + 0.35 * std.f64.sin(3.0 * t + x * high) + 0.18 * x * std.f64.sin(t * 11.0)
+        6 => 0.58 * sin + 0.22 * even + 0.3 * std.f64.sin((if b { 6.0 } else { 4.0 }) * t + x * sin)
+        7 => 0.4 * even + 0.45 * std.f64.sin(t + x * 2.3 * odd) + 0.28 * std.f64.sin(t + high)
+        8 => 0.81 * sin + 0.34 * std.f64.sin(t + x * 2.8 * std.f64.sin(t * 4.0))
+        _ => 0.52 * sin + 0.21 * std.f64.sin(2.0 * t + even) + x * 0.2 * std.f64.sin(t * 8.0 + odd)
+    }
+    forge_unit(0.5 + y * 0.44)
+}
+
+priv fn forge_contour(kind: u64, t: f64, edge: f64) -> [f64; 4] {
+    let v = std.f64.sin(FORGE_TURN * t)
+    let pulse = 0.5 + 0.5 * std.f64.cos(FORGE_TURN * t * (3.0 + edge * 4.0))
+    let decay = std.f64.exp(-t * (3.0 + 4.0 * edge))
+    let swell = std.f64.sin(t * 3.141592653589793)
+    match kind {
+        0 => [0.17 + t * 0.8, 0.5 + 0.006 * v, 0.27 + 0.63 * swell, (1.0 - std.f64.exp(-18.0 * t)) * (1.0 - t * t)]
+        1 => [decay, 0.5 + 0.18 * std.f64.exp(-t * 41.0), 0.27 + 0.73 * decay, decay]
+        2 => [swell, 0.5 - 0.035 * (1.0 - t), 0.24 + 0.68 * t, swell * swell]
+        3 => [pulse, 0.5 + 0.01 * v, 0.3 + 0.63 * pulse, (0.13 + 0.87 * pulse) * (1.0 - t)]
+        4 => [1.0 - t, 0.8 - 0.67 * t, 0.94 - 0.71 * t, 1.0 - t * t]
+        5 => [pulse * swell, 0.5 + 0.03 * v, 0.4 + pulse * 0.41, (0.41 + 0.59 * pulse) * swell]
+        6 => [t, 0.14 + 0.76 * t * t, 0.15 + 0.8 * t, t * (1.0 - std.f64.exp((t - 1.0) * 30.0))]
+        7 => [0.48 + 0.44 * v, 0.5, 0.37 + 0.63 * pulse, std.num.min(1.0, pulse * 2.0) * (1.0 - 0.64 * t)]
+        8 => [0.78 - 0.42 * v, 0.5 + 0.31 * decay - 0.05 * v, 0.49 + 0.42 * decay, 1.0 - t]
+        _ => [0.5 - 0.36 * v, 0.5 + 0.009 * std.f64.sin(17.0 * t), 0.5 + 0.3 * v, swell * (0.84 + 0.16 * pulse)]
+    }
+}
+
+pub fn forge_preset(slot: u64) -> Option<ForgePatch> {
+    if slot >= FORGE_COUNT { return .None }
+    let family = slot / 100
+    let motion = (slot / 10) % 10
+    let color = slot % 10
+    let edge = color.to_f64() / 9.0
+    let pitch: [u64; 10] = [67, 48, 35, 60, 55, 72, 57, 42, 38, 62]
+    let lengths: [u64; 10] = [1900, 850, 2750, 1300, 2100, 2400, 2250, 1600, 1100, 3200]
+    // Tone, drive, width, phase modulation, noise, echo, space, motion depth.
+    let macros: Vec<f64> = match color {
+        0 => [0.61, 0.16, 0.58, 0.09, 0.06, 0.22, 0.61, 0.52]
+        1 => [0.48, 0.73, 0.32, 0.32, 0.09, 0.11, 0.18, 0.59]
+        2 => [0.84, 0.11, 0.88, 0.2, 0.26, 0.42, 0.51, 0.81]
+        3 => [0.33, 0.41, 0.12, 0.05, 0.04, 0.03, 0.26, 0.32]
+        4 => [0.72, 0.48, 0.41, 0.55, 0.12, 0.21, 0.09, 0.74]
+        5 => [0.23, 0.56, 0.51, 0.24, 0.14, 0.52, 0.82, 0.71]
+        6 => [0.75, 0.56, 0.2, 0.87, 0.23, 0.27, 0.09, 0.92]
+        7 => [0.6, 0.21, 0.94, 0.26, 0.08, 0.68, 0.65, 0.88]
+        8 => [0.41, 0.27, 0.38, 0.15, 0.55, 0.16, 0.31, 0.49]
+        _ => [0.91, 0.35, 0.65, 0.4, 0.11, 0.35, 0.41, 0.69]
+    }
+    if family == 9 { macros[4] = 0.52 + edge * 0.42 }
+    if family == 2 { macros[2] *= 0.36 }
+    let curves = Vec.new<Vec<f64>>()
+    for _ in 0..6 { curves.push(Vec.filled<f64>(65, 0.0)) }
+    for i in 0..65 {
+        let t = i.to_f64() / 64.0
+        for j in 0..2 { curves[j][i] = forge_basis(family, if i == 64 { 0.0 } else { t }, edge, j == 1) }
+        let env = forge_contour(motion, t, edge)
+        for j in 0..4 { curves[2 + j][i] = forge_unit(env[j]) }
+        if family == 8 {
+            curves[3][i] = forge_unit(env[1] + 0.49 * std.f64.exp(-t * 33.0))
+            curves[5][i] = forge_unit((0.78 + 0.22 * env[3]) * std.f64.exp(-t * 5.0))
+        }
+    }
+    let ms = if family == 8 { lengths[motion] * 3 / 8 } else { lengths[motion] }
+    .Some(ForgePatch { slot, note: pitch[family], duration_ms: ms, macros: move macros, curves: move curves })
+}
+
+priv fn forge_fold(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    for v in mut bytes { if v >= 65 && v <= 90 { v += 32 } }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+pub fn forge_search(query: str) -> Vec<u64> {
+    let hits = Vec.new<u64>()
+    if query.len() > 96 { return hits }
+    let terms = forge_fold(query.trim()).split(" ")
+    for i in 0..FORGE_COUNT {
+        let text = forge_fold("${i+1} ${forge_name(i)}")
+        let yes = for term in terms { if !term.is_empty() && !text.contains(term) { break false } } else { true }
+        if yes { hits.push(i) }
+    }
+    move hits
+}

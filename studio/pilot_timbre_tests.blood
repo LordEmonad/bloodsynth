@@ -1,0 +1,181 @@
+namespace studio
+
+test "Director applies Forge macros, tuning, curve interpolation, oscillator seams and pin recall" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.preset", index: 1000 })
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.pin" })
+        for name in ["tone","drive","width","phase","noise","echo","space","pitch_depth"] {
+            assert pilot_timbre(mut doc, PilotStep { op: "forge.set", name: name.clone(), value: 0.125 })
+        }
+        for (n,v) in [("a4",432.0f64),("edo",19.0),("cents",-44.0),("note",69.0),("length_ms",245.0),
+            ("delay_ms",121.0),("lfo_depth",0.52),("lfo_hz",3.6),("wet",0.75),("bypass",1.0)] {
+            assert pilot_timbre(mut doc, PilotStep { op: "forge.set", name: n.clone(), value: v })
+        }
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.set", name: "lfo_target", text: "pan" })
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.draw", name: "wave_b", values: [0.1,0.8,0.2] })
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.draw", name: "scan", values: [0.0,0.5,0.25] })
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.transform", name: "scan", text: "reverse" })
+        let .Some(f) = doc.work.desks.forge else { assert false; return }
+        let p = f.book.patch
+        assert p.valid() && p.slot == 999 && p.duration_ms == 245 && p.note == 69
+        assert p.modulation.target == 4 && p.modulation.rate == 36 && p.modulation.depth == 0.52
+        assert p.modulation.reference == 432 && p.modulation.divisions == 19 && p.modulation.cents == -44
+        assert p.modulation.bypass && p.modulation.wet == 0.75 && p.modulation.delay_ms == 121
+        assert p.curves[1][0] == 0.1 && p.curves[1][64] == 0.1 && p.curves[2][16] == 0.375
+        for v in p.macros { assert v == 0.125 }
+        let .Some(a) = forge_render(p) else { assert false; return }
+        assert a.len() == (245*48+4800)*2
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.recall" })
+        let .Some(saved) = doc.work.desks.forge else { assert false; return }
+        let .Some(base) = forge_preset(999) else { assert false; return }
+        assert std.json.encode(saved.book.patch) == std.json.encode(base)
+    }
+}
+
+test "Director uses project audio for cycle extraction, DNA analysis, morph, transfer and portable replay" {
+    provide { std.sys.Host } {
+        let source = session.Source.take(recipe_input())?
+        let doc = LoadedStudio { s: initial(), work: Workspace {}, audio: .Some(move source) }
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.cycle", input: "source", name: "wave_a", values: [128.0,8192.0] })
+        let .Some(f) = doc.work.desks.forge else { assert false; return }
+        let .Some(base) = forge_preset(0) else { assert false; return }
+        assert base.curves[0] != f.book.patch.curves[0] && f.book.patch.valid()
+        assert !pilot_timbre(mut doc, PilotStep { op: "dna.analyze", input: "forge", name: "b" })
+        assert pilot_timbre(mut doc, PilotStep { op: "dna.analyze", input: "source", name: "a", values: [0.0,9600.0] })
+        assert !pilot_timbre(mut doc, PilotStep { op: "dna.set", name: "morph", value: 0.4 })
+        assert pilot_timbre(mut doc, PilotStep { op: "dna.analyze", input: "forge", name: "b", values: [9000.0,24000.0] })
+        for (name,x) in [("morph",0.25f64),("width",0.3),("brightness",-0.1),("seed",77.0),("pitch",-5.0),
+            ("transient",1.5),("noise",0.25),("tone",1.5),("decay",1.2)] {
+            assert pilot_timbre(mut doc, PilotStep { op: "dna.set", name: name.clone(), value: x })
+        }
+        assert pilot_timbre(mut doc, PilotStep { op: "dna.swap" })
+        let .Some(p) = doc.work.dna.patch else { assert false; return }
+        assert p.a.frames == 24000 && p.controls.morph == 0.75 && p.controls.pitch == -5.0
+        let dna = dna_snapshot(doc.work.dna)
+        assert pilot_timbre(mut doc, PilotStep { op: "dna.to_forge" })
+        assert dna_snapshot(doc.work.dna) == dna
+        let .Some(after) = doc.work.desks.forge else { assert false; return }
+        assert after.book.patch.valid() && after.book.patch.curves[5] != base.curves[5]
+        let .Some(sound) = forge_render(after.book.patch) else { assert false; return }
+        let (peak,rms) = levels(sound)
+        assert peak > 0.005 && peak < 0.84 && rms > 0.001
+        let .Some(bytes) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(decoded) = project_decode(bytes.view_of(),"") else { assert false; return }
+        assert decoded.work.dna.pcm == doc.work.dna.pcm
+        let .Some(restored) = decoded.work.desks.forge else { assert false; return }
+        assert forge_snapshot(restored) == forge_snapshot(after)
+    }
+}
+
+test "Director DNA translation follows transposed dominant ridge and accepts a short source" {
+    provide { std.sys.Host } {
+        let .Some(a) = dna_analyze(dna_test_voice(440.0,48000)) else { assert false; return }
+        let .Some(b) = dna_analyze(dna_test_voice(880.0,48000)) else { assert false; return }
+        let p = DnaPatch { a: move a, b: .Some(move b), controls: DnaControls { morph: 0.5, pitch: -5.0 } }
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        assert dna_install(mut doc.work.dna, move p, true)
+        assert pilot_timbre(mut doc, PilotStep { op: "dna.to_forge" })
+        let .Some(f) = doc.work.desks.forge else { assert false; return }
+        assert f.book.patch.duration_ms == 333 && (forge_hz(f.book.patch)-466.16).abs() < 2.0
+        assert pilot_timbre(mut doc, PilotStep { op: "dna.analyze", input: "forge", name: "a", values: [480.0,480.0] })
+        assert pilot_timbre(mut doc, PilotStep { op: "dna.set", name: "morph", value: 0.0 })
+        assert pilot_timbre(mut doc, PilotStep { op: "dna.to_forge" })
+        let .Some(tiny) = doc.work.desks.forge else { assert false; return }
+        assert tiny.book.patch.duration_ms == 100
+    }
+}
+
+test "Director Finish drives all ten effects, routing, metering targets and a persistent dry bounce" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.preset", index: 58 })
+        assert pilot_timbre(mut doc, PilotStep { op: "finish.input", input: "forge" })
+        for name in ["reset","punch","cassette","rewind"] { assert pilot_timbre(mut doc, PilotStep { op: "finish.preset", name: name.clone() }) }
+        for name in ["low","mid","high","attack","drive","flutter","reverse","echo","width","wet"] {
+            assert pilot_timbre(mut doc, PilotStep { op: "finish.set", name: name.clone(), value: 0.35 })
+        }
+        for x in [-14.0f64,-23.0,0.0,-18.0] {
+            assert pilot_timbre(mut doc, PilotStep { op: "finish.set", name: "target", value: x })
+            let .Some(f) = doc.work.finish else { assert false; return }
+            assert f.input == 2 && finish_target(f.level).to_f64() == x
+            for v in f.knobs { assert v == 0.35 }
+        }
+        let .Some(source) = pilot_audio(doc,"forge") else { assert false; return }
+        let .Some(fx) = doc.work.finish else { assert false; return }
+        let .Some(wet) = finish_render(source.view_of(),fx) else { assert false; return }
+        assert wet.len() > source.len()
+        assert pilot_timbre(mut doc, PilotStep { op: "finish.set", name: "bypass", value: 1.0 })
+        let .Some(dry) = doc.work.finish else { assert false; return }
+        let .Some(out) = finish_render(source.view_of(),dry) else { assert false; return }
+        assert dry.level == 0 && out == source
+    }
+}
+
+test "Director Shape preserves gesture and imported source separately, fits strokes and edits the real DSP graph" {
+    provide { std.sys.Host } {
+        let src = session.Source.take(recipe_input())?
+        let doc = LoadedStudio { s: initial(), work: Workspace {}, audio: .Some(move src) }
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.model", index: 2 })
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.preset", index: 1 })
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.macro", index: 2, value: 0.34 })
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.draw", values: [0.0,1.0,0.6] })
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.pin" })
+        for (name,x) in [("note",58.0f64),("grain",0.9),("fx_drive",0.51),("room",0.28),("frequency",155.0),
+            ("pitch",2.0),("stretch",1.1),("mask",-0.4),("occlusion",0.3),("dynamics",0.48)] {
+            assert pilot_timbre(mut doc, PilotStep { op: "shape.set", name: name.clone(), value: x })
+        }
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.punch", values: [0.3,0.6] })
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.bypass", name: "room", value: 1.0 })
+        let .Some(a) = load_patch(doc.work.field.patch_json) else { assert false; return }
+        assert a.pin.model == 2 && a.pin.grain == 0.34 && a.draft.grain == 0.9 && a.draft.fx.drive == 0.51
+        assert a.punch && a.end == 0.6 && a.pinned_stroke[1].at == 0.5
+        let graph = shape_plan(a.draft)
+        assert graph.tail == 0 && graph.nodes[5].bypass && !graph.nodes[1].bypass
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.model", input: "source", index: 0 })
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.macro", input: "source", index: 1, value: 0.28 })
+        let .Some(b) = load_patch(doc.work.source.patch_json) else { assert false; return }
+        assert b.draft.model == 0 && b.draft.fx.drive == 0.28 && std.json.encode(a) == doc.work.field.patch_json
+        let .Some(samples) = pilot_audio(doc,"source") else { assert false; return }
+        assert shape_render(samples.view_of(), a, .Draft).is_some()
+    }
+}
+
+test "Director invalid timbre edits leave all project data unchanged and never treat a locator as a signal" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        assert pilot_timbre(mut doc, PilotStep { op: "forge.preset", index: 1 })
+        assert pilot_timbre(mut doc, PilotStep { op: "shape.model", index: 5 })
+        assert pilot_timbre(mut doc, PilotStep { op: "finish.input", input: "forge" })
+        assert pilot_timbre(mut doc, PilotStep { op: "dna.analyze", name: "a", input: "forge", values: [500.0,2000.0] })
+        let .Some(before) = project_bytes(doc.s, doc.work, doc.audio) else { assert false; return }
+        for bad in [
+            PilotStep { op: "forge.preset", index: 0 },
+            PilotStep { op: "forge.preset", index: 1001 },
+            PilotStep { op: "forge.draw", name: "wave_a", values: [1.5,0.0] },
+            PilotStep { op: "forge.cycle", name: "wave_a", input: "../file.wav" },
+            PilotStep { op: "forge.set", name: "note", value: 62.5 },
+            PilotStep { op: "forge.set", name: "lfo_hz", value: -0.1 },
+            PilotStep { op: "forge.set", name: "lfo_target", text: "macro_unavailable" },
+            PilotStep { op: "forge.transform", name: "missing", text: "reset" },
+            PilotStep { op: "shape.set", name: "grain", value: 1.1 },
+            PilotStep { op: "shape.model", input: "source", index: 50 },
+            PilotStep { op: "shape.macro", index: 6, value: 0.12 },
+            PilotStep { op: "shape.punch", values: [0.9,0.7] },
+            PilotStep { op: "shape.bypass", name: "mask", value: 2.0 },
+            PilotStep { op: "finish.input", input: "finish" },
+            PilotStep { op: "finish.set", name: "target", value: -12.0 },
+            PilotStep { op: "finish.preset", name: "invalid" },
+            PilotStep { op: "dna.swap" },
+            PilotStep { op: "dna.analyze", input: "source", name: "b" },
+            PilotStep { op: "dna.analyze", input: "forge", name: "a", values: [0.0,479.0] },
+            PilotStep { op: "dna.analyze", input: "/tmp/audio.wav", name: "b" },
+            PilotStep { op: "dna.set", name: "morph", value: 1.0 },
+            PilotStep { op: "dna.set", name: "tone", value: 2.01 },
+            PilotStep { op: "dna.set", name: "seed", value: 1.5 },
+            PilotStep { op: "dna.demo", text: "extra" }
+        ] { assert !pilot_timbre(mut doc, bad) }
+        let .Some(after) = project_bytes(doc.s, doc.work, doc.audio) else { assert false; return }
+        assert before == after
+    }
+}

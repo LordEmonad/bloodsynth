@@ -1,0 +1,207 @@
+/// Optional zero-output observer. It calls through the real @c_fn symbol,
+/// including its ABI marshalling, runtime entry and return, before bookkeeping.
+namespace device
+
+priv const OWNER: u64 = 64
+priv const SEQUENCE: u64 = 168
+priv const MIN_FRAMES: u64 = 176
+priv const MAX_FRAMES: u64 = 184
+priv const TOTAL_FRAMES: u64 = 192
+priv const FIRST_NS: u64 = 200
+priv const PEAK_NS: u64 = 208
+priv const LATER_NS: u64 = 216
+priv const LAST_NS: u64 = 224
+priv const MIN_GAP: u64 = 232
+priv const MAX_GAP: u64 = 240
+priv const LATE: u64 = 248
+priv const ALLOCS: u64 = 256
+priv const COPIES: u64 = 264
+priv const LOCAL_THREAD: u64 = 272
+priv const NONZERO: u64 = 280
+priv const FIRST_ALLOCS: u64 = 288
+priv const FIRST_FRAMES: u64 = 296
+priv const ENTRIES: u64 = 304
+priv const CHANGED_THREAD: u64 = 312
+priv const THREAD: u64 = 320
+priv const QUIET: u64 = 328
+
+pub struct Trace {
+    pub rate: u64 = 0
+    pub cap: u64 = 0
+    pub min_frames: u64 = 0
+    pub max_frames: u64 = 0
+    pub callbacks: u64 = 0
+    pub frames: u64 = 0
+    pub first_ns: u64 = 0
+    pub peak_ns: u64 = 0
+    pub later_peak_ns: u64 = 0
+    pub gap_min_ns: u64 = 0
+    pub gap_max_ns: u64 = 0
+    pub late: u64 = 0
+    pub allocs: u64 = 0
+    pub copies: u64 = 0
+    pub faults: u64 = 0
+    pub submitted: u64 = 0
+    pub retired: u64 = 0
+    pub dropped: u64 = 0
+    pub cutoff: u64 = 0
+    pub ack: u64 = 0
+    pub muted: u64 = 0
+    pub energized: u64 = 0
+    pub foreign: u64 = 0
+    pub coherent: u64 = 0
+    pub nonzero: u64 = 0
+    pub first_allocs: u64 = 0
+    pub first_frames: u64 = 0
+    pub thread_changes: u64 = 0
+}
+
+pub fn trace_header() -> str {
+    "rate,cap,min_frames,max_frames,callbacks,frames,first_ns,peak_ns,later_peak_ns,gap_min_ns,gap_max_ns,late,allocs,copies,faults,submitted,retired,dropped,cutoff,ack,muted,energized,foreign,coherent,nonzero,first_allocs,first_frames,thread_changes"
+}
+
+pub fn Trace.csv(t: Trace) -> str {
+    "${t.rate},${t.cap},${t.min_frames},${t.max_frames},${t.callbacks},${t.frames},${t.first_ns},${t.peak_ns},${t.later_peak_ns},${t.gap_min_ns},${t.gap_max_ns},${t.late},${t.allocs},${t.copies},${t.faults},${t.submitted},${t.retired},${t.dropped},${t.cutoff},${t.ack},${t.muted},${t.energized},${t.foreign},${t.coherent},${t.nonzero},${t.first_allocs},${t.first_frames},${t.thread_changes}"
+}
+
+/// Refuse a pre-existing stream. The mute is fixed before callback registration.
+pub fn Live.open_muted(mut live: Live) -> bool needs { Output } {
+    if live.unit != 0 { return false }
+    begin(mut live, true, true)
+}
+
+/// Control thread only. Never expose a partial snapshot as a usable result.
+/// The observer is only installed on units created by open_muted().
+pub fn Live.snapshot(live: Live) -> Trace needs { Output } {
+    let .Some(c) = live.context else { return Trace {} }
+    let b = c.raw()
+    if take_word(b, MUTED) == 0 { return Trace {} }
+    for _ in 0..32 {
+        let start = Output.load(b + SEQUENCE, 5)
+        if start % 2 == 1 {
+            let _ = Output.pause(50u32)
+            continue
+        }
+        let n = take_word(b, CALLS)
+        let t = Trace {
+            rate: take_word(b, HZ), cap: take_word(b, CAP),
+            min_frames: take_word(b, MIN_FRAMES), max_frames: take_word(b, MAX_FRAMES),
+            callbacks: n, frames: take_word(b, TOTAL_FRAMES),
+            first_ns: take_word(b, FIRST_NS), peak_ns: take_word(b, PEAK_NS),
+            later_peak_ns: take_word(b, LATER_NS), gap_min_ns: take_word(b, MIN_GAP),
+            gap_max_ns: take_word(b, MAX_GAP), late: take_word(b, LATE),
+            allocs: take_word(b, ALLOCS), copies: take_word(b, COPIES),
+            faults: take_word(b, FAULT), submitted: live.sent,
+            retired: take_word(b, RETIRED), dropped: live.dropped,
+            cutoff: take_word(b, CUT), ack: take_word(b, ACK),
+            muted: take_word(b, MUTED), energized: take_word(b, ENERGIZED),
+            foreign: if n > 0 && take_word(b, LOCAL_THREAD) == 0 { 1 } else { 0 },
+            coherent: 1, nonzero: take_word(b, NONZERO), first_allocs: take_word(b, FIRST_ALLOCS),
+            first_frames: take_word(b, FIRST_FRAMES), thread_changes: take_word(b, CHANGED_THREAD)
+        }
+        if start == Output.load(b + SEQUENCE, 5) { return move t }
+    }
+    Trace {}
+}
+
+/// A full silent internal span after a cutoff, with no held contact or pending
+/// strike. A fade spanning part of this buffer delays success until the next one.
+pub fn Live.settled(live: Live) -> bool needs { Output } {
+    let .Some(c) = live.context else { return false }
+    let b = c.raw()
+    let seq = Output.load(b + SEQUENCE, 5)
+    if seq % 2 != 0 || take_word(b, MUTED) != 1 { return false }
+    let cut = take_word(b, CUT)
+    cut != 0 && take_word(b, ACK) == cut && take_word(b, QUIET) == 1
+        && take_word(b, CONTROL) >> 62 == 0 && take_word(b, RETIRED) == live.sent
+        && take_word(b, FAULT) == 0 && take_word(b, NONZERO) == 0
+        && Output.load(b + SEQUENCE, 5) == seq
+}
+
+priv fn add_stat(b: u64, offset: u64, delta: u64) needs { Output } {
+    let count = take_word(b, offset)
+    if count <= std.u64.MAX - delta { put_word(b, offset, count + delta) }
+}
+
+priv fn minimum(b: u64, offset: u64, value: u64) needs { Output } {
+    let prev = take_word(b, offset)
+    if prev == 0 || value < prev { put_word(b, offset, value) }
+}
+
+/// Examine only spans the production callback validated and returned successfully.
+priv fn all_silent(list: u64) -> bool needs { std.Unsafe } {
+    let count = std.ffi.Ptr.from_raw<u32>(list).read()
+    let planes = std.ffi.Ptr.from_raw<Plane>(list + 8)
+    for i in 0..count.to_u64() {
+        let p = planes.read_at(i)
+        let samples = std.ffi.Ptr.from_raw<u32>(p.data)
+        for j in 0..(p.bytes.to_u64() / 4) {
+            if samples.read_at(j) != 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn record(b: u64, n: u64, start: u64, elapsed: u64, allocations: u64, copies: u64) needs { Output } {
+    let tid = std.perf.thread_id()
+    if tid == take_word(b, OWNER) { put_word(b, LOCAL_THREAD, 1) }
+    if take_word(b, ENTRIES) == 0 {
+        put_word(b, FIRST_NS, elapsed)
+        put_word(b, FIRST_FRAMES, n)
+        put_word(b, FIRST_ALLOCS, allocations)
+    } else {
+        put_word(b, LATER_NS, std.num.max(take_word(b, LATER_NS), elapsed))
+        let last = take_word(b, LAST_NS)
+        if start >= last {
+            minimum(b, MIN_GAP, start - last)
+            put_word(b, MAX_GAP, std.num.max(take_word(b, MAX_GAP), start - last))
+        }
+        if tid != take_word(b, THREAD) { add_stat(b, CHANGED_THREAD, 1) }
+    }
+    put_word(b, THREAD, tid)
+    put_word(b, LAST_NS, start)
+    put_word(b, PEAK_NS, std.num.max(take_word(b, PEAK_NS), elapsed))
+    minimum(b, MIN_FRAMES, n)
+    put_word(b, MAX_FRAMES, std.num.max(take_word(b, MAX_FRAMES), n))
+    add_stat(b, TOTAL_FRAMES, n)
+    add_stat(b, ENTRIES, 1)
+    if elapsed > n * 1_000_000_000 / take_word(b, HZ) { add_stat(b, LATE, 1) }
+    add_stat(b, ALLOCS, allocations)
+    add_stat(b, COPIES, copies)
+}
+
+@c_fn("bloodsynth_measured_render")
+pub fn measured_render(
+    ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    timestamp: Option<std.ffi.Ptr<u8>>, bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    provide { Output, std.Unsafe } {
+        let .Some(c) = ctx else { return BAD_LAYOUT }
+        let b = c.raw()
+        if b == 0 || b % 8 != 0 || take_word(b, MUTED) != 1 { return BAD_LAYOUT }
+        let seq = Output.load(b + SEQUENCE, 5)
+        Output.store(b + SEQUENCE, seq + 1, 5)
+        let before = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        let start = std.perf.now_ns()
+        let status = Output.invoke(ctx, flags, timestamp, bus, frames, data)
+        let end = std.perf.now_ns()
+        let after = std.perf.heap_allocs()
+        let copied = std.perf.buffer_copies()
+        if status == 0 && end >= start && after >= before && copied >= copies {
+            if data is .Some(p) {
+                if !all_silent(p.raw()) {
+                    add_stat(b, NONZERO, 1)
+                    let _ = clear_output(p.raw(), frames)
+                }
+            }
+            if take_word(b, STOP) == 0 && take_word(b, FAULT) == 0 {
+                record(b, frames.to_u64(), start, end - start, after - before, copied - copies)
+            }
+        } else {
+            put_word(b, FAULT, 1)
+        }
+        Output.store(b + SEQUENCE, seq + 2, 5)
+        status
+    }
+}

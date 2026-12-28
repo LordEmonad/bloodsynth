@@ -1,0 +1,80 @@
+namespace studio
+
+test "Director lives on the instrument and every room control has a target at compact and large sizes" {
+    for l in [layout(960.0, 640.0, false), layout(1120.0, 729.0, false), layout(WIDTH, HEIGHT, false)] {
+        let p = middle(section_box(l, .Direct))
+        assert hit_test(l, p.x, p.y) == .Direct
+        assert shape_hit(l, middle(lab_box(l, 88))) == 88
+        for i in 1..48 {
+            let b = room_box(l, i)
+            if b.w == 0.0 { continue }
+            assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= l.w && b.y + b.h <= l.h
+            assert room_hit(l, middle(b)) == i
+        }
+    }
+    let s = initial()
+    assert key_input(mut s, 23, true, false, 0x100000, 0.0) && s.directing && s.shaping
+    assert room_key(36, true) == 5 && room_key(36, false) == 18 && room_key(6, true) == 26
+}
+
+test "Director previews are independent, layer locks follow the sheet, applying twice costs one undo" {
+    provide { std.sys.Host, Kit } {
+        let c = cue_model()
+        let original = std.json.encode(c.sheet)
+        let d = DirectorRoom { source: original.clone(), root: c.root.clone(), request: "A bright laser" }
+        let r = review_request(d, c, "A bright laser", false)
+        assert !r.model && r.passes == 6
+        review_receive(mut d, direct(r))
+        assert d.takes.len() == 1 && c.undo.is_empty() && std.json.encode(c.sheet) == original
+        let printed = std.json.encode(d.takes[0].print.sheet)
+        assert printed != original
+        review_lock(mut d)
+        let next = review_request(d, c, "Make it wider", false)
+        assert std.json.encode(next.sheet) == printed && next.locks == d.locks && next.locks.len() == 1
+        for a in [true, false] {
+            let sound = review_audio(d.takes[0].print, a)
+            assert !sound.is_empty()
+            for sample in sound { assert sample.is_finite() && sample.abs() < 0.251f32 }
+        }
+        review_receive(mut d, direct(review_request(d, c, "Listen", false)))
+        assert d.review && d.takes.len() == 1 && !d.note.is_empty()
+        c.root = "different"
+        assert !review_commit(mut d, mut c)
+        c.root = d.root.clone()
+        assert review_commit(mut d, mut c) && review_commit(mut d, mut c)
+        assert c.undo.len() == 1 && std.json.encode(c.sheet) == printed
+        room_undo(mut d, mut c)
+        assert c.undo.is_empty() && std.json.encode(c.sheet) == original
+    }
+}
+
+test "Director rejects invalid requests without losing audition state or adding a take" {
+    provide { std.sys.Host, Kit } {
+        let c = cue_model()
+        let d = DirectorRoom {}
+        review_receive(mut d, direct(review_request(d, c, "Listen", false)))
+        assert d.takes.len() == 1 && d.takes[0].print.original.is_empty()
+        assert !d.takes[0].print.samples.is_empty() && d.takes[0].trace.len() == 720
+        let before = d.takes[0].print.samples.clone()
+        review_receive(mut d, direct(review_request(d, c, "", false)))
+        assert d.takes.len() == 1 && d.takes[0].print.samples == before && !d.status.is_empty()
+    }
+}
+
+test "Director textures fade symmetrically at both boundaries and vary by seed" {
+    for id in 43..SPOT_COUNT {
+        let event = SpotSound { at: session.Time { ticks: 0, scale: 1 }, id: "texture",
+            sound: spot_name(id), length: 24000, pitch: 0.2 }
+        let a = spot_texture(event, id)
+        event.seed += 1
+        let b = spot_texture(event, id)
+        assert a.samples != b.samples && a.all_finite() && b.all_finite()
+        for i in [0u64, 1, 47998, 47999] { assert a.samples[i] == 0.0f32 && b.samples[i] == 0.0f32 }
+    }
+    let deck = cue_model()
+    deck.sheet.cues[0].sound = "Confirm"
+    cue_edit(mut deck, 11, false)
+    assert deck.sheet.cues[0].sound == "Ice crack"
+    cue_edit(mut deck, 10, false)
+    assert deck.sheet.cues[0].sound == "Confirm"
+}

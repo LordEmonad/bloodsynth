@@ -1,0 +1,79 @@
+namespace studio
+
+priv fn play_empty() -> LoadedStudio { LoadedStudio { s: initial(), work: Workspace {} } }
+
+test "Director programs a Rack sketch and layered percussion without overwriting the sketch" {
+    provide { std.sys.Host } {
+        let doc = play_empty()
+        assert pilot_play_guide().contains("score.notes")
+        assert pilot_play(mut doc, PilotStep { op: "rack.set", name: "kick", values: [42.0,0.8,110.0,120.0,-0.1,0.1,1.0] })
+        assert pilot_play(mut doc, PilotStep { op: "rack.steps", text: "x...o...x...o..." })
+        assert pilot_play(mut doc, PilotStep { op: "rack.step", index: 15, value: 2.0 })
+        assert !pilot_play(mut doc, PilotStep { op: "rack.control", name: "tempo", value: 241.0 })
+        assert !pilot_play(mut doc, PilotStep { op: "rack.step", index: 16, value: 1.0 })
+        assert pilot_play(mut doc, PilotStep { op: "score.grid", name: "kick", input: "Pulse", text: "x..." })
+        assert pilot_play(mut doc, PilotStep { op: "score.grid", name: "hat", input: "Air", text: "..x." })
+        assert pilot_play(mut doc, PilotStep { op: "score.notes", name: "metal", input: "FX", values: [70.0,220.0,64.0,0.7] })
+        assert pilot_play(mut doc, PilotStep { op: "score.mix", index: 2, values: [-9.0,-0.3,0.2,0.0,0.0] })
+        assert pilot_play(mut doc, PilotStep { op: "score.automation", index: 2, values: [0.0,1.0,-0.4,0.2,270.0,0.3,0.8,0.6] })
+        assert !pilot_play(mut doc, PilotStep { op: "score.grid", name: "hat", input: "Air", text: "...." })
+        assert !pilot_play(mut doc, PilotStep { op: "score.notes", name: "wood", input: "../etc", values: [0.0,100.0,64.0,1.0] })
+        let .Some(r) = doc.work.desks.rack_state else { assert false; return }
+        assert r.loaded && r.score.tracks.len() == 3 && r.cues == 3 && r.peak > 0.001
+        assert r.score.tracks[2].automation.len() == 2 && r.score.tracks[2].level_db == -9.0
+        let .Some(b) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(saved) = project_decode(b.view_of(),"") else { assert false; return }
+        assert pilot_play(mut saved, PilotStep { op: "rack.use", name: "sketch" })
+        let .Some(sketch) = saved.work.desks.rack_state else { assert false; return }
+        assert sketch.looped && sketch.cues == 5 && sketch.steps[4] == 1 && sketch.steps[15] == 2
+    }
+}
+
+test "Director expressive MIDI reaches audible PCM, project state and native MIDI export" {
+    provide { std.sys.Host } {
+        let doc = play_empty()
+        assert pilot_midi_render(doc).is_none()
+        assert pilot_play(mut doc, PilotStep { op: "midi.notes", index: 2, values: [240.0,180.0,69.0,86.0,0.0,240.0,69.0,94.0] })
+        let .Some(plain) = pilot_midi_render(doc) else { assert false; return }
+        assert pilot_play(mut doc, PilotStep { op: "midi.cc", index: 2, values: [180.0,74.0,108.0,30.0,1.0,16.0] })
+        assert pilot_play(mut doc, PilotStep { op: "midi.pressure", index: 2, values: [120.0,100.0] })
+        assert pilot_play(mut doc, PilotStep { op: "midi.poly", index: 2, values: [100.0,69.0,64.0] })
+        assert pilot_play(mut doc, PilotStep { op: "midi.bend", index: 2, values: [190.0,8448.0] })
+        assert !pilot_play(mut doc, PilotStep { op: "midi.notes", index: 17, values: [0.0,10.0,69.0,32.0] })
+        assert !pilot_play(mut doc, PilotStep { op: "midi.cc", index: 2, values: [20.0,1.0,129.0] })
+        assert !pilot_play(mut doc, PilotStep { op: "midi.bend", index: 2, values: [20.0,16384.0] })
+        let .Some(wet) = pilot_midi_render(doc) else { assert false; return }
+        assert plain != wet
+        let .Some(b) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(saved) = project_decode(b.view_of(),"") else { assert false; return }
+        let p = saved.work.desks.performance
+        assert p.events.len() == 9 && p.events[6].status == 129 && p.events[7].status == 145
+        assert p.duration == 420000000 && p.channels == 9 && perform_midi(p).is_some()
+        let .Some(replayed) = pilot_midi_render(saved) else { assert false; return }
+        assert replayed == wet
+        assert pilot_play(mut doc, PilotStep { op: "midi.clear" })
+        assert pilot_midi_render(doc).is_none()
+    }
+}
+
+test "Director gesture path, rig and Source edits remain bounded and survive reload" {
+    provide { std.sys.Host } {
+        let doc = play_empty()
+        assert !pilot_play(mut doc, PilotStep { op: "gesture.path", values: [0.0,1.0,1.0,0.9,500.0,0.2,0.5,0.0] })
+        assert pilot_play(mut doc, PilotStep { op: "gesture.path", values: [0.0,0.1,0.2,0.9,300.0,0.3,0.2,0.5,500.0,0.2,0.5,0.0] })
+        assert pilot_play(mut doc, PilotStep { op: "gesture.surface", value: 2.0 })
+        assert pilot_play(mut doc, PilotStep { op: "rig.set", values: [0.1,-0.6,0.4,0.8,0.9] })
+        assert !pilot_play(mut doc, PilotStep { op: "source.pan", value: 0.5 })
+        let .Some(wav) = render_take(doc.s) else { assert false; return }
+        doc.audio = .Some(session.Source.take(move wav)?)
+        assert pilot_play(mut doc, PilotStep { op: "source.trim", values: [20.0,120.0] })
+        assert pilot_play(mut doc, PilotStep { op: "source.reverse", value: 1.0 })
+        assert pilot_play(mut doc, PilotStep { op: "source.pan", value: -0.5 })
+        assert !pilot_play(mut doc, PilotStep { op: "source.trim", values: [0.0,999999.0] })
+        let .Some(b) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(saved) = project_decode(b.view_of(),"") else { assert false; return }
+        assert saved.s.take.points.len() == 3 && saved.s.mode == 2 && saved.s.rig.grip == 0.4
+        let .Some(src) = saved.audio else { assert false; return }
+        assert src.state().reversed && src.state().pan == -0.5 && src.length() == 4800
+    }
+}

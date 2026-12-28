@@ -1,0 +1,221 @@
+/// Offline structural fracture and fluid textures. The individual fragments
+/// have bounded lives. Bubble resonances rise, solid impacts shed energy on
+/// each successive contact. These are synthetic models and contain no samples.
+namespace studio
+
+priv fn collapse_grains(mut out: Vec<f32>, c: SpotSound, water: bool) {
+    let rng = std.rand.seeded(std.rand.splitmix_word(c.seed, if water { 49 } else { 48 }))
+    let density = if water { 34.0 + c.force * 108.0 } else { 19.0 + c.force * 63.0 }
+    let rate = std.f64.pow(2.0, 3.8 * c.pitch - 1.9)
+    let next = 0u64
+    while next < c.length {
+        let age = next.to_f64() / c.length.to_f64()
+        let spread = rng.range_f64(-0.75, 0.75)
+        let size = rng.range_f64(0.0, 1.0)
+        let large = (1.0 - size) * (1.0 - age * 0.72)
+        let force = (0.2 + 0.8 * c.force) * (0.42 + 0.58 * large)
+        let base = if water { 110.0 * std.f64.pow(12.0, size + 0.18 * age) }
+            else { 72.0 + 520.0 * size * size + 164.0 * age }
+        let hz = base * rate
+        let loud = rng.range_f64(0.35, 1.0) * force * (if water { 0.18 } else { 0.38 })
+        let duration = if water { 0.016 + 0.065 * large } else { 0.023 + 0.091 * large }
+        let n = std.num.min(c.length - next, (duration * 48000.0).to_u64())
+        let decay = std.f64.exp(-6.8 / (duration * 48000.0))
+        let left = loud * std.f64.sqrt(1.0 - spread)
+        let right = loud * std.f64.sqrt(1.0 + spread)
+        let pitch = rng.range_f64(1.52, 2.36)
+        let bite = rng.range_f64(2.81, 4.47)
+        let chirp = 0.06 + 0.48 * c.color
+        let dust = 0.0
+        let phase = 0.0
+        let level = 1.0
+        for j in 0..n {
+            let fraction = j.to_f64() / (duration * 48000.0)
+            let contact = if water { std.num.min(1.0, j.to_f64() / 93.0) } else { std.num.min(1.0, j.to_f64() / 15.0) }
+            let white = rng.range_f64(-1.0, 1.0)
+            dust += (0.035 + 0.66 * c.color) * (white - dust)
+            let tone = std.f64.sin(phase)
+            let layer = if water {
+                tone + level * (0.26 * c.color * std.f64.sin(2.0 * phase) + 0.26 * dust)
+            } else {
+                let modes = 0.51 * std.f64.sin(phase * pitch) + 0.34 * c.color * std.f64.sin(phase * bite)
+                0.71 * tone + level * (modes + 1.32 * dust)
+            }
+            let v = level * layer * contact
+            out[(next + j) * 2] += (left * v).to_f32()
+            out[(next + j) * 2 + 1] += (right * v).to_f32()
+            let bend = if water { 1.0 + chirp * fraction } else { 1.0 + 0.05 * level }
+            phase += TAU * hz * bend / 48000.0
+            level *= decay
+        }
+        // A falling wall gets sparse as the larger debris settles. The
+        // trapped air pocket vents in accelerating groups of smaller bubbles.
+        let distance = if water { 1.2 - 0.54 * age } else { 0.39 + 3.1 * age * age }
+        next += 1 + (48000.0 * distance * rng.range_f64(0.11, 1.91) / density).to_u64()
+    }
+}
+
+@derive(Copy)
+priv struct Cavity {
+    a: f64 = 0.0
+    b: f64 = 0.0
+}
+
+priv fn cavity_filter(mut f: Cavity, input: f64, hz: f64, loss: f64) -> f64 {
+    // Damped two-integrator section. Bounded cutoff and damping keep both
+    // the upper wind resonance and the low animal formant stable.
+    let k = std.num.clamp(hz * TAU / 48000.0, 0.001, 0.71)
+    f.a += k * (input - f.b - loss * f.a)
+    f.b += k * f.a
+    f.a
+}
+
+priv fn collapse_exciter(mut data: Vec<f32>, c: SpotSound, kind: u64) {
+    let rng = std.rand.seeded(std.rand.splitmix_word(c.seed, kind))
+    let rate = std.f64.pow(2.0, 2.8 * c.pitch - 1.4)
+    let drift = 0.0
+    let low = 0.0
+    let pressure = 0.0
+    let flutter = 0.0
+    let pitch = 0.0
+    let ring = 0.0
+    let tooth = 0.0
+    let primary = Cavity {}
+    let upper = Cavity {}
+    let air = Cavity {}
+    let phase = rng.range_f64(0.0, 1.0)
+    let sub = 0.0
+    let color = c.color
+    let drive = c.force
+    for i in 0..c.length {
+        let u = i.to_f64() / c.length.to_f64()
+        let sec = i.to_f64() / 48000.0
+        let noise = rng.range_f64(-1.0, 1.0)
+        let hiss = rng.range_f64(-1.0, 1.0)
+        low += 0.01 * (noise - low)
+        drift += 0.00021 * (noise - drift)
+        flutter += 0.0024 * (hiss - flutter)
+        let breath = std.f64.sin(3.14159265359 * u)
+        let main = 0.0
+        let spread = 0.0
+        if kind == 50 {
+            // Rising strain repeatedly exceeds a fluctuating friction limit.
+            pressure += (0.00011 + drive * 0.00054) * (0.32 + u) * rate
+            if pressure > 0.62 + 0.11 * low + 0.19 * std.f64.sin(31.0 * u) {
+                ring = 0.68 + drive * 0.31
+                pressure *= 0.49 + 0.26 * u
+            }
+            let bend = 1.15 - 0.42 * u + 0.061 * std.f64.sin(sec * 4.8) + 0.39 * drift
+            let rasp = (0.085 * drive + ring) * (noise + 1.2 * low)
+            let body = cavity_filter(mut primary, rasp, (110.0 + color * 84.0) * rate * bend, 0.054)
+            let overtone = cavity_filter(mut upper, rasp, (330.0 + color * 710.0) * rate * bend, 0.082)
+            main = (0.62 * body + (0.082 + color * 0.19) * overtone + 0.10 * ring * noise) * (0.42 + 0.58 * breath)
+            spread = 0.07 * ring * hiss * color
+            ring *= 0.997
+        } else if kind == 51 {
+            // A rotor accelerates into load. Tooth engagement drives the case
+            // mode while blade-pass pitch follows the shaft continuously.
+            let throttle = (1.0 - std.f64.exp(-5.3 * u)) * (1.0 - 0.19 * u * u)
+            let speed = (7.0 + (18.0 + 41.0 * drive) * throttle) * rate
+            pitch += 0.001 * (speed * (1.0 + 0.10 * drift) - pitch)
+            phase += pitch / 48000.0
+            if phase >= 1.0 { phase -= 1.0 }
+            let next = (phase * 17.0).floor()
+            if next != tooth { ring = 0.5 + 0.5 * noise; tooth = next }
+            let casing = cavity_filter(mut primary, ring - 0.2, 310.0 + 670.0 * color, 0.14)
+            let shaft = std.f64.sin(TAU * phase + 0.09 * flutter)
+            let fan = std.f64.sin(TAU * 5.0 * phase + 0.18 * shaft)
+            let gearbox = std.f64.sin(TAU * 17.0 * phase + 0.34 * fan)
+            main = (0.14 * shaft + 0.105 * fan + 0.058 * color * gearbox + 0.071 * casing + 0.25 * low) * (0.32 + 0.68 * throttle)
+            spread = 0.036 * hiss * color * throttle
+            ring *= 0.963
+        } else if kind == 52 {
+            // Turbulent flow and two moving resonances across independent vents.
+            let gust = std.num.clamp(0.61 + 0.28 * breath + 5.9 * drift + 0.14 * std.f64.sin(4.17 * sec), 0.12, 1.0)
+            let hz = (110.0 + 260.0 * gust) * rate
+            let body = cavity_filter(mut primary, noise, hz, 0.35)
+            let whistle = cavity_filter(mut upper, noise, hz * (1.49 + 2.13 * color), 0.07)
+            let cross = cavity_filter(mut air, hiss, hz * 1.45, 0.25)
+            main = gust * gust * (1.08 * low + 0.35 * body + 0.16 * color * whistle + 0.055 * color * noise)
+            spread = gust * (0.18 * cross + 0.045 * color * hiss)
+        } else {
+            // A second, slower fold slips out of sync under load. Jaw motion
+            // moves two throat resonances independently from the pulse rate.
+            let jaw = std.num.clamp(breath + 0.15 * std.f64.sin(13.0 * u), 0.0, 1.0)
+            let f = (40.0 + 58.0 * jaw + 9.0 * std.f64.sin(29.4 * sec)) * rate
+            phase += f * (1.0 + 0.21 * low + 1.5 * drift) / 48000.0
+            if phase >= 1.0 { phase -= 1.0 }
+            sub += (0.47 + 0.07 * color + 0.07 * flutter) * f / 48000.0
+            if sub > 1.0 { sub -= 1.0 }
+            let pulse = if phase < 0.54 { std.f64.sin(TAU * phase / 1.08) } else { 0.0 }
+            let rough = (pulse - 0.34) * (0.73 + 0.38 * drive * std.f64.sin(TAU * sub))
+            let source = rough + noise * (0.025 + drive * 0.095) + low
+            let body = cavity_filter(mut primary, source, (185.0 + 225.0 * jaw) * rate, 0.28)
+            let mouth = cavity_filter(mut upper, source, (540.0 + 650.0 * color + 203.0 * jaw) * rate, 0.22)
+            main = (0.40 * source + 0.34 * body + 0.20 * color * mouth) * breath
+            spread = 0.085 * flutter * jaw
+        }
+        data[i * 2] = (main + spread).to_f32()
+        data[i * 2 + 1] = (main - spread).to_f32()
+    }
+}
+
+priv fn collapse_vault(mut data: Vec<f32>, c: SpotSound) {
+    // A decaying diffuse strike in four unequal, damped delay lines. The
+    // orthogonal feedback matrix scatters the late field without adding gain.
+    let rng = std.rand.seeded(c.seed)
+    let size = 1.22 - 0.61 * c.pitch
+    let taps = [(1571.0 * size).to_u64(), (2129.0 * size).to_u64(), (2657.0 * size).to_u64(), (3319.0 * size).to_u64()]
+    let delay = Vec.filled<f64>(4 * 4096, 0.0)
+    let state = [0.0f64; 4]
+    let feedback = 0.83 + c.force * 0.14
+    let damp = 0.06 + c.color * 0.63
+    let impulse = 1.0
+    let direct = 0.0
+    for i in 0..c.length {
+        let x = rng.range_f64(-1.0, 1.0) * impulse
+        direct += damp * (x - direct)
+        impulse *= 0.9993
+        for j in 0..4 {
+            let v = delay[j * 4096 + i % taps[j]]
+            state[j] += damp * (v - state[j])
+        }
+        let a = state[0] + state[1]
+        let b = state[0] - state[1]
+        let u = state[2] + state[3]
+        let v = state[2] - state[3]
+        let echoes = [a + u, b + v, a - u, b - v]
+        for j in 0..4 { delay[j * 4096 + i % taps[j]] = 0.5 * (direct + feedback * echoes[j]) }
+        data[2 * i] = (0.19 * direct + 0.67 * state[0] + 0.36 * state[2]).to_f32()
+        data[2 * i + 1] = (0.19 * direct + 0.67 * state[1] + 0.36 * state[3]).to_f32()
+    }
+}
+
+priv fn spot_physical(c: SpotSound, id: u64) -> audio.Buffer {
+    let data = Vec.filled<f32>(c.length * 2, 0.0)
+    if id == 48 || id == 49 { collapse_grains(mut data, c, id == 49) }
+    else if id == 54 { collapse_vault(mut data, c) }
+    else { collapse_exciter(mut data, c, id) }
+    let scale = 0.28 + 0.77 * c.force
+    let dc = [0.0f64; 2]
+    let low = [0.0f64; 2]
+    let cutoff = 0.058 + 0.942 * c.color * c.color
+    // Leave time for the last grains to die out and the air column to
+    // disperse. Keep short one-shots well defined at either extreme.
+    let slow = id == 51 || id == 52
+    let attack = std.num.min(c.length.to_f64() * 0.14, if slow { 3200.0 } else { 66.0 })
+    let release = if id == 52 { 13200.0 } else if id == 48 || id == 49 { 17640.0 } else if slow { 8200.0 } else { 1480.0 }
+    let fade = std.num.min(c.length.to_f64() * 0.41, release)
+    for i in 0..c.length {
+        let gate = scale * std.num.min(1.0, i.to_f64() / attack) * std.num.min(1.0, (c.length - 1 - i).to_f64() / fade)
+        for k in 0..2 {
+            let j = i * 2 + k
+            low[k] += cutoff * (data[j].to_f64() - low[k])
+            dc[k] += 0.0019 * (low[k] - dc[k])
+            let y = (low[k] - dc[k]) * gate
+            data[j] = (y / std.f64.sqrt(1.0 + y * y)).to_f32()
+        }
+    }
+    cinema.position(mut data[0..(2 * c.length)], c.pan, 1.0)
+    audio.Buffer { sample_rate: 48000, samples: move data }
+}

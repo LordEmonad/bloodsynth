@@ -1,0 +1,157 @@
+namespace studio
+
+priv fn dna_q(x: f64) -> u16 {
+    (65535.0 * std.f64.sqrt(std.num.clamp(x, 0.0, 1.0)) + 0.5).to_u16()
+}
+
+priv fn dna_value(word: u16) -> f64 {
+    let v = word.to_f64() / 65535.0
+    v * v
+}
+
+priv fn dna_edges() -> [f64; 15] {
+    [20.0, 60.0, 100.0, 160.0, 260.0, 400.0, 630.0, 1000.0, 1580.0,
+        2500.0, 4000.0, 6300.0, 9800.0, 14500.0, 22000.0]
+}
+
+// One complex transform packs the two real channels. Summing conjugate pair
+// energies cancels the cross term, even for opposite-polarity recordings.
+priv fn dna_spectrum(input: [f32], first: u64, gain: f64, win: Vec<f32>, mut re: Vec<f32>,
+    mut im: Vec<f32>, mut power: Vec<f64>)
+{
+    let center = first + DNA_HOP / 2
+    for i in 0..DNA_FFT {
+        let index = center + i
+        if index < DNA_FFT / 2 || index >= input.len / 2 + DNA_FFT / 2 {
+            re[i] = 0.0
+            im[i] = 0.0
+        } else {
+            let j = 2 * (index - DNA_FFT / 2)
+            let w = win[i].to_f64() * gain
+            re[i] = (input[j].to_f64() * w).to_f32()
+            im[i] = (input[j + 1].to_f64() * w).to_f32()
+        }
+    }
+    audio.fft_radix2_inplace(mut re, mut im, DNA_FFT)
+    for k in 0..=(DNA_FFT / 2) {
+        let z = (DNA_FFT - k) % DNA_FFT
+        power[k] = (re[k] * re[k] + im[k] * im[k] + re[z] * re[z] + im[z] * im[z]).to_f64()
+    }
+}
+
+// Rank ridges by energy. A broad, noisy lobe stays in the excitation bands.
+priv fn dna_peaks(mut power: Vec<f64>, mut s: DnaSlice) {
+    let bins = [0u64; 8]
+    let count = 0u64
+    let total = 0.0
+    for i in 1..939 { total += power[i] }
+    for i in 1..939 {
+        let y = power[i]
+        if y < 1e-16 || y < total * 0.00002 || y <= power[i - 1] || y < power[i + 1] { continue }
+        let floor = 0.0
+        for k in 3..9 {
+            floor += power[i + k]
+            floor += if i > k { power[i - k] } else { power[i + k] }
+        }
+        if y < floor * 0.8 { continue }
+        let j = std.num.min(count, DNA_TONES - 1)
+        if count == DNA_TONES && power[bins[j]] >= y { continue }
+        while j > 0 && power[bins[j - 1]] < y {
+            bins[j] = bins[j - 1]
+            j -= 1
+        }
+        bins[j] = i
+        count = std.num.min(DNA_TONES, count + 1)
+    }
+    for j in 0..count {
+        let i = bins[j]
+        let a = (power[i - 1] + 1e-30).ln()
+        let b = (power[i] + 1e-30).ln()
+        let c = (power[i + 1] + 1e-30).ln()
+        let bend = a + c - 2.0 * b
+        let delta = if bend < -1e-12 { std.num.clamp(0.5 * (a - c) / bend, -0.5, 0.5) } else { 0.0 }
+        let f = (i.to_f64() + delta) * 480000.0 / DNA_FFT.to_f64()
+        s.hz10.push(std.num.clamp(f.round(), 160.0, 220000.0).to_u32())
+    }
+    for j in 0..count {
+        let i = bins[j]
+        let partial = 0.0
+        for k in (std.num.max(3u64, i) - 2)..(i + 3) {
+            partial += power[k]
+            power[k] = 0.0
+        }
+        s.peaks.push(dna_q(std.f64.sqrt(partial / std.num.max(1e-20, total))))
+    }
+    let edges = dna_edges()
+    let bin = 1u64
+    for band in 0..DNA_BANDS {
+        let noise = 0.0
+        while bin < 939 && bin.to_f64() * 48000.0 < edges[band + 1] * DNA_FFT.to_f64() {
+            noise += power[bin]
+            bin += 1
+        }
+        s.bands.push(dna_q(std.f64.sqrt(noise / std.num.max(1e-20, total))))
+    }
+}
+
+priv fn dna_fit(input: [f32]) -> Option<DnaProfile> {
+    if input.len < 960 || input.len > 2880000 || input.len % 2 != 0 { return .None }
+    let peak = 0.0
+    for v in input {
+        if !v.is_finite() || v.abs() > 16.0f32 { return .None }
+        peak = std.num.max(peak, v.abs().to_f64())
+    }
+    if peak < 0.0000001 { return .None }
+    let frames = input.len / 2
+    let scale = 1.0 / peak
+    let win = audio.hann_window(DNA_FFT)
+    let re = Vec.filled<f32>(DNA_FFT, 0.0)
+    let im = Vec.filled<f32>(DNA_FFT, 0.0)
+    let power = Vec.filled<f64>(DNA_FFT / 2 + 1, 0.0)
+    let list = Vec.new<DnaSlice>()
+    let first = 0u64
+    while first < frames {
+        let s = DnaSlice { hz10: [], peaks: [], bands: [], shape: [], pan: 0 }
+        dna_spectrum(input, first, scale, win, mut re, mut im, mut power)
+        dna_peaks(mut power, mut s)
+        let l = 0.0
+        let r = 0.0
+        for group in 0..8 {
+            let begin = first + 60 * group
+            let end = std.num.min(frames, begin + 60)
+            let sum = 0.0
+            if begin < end {
+                for j in begin..end {
+                    let a = input[2 * j].to_f64()
+                    let b = input[2 * j + 1].to_f64()
+                    l += a * a
+                    r += b * b
+                    sum += a * a + b * b
+                }
+                sum /= 2.0 * (end - begin).to_f64()
+            }
+            s.shape.push(dna_q(std.f64.sqrt(sum) * scale))
+        }
+        s.pan = (1000.0 * (r - l) / std.num.max(1e-20, r + l)).round().to_i64()
+        list.push(move s)
+        first += DNA_HOP
+    }
+    .Some(DnaProfile { frames, peak, slices: move list })
+}
+
+pub fn dna_analyze(source: audio.Buffer) -> Option<DnaProfile> {
+    let rate = source.sample_rate
+    let n = source.frames()
+    if rate < 8000 || rate > 192000 || n > rate.to_u64() * 30 || n * 2 != source.samples.len() ||
+        n * 100 < rate.to_u64() || !source.all_finite() { return .None }
+    if rate == 48000 { return dna_fit(source.samples.view_of()) }
+    let bank = audio.PolyphaseResampler.new(rate, 48000)
+    let frames = (n * 48000 + rate.to_u64() / 2) / rate.to_u64()
+    let pcm = Vec.with_capacity<f32>(2 * frames)
+    for i in 0..frames {
+        let (l, r) = bank.sample_stereo(source.samples.view_of(), 0, n, i)
+        pcm.push(l)
+        pcm.push(r)
+    }
+    dna_fit(pcm.view_of())
+}

@@ -1,0 +1,38 @@
+namespace engine
+
+// Orthogonalize against the constant basis in the same Hann window.
+// At very low frequencies a delayed resonant section takes over instead.
+priv fn center_band(mut taps: Vec<f64>, w: f64) -> f64 {
+    let sum = 0.0
+    for v in taps { sum += v }
+    let norm = 0.0
+    for j in 0..129 {
+        let t = j.to_f64() - 64.0
+        let window = 0.5 + 0.5 * std.f64.cos(3.141592653589793 * t / 64.0)
+        taps[j] -= window * sum / 64.0
+        norm += taps[j] * std.f64.cos(w * t)
+    }
+    norm
+}
+
+// First-order antiderivative antialiasing. ln(cosh(x)) differs from this
+// expression by a constant. This form stays finite at extreme float inputs.
+priv fn primitive(x: f64) -> f64 { x.abs() + std.f64.ln(1.0 + std.f64.exp(-2.0 * x.abs())) }
+
+priv fn average_drive(x: f64, f: f64, prior: f64, base: f64) -> f64 {
+    let delta = x - prior
+    if delta.abs() < 1.0e-5 { std.f64.tanh((x + prior) * 0.5) } else { (f - base) / delta }
+}
+
+priv fn filtered_drive(n: Node, mut s: FilterCell, x: Stereo) -> Stereo {
+    if n.value == 0.0 { return x }
+    let v = scale_pair(x, 1.0 + 7.0*n.value)
+    let f = Stereo { l: primitive(v.l), r: primitive(v.r) }
+    let wet = if s.primed {
+        Stereo { l: average_drive(v.l, f.l, s.u.l, s.v.l), r: average_drive(v.r, f.r, s.u.r, s.v.r) }
+    } else { Stereo { l: std.f64.tanh(v.l), r: std.f64.tanh(v.r) } }
+    s.u = v
+    s.v = f
+    s.primed = true
+    blend_pair(x, wet, n.value)
+}

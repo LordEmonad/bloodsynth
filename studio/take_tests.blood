@@ -1,0 +1,159 @@
+namespace studio
+
+test "silent Take captures a stroke and releases at stop" {
+    let t = Take {}
+    take_record(mut t, 10.0, -1.0, 0.5, true)
+    take_push(mut t, 12.0, 1.0, -0.5, true)
+    take_stop(mut t, 13.0)
+    assert t.head == 3.0 && t.duration == 3.0 && !t.recording
+    assert t.points.len() == 3 && !take_sample(t).down
+    take_play(mut t, 20.0)
+    take_tick(mut t, 21.0)
+    let k = take_sample(t)
+    assert k.x == 0.0 && k.y == 0.0 && k.down
+    take_seek(mut t, 2.0)
+    assert !t.playing && take_sample(t).x == 1.0
+    take_clear(mut t)
+    assert t.points.len() == 0
+}
+
+test "empty and zero-length Takes do not start playback" {
+    let t = Take {}
+    take_play(mut t, 0.0)
+    take_seek(mut t, 1.0)
+    take_push(mut t, 10.0, 0.5, 0.0, true)
+    assert !t.playing && t.head == 0.0 && !take_sample(t).down && t.points.is_empty()
+    take_record(mut t, 9.0, 0.5, 1.0, true)
+    take_stop(mut t, 9.0)
+    take_play(mut t, 10.0)
+    assert !t.playing && !take_sample(t).down && t.points[0].down
+}
+
+test "lifts, fresh presses and simultaneous events do not connect separate strokes" {
+    let t = Take {}
+    take_record(mut t, 0.0, 0.75, 0.125, false)
+    take_push(mut t, 1.0, -1.0, 0.0, true)
+    take_push(mut t, 2.0, -0.75, 0.5, true)
+    take_push(mut t, 3.0, 0.0, 0.0, false)
+    take_push(mut t, 4.0, 0.25, -0.5, true)
+    take_push(mut t, 4.0, 0.25, -0.5, true)
+    take_push(mut t, 4.0, 0.25, -0.5, false)
+    take_push(mut t, 4.0, 1.0, 0.0, true)
+    take_stop(mut t, 5.0)
+    assert t.points.len() == 8
+    take_seek(mut t, 0.9)
+    assert !take_sample(t).down && take_sample(t).x == 0.75
+    take_seek(mut t, 1.5)
+    assert take_sample(t).down && take_sample(t).x == -0.875
+    take_seek(mut t, 2.5)
+    assert take_sample(t).down && take_sample(t).y == 0.5
+    take_seek(mut t, 3.75)
+    assert !take_sample(t).down && take_sample(t).x == 0.0
+    take_seek(mut t, 4.0)
+    assert take_sample(t).down && take_sample(t).x == 1.0
+    take_seek(mut t, 5.0)
+    assert !take_sample(t).down && take_sample(t).x == 1.0
+}
+
+test "pause and scrub resume from the head, playback rewinds only at the end" {
+    let t = Take {}
+    take_record(mut t, 100.0, 0.0, 0.0, true)
+    take_play(mut t, 104.0)
+    assert !t.recording && t.playing && t.duration == 4.0 && t.head == 0.0
+    take_tick(mut t, 105.0)
+    take_stop(mut t, 105.5)
+    assert !t.playing && t.head == 1.5 && t.duration == 4.0
+    take_tick(mut t, 400.0)
+    assert t.head == 1.5
+    take_play(mut t, 500.0)
+    take_tick(mut t, 500.25)
+    assert t.head == 1.75 && t.playing
+    take_seek(mut t, 3.5)
+    assert !t.playing && t.head == 3.5
+    take_play(mut t, 510.0)
+    take_tick(mut t, 509.0)
+    assert t.head == 3.5
+    take_tick(mut t, 510.75)
+    assert !t.playing && t.head == 4.0 && !take_sample(t).down
+    take_play(mut t, 520.0)
+    assert t.playing && t.head == 0.0 && take_sample(t).down
+    take_seek(mut t, 20.0)
+    assert t.head == 4.0 && !t.playing
+    take_seek(mut t, -3.0)
+    assert t.head == 0.0
+}
+
+test "ticks and delayed input seal at exactly thirty seconds without extra samples" {
+    let t = Take {}
+    take_record(mut t, 5.0, 0.0, 1.0, true)
+    for i in 0..299 { take_tick(mut t, 5.0 + i.to_f64() / 10.0) }
+    assert t.recording && t.points.len() == 1
+    take_seek(mut t, 0.5)
+    assert t.recording && t.head == t.duration && t.head > 29.0
+    take_tick(mut t, 36.0)
+    assert t.points.len() == 2 && t.duration == 30.0 && !t.recording
+    assert t.points[1].at == 30.0 && !t.points[1].down
+    take_play(mut t, 40.0)
+    take_record(mut t, 45.0, -1.0, 0.0, true)
+    assert t.recording && !t.playing && t.duration == 0.0 && t.points.len() == 1
+    take_push(mut t, 99.0, 1.0, 1.0, true)
+    assert !t.recording && t.duration == 30.0 && !take_sample(t).down
+    assert take_sample(t).x == -1.0 && t.points.len() == 2
+    take_clear(mut t)
+    assert t.duration == 0.0 && t.head == 0.0 && t.points.is_empty()
+}
+
+test "event flood retains the beginning and a terminal release without growing past capacity" {
+    let t = Take {}
+    take_record(mut t, 0.0, -1.0, -1.0, false)
+    for i in 1..(TAKE_MAX_POINTS + 1000) {
+        take_push(mut t, i.to_f64() / 1000.0, 0.25, 0.0, true)
+    }
+    assert !t.recording && !t.playing && t.points.len() == TAKE_MAX_POINTS
+    assert t.points[0].x == -1.0 && t.points[0].at == 0.0
+    assert !take_sample(t).down && take_sample(t).x == 0.25
+    assert t.points[TAKE_MAX_POINTS - 1].at == t.duration && t.duration < 30.0
+}
+
+test "nonfinite and backwards input never corrupts playback or strands a contact" {
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    let inf = std.f64.from_bits(0x7ff0000000000000)
+    let t = Take {}
+    take_record(mut t, 6.0, 4.0, -6.0, true)
+    assert take_sample(t).x == 1.0 && take_sample(t).y == -1.0
+    take_push(mut t, 7.0, nan, 0.5, true)
+    take_tick(mut t, nan)
+    take_tick(mut t, 4.0)
+    take_push(mut t, 6.5, 0.0, 0.0, true)
+    assert t.head == 1.0 && take_sample(t).x == 1.0 && take_sample(t).y == 0.5
+    take_push(mut t, inf, nan, inf, false)
+    assert !take_sample(t).down && take_sample(t).y == 0.5
+    take_stop(mut t, nan)
+    assert !t.recording && t.head == 1.0
+    take_record(mut t, inf, 0.0, 0.0, true)
+    take_seek(mut t, nan)
+    take_play(mut t, -inf)
+    assert !t.playing && t.duration == 1.0 && t.head == 1.0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_scrubbing(mut t: Take) {
+    for i in 0..4096 {
+        let step = (i * 509) % 4096
+        let time = step.to_f64() / 256.0
+        take_seek(mut t, time)
+        let k = take_sample(t)
+        assert k.at == time && k.x == time / 16.0 && k.y == -k.x && k.down
+    }
+}
+
+test "out of order scrubbing follows an exact linear stroke without allocations" {
+    let t = Take {}
+    take_record(mut t, 0.0, 0.0, 0.0, true)
+    for i in 1..=256 {
+        let x = i.to_f64() / 256.0
+        take_push(mut t, i.to_f64() / 16.0, x, -x, true)
+    }
+    take_stop(mut t, 16.0)
+    check_scrubbing(mut t)
+}

@@ -1,0 +1,133 @@
+/// The command line and the studio share the same session and signal contracts.
+namespace bloodsynth
+
+priv const RELEASE: str = "0.1.0"
+
+priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Bloodsynth   /   $RELEASE   ·   Mac preview\n\n  --version               Print the release version\n")?
+    std.sys.Stdio.write_out("  studio                  Open the native gesture surface (starts muted)\n")?
+    std.sys.Stdio.write_out("  --smoke                 Open and close the studio for verification\n")?
+    std.sys.Stdio.write_out("  proof                   Verify frame 129 without a device\n")?
+    std.sys.Stdio.write_out("  device                  Read output capabilities without starting audio\n")?
+    std.sys.Stdio.write_out("  verify PROJECT          Check a project and its placement history\n")?
+    std.sys.Stdio.write_out("  place PROJECT COMMAND   Write the new project to stdout\n")?
+    std.sys.Stdio.write_out("  print TAKE SURFACE WAV  Render a new float32 WAV with tail using Bloom, Orbit or Fold\n    --rig X Y GRIP SUPPORT ROUGHNESS   Optional pickup and plate controls\n")?
+    std.sys.Stdio.write_out("  graph example|check|render    Build and render a typed signal graph\n")?
+    std.sys.Stdio.write_out("  conform --help          Preview picture alignment, evidence and revisions\n")?
+    dna_help()?
+    forge_help()?
+    std.sys.Stdio.write_out("  endurance SECONDS       Stress the synth and transport silently for 1 to 86400 seconds\n")?
+    studio_project_help()?
+    director_help()?
+    analysis_help()?
+    mix_help()?
+    score_help()?
+    game_help()?
+    foley_help()?
+    storm_help()?
+    review_help()?
+    lessons_help()?
+    delivery_help()?
+    instrument_help()?
+    world_help()?
+    library_help()?
+    shape_help()?
+    pcm_help()?
+    sampler_help()?
+    keeps_help()?
+    std.sys.Stdio.write_out("  qualify players|listeners MANIFEST.json   Check G1 human exercise or listening records\n")?
+}
+
+priv fn edit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, session.Error } {
+    let project = std.json.decode<session.Project>(std.sys.Fs.read_text(args[1])?)?
+    if args[0] == "verify" {
+        project.validate()?
+        std.sys.Stdio.write_out("${project.id}  /  ${project.cues.len()} cue(s)  /  verified\n")?
+    } else {
+        let cmd = std.json.decode<session.Place>(std.sys.Fs.read_text(args[2])?)?
+        let _ = project.place(cmd)?
+        let out = std.json.encode_pretty(project)
+        std.sys.Stdio.write_out("$out\n")?
+    }
+    0u8
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" {
+        usage()?
+        return 0u8
+    }
+    if (args[0] == "place" && args.len() == 3) || (args[0] == "verify" && args.len() == 2) {
+        try { edit(args)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Could not read the project or command, or write the result.")
+                1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("Project and command must be UTF-8.")
+                1u8
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("Invalid JSON or schema. See fixtures/porter.json and fixtures/place.json.")
+                1u8
+            }
+            err => {
+                std.sys.Stdio.eprintln("Project rejected: ${std.text.show(err)}")
+                1u8
+            }
+        }
+    } else {
+        usage()?
+        2u8
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, device.Hardware, studio.Kit, device.Output, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe } {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+            std.sys.Stdio.write_out("Bloodsynth $RELEASE\n")?
+            return 0
+        }
+        if !args.is_empty() && args[0] == "endurance" { return endurance_cli(args)? }
+        if args.is_empty() {
+            if studio.director_login_document() is .Some(status) { return status }
+        }
+        if args.len() == 1 && args[0].starts_with("--studio-bounce=") { return studio.studio_bounce_worker(args[0]) }
+        if args.len() == 1 && studio.is_direction_job(args[0]) { return studio.direction_worker(args[0]) }
+        if !args.is_empty() && args[0] == "director" { return director_cli(args)? }
+        if !args.is_empty() && args[0] == "analyze" { return analysis_cli(args)? }
+        if !args.is_empty() && args[0] == "dna" { return dna_cli(args)? }
+        if !args.is_empty() && args[0] == "forge" { return forge_cli(args)? }
+        if !args.is_empty() && args[0] == "project" { return studio_project_cli(args)? }
+        if !args.is_empty() && args[0] == "mix" { return mix_cli(args)? }
+        if !args.is_empty() && args[0] == "score" { return score_cli(args)? }
+        if !args.is_empty() && args[0] == "game" { return game_cli(args)? }
+        if !args.is_empty() && args[0] == "foley" { return foley_cli(args)? }
+        if !args.is_empty() && args[0] == "storm" { return storm_cli(args)? }
+        if !args.is_empty() && args[0] == "review" { return review_cli(args)? }
+        if !args.is_empty() && args[0] == "conform" { return conform_cli(args)? }
+        if !args.is_empty() && args[0] == "delivery" { return delivery_cli(args)? }
+        if !args.is_empty() && args[0] == "lessons" { return lessons_cli(args)? }
+        if !args.is_empty() && args[0] == "world" { return world_cli(args)? }
+        if !args.is_empty() && args[0] == "library" { return library_cli(args)? }
+        if !args.is_empty() && args[0] == "instrument" { return instrument_cli(args)? }
+        if !args.is_empty() && args[0] == "shape" { return shape_cli(args)? }
+        if !args.is_empty() && args[0] == "graph" { return graph_cli(args)? }
+        if !args.is_empty() && args[0] == "print" { return perform(args)? }
+        if !args.is_empty() && args[0] == "sampler" { return sampler_cli(args)? }
+        if !args.is_empty() && args[0] == "qualify" { return qualify_cli(args)? }
+        if !args.is_empty() && args[0] == "keeps" { return keeps_cli(args)? }
+        if !args.is_empty() && args[0] == "pcm" { return pcm_cli(args)? }
+        if args.is_empty() || (args.len() == 1 && args[0] == "studio") { return studio.run(false) }
+        if args.len() == 1 && args[0] == "--director-check" { return studio.director_check() }
+        if args.len() == 1 && args[0] == "--smoke" { return studio.run(true) }
+        if args.len() == 1 && args[0] == "proof" {
+            if !engine.proof() { return 1u8 }
+            std.sys.Stdio.write_out("Verified impulse at frame 129. Output device untouched.\n")?
+            return 0u8
+        }
+        if args.len() == 1 && args[0] == "device" { return device.report()? }
+        run(args)?
+    }
+}

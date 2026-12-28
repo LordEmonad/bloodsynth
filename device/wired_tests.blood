@@ -1,0 +1,72 @@
+namespace device
+
+// Interleaved memory only. Never call wired_check or acquire permission.
+priv fn fake_wire(sent: [f32], left: u64, right: u64, fault: u64) -> Vec<f32> {
+    let captured = Vec.filled<f32>(WIRE_FRAMES * 2, 0.0)
+    for i in 0..4 {
+        let side = i % 2
+        let lag = if side == 0 { left } else { right }
+        if fault == 1 && i == 2 { lag += 7 }
+        for j in 0..WIRE_BURST {
+            let x = sent[2 * (burst_start(i) + j) + side]
+            let v = if fault == 2 { x } else { x * (if fault == 3 { -0.65f32 } else { 0.65f32 }) }
+            let at = 2 * (burst_start(i) + lag + j)
+            captured[at + side] = v
+            if fault == 4 { captured[at + 1 - side] = v }
+            if fault == 5 { captured[at + 2400 + side] = v }
+        }
+    }
+    if fault != 2 {
+        for j in 0..captured.len() {
+            let noise = (std.rand.splitmix_word(3021, j) % 1024).to_f32() / 512.0f32 - 1.0f32
+            captured[j] += 0.00003f32 * noise
+        }
+    }
+    captured
+}
+
+test "explicit wired route requires the exact requested device and rejects virtual endpoints" {
+    assert wired_endpoint(27, 27, 0x75736220)
+    assert !wired_endpoint(27, 28, 0x75736220)
+    assert !wired_endpoint(0, 0, 0x75736220)
+    assert !wired_endpoint(27, 27, 0x76697274)
+    assert !wired_endpoint(27, 27, 0x67727570)
+    assert !wired_endpoint(27, 27, 0x626c746e)
+}
+
+test "wired detector recovers independent sample delays through both rate conversions" {
+    let sent = wire_signal(0x7AC1)
+    let sum: [f64; 2] = [0.0, 0.0]
+    for i in 0..sent.len() {
+        assert sent[i].abs() < 0.006f32
+        sum[i % 2] += sent[i].to_f64()
+    }
+    assert sum[0] == 0.0 && sum[1] == 0.0
+    let fake = fake_wire(sent.view_of(), 842, 843, 0)
+    for hz in [44100u32, 48000u32, 96000u32] {
+        let host = dx_convert(fake.view_of(), 48000, hz, host_frames(96000, hz))
+        let received = dx_convert(host.view_of(), hz, 48000, WIRE_FRAMES)
+        let report = wire_analysis(sent.view_of(), received.view_of())
+        assert report.issue.is_empty() && report.hits.len() == 4
+        for i in 0..4 { assert report.hits[i].lag == 842 + i % 2 }
+    }
+}
+
+test "wired detector refuses dropout, digital shortcuts, inverted, leaked and ambiguous returns" {
+    let sent = wire_signal(645631)
+    let silent = Vec.filled<f32>(WIRE_FRAMES * 2, 0.0)
+    assert !wire_analysis(sent.view_of(), silent.view_of()).issue.is_empty()
+    let zero_lag = fake_wire(sent.view_of(), 0, 0, 0)
+    assert !wire_analysis(sent.view_of(), zero_lag.view_of()).issue.is_empty()
+    let skew = fake_wire(sent.view_of(), 842, 854, 0)
+    assert !wire_analysis(sent.view_of(), skew.view_of()).issue.is_empty()
+    let other = wire_signal(932)
+    let stale = fake_wire(other.view_of(), 933, 933, 0)
+    assert !wire_analysis(sent.view_of(), stale.view_of()).issue.is_empty()
+    for fault in 1..=5 {
+        let bad = fake_wire(sent.view_of(), 1000, 1000, fault)
+        assert !wire_analysis(sent.view_of(), bad.view_of()).issue.is_empty()
+    }
+    silent[0] = 1.0f32
+    assert !wire_analysis(sent.view_of(), silent.view_of()).issue.is_empty()
+}

@@ -1,0 +1,102 @@
+/// A local developer bundle. Keep signing and distribution separate from the
+/// program and refuse to package a missing or empty executable.
+namespace bundle
+
+priv fn manifest() -> str {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.bloodsynth.studio</string>
+<key>CFBundleName</key><string>Bloodsynth</string>
+<key>CFBundleExecutable</key><string>Bloodsynth</string>
+<key>CFBundleIconFile</key><string>Bloodsynth.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+</dict></plist>"#
+    xml
+}
+
+// Help must be usable away from the repository. Retain the file names for
+// developers, and make links to the other packaged guides clickable.
+priv fn local_help(raw: str) -> str {
+    let text = raw.replace("](licenses/bloodshot/)","](../Licenses/Bloodshot/LICENSE)")
+    let result = ""
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) != 91 { i += 1; continue }
+        let label = i + 1
+        let end = label
+        while end < text.len() && text.byte(end) != 93 && text.byte(end) != 10 && text.byte(end) != 91 { end += 1 }
+        if end + 4 >= text.len() || text.byte(end) != 93 || text.byte(end+1) != 40 ||
+            text.byte(end+2) != 46 || text.byte(end+3) != 46 || text.byte(end+4) != 47 {
+            i = end
+            continue
+        }
+        let stop = end+5
+        while stop < text.len() && text.byte(stop) != 41 && text.byte(stop) != 10 { stop += 1 }
+        if stop == text.len() || text.byte(stop) != 41 { i = stop; continue }
+        let path = text[end+5..stop]
+        if path.ends_with(".blood") || path == "README.md" {
+            result.push(text[start..i])
+            result.push(text[label..end])
+            result.push(" (source file `$path`)")
+            start = stop+1
+        }
+        i = stop+1
+    }
+    result.push(text[start..text.len()])
+    result
+}
+
+priv fn assemble() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = "target/Bloodsynth.app/Contents"
+    let exe = "target/bloodsynth"
+    if !std.sys.Fs.exists(exe)? || std.sys.Fs.stat(exe)?.len == 0 { return false }
+    std.sys.Fs.make_dir_all("$target/MacOS")?
+    let n = std.sys.Fs.copy_file_with(exe, "$target/MacOS/Bloodsynth", std.sys.CopyOptions {})?
+    if n == 0 { return false }
+    std.sys.Fs.make_dir_all("$target/Resources")?
+    let dock = png(1024)
+    std.sys.Fs.write("$target/Resources/Bloodsynth.icns", app_icon(dock.view_of()))?
+    std.sys.Fs.write("$target/Resources/Bloodsynth-Dock.png", dock)?
+    let help = "$target/Resources/Help"
+    std.sys.Fs.make_dir_all(help)?
+    for name in ["Studio.md", "Projects.md", "Endurance.md", "Forge.md", "DNA.md", "CLAP.md", "Integration.md", "Game.md", "AU.md", "VST3.md", "Lessons.md", "Delivery.md", "Review.md", "Cinema.md", "Score.md", "Mix.md", "Analysis.md", "Director.md", "Director-language.md", "Director-model.md", "Director-providers.md", "Director-project.md", "Director-operations.md", "Voices.md", "Start.md"] {
+        let text = std.sys.Fs.read_text("docs/$name") ?? return false
+        if text.is_empty() { return false }
+        std.sys.write_text("$help/$name",local_help(text))?
+    }
+    let recipes = "$target/Resources/fixtures/Director"
+    std.sys.Fs.make_dir_all(recipes)?
+    for name in ["PressureGlass","FreightLift","NightWing"] {
+        if std.sys.Fs.copy_file_with("fixtures/Director/$name.json","$recipes/$name.json",std.sys.CopyOptions {})? == 0 { return false }
+    }
+    let own = "$target/Resources/Licenses/Bloodsynth"
+    std.sys.Fs.make_dir_all(own)?
+    if std.sys.Fs.copy_file_with("LICENSE", "$own/LICENSE", std.sys.CopyOptions {})? == 0 { return false }
+    let notices = "$target/Resources/Licenses/Blood"
+    std.sys.Fs.make_dir_all(notices)?
+    for name in ["LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"] {
+        let size = std.sys.Fs.copy_file_with("docs/licenses/blood/$name", "$notices/$name", std.sys.CopyOptions {})?
+        if size == 0 { return false }
+    }
+    let bs = "$target/Resources/Licenses/Bloodshot"
+    std.sys.Fs.make_dir_all(bs)?
+    if std.sys.Fs.copy_file_with("docs/licenses/bloodshot/LICENSE", "$bs/LICENSE", std.sys.CopyOptions {})? == 0 { return false }
+    std.sys.write_text("$target/Info.plist", manifest())?
+    true
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if !assemble()? {
+            std.sys.Stdio.eprintln("Build bloodsynth.main into target/bloodsynth first.")
+            return 1u8
+        }
+        std.sys.Stdio.write_out("Created target/Bloodsynth.app\n")?
+        0u8
+    }
+}

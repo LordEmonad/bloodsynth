@@ -1,0 +1,120 @@
+namespace resonance
+
+priv fn syllable(t: f64, start: f64, full: f64, end: f64, stop: f64) -> f64 {
+    soften((t - start) / (full - start)) * soften((stop - t) / (stop - end))
+}
+
+// A moving tract with a low nasal mode. Lip rounding, jaw opening and
+// tongue position are independent of the estimated source fundamental.
+priv fn vowels(mut v: WorldVoice, size: f64, jaw: f64, front: f64, nose: f64) {
+    let scale = 0.59 + 0.78 * size
+    let first = 291.0 + 503.0 * jaw - 39.0 * front
+    let second = 792.0 + 390.0 * jaw + 1410.0 * front
+    let third = 2184.0 + 595.0 * front + 287.0 * jaw
+    tune_bell(mut v.poles[0], v.rate, first * scale, 0.0037 + 0.0012 * nose)
+    tune_bell(mut v.poles[1], v.rate, second * scale, 0.0029)
+    tune_bell(mut v.poles[2], v.rate, third * scale, 0.0021)
+    tune_bell(mut v.poles[3], v.rate, (3210.0 + 275.0 * front) * scale, 0.0013)
+    tune_bell(mut v.poles[4], v.rate, 268.0 * scale, 0.0048)
+    tune_bell(mut v.poles[5], v.rate, (3860.0 + 2020.0 * front) * scale, 0.00058)
+    tune_bell(mut v.poles[6], v.rate, (918.0 + 708.0 * jaw) * scale, 0.0016)
+    tune_bell(mut v.poles[7], v.rate, 163.0 * scale, 0.0051)
+}
+
+// The glottis closes quickly and reopens gradually. Correct its discontinuity
+// with the same polynomial step as the oscillator. Irregular alternate cycles
+// and slowly moving pitch jitter give a growl without a separate drone.
+priv fn glottal(mut v: WorldVoice, p: Shape, inflection: f64, noise: f64) -> f64 {
+    let guide = v.tracks[v.at / v.stride]
+    let model = if guide.hz > 0.0 { std.num.clamp(guide.hz, 80.0, 438.0) } else { 180.0 }
+    let t = v.at.to_f64() / v.rate
+    let pitch = 69.0 + 120.0 * p.pitch + 111.0 * p.pitch * p.pitch
+    let target = pitch * inflection * (1.0 + guide.confidence * (model - 180.0) * 0.00096)
+    let slew = 78.0 / v.rate
+    v.pitch += (target - v.pitch) * slew
+    v.voiced += (guide.confidence - v.voiced) * slew
+    let growl = p.grain * p.grain
+    let rasp = wave(t * (19.0 + 14.0 * p.motion))
+    let jitter = growl * (0.082 * rasp + 0.11 * v.field.color + 0.035 * noise)
+    let step = std.num.clamp(v.pitch * (1.0 + jitter) / v.rate, 0.00001, 0.097)
+    v.phase += step
+    if v.phase >= 2.0 { v.phase -= 2.0 }
+    let phase = cycle(v.phase)
+    let sub = wave(0.5 * v.phase)
+    let glottis = ramp(phase, step) * (1.0 + growl * (0.52 * sub + 0.38 * rasp))
+    let tilt = std.num.min(0.95, (8100.0 + 17000.0 * p.voice) / v.rate)
+    v.friction += (glottis - v.friction) * tilt
+    v.friction - 0.14 * wave(phase) - 0.36 * growl * sub
+}
+
+priv fn speak(mut v: WorldVoice, p: Shape, source: f64, u: f64) -> Layers {
+    let ask = u < 0.5
+    let half = if ask { u * 2.0 } else { 2.0 * u - 1.0 }
+    let bouts = std.num.max(1.0, (v.frames.to_f64() / v.rate * 0.39).round())
+    let time = half * bouts
+    let style = time.to_u64() % 4
+    let phrase = time.to_u64()
+    let accent = 1.0 + 0.171 * bipolar(p.seed ^ 718, phrase)
+    let haste = if style == 1 { 1.21 } else if style == 3 { 1.09 } else { 1.0 }
+    let t = cycle(time) * (0.87 + 0.26 * p.motion) * haste
+    let answer = if ask { 0.5 } else { p.answer }
+    let hinge = if style == 1 { 0.286 } else if style == 2 { 0.472 } else if ask { 0.395 } else { 0.31 + 0.157 * answer }
+    let first = syllable(t, 0.063, 0.15, hinge - 0.098, hinge - 0.018) * (if style == 2 { 0.0 } else { 1.0 })
+    let last = syllable(t, hinge + 0.017, hinge + 0.109, 0.695, 0.897)
+    let intake = syllable(t, 0.014, 0.07, 0.084, 0.193)
+    let release = syllable(t, hinge + 0.006, hinge + 0.011, hinge + 0.019, hinge + 0.064)
+    let trail = syllable(t, 0.639, 0.761, 0.817, 0.924)
+    let final = soften((t - 0.536) * 4.0)
+    let wide = syllable(t, hinge + 0.03, 0.603, 0.629, 0.867)
+    let jaw = if ask { 0.065 + 0.34 * first + 0.86 * wide }
+        else { 0.15 + 0.61 * first + (0.82 - 0.34 * answer) * wide }
+    let front = if ask { 0.11 * first + 0.12 * last + final * 0.73 }
+        else { 0.19 * first + 0.63 * answer * wide }
+    if style == 1 || style == 3 { front = 0.61 * first + 0.22 * wide; jaw = 0.074 + 0.49 * wide + 0.66 * first }
+    if p.grain > 0.57 { front *= (1.0 - 1.65 * (p.grain - 0.57)) }
+    let nose = if ask { first * (1.0 - soften((t - 0.089) * 7.0)) } else { final * last }
+    if v.at % 32 == 0 {
+        vowels(mut v, p.color, jaw, front, nose)
+        let sec = v.at.to_f64() / v.rate
+        v.field.color = drift(p.seed ^ 37, sec * 46.0)
+        v.field.pan = drift(p.seed ^ 753, sec * 2.7) * 0.079
+        v.field.scatter = std.f64.sqrt(v.rate / 48000.0)
+    }
+    let noise = bipolar(p.seed ^ 375, v.at)
+    let side = bipolar(p.seed ^ 91, v.at)
+    let inflection = if ask { 0.74 + 0.22 * first + 0.13 * last + 0.66 * final }
+        else { 1.09 + 0.19 * first - 0.087 * last - 0.43 * final + (answer - 0.5) * (0.77 * wide + 0.44 * final) }
+    if style == 1 { inflection *= 1.24 - 0.61 * final }
+    if style == 2 { inflection *= 0.78 + 0.26 * wide }
+    if style == 3 { inflection *= 0.71 + 0.37 * first }
+    let pulse = glottal(mut v, p, inflection * accent, noise)
+    let phrase_gain = soften((1.0 - cycle(time)) * 15.0)
+    let stress = (0.73 * first + last) * phrase_gain
+    let amp = (0.75 + 0.5 * v.field.pressure + 0.22 * v.voiced) * stress
+    let folds = pulse * p.voice * amp
+    v.air += (noise - v.air) * std.num.min(0.95, 14500.0 / v.rate)
+    v.hiss += (noise - v.hiss) * 4900.0 / v.rate
+    let air = (v.air - v.hiss) * v.field.scatter
+    let breath = p.breath * (0.73 * intake + 0.48 * trail + 0.31 * stress)
+    let turbulent = (breath + 0.61 * release) * air * phrase_gain
+    let excite = folds + 0.39 * turbulent + 0.057 * source * amp
+    let a = ring(mut v.poles[0], excite, 0.0)
+    let b = ring(mut v.poles[1], excite, 0.0)
+    let c = ring(mut v.poles[2], excite, 0.0)
+    let d = ring(mut v.poles[3], excite, 0.0)
+    let nasal = ring(mut v.poles[4], excite, 0.0)
+    let hiss = ring(mut v.poles[5], turbulent, 0.0)
+    let puff = ring(mut v.poles[6], turbulent, 0.0)
+    let chest = ring(mut v.poles[7], excite, 0.0)
+    let vowel = (2.58 * a + 1.76 * b + 1.19 * c + 0.71 * d) * (1.0 - 0.66 * nose)
+    let body = vowel + 1.32 * nose * nasal + 0.19 * chest + folds * 0.17
+    let exhale = 0.75 * hiss + 1.21 * puff + 0.12 * turbulent
+    let width = v.field.pan * body + 0.069 * (c - b) + 0.047 * amp * v.field.side
+    let wind = (breath + release) * side * 0.025 * phrase_gain
+    Layers { detail: combine(body - width, body + width), bed: combine(exhale - wind, exhale + wind) }
+}
+
+priv fn utter(mut v: WorldVoice, p: Shape, source: f64, u: f64) -> Layers {
+    if p.protect && u < 0.5 { return speak(mut v, Shape {}, source, u) }
+    speak(mut v, p, source, u)
+}

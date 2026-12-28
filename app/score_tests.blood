@@ -1,0 +1,30 @@
+namespace bloodsynth
+
+test "score CLI float master, stems and identity protection in a unique directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_score")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let dir = "$root/export"
+        let path = "$root/fx.wav"
+        let source = "$root/fx.json"
+        std.sys.write_text(source, std.json.encode_pretty(score_example()))?
+        let f = std.json.decode<cinema.ScoreFile>(std.sys.Fs.read_text(source)?)?
+        let receipt = std.json.decode<ScoreReceipt>(score_export(dir, true, f)?)?
+        assert receipt.sample_peak > 0.001 && receipt.plan.output_frames == 72000
+        assert receipt.dry.len() == 1 && receipt.dry[0].file == "track-1.wav"
+        let _ = score_export(path, false, f)?
+        let again: Option<str> = try score_export(path, false, f)
+        let collision: Option<str> = try score_export(dir, true, f)
+        assert again is .None && collision is .None
+        let a = pcm_read(path)?
+        let b = pcm_read("$dir/master.wav")?
+        let track = pcm_read("$dir/track-1.wav")?
+        let wet = pcm_read("$dir/hall.wav")?
+        assert a.frames() == 72000 && b.frames() == 72000
+        for i in 0..72000 {
+            assert a.sample(i).left == b.sample(i).left
+            assert track.sample(i).right + wet.sample(i).right == b.sample(i).right
+        }
+    }
+}

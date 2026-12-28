@@ -1,0 +1,166 @@
+/// Standard MIDI file output, shared by Rack and the live performance recorder.
+namespace studio
+
+priv fn smf_header(tracks: u64, ppq: u16) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    bytes.push_str("MThd")
+    bytes.push_u32_be(6)
+    bytes.push_u16_be(if tracks > 1 { 1u16 } else { 0u16 })
+    bytes.push_u16_be(tracks.to_u16())
+    bytes.push_u16_be(ppq)
+    bytes
+}
+
+priv fn smf_track(mut bytes: Vec<u8>, mut track: Vec<u8>, rest: u64) {
+    game_vlq(mut track, rest)
+    track.push(255)
+    track.push(47)
+    track.push(0)
+    bytes.push_str("MTrk")
+    bytes.push_u32_be(track.len().to_u32())
+    for v in track { bytes.push(v) }
+}
+
+priv fn smf_name(mut track: Vec<u8>, name: str) {
+    track.push(0)
+    track.push(255)
+    track.push(3)
+    game_vlq(mut track, name.len())
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        track.push(if c < 32 || c >= 127 { 95u8 } else { c })
+    }
+}
+
+priv fn smf_tempo(mut track: Vec<u8>, micros: u64) {
+    track.push(0)
+    track.push(255)
+    track.push(81)
+    track.push(3)
+    track.push((micros >> 16).to_u8())
+    track.push(((micros >> 8) & 255).to_u8())
+    track.push((micros & 255).to_u8())
+}
+
+@derive(Copy)
+priv struct MidiStrike { at: u64, end: u64, key: u8, velocity: u8, order: u64 }
+
+priv fn smf_tick(frame: u64, tempo: u64) -> u64 {
+    // 960 PPQN * 1e6 us/s / 48000 samples/s.
+    (frame * 20000 + tempo / 2) / tempo
+}
+
+priv fn smf_vel(v: f32) -> u8 { std.num.max(1u8, (v * 127.0f32 + 0.5f32).to_u8()) }
+
+priv fn smf_strikes(f: cinema.ScoreFile, i: u64, tempo: u64, drum: u8) -> Vec<MidiStrike> {
+    let t = f.tracks[i]
+    let events = Vec.new<MidiStrike>()
+    for n in t.notes {
+        let key = if drum > 0 { drum } else { (n.midi + 0.5f32).to_u8() }
+        let at = smf_tick(n.at, tempo)
+        let end = std.num.max(at + 1, smf_tick(n.at + n.frames, tempo))
+        events.push(MidiStrike { at, end, key, velocity: smf_vel(n.velocity), order: events.len() })
+    }
+    let g = audio.Groove.mpc(f.bpm, f.swing).with_humanize_ms(f.humanize_ms).with_seed(f.seed)
+    for j in 0..t.grid.len() * t.repeats {
+        let c = t.grid.byte(j % t.grid.len())
+        if c == 46 { continue }
+        let v = if c == 120 { 0.8f32 } else { (c - 48u8).to_f32() / 9.0f32 }
+        let ns = g.step_time_ns((t.first_step + j).to_u32(), i.to_u32())
+        let at = smf_tick(audio.ns_to_frame(ns, audio.SR), tempo)
+        let end = std.num.max(at + 1, std.num.min(at + 120, smf_tick(f.frames, tempo)))
+        events.push(MidiStrike { at, end, key: drum, velocity: smf_vel(v), order: events.len() })
+    }
+    events.sort_by { a, b =>
+        if a.at < b.at || a.at == b.at && a.order < b.order { .Less }
+        else if a.order == b.order { .Equal } else { .Greater }
+    }
+    events
+}
+
+priv fn smf_channel(mut track: Vec<u8>, delta: u64, status: u8, key: u8, velocity: u8) {
+    game_vlq(mut track, delta)
+    track.push(status)
+    track.push(key)
+    if status >> 4 != 12 && status >> 4 != 13 { track.push(velocity) }
+}
+
+priv fn smf_drum(instrument: str) -> u8 {
+    match instrument { "kick" => 36, "hat" => 42, "open_hat" => 46, "rim" => 37, "clap" => 39, _ => 0 }
+}
+
+priv fn smf_lane(mut bytes: Vec<u8>, f: cinema.ScoreFile, lane: u64, tempo: u64, slot: u64, multi: bool) {
+    let t = f.tracks[lane]
+    let drum = smf_drum(t.instrument)
+    let channel = if drum != 0 { 9u8 } else if slot % 15 >= 9 { (slot % 15 + 1).to_u8() } else { (slot % 15).to_u8() }
+    let track = Vec.new<u8>()
+    smf_name(mut track, t.name)
+    if multi {
+        // Explicit MIDI Port prefix keeps a sixteenth melodic lane on
+        // its own port in hosts that merge tracks by channel.
+        track.push(0)
+        track.push(255)
+        track.push(33)
+        track.push(1)
+        track.push(if drum != 0 { 0u8 } else { (slot / 15).to_u8() })
+    }
+    let strikes = smf_strikes(f, lane, tempo, drum)
+    // An earlier same-key release must never cut off a later retrigger.
+    let ends = [0u64; 128]
+    let prev = 0u64
+    for i in 0..(strikes.len() + 1) {
+        let thru = if i < strikes.len() { strikes[i].at } else { std.u64.MAX }
+        loop {
+            let first = std.u64.MAX
+            let note = 0u64
+            for k in 0..128 {
+                if ends[k] != 0 && ends[k] < first { first = ends[k]; note = k }
+            }
+            if first == std.u64.MAX || first > thru { break }
+            smf_channel(mut track, first - prev, 128u8 | channel, note.to_u8(), 0)
+            ends[note] = 0
+            prev = first
+        }
+        if i == strikes.len() { break }
+        let s = strikes[i]
+        if ends[s.key.to_u64()] != 0 {
+            smf_channel(mut track, s.at - prev, 128u8 | channel, s.key, 0)
+            prev = s.at
+        }
+        smf_channel(mut track, s.at - prev, 144u8 | channel, s.key, s.velocity)
+        ends[s.key.to_u64()] = s.end
+        prev = s.at
+    }
+    smf_track(mut bytes, mut track, std.num.max(prev, smf_tick(f.frames, tempo)) - prev)
+}
+
+pub fn score_midi(f: cinema.ScoreFile) -> Option<Vec<u8>> {
+    let _ = f.validate() ?? return .None
+    let solo = false
+    for t in f.tracks { if t.solo { solo = true } }
+    let live = Vec.new<u64>()
+    for i in 0..f.tracks.len() {
+        let t = f.tracks[i]
+        if !t.mute && (!solo || t.solo) { live.push(i) }
+    }
+    if live.is_empty() { return .None }
+    let bytes = smf_header(live.len() + 1, 960)
+    let tempo = (60000000.0 / f.bpm + 0.5).to_u64()
+    let track = Vec.new<u8>()
+    smf_name(mut track, "Bloodsynth")
+    smf_tempo(mut track, tempo)
+    smf_track(mut bytes, mut track, smf_tick(f.frames, tempo))
+    let melodic = 0u64
+    for i in live { if smf_drum(f.tracks[i].instrument) == 0 { melodic += 1 } }
+    let slot = 0u64
+    for i in live {
+        smf_lane(mut bytes, f, i, tempo, slot, melodic > 15)
+        if smf_drum(f.tracks[i].instrument) == 0 { slot += 1 }
+    }
+    .Some(move bytes)
+}
+
+priv fn rack_midi(d: RackDesk) -> Option<Vec<u8>> {
+    if d.loaded { return score_midi(d.score) }
+    score_midi(rackdesk_sketch(d))
+}

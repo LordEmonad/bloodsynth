@@ -1,0 +1,247 @@
+namespace studio
+
+priv fn finish_box(l: Layout,id: u64) -> Rect {
+    if id == 29 { return row(26.0,44.0,152.0,32.0) }
+    if id == 1 { return row(18.0,l.h-54.0,60.0,32.0) }
+    if id < 9 { return row(l.w-18.0-(9-id).to_f64()*91.0,l.h-54.0,84.0,32.0) }
+    if id <= 14 {
+        let w = (l.w-48.0)/6.0
+        return row(24.0+(id-9).to_f64()*w,l.h-128.0,w-6.0,34.0)
+    }
+    if id < 19 { return row(l.w-24.0-(19-id).to_f64()*102.0,44.0,95.0,32.0) }
+    let gap = (l.h-405.0)/5.0
+    let w = (l.w-112.0)*0.5
+    row(36.0+((id-19)/5).to_f64()*(w+40.0),98.0+(4-(id-19)%5).to_f64()*gap,w,gap-2.0)
+}
+
+priv fn finish_hit(l: Layout,pos: Pair) -> u64 {
+    for id in 1..=29 {
+        if inside(finish_box(l,id),pos.x,pos.y) { return id }
+    }
+    0
+}
+
+priv fn finish_draw(panel: Id,l: Layout,f: Finish,d: DnaDesk,bypass: bool) needs { Kit } {
+    let area = row(0.0,0.0,l.w,l.h)
+    let image = layer_at(area)
+    let c = context()
+    box(c,area,CANVAS)
+    editorial("Finish",96.0,l.h-39.0,35.0)
+    let labels = ["Back","Open FX","Save FX","⠿ WAV ↗","Bypass",if d.playing { "Stop" } else { "▶ Play" },
+        "Loop","Undo","Gesture","Rack","Forge","Sound DNA","Cues","Source","Reset","Punch","Cassette","Rewind"]
+    let names = ["Low compression","Mid compression","High compression","Attack","Drive","Tape flutter","Reverse grains","Stereo echo","Width","Wet mix"]
+    for id in 1..=18 {
+        let b = finish_box(l,id)
+        let hot = id == 4 || id == 6 || id == 9+f.input
+        let on = (id == 7 && d.looped) || (id == 5 && bypass)
+        tile(c,b,7.0,if hot { MINT } else if on { WARM } else if id == d.hover { 0x37383d } else { EDGE })
+        words(labels[id-1],middle(b).x,middle(b).y,12.5,0.23,if hot || on { CANVAS } else { PAPER },false,1)
+    }
+    let h = l.h-215.0
+    tile(c,row(24.0,h-65.0,l.w-48.0,132.0),10.0,0x19191e)
+    let n = std.num.min(d.trace.len(),(l.w-80.0).to_u64()/2)
+    let ink = if bypass { WARM } else { MINT }
+    mono(if bypass { "DRY    /    AUDITION ONLY" } else { "OUTPUT    /    48 kHz" },40.0,h+46.0,11.0,ink,0)
+    let db = if d.peak > 0.0 { "${short_number(20.0*d.peak.log10())} dBFS" } else { "SILENT" }
+    mono("$db    ·    ${seconds_text(d.pcm.len().to_f64()/96000.0)}",l.w-40.0,h+46.0,11.0,SUB,2)
+    for j in 0..n {
+        let a = 0.0
+        for i in (j*d.trace.len()/n)..((j+1)*d.trace.len()/n) { a = std.num.max(a,d.trace[i]) }
+        let size = 1.0+39.0*a/std.num.max(0.1,d.peak)
+        box(c,row(40.0+(l.w-80.0)*j.to_f64()/n.to_f64(),h-11.0-size,1.5,size*2.0),
+            if d.playing && j*d.pcm.len() < d.cursor*n*2 { PAPER } else { ink })
+    }
+    for i in 0..10 {
+        let b = finish_box(l,19+i)
+        let t = f.knobs[i]
+        let y = middle(b).y-11.0
+        let color = if i == d.focus { WARM } else { MINT }
+        type_in(names[i],b.x,y+21.0,13.5,PAPER)
+        mono(pct(t),b.x+b.w,y+21.0,11.5,color,2)
+        box(c,row(b.x,y,b.w,3.0),EDGE)
+        box(c,row(b.x,y,t*b.w,3.0),color)
+        dot(c,b.x+t*b.w,y+1.5,4.5,color)
+    }
+    mono("PRESETS",l.w-451.0,60.0,11.0,SUB,2)
+    let control = finish_box(l,29)
+    tile(c,control,7.0,if f.level > 0 { 0x26514a } else if d.hover == 29 { 0x393940 } else { EDGE })
+    let target = if f.level > 0 { "Target   ${finish_target(f.level).to_i64()} LUFS" } else { "Target   Off" }
+    words(target,middle(control).x,60.0,12.5,0.2,PAPER,false,1)
+    type_in(if f.level == 0 { "Stereo linked  ·  160 Hz / 3 kHz" } else { "True peak ceiling  −1.5 dBTP" },191.0,60.0,12.5,SUB)
+    let hint = if d.hover == 29 { "Target loudness    ·    M cycles Off, −18, −23 and −14 LUFS    ·    Applied to preview, WAV and project bounce" }
+        else if d.message.is_empty() { "Space plays    ·    L loops    ·    B compares dry    ·    Tab selects    ·    ← → adjust    ·    Drag WAV to export the processed take" } else { d.message.clone() }
+    type_in(hint,24.0,18.0,12.0,SUB)
+    complete(image,panel,area)
+    Kit.accessible_value(panel,text_id("Finish. ${labels[f.input+8]}. ${names[d.focus]} ${pct(f.knobs[d.focus])}. $target. $hint"))
+}
+
+priv fn finish_refresh(mut d: DnaDesk,raw: [f32],f: Finish,bypass: bool) -> bool {
+    let pcm = if bypass { [x for x in raw] } else { finish_render(raw,f) ?? return false }
+    d.pcm = move pcm
+    dna_trace(mut d)
+    if d.peak > 1.0 {
+        let gain = (1.0/d.peak).to_f32()
+        for x in mut d.pcm { x *= gain }
+    }
+    d.pending = d.playing
+    true
+}
+
+priv fn finish_wave(raw: [f32],f: Finish) -> Option<Vec<u8>> {
+    let pcm = finish_render(raw,f) ?? return .None
+    let wav = resonance.stereo_wave(pcm.view_of(),48000) ?? return .None
+    .Some(move wav)
+}
+
+priv fn finish_remember(mut undo: Vec<Finish>,f: Finish) {
+    if undo.len() >= 64 { let _ = undo.remove(0) ?? return }
+    undo.push(f.clone())
+}
+
+priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<session.Source>) -> bool needs { Kit, std.sys.Fs, device.Output } {
+    let f = w.finish.clone() ?? Finish {}
+    let raw = finish_source(s,w,src,f.input) ?? []
+    let d = DnaDesk {}
+    let bypass = false
+    let undo = Vec.new<Finish>()
+    if !finish_refresh(mut d,raw.view_of(),f,false) { d.message = "Choose an available source." }
+    let panel = export_plane(Kit.content(win),"Finish. Space plays, B bypasses, Escape returns.")
+    defer Kit.detach(panel)
+    defer Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let watch = DeckWatch {}
+    let deck = device.Transport.new()
+    defer deck.close()
+    let dirty = true
+    let width = -1.0
+    let height = -1.0
+    let start = f.clone()
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win,false)
+        let active = Kit.key_window(win)
+        if !active || width != l.w || height != l.h {
+            if d.held >= 19 && d.held <= 28 { f = start.clone() }
+            if width != l.w || height != l.h || d.held != 0 { dirty = true }
+            d.held = 0
+        }
+        if d.playing && active && d.pending && !deck.pending() {
+            d.pending = false
+            watch = DeckWatch {}
+            if !dna_submit(d,mut deck) { deck.close(); d.playing = false; d.message = "Preview unavailable." }
+        }
+        if d.playing {
+            let t = deck.progress()
+            d.cursor = t.position
+            if !active || deck_done(mut watch,t,Kit.uptime(clock)) { deck.close(); d.playing = false; d.pending = false }
+            dirty = true
+        }
+        if dirty {
+            finish_draw(panel,l,f,d,bypass)
+            Kit.update(app)
+            dirty = false
+            width = l.w
+            height = l.h
+        }
+        let .Some(e) = Kit.next(app,std.u64.MAX,Kit.after(Kit.date_class(),if d.playing { 0.03 } else { 0.1 }),mode,true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && (Kit.modifiers(e)&0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app,e); continue }
+        let id = 0u64
+        if typ == 10 {
+            if !active || d.held != 0 { continue }
+            id = match Kit.key(e) {
+                46 => 29u64, 11 => 5, 18 => 9,19 => 10,20 => 11,21 => 12,23 => 13,22 => 14, _ => dna_key(Kit.key(e))
+            }
+            if Kit.key(e) == 0 || (Kit.repeat_key(e) && id < 51) { continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let p = Kit.location(e)
+            if !p.x.is_finite() || !p.y.is_finite() { continue }
+            let hit = finish_hit(l,p)
+            if export_event(panel,e,typ,hit,d.held,4) is .Some(first) {
+                d.held = 0
+                dirty = true
+                d.message = drag_print(panel,first,"Finish",finish_wave(raw.view_of(),f))
+                continue
+            }
+            if d.hover != hit {
+                d.hover = hit
+                dirty = true
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hit >= 19 && hit <= 28 { Kit.horizontal(k) } else if hit > 0 { Kit.hand(k) } else { Kit.arrow(k) })
+            }
+            if typ == 5 { continue }
+            if typ == 1 {
+                if hit == 0 { Kit.dispatch(app,e); continue }
+                d.held = hit
+                start = f.clone()
+            }
+            if d.held >= 19 && d.held <= 28 {
+                let b = finish_box(l,d.held)
+                d.focus = d.held-19
+                dirty = true
+                if typ != 2 {
+                    f.knobs[d.focus] = if typ == 1 && Kit.clicks(e) == 2 { (Finish {}).knobs[d.focus] } else { std.num.clamp((p.x-b.x)/b.w,0.0,1.0) }
+                    continue
+                }
+                id = d.held
+            } else if typ == 2 && hit == d.held && active { id = hit }
+            if typ == 2 { d.held = 0 }
+        } else { Kit.dispatch(app,e) }
+        if id == 0 { continue }
+        dirty = true
+        d.message = ""
+        if id == 1 { return true }
+        if id == 3 || id == 4 {
+            let result = if id == 3 { save_wav("Finish FX.json",std.json.encode(f)) } else {
+                let .Some(wave) = finish_wave(raw.view_of(),f) else { d.message = "Select a sound first."; continue }
+                save_wav("Finish.wav",wave.view_of())
+            }
+            d.message = match result { 1 => "Saved.",2 => "Save failed.",_ => "Cancelled." }
+            continue
+        }
+        if id == 6 {
+            if d.playing { deck.close(); d.playing = false; d.pending = false }
+            else {
+                watch = DeckWatch {}
+                d.playing = !d.pcm.is_empty() && dna_submit(d,mut deck)
+                if !d.playing { d.message = "Preview unavailable." }
+            }
+            continue
+        }
+        if id == 7 { d.looped = !d.looped; deck.repeat(d.looped); continue }
+        if id == 50 { d.focus = (d.focus+1)%10; continue }
+        if id < 19 || id > 28 { start = f.clone() }
+        if id == 2 {
+            let .Some(path) = dna_pick(false) else { continue }
+            let .Some(other) = finish_read(path) else { d.message = "Invalid FX preset. Kept the current chain."; continue }
+            f.knobs = move other.knobs
+            f.level = other.level
+        } else if id == 5 { bypass = !bypass }
+        else if id == 8 {
+            let .Ok(prev) = try undo.pop() else { d.message = "No earlier edit."; continue }
+            f = move prev
+        } else if id <= 14 { f.input = id-9 }
+        else if id <= 18 { f.knobs = finish_preset(id-15).knobs }
+        else if id == 29 { f.level = (f.level+1)%4 }
+        else if id == 51 || id == 52 { f.knobs[d.focus] = std.num.clamp(f.knobs[d.focus]+(if id == 51 { -0.01 } else { 0.01 }),0.0,1.0) }
+        let dry = id == 5 && bypass
+        if f.input != start.input || raw.is_empty() {
+            let .Some(samples) = finish_source(s,w,src,f.input) else {
+                f = start.clone()
+                d.message = "Open that tool and create a sound first. Source selections can be up to one minute."
+                continue
+            }
+            if !finish_refresh(mut d,samples.view_of(),f,dry) { f = start.clone(); d.message = "Cannot render that sound."; continue }
+            raw = move samples
+        } else if !finish_refresh(mut d,raw.view_of(),f,dry) { f = start.clone(); d.message = "Render failed."; continue }
+        bypass = dry
+        if id != 8 && id != 5 && (start.level != f.level || start.input != f.input || start.knobs != f.knobs) {
+            finish_remember(mut undo,start)
+        }
+        if id != 5 { w.finish = .Some(f.clone()) }
+    }
+    false
+}

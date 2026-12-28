@@ -1,0 +1,159 @@
+namespace studio
+
+test "Director ear measures calibrated stereo energy, rejects broken clips and preserves opposed channels" {
+    assert ear_measure([]).is_none()
+    assert ear_measure([0.2f32]).is_none()
+    assert ear_measure([0.0f32, std.f32.from_bits(0x7FC00000)]).is_none()
+    let .Some(silent) = ear_measure([0.0f32, 0.0f32]) else { assert false; return }
+    assert silent.true_peak == -120.0 && silent.lufs == -120.0 && silent.width == 0.0
+    assert ear_critique(silent).contains("silent")
+    let mid = cinema.synthesize_sine_stereo(48000, 0.6, 997.0, 0.1)
+    let .Some(ref) = ear_measure(mid.samples.view_of()) else { assert false; return }
+    assert (ref.lufs + 20.0).abs() < 0.25 && (ref.true_peak + 20.0).abs() < 0.15
+    assert ref.correlation > 0.99 && ref.width < 0.001 && ref.crest > 2.9 && ref.crest < 3.1
+    assert ref.weight < 0.08 && ref.brightness < 0.15 && ref.clipped == 0
+    let low = cinema.synthesize_sine_stereo(48000, 0.25, 55.0, 0.24)
+    let .Some(bass) = ear_measure(low.samples.view_of()) else { assert false; return }
+    assert bass.weight > 0.95 && bass.brightness < 0.01
+    let high = cinema.synthesize_sine_stereo(48000, 0.25, 6700.0, 0.12)
+    for i in 0..high.frames() { high.samples[2 * i + 1] *= -1.0 }
+    let .Some(treble) = ear_measure(high.samples.view_of()) else { assert false; return }
+    assert treble.brightness > 0.94 && treble.weight < 0.01
+    assert treble.correlation < -0.99 && treble.width > 0.99
+    assert ear_critique(treble).contains("mono")
+    let wide = EarGoal { lufs: 0.0, width: 1.0 }
+    assert ear_score(treble, wide) < ear_score(ref, wide) && !ear_better(ref, treble, wide)
+    let biased = cinema.synthesize_sine_stereo(48000, 0.6, 997.0, 0.25)
+    for i in 0..biased.samples.len() { biased.samples[i] += 0.02 }
+    let .Some(drift) = ear_measure(biased.samples.view_of()) else { assert false; return }
+    let louder = EarGoal { lufs: -12.0 }
+    assert ear_score(drift, louder) < ear_score(ref, louder) && !ear_better(ref, drift, louder)
+}
+
+test "Director ear localizes a single overload and measures the release after the strongest contact" {
+    let samples = Vec.filled<f32>(48000, 0.0)
+    samples[962] = 1.1
+    let .Some(pop) = ear_measure(samples.view_of()) else { assert false; return }
+    assert pop.peak_frame == 481 && pop.clipped == 1 && pop.true_peak >= 0.0
+    assert pop.clicks > 0 && pop.punch > 0.95 && pop.tail == 0.0
+    for i in 5000..19000 { samples[2 * i + 1] = if i % 2 == 0 { 0.08 } else { -0.08 } }
+    let .Some(ring) = ear_measure(samples.view_of()) else { assert false; return }
+    assert ring.peak_frame == pop.peak_frame && ring.tail > 0.95
+}
+
+test "Director ear closed loop matches its saved sheet, preserves locks, and accepts strict improvements only" {
+    provide { std.sys.Host } {
+        let sheet = spot_example()
+        let goal = EarGoal { lufs: -23.0, brightness: 0.48, width: 0.41, tail: 0.44 }
+        let original = std.json.encode(sheet)
+        let .Some(a) = ear_refine(sheet, ".", goal, ["landing"], 9) else { assert false; return }
+        assert a.attempts <= 9 && a.accepted > 0 && a.attempts == a.trials.len()
+        assert std.json.encode(a.sheet.cues[1]) == std.json.encode(sheet.cues[1])
+        assert std.json.encode(sheet) == original
+        assert a.sheet.frames == sheet.frames && a.sheet.start == sheet.start && a.sheet.cues.len() == sheet.cues.len()
+        for i in 0..sheet.cues.len() {
+            assert a.sheet.cues[i].at == sheet.cues[i].at && a.sheet.cues[i].pitch == sheet.cues[i].pitch
+            assert spot_first(a.sheet.cues[i])? == spot_first(sheet.cues[i])?
+        }
+        let stored = std.json.decode<FoleySheet>(std.json.encode(a.sheet))?
+        let printed = spot_mix(stored, ".")?
+        assert printed == a.samples
+        let .Some(check) = ear_measure(printed.view_of()) else { assert false; return }
+        assert a.after == check
+        let score = ear_score(a.before, goal)
+        let accepted = 0u64
+        for item in a.trials {
+            if item.accepted {
+                assert item.score < score
+                accepted += 1
+                score = item.score
+            }
+        }
+        assert accepted == a.accepted && score == ear_score(a.after, goal)
+        assert a.after.true_peak <= goal.ceiling && a.after.clipped == 0
+        let .Some(b) = ear_refine(sheet, ".", goal, ["landing"], 9) else { assert false; return }
+        assert a.samples == b.samples && std.json.encode(a.trials) == std.json.encode(b.trials)
+    }
+}
+
+test "Director ear corrects actual overloads without a hidden limiter and holds a deliberate quiet print" {
+    provide { std.sys.Host } {
+        let sheet = spot_example()
+        sheet.cues[1].gain_db = 6.0
+        let lamp = sheet.cues[1].clone()
+        lamp.id = "second"
+        sheet.cues.push(move lamp)
+        let g = EarGoal { ceiling: -3.0 }
+        let .Some(fixed) = ear_refine(sheet, ".", g, [], 3) else { assert false; return }
+        assert fixed.before.clipped > 0 && fixed.after.clipped == 0 && fixed.after.true_peak <= g.ceiling
+        assert fixed.accepted > 0 && spot_mix(fixed.sheet, ".")? == fixed.samples
+        let locks: Vec<str> = ["lead", "landing", "second", "ring", "debris"]
+        let .Some(unsafe_print) = ear_refine(sheet, ".", g, locks, 3) else { assert false; return }
+        assert unsafe_print.accepted == 0 && unsafe_print.before == unsafe_print.after
+        assert unsafe_print.summary.contains("Over ceiling") && unsafe_print.summary.contains("locked")
+        let .Some(held) = ear_refine(spot_example(), ".", EarGoal { lufs: 0.0 }, [], 4) else { assert false; return }
+        assert held.attempts == 0 && held.accepted == 0 && held.before == held.after
+        assert held.summary.contains("Kept draft")
+    }
+}
+
+test "Director ear measure only and all locked routes leave the original untouched and refuse invalid input" {
+    provide { std.sys.Host } {
+        let sheet = spot_example()
+        let all: Vec<str> = ["lead", "landing", "ring", "debris"]
+        let g = EarGoal { width: 0.9 }
+        let .Some(a) = ear_refine(sheet, ".", g, all, 5) else { assert false; return }
+        let .Some(b) = ear_refine(sheet, ".", g, [], 0) else { assert false; return }
+        assert a.samples == b.samples && a.before == a.after && a.after == b.before
+        assert std.json.encode(a.sheet) == std.json.encode(sheet)
+        assert a.attempts == 0 && b.attempts == 0
+        assert ear_refine(sheet, ".", EarGoal { brightness: 1.2 }, [], 2).is_none()
+        assert ear_refine(sheet, ".", EarGoal { lufs: -1.0 }, [], 2).is_none()
+        assert ear_refine(sheet, ".", EarGoal { ceiling: 0.1 }, [], 2).is_none()
+        sheet.cues[0].at.scale = 0
+        assert ear_refine(sheet, ".", g, [], 1).is_none()
+    }
+}
+
+test "Director ear discounts mono panning and seeks width through independent layers" {
+    provide { std.sys.Host } {
+        let mono = cinema.synthesize_sine_stereo(48000, 0.1, 330.0, 0.08)
+        for i in 0..mono.frames() { mono.samples[2 * i] *= 0.33 }
+        let .Some(panned) = ear_measure(mono.samples.view_of()) else { assert false; return }
+        assert panned.width < 0.001
+        let sheet = spot_example()
+        let g = EarGoal { width: 0.51, lufs: 0.0, at_least: 4 }
+        let .Some(wide) = ear_refine(sheet, ".", g, [], 4) else { assert false; return }
+        assert wide.after.width > wide.before.width
+        assert wide.sheet.cues[1].pan == sheet.cues[1].pan
+        assert wide.after.correlation >= -0.1
+    }
+}
+
+test "Director ear directional briefs never chase a brightening target for an already dark hit" {
+    provide { std.sys.Host } {
+        let sheet = spot_example()
+        let g = EarGoal { lufs: 0.0, weight: 0.66, brightness: 0.19, at_least: 1, at_most: 2 }
+        let .Some(result) = ear_refine(sheet, ".", g, [], 4) else { assert false; return }
+        assert result.before.weight > g.weight && result.before.brightness < g.brightness
+        assert result.accepted == 0 && result.attempts == 0
+        assert ear_score(result.after, g) == 0.0
+        assert !EarGoal { at_least: 1, at_most: 1 }.valid()
+        assert !EarGoal { at_least: 32 }.valid()
+    }
+}
+
+test "Director ear uses measured overlap to raise quiet support below a constrained attack" {
+    provide { std.sys.Host } {
+        let sheet = spot_example()
+        let target = EarGoal { lufs: -13.0, ceiling: -3.0 }
+        let .Some(single) = ear_refine(sheet, ".", target, [], 1) else { assert false; return }
+        let .Some(multi) = ear_refine(sheet, ".", target, [], 8) else { assert false; return }
+        assert multi.after.true_peak <= target.ceiling && multi.after.clipped == 0
+        assert multi.attempts > 1 && multi.accepted > 1
+        assert multi.after.lufs > single.after.lufs
+        assert multi.sheet.cues[1].gain_db == single.sheet.cues[1].gain_db
+        assert multi.sheet.cues[0].gain_db - single.sheet.cues[0].gain_db <= 4.01
+        assert ear_score(multi.after, target) < ear_score(single.after, target)
+    }
+}

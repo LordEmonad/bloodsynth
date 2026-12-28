@@ -1,0 +1,65 @@
+namespace bloodsynth
+
+test "delivery CLI stages a portable timeline, transfers offline and verifies a new cut without touching the originals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_delivery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let source = "$base/input.wav"
+        let project = "$base/edit.json"
+        let root = "$base/collected"
+        let copy = "$base/offline"
+        let cut = "$base/cut"
+        let audition = "$base/excerpt.wav"
+        std.sys.Fs.write(source, input_wave())?
+        std.sys.write_text("$base/patch.json", "{\"value\":7}")?
+        let edit = session.Delivery { start: 0, length: 12, segment: 4, bwf: true, clips: [
+            session.DeliveryClip { file: "input.wav", rights: "collect", at: 2, length: 3 }
+        ] }
+        edit.extras.push(session.DeliveryAsset { file: "patch.json", label: "shape.json", rights: "owned" })
+        std.sys.write_text(project, std.json.encode(edit))?
+        let _ = delivery_command(["delivery", "check", project.clone(), "--collect"])?
+        assert (try delivery_command(["delivery", "collect", project.clone(), root.clone(), "--budget", "8"])) is .Err(.DiskFull)
+        assert !std.sys.Fs.exists(root)?
+        let result = delivery_command(["delivery", "collect", project.clone(), root.clone()])?
+        std.sys.Fs.remove(source)?
+        std.sys.Fs.remove("$base/patch.json")?
+        std.sys.write_text("$root/unrelated.txt", "user file")?
+        let cmd: Vec<str> = ["delivery", "transfer", root.clone(), copy.clone()]
+        assert delivery_command(cmd)? == result
+        assert delivery_command(cmd)? == result
+        assert !std.sys.Fs.exists("$copy/unrelated.txt")?
+        assert std.sys.Fs.read_text("$copy/shape.json")? == "{\"value\":7}"
+        std.sys.Fs.remove_tree(root)?
+        assert delivery_command(["delivery", "verify", copy.clone()])? == result
+        let _ = delivery_command(["delivery", "excerpt", copy.clone(), "master", "1", "7", audition.clone()])?
+        let heard = pcm_read(audition)?
+        assert heard.frames() == 7 && heard.sample(2).left == 0.25 && heard.sample(3).right == -0.25
+        let _ = delivery_command(["delivery", "print", "$copy/timeline.json", cut.clone()])?
+        for i in 1..4 {
+            let leaf = "master-$i.wav"
+            assert std.sys.Fs.read("$copy/$leaf")? == std.sys.Fs.read("$cut/$leaf")?
+        }
+        let before = std.sys.Fs.read("$copy/manifest.json")?
+        std.sys.Fs.remove("$copy/master-2.wav")?
+        assert (try delivery_command(["delivery", "verify", copy.clone()])) is .Err(.Corrupt)
+        assert std.sys.Fs.read("$copy/manifest.json")? == before
+    }
+}
+
+test "delivery rejects traversal, malformed projects and empty rights before publishing any result" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_paths")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = "${dir.path()}/edit.json"
+        let out = "${dir.path()}/print"
+        let d = session.Delivery { start: 0, length: 2, clips: [
+            session.DeliveryClip { file: "../outside.wav", rights: "owned", at: 0, length: 1 }
+        ] }
+        std.sys.write_text(project, std.json.encode(d))?
+        assert (try delivery_command(["delivery", "print", project.clone(), out.clone()])) is .Err(.Invalid)
+        std.sys.write_text(project, "{")?
+        assert (try delivery_command(["delivery", "print", project.clone(), out.clone()])) is .Err(.Invalid)
+        assert !std.sys.Fs.exists(out)?
+    }
+}

@@ -1,0 +1,172 @@
+namespace resonance
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn exercise(mut body: Body, mut samples: [f32]) {
+    body.clear()
+    body.control(2, 0.63, 0.45)
+    body.strike(0.3, -0.9, 0.68)
+    body.touch(0.3, -0.9, true)
+    body.touch(0.1, -0.3, true)
+    body.render(mut samples)
+    body.touch(0.0, 0.0, false)
+}
+
+test "the complete surface path fits the render budget and repeats across frame 129" {
+    let body = Body.new(44100.0)
+    let whole: [f32; 1024] = [0.0; 1024]
+    let split: [f32; 1024] = [0.0; 1024]
+    exercise(mut body, mut whole)
+    body.clear()
+    body.strike(0.3, -0.9, 0.68)
+    body.touch(0.3, -0.9, true)
+    body.touch(0.1, -0.3, true)
+    body.render(mut split[0..258])
+    body.render(mut split[258..1024])
+    for i in 0..1024 { assert whole[i] == split[i] }
+    assert whole[0] != 0.0 && whole[0] != whole[1]
+}
+
+test "free motion follows the exposed phase and amplitude laws at five rates" {
+    let rates: [f64; 5] = [32000.0, 44100.0, 48000.0, 96000.0, 192000.0]
+    for rate in rates {
+        for m in 0..3 {
+            let body = Body.new(rate)
+            body.control(m, 0.87, 0.41)
+            body.strike(-0.31, 0.48, 1.0)
+            let seconds = 0.04
+            for _ in 0..(rate * seconds).to_u64() { let _ = body.frame() }
+            for i in 0..PARTIALS {
+                let p = body.bank[i]
+                let pitch = frequency(m, i, 0.87)
+                let ring = lifetime(m, i, 0.41)
+                let impulse = 0.37 * coupling(m, i, -0.31, 0.48) * p.weight
+                let amplitude = impulse * std.f64.exp(-seconds / ring)
+                let phase = TURN * pitch * seconds
+                assert (p.velocity - amplitude * std.f64.cos(phase)).abs() < 1e-8
+                assert (p.displacement - amplitude * std.f64.sin(phase)).abs() < 1e-8
+            }
+        }
+    }
+}
+
+priv fn energy_for(mut body: Body, frames: u64) -> f64 {
+    let sum = 0.0
+    for _ in 0..frames {
+        let s = body.frame()
+        sum += s.left.to_f64() * s.left.to_f64() + s.right.to_f64() * s.right.to_f64()
+    }
+    sum
+}
+
+test "stationary or lifted contacts do not excite a plate, a slide does" {
+    for m in 0..3 {
+        let body = Body.new(48000.0)
+        body.control(m, 0.5, 0.5)
+        body.touch(-0.9, -0.9, true)
+        body.touch(-0.9, -0.9, true)
+        assert energy_for(mut body, 128) == 0.0
+        body.touch(0.0, 0.0, false)
+        body.touch(0.9, 0.8, true)
+        assert energy_for(mut body, 128) == 0.0
+        body.touch(0.7, 0.72, true)
+        assert energy_for(mut body, 960) > 0.1
+        body.touch(0.0, 0.0, false)
+        assert body.motion == 0.0
+        assert energy_for(mut body, 960) > 0.05
+    }
+}
+
+test "a second strike adds velocity without resetting displacement" {
+    let body = Body.new(48000.0)
+    body.strike(0.0, 0.0, 0.7)
+    assert energy_for(mut body, 313) > 0.0
+    let before = body.bank[0]
+    body.strike(0.0, 0.0, 1.0)
+    assert body.bank[0].displacement == before.displacement
+    assert (body.bank[0].velocity - before.velocity - 0.37).abs() < 1e-12
+    body.control(2, 1.0, 0.0)
+    assert body.bank[0].a == before.a
+    assert body.bank[0].goal_a != before.goal_a
+    assert energy_for(mut body, 1) > 0.0
+    assert body.bank[0].a != before.a && body.bank[0].a != body.bank[0].goal_a
+}
+
+test "touch dissipates local energy and reaches exact silence" {
+    let body = Body.new(48000.0)
+    body.strike(0.0, 0.0, 1.0)
+    let _ = energy_for(mut body, 9600)
+    let ringing = energy_for(mut body, 2400)
+    body.clear()
+    body.strike(0.0, 0.0, 1.0)
+    body.touch(0.0, 0.0, true)
+    let _ = energy_for(mut body, 9600)
+    assert energy_for(mut body, 2400) < ringing * 0.15
+    body.control(2, 0.0, 0.0)
+    let _ = energy_for(mut body, 96000)
+    assert energy_for(mut body, 1200) == 0.0
+}
+
+test "control limits survive invalid rates, hostile touches and dense impacts" {
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    let inf = std.f64.from_bits(0x7ff0000000000000)
+    let body = Body.new(nan)
+    assert body.rate == 48000.0
+    assert coupling(2, std.u64.MAX, nan, inf) == 0.0
+    assert lifetime(2, PARTIALS, nan) == 0.0
+    assert frequency(0, std.u64.MAX, nan) == 0.0
+    body.control(std.u64.MAX, nan, -inf)
+    body.strike(nan, inf, nan)
+    assert energy_for(mut body, 16) == 0.0
+    for i in 0..4096 {
+        let sign = if i % 2 == 0 { 1.0 } else { -1.0 }
+        if i % 8 == 0 { body.control(i % 3, sign, -sign) }
+        body.touch(sign, -sign, true)
+        body.strike(nan, inf, 1000.0)
+        let s = body.frame()
+        assert s.left.abs() <= 0.78 && s.right.abs() <= 0.78
+    }
+    body.clear()
+    let odd: [f32; 3] = [1.0; 3]
+    body.render(mut odd)
+    for value in odd { assert value == 0.0 }
+    assert !body.active && !body.held
+}
+
+test "controlled, equal-force strikes differ across locations and surfaces" {
+    for m in 0..3 {
+        let center = Body.new(48000.0)
+        let rim = Body.new(48000.0)
+        let next = Body.new(48000.0)
+        center.control(m, 0.5, 0.5)
+        rim.control(m, 0.5, 0.5)
+        next.control((m + 1) % 3, 0.5, 0.5)
+        center.strike(0.0, 0.0, 0.84)
+        rim.strike(-0.81, 0.43, 0.84)
+        next.strike(0.0, 0.0, 0.84)
+        let reference = 0.0
+        let location_delta = 0.0
+        let surface_delta = 0.0
+        for _ in 0..4800 {
+            let a = center.frame().left.to_f64()
+            let dx = a - rim.frame().left.to_f64()
+            let dm = a - next.frame().left.to_f64()
+            reference += a * a
+            location_delta += dx * dx
+            surface_delta += dm * dm
+        }
+        assert reference > 24.0 && reference < 768.0
+        assert location_delta > 0.1 * reference
+        assert surface_delta > 0.9 * reference
+    }
+}
+
+test "tension stays under Nyquist and decay extends every partial" {
+    for m in 0..3 {
+        for i in 0..PARTIALS {
+            assert frequency(m, i, 0.0) > 60.0
+            assert frequency(m, i, 1.0) > frequency(m, i, 0.0)
+            assert frequency(m, i, 1.0) < 12000.0
+            assert lifetime(m, i, 1.0) > lifetime(m, i, 0.0) * 10.0
+        }
+    }
+}

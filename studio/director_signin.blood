@@ -1,0 +1,84 @@
+namespace studio
+
+priv fn account_terminal(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let streams = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, streams) ?? return false
+    let status = child.wait() ?? return false
+    status is .Code { code: 0 }
+}
+
+@derive(std.Json)
+priv struct ClaudeSession { loggedIn: bool = false, authMethod: str = "" }
+
+priv fn account_claude(dir: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let exe = account_bin("claude")
+    if exe.is_empty() { return false }
+    let .Some(text) = account_metadata(exe, dir, ["auth", "status", "--json"]) else { return false }
+    let status = std.json.decode<ClaudeSession>(text) ?? return false
+    status.loggedIn && status.authMethod == "claude.ai"
+}
+
+pub fn director_login(id: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if !director_provider(id) || !std.sys.Stdio.is_tty(0) { return 2 }
+    let exe = account_bin("opencode")
+    if exe.is_empty() { std.sys.Stdio.eprintln("Install OpenCode v2 first."); return 1 }
+    let .Some(dir) = account_dir() else { return 1 }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Stdio.eprintln("Bloodsynth Director  ·  ${account_label(id)}")
+    if id == "claude" && !account_claude(dir) {
+        let bin = account_bin("claude")
+        if bin.is_empty() { std.sys.Stdio.eprintln("Claude Code is required for Claude sign-in."); return 1 }
+        let cmd = account_command(bin, dir, "", ["auth", "login", "--claudeai"])
+        cmd.timeout_ns = 0
+        if !account_terminal(cmd) || !account_claude(dir) { std.sys.Stdio.eprintln("Claude subscription sign-in did not finish."); return 1 }
+    }
+    let cmd = account_command(exe, dir, "", account_login(id))
+    cmd.timeout_ns = 0
+    if !account_terminal(cmd) { std.sys.Stdio.eprintln("Connection did not finish. No sound request was made."); return 1 }
+    std.sys.Stdio.eprintln("Return to Bloodsynth and click Refresh in AI models.")
+    0
+}
+
+// macOS Terminal opens an executable .command document. Use a private
+// executable copy of this Blood entry point, never a generated shell script.
+// Only three fixed filenames dispatch login. No key or prompt is an argument.
+priv fn account_document(path: str) -> str {
+    let dir = std.path.parent(path) ?? return ""
+    if !dir.starts_with("/private/tmp/bloodsynth-ai-") || (std.path.parent(dir) ?? "") != "/private/tmp" { return "" }
+    for id in ["chatgpt", "claude", "fortytwo"] {
+        if path == "$dir/Bloodsynth-$id.command" { return id.clone() }
+    }
+    ""
+}
+
+pub fn director_login_document() -> Option<u8> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let path = std.sys.Process.self_path() ?? return .None
+    let id = account_document(path)
+    if id.is_empty() { return .None }
+    let dir = std.path.parent(path) ?? return .None
+    // The kernel has loaded the copy. Only remove that exact file and an
+    // empty containing directory. Do not recurse through a launch path.
+    defer { let _ = try std.sys.Fs.remove(dir) }
+    defer { let _ = try std.sys.Fs.remove(path) }
+    .Some(director_login(id))
+}
+
+priv fn account_open(id: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !director_provider(id) { return "Select a provider first." }
+    if account_bin("opencode").is_empty() { return "Install OpenCode v2 first. See Director-providers.md." }
+    if id == "claude" && account_bin("claude").is_empty() { return "Install Claude Code first, then try Connect." }
+    let failed = "Could not open Terminal. Run director connect $id from Terminal."
+    let exe = std.sys.Process.self_path() ?? return failed
+    let .Some(dir) = account_dir() else { return failed }
+    let opened = false
+    defer { if !opened { let _ = try std.sys.Fs.remove_tree(dir) } }
+    let file = "$dir/Bloodsynth-$id.command"
+    let bytes = std.sys.Fs.copy_file_with(exe, file, std.sys.CopyOptions {}) ?? return failed
+    if bytes == 0 { return failed }
+    let open = std.sys.command("/usr/bin/open")
+    open.args = ["-a", "Terminal", file.clone()]
+    std.sys.timeout(mut open, 10000000000)
+    let _ = std.sys.Process.run(open) ?? return failed
+    opened = true
+    "Finish ${account_label(id)} sign-in in Terminal, then click Refresh."
+}

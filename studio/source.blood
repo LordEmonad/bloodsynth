@@ -1,0 +1,153 @@
+/// Modal state stays on the UI thread. Dragging changes only the preview.
+/// Committing one drag produces at most one undo entry in the source.
+namespace studio
+
+priv const SOURCE_BINS: u64 = 760
+
+@derive(Copy)
+priv struct Peak {
+    lo: f32 = 0.0
+    hi: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Bin {
+    left: Peak
+    right: Peak
+}
+
+priv struct SourceUi {
+    zoom: f64 = 1.0
+    request: str = ""
+    expected: u64 = 0
+    effect: u64 = 0
+    bins: Vec<Bin>
+    edit: session.Region
+    total: u64
+    hover: u64 = 0
+    held: u64 = 0
+    anchor: u64 = 0
+    grab: f64 = 0.0
+    edge: u64 = 1
+    message: str = ""
+    sound: Option<Id> = .None
+    started: f64 = 0.0
+    progress: f64 = 0.0
+}
+
+// Cover every frame, including sub-pixel impulses. Short sources repeat a
+// frame over its full bin width. The overview remains in original time.
+priv fn source_model(s: session.Source) -> SourceUi {
+    let bins = Vec.with_capacity<Bin>(SOURCE_BINS)
+    let n = s.frames()
+    for i in 0..SOURCE_BINS {
+        let a = i * n / SOURCE_BINS
+        let end = std.num.max(a + 1, (i + 1) * n / SOURCE_BINS)
+        let b = Bin { left: Peak {}, right: Peak {} }
+        for j in a..end {
+            let p = s.original_at(j)
+            b.left.lo = std.num.min(p.left, b.left.lo)
+            b.left.hi = std.num.max(p.left, b.left.hi)
+            b.right.lo = std.num.min(p.right, b.right.lo)
+            b.right.hi = std.num.max(p.right, b.right.hi)
+        }
+        bins.push(b)
+    }
+    let peak = 0.0f32
+    for b in bins {
+        peak = std.num.max(peak, std.num.max(b.left.hi, -b.left.lo))
+        peak = std.num.max(peak, std.num.max(b.right.hi, -b.right.lo))
+    }
+    let zoom = if peak > 0.0 { std.num.min(24.0, 0.96 / peak.to_f64()) } else { 1.0 }
+    SourceUi { bins: move bins, total: n, edit: s.state(), zoom }
+}
+
+priv fn source_card(l: Layout) -> Rect {
+    row(l.cx - 430.0, (l.h * 0.5).floor() - 301.0, 860.0, 602.0)
+}
+
+priv fn source_strip(card: Rect) -> Rect { row(card.x + 62.0, card.y + 279.0, 760.0, 184.0) }
+
+priv fn source_control(card: Rect, id: u64) -> Rect {
+    let x = card.x
+    let y = card.y
+    if id >= 16 && id <= 22 { return row(x + 34.0 + 114.0 * (id - 16).to_f64(), y + 168.0, 108.0, 32.0) }
+    match id {
+        4 => row(x + 522.0, y + 113.0, 196.0, 34.0)
+        5 => row(x + 34.0, y + 110.0, 100.0, 40.0)
+        6 => row(x + 144.0, y + 110.0, 90.0, 40.0)
+        7 => row(x + 244.0, y + 110.0, 93.0, 40.0)
+        8 => row(x + 737.0, y + 110.0, 89.0, 40.0)
+        9 => row(x + 34.0, y + 28.0, 114.0, 44.0)
+        10 => row(x + 676.0, y + 28.0, 150.0, 44.0)
+        24 => row(x + 369.0, y + 526.0, 109.0, 36.0)
+        23 => row(x + 488.0, y + 526.0, 122.0, 36.0)
+        11 => row(x + 620.0, y + 526.0, 118.0, 36.0)
+        12 => row(x + 748.0, y + 526.0, 78.0, 36.0)
+        _ => row(x, y, 0.0, 0.0)
+    }
+}
+
+priv fn source_x(strip: Rect, frame: u64, n: u64) -> f64 {
+    strip.x + strip.w * frame.to_f64() / n.to_f64()
+}
+
+priv fn source_at(strip: Rect, x: f64, n: u64) -> u64 {
+    let t = std.num.clamp((x - strip.x) / strip.w, 0.0, 1.0)
+    (t * n.to_f64() + 0.5).floor().to_u64()
+}
+
+priv fn source_hit(card: Rect, q: SourceUi, p: Pair) -> u64 {
+    let strip = source_strip(card)
+    if inside(inset(strip, -11.0), p.x, p.y) {
+        let left = (p.x - source_x(strip, q.edit.first, q.total)).abs()
+        let right = (p.x - source_x(strip, q.edit.end, q.total)).abs()
+        if left <= 11.0 && left <= right { return 1 }
+        if right <= 11.0 { return 2 }
+        return 3
+    }
+    for id in 4..=24 {
+        if id >= 13 && id < 16 { continue }
+        let b = source_control(card, id)
+        if inside(b, p.x, p.y) { return id }
+    }
+    0
+}
+
+priv fn source_drag(mut q: SourceUi, card: Rect, x: f64) {
+    if !x.is_finite() { return }
+    if q.held == 4 {
+        let rail = source_control(card, 4)
+        let pan = std.num.clamp((x - rail.x) * 2.0 / rail.w - 1.0, -1.0, 1.0)
+        q.edit.pan = if pan.abs() <= 0.035 { 0.0 } else { std.f64.round(pan * 100.0) / 100.0 }
+        return
+    }
+    let at = source_at(source_strip(card), x - q.grab, q.total)
+    if q.held == 1 { q.edit.first = std.num.min(at, q.edit.end - 1); q.edge = 1 }
+    if q.held == 2 { q.edit.end = std.num.max(at, q.edit.first + 1); q.edge = 2 }
+    if q.held == 3 && at != q.anchor {
+        q.edit.first = std.num.min(at, q.anchor)
+        q.edit.end = std.num.max(at, q.anchor)
+        q.edge = if at < q.anchor { 1 } else { 2 }
+    }
+}
+
+priv fn source_edit(mut s: session.Source, q: SourceUi, action: u64) fails { session.PcmError } {
+    let old = s.state()
+    if action >= 1 && action <= 3 { s.trim(q.edit.first, q.edit.end)? }
+    if action == 4 { s.pan(q.edit.pan)? }
+    if action == 5 { s.reverse()? }
+    if action == 6 { let _ = s.undo() }
+    if action == 7 { s.trim(0, s.frames())? }
+    if action == 8 { s.bypass(!old.bypass)? }
+    if action == 13 || action == 14 {
+        let step = if action == 13 { -1i64 } else { 1i64 }
+        if q.edge == 1 {
+            let first = std.num.clamp(old.first.to_i64() + step, 0i64, old.end.to_i64() - 1)
+            s.trim(first.to_u64(), old.end)?
+        } else {
+            let end = std.num.clamp(old.end.to_i64() + step, old.first.to_i64() + 1, s.frames().to_i64())
+            s.trim(old.first, end.to_u64())?
+        }
+    }
+}

@@ -1,0 +1,145 @@
+/// End to end on the local path. Exercise the same immutable requests,
+/// editable sheets and stereo buffers that the app and command line consume.
+namespace studio
+
+test "Director engine creates a new take with an honest before print and replayable measured edits" {
+    provide { std.sys.Host, Kit } {
+        let req = Direction { mode: "create", brief: "A bright laser", sheet: spot_example(), seed: 41, passes: 3 }
+        let before = std.json.encode(req)
+        let take = direct(req)
+        assert std.json.encode(req) == before
+        assert take.info.action == "create" && take.info.model.is_empty() && take.info.revision == req.seed
+        assert take.info.accepted > 0 && take.info.attempts <= req.passes && take.info.attempts == take.info.trials.len()
+        let plan = director_plan(req.sheet, req.selected, req.brief, req.seed)
+        assert take.info.original == take.info.before && take.original == spot_mix(plan.sheet, ".")?
+        assert take.sheet.cues.len() > 1 && take.samples != take.original
+        let replay = std.json.decode<FoleySheet>(std.json.encode(take.sheet))?
+        assert spot_mix(replay, ".")? == take.samples
+        let .Some(printed) = ear_measure(take.samples.view_of()) else { assert false; return }
+        let log = std.json.decode<DirectionReport>(std.json.encode(take.info))?
+        assert printed == log.after && printed.clipped == 0 && printed.true_peak <= log.goal.ceiling
+        assert ear_score(printed, log.goal) < ear_score(log.before, log.goal)
+    }
+}
+
+test "Director engine distinguishes a selected edit from automatic refinement on a signed sheet" {
+    provide { std.sys.Host, Kit } {
+        let sheet = spot_example()
+        sheet.start = -8000
+        let change = Direction { mode: "edit", brief: "Make the selected layer 3 dB quieter", selected: 1,
+            sheet: sheet.clone(), locks: ["ring"] }
+        let edit = direct(change)
+        assert edit.info.action == "edit" && edit.info.locks.contains("ring") && edit.info.attempts == 0
+        assert edit.original == spot_mix(sheet, ".")? && edit.original != edit.samples
+        assert edit.info.original != edit.info.before && edit.info.before == edit.info.after
+        sheet.cues[1].gain_db -= 3.0
+        assert std.json.encode(edit.sheet) == std.json.encode(sheet)
+        assert edit.samples == spot_mix(sheet, ".")?
+        let move_one = direct(Direction { sheet: sheet.clone(), brief: "move layer 2 1 sample earlier" })
+        assert move_one.info.action == "edit"
+        assert move_one.sheet.cues[1].at.samples()? == sheet.cues[1].at.samples()? - 1
+        assert move_one.sheet.start == sheet.start && move_one.samples != edit.samples
+    }
+}
+
+test "Director engine combines protection from the request and brief across all refinement passes" {
+    provide { std.sys.Host, Kit } {
+        let sheet = spot_example()
+        let take = direct(Direction { sheet: sheet.clone(), selected: 2, passes: 3, locks: ["debris"],
+            brief: "Keep the initial impact but make the decay more organic." })
+        assert take.info.action == "edit" && take.sheet.cues[2].sound == "Wood"
+        for i in [0u64, 1u64, 3u64] {
+            assert take.info.locks.contains(sheet.cues[i].id)
+            assert std.json.encode(take.sheet.cues[i]) == std.json.encode(sheet.cues[i])
+        }
+        assert take.samples == spot_mix(take.sheet, ".")?
+        for prompt in ["Remove layer 2", "Set layer 2 to -11 dB", "A bright laser"] {
+            let blocked = direct(Direction { sheet: sheet.clone(), brief: prompt.clone(), locks: ["landing"] })
+            assert blocked.info.action == "error" && blocked.samples.is_empty()
+            assert std.json.encode(blocked.sheet) == std.json.encode(sheet)
+        }
+    }
+}
+
+test "Director engine learns a target from actual PCM and improves a quiet take without moving contacts" {
+    provide { std.sys.Host, Kit } {
+        let sheet = spot_example()
+        let ref = spot_mix(sheet, ".")?
+        let .Some(m) = ear_measure(ref.view_of()) else { assert false; return }
+        let target = director_reference(m)
+        assert target.valid() && target.weight == m.weight && target.brightness == m.brightness
+        assert target.tail == m.tail && target.width == m.width && target.punch == m.punch
+        for i in 0..sheet.cues.len() { sheet.cues[i].gain_db -= 12.0 }
+        let request = Direction { mode: "refine", sheet: sheet.clone(), brief: "Listen and refine",
+            passes: 3, reference: .Some(target) }
+        let take = direct(request)
+        assert take.info.action == "refine" && take.info.goal == target && take.info.accepted > 0
+        assert take.info.original == take.info.before && take.info.after.lufs > take.info.before.lufs
+        assert ear_score(take.info.after, target) < ear_score(take.info.before, target)
+        for i in 0..sheet.cues.len() {
+            assert spot_first(sheet.cues[i])? == spot_first(take.sheet.cues[i])?
+            assert sheet.cues[i].at == take.sheet.cues[i].at
+        }
+        request.passes = 0
+        let dry = direct(request)
+        assert dry.info.attempts == 0 && dry.samples == take.original && dry.info.after == take.info.before
+    }
+}
+
+test "Director engine questions return measured notes only and agree with listening to the raw print" {
+    provide { std.sys.Host, Kit } {
+        let request = Direction { brief: "Does it need a heavier impact?", sheet: spot_example() }
+        let notes = direct(request)
+        assert notes.info.action == "critique" && notes.samples.is_empty() && notes.info.attempts == 0
+        assert std.json.encode(notes.sheet) == std.json.encode(request.sheet)
+        assert notes.original == spot_mix(request.sheet, ".")?
+        let .Some(wav) = director_listen(request.brief, notes.original.view_of(), false) else { assert false; return }
+        assert wav.action == "critique" && wav.after == notes.info.original
+        assert wav.message == notes.info.message && wav.message == ear_critique(wav.after)
+        assert director_listen(request.brief, [0.0f32], false).is_none()
+    }
+}
+
+test "Director engine rejects invalid requests and inaccessible audio without returning a partial take" {
+    provide { std.sys.Host, Kit } {
+        let broken = spot_example()
+        broken.cues[1].sound = "Sample"
+        broken.cues[1].body = "../bad-link.wav"
+        for r in [
+            Direction { brief: " ", sheet: spot_example() },
+            Direction { brief: "Refine", sheet: spot_example(), passes: 13 },
+            Direction { brief: "Listen", sheet: spot_example(), selected: 4 },
+            Direction { brief: "Refine", sheet: spot_example(), reference: .Some(EarGoal { width: 1.1 }) },
+            Direction { brief: "Refine", sheet: spot_example(), locks: ["missing"] },
+            Direction { brief: "A bright laser", sheet: spot_example(), mode: "edit" },
+            Direction { brief: "Listen", sheet: move broken }
+        ] {
+            let stopped = direct(r)
+            assert stopped.info.action == "error" && !stopped.info.message.is_empty()
+            assert stopped.samples.is_empty() && stopped.original.is_empty() && stopped.info.attempts == 0
+            assert std.json.encode(stopped.sheet) == std.json.encode(r.sheet)
+        }
+        let unknown = direct(Direction { brief: "An arbitrary unknown subject", sheet: spot_example() })
+        assert unknown.info.action == "unknown" && unknown.samples.is_empty()
+    }
+}
+
+test "Director engine local helper returns replayable float audio and rejects incomplete output" {
+    provide { std.sys.Host, Kit } {
+        let (pid, tag) = std.sys.Fs.temp_seed("director-test")
+        let dir = "/private/tmp/bloodsynth-director-$pid-$tag"
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let req = Direction { mode: "refine", sheet: spot_example(), brief: "Listen and refine", passes: 2 }
+        std.sys.write_text("$dir/Request.json", std.json.encode(req))?
+        assert direction_worker("--director-local=$dir") == 0
+        let .Some(replay) = job_read(dir) else { assert false; return }
+        assert replay.info.action == "refine" && replay.info.model.is_empty()
+        assert replay.original == spot_mix(req.sheet, ".")?
+        assert replay.samples == spot_mix(replay.sheet, ".")?
+        let .Some(heard) = ear_measure(replay.samples.view_of()) else { assert false; return }
+        assert heard == replay.info.after
+        std.sys.Fs.remove("$dir/Take.wav")?
+        assert job_read(dir).is_none()
+    }
+}

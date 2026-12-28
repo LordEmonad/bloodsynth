@@ -1,0 +1,112 @@
+namespace resonance
+
+/// A listening point, a grip on the rim, a pair of fixed supports and surface
+/// roughness. All parameters are independent of the moving contact.
+@repr(C)
+@derive(Copy, std.Json)
+pub struct Rig {
+    pub pickup_x: f64 = 0.0
+    pub pickup_y: f64 = 0.0
+    pub grip: f64 = 0.0
+    pub support: f64 = 0.0
+    pub roughness: f64 = 0.5
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Receiver {
+    mid: f64 = 1.0
+    side: f64 = 0.0
+    goal_mid: f64 = 1.0
+    goal_side: f64 = 0.0
+}
+
+priv fn supported_rate(rate: f64) -> f64 {
+    if rate >= 32000.0 && rate <= 192000.0 { rate } else { 48000.0 }
+}
+
+priv fn rig_value(rig: Rig) -> Rig {
+    Rig {
+        pickup_x: coordinate(rig.pickup_x),
+        pickup_y: coordinate(rig.pickup_y),
+        grip: normalized(rig.grip, 0.0),
+        support: normalized(rig.support, 0.0),
+        roughness: normalized(rig.roughness, 0.5)
+    }
+}
+
+pub fn Body.setup(mut body: Body, rig: Rig) {
+    let next = rig_value(rig)
+    let old = body.rig
+    body.rig = next
+    if old.grip != next.grip || old.support != next.support { tune(mut body) }
+    if old.pickup_x != next.pickup_x || old.pickup_y != next.pickup_y { aim_pair(mut body) }
+}
+
+priv fn square(x: f64) -> f64 { x * x }
+
+priv fn aim_pair(mut body: Body) {
+    for i in 0..PARTIALS {
+        aim(mut body.receivers[i], body.mode, i, body.rig, body.active)
+    }
+}
+
+/// A signed mode shape changes the observation while preserving the modal
+/// state. The center reference preserves the G0 pickup.
+priv fn aim(mut receiver: Receiver, mode: u64, i: u64, rig: Rig, active: bool) {
+    let x = rig.pickup_x
+    let y = rig.pickup_y
+    let balance = 0.32 * std.f64.sin(i.to_f64() * 2.41)
+    let center = coupling(mode, i, x, y) - coupling(mode, i, 0.0, 0.0)
+    let separation = coupling(mode, i, x + 0.17, y) - coupling(mode, i, x - 0.17, y)
+    let reference = coupling(mode, i, 0.17, 0.0) - coupling(mode, i, -0.17, 0.0)
+    receiver.goal_mid = 1.0 + 0.85 * center
+    receiver.goal_side = balance + 0.34 * (separation - reference)
+    if !active {
+        receiver.mid = receiver.goal_mid
+        receiver.side = receiver.goal_side
+    }
+}
+
+priv fn supports(mode: u64, i: u64) -> f64 {
+    0.5 * (square(coupling(mode, i, -0.70, -0.62)) + square(coupling(mode, i, 0.68, -0.62)))
+}
+
+/// Loaded modal pitch, in Hz. A soft rim grip adds loss without retuning.
+pub fn fitted_frequency(mode: u64, partial: u64, tension: f64, rig: Rig) -> f64 {
+    let hz = frequency(mode, partial, tension)
+    let support = normalized(rig.support, 0.0)
+    if support == 0.0 || hz == 0.0 { return hz }
+    hz * std.f64.sqrt(1.0 + 0.21 * support * supports(mode, partial))
+}
+
+/// Loaded decay in seconds to 1/e amplitude with the moving finger lifted.
+pub fn fitted_lifetime(mode: u64, partial: u64, decay: f64, rig: Rig) -> f64 {
+    let tau = lifetime(mode, partial, decay)
+    let grip = normalized(rig.grip, 0.0)
+    let support = normalized(rig.support, 0.0)
+    if (grip == 0.0 && support == 0.0) || tau == 0.0 { return tau }
+    let rim = square(coupling(mode, partial, -0.84, 0.24))
+    let loss = grip * (1.4 + 55.0 * rim) + support * (1.2 + 9.0 * supports(mode, partial))
+    1.0 / (1.0 / tau + loss)
+}
+
+priv fn tune(mut body: Body) {
+    let m = body.mode
+    for i in 0..PARTIALS {
+        let hz = fitted_frequency(m, i, body.tension, body.rig)
+        let angle = TURN * hz / body.rate
+        let tau = fitted_lifetime(m, i, body.decay, body.rig)
+        let radius = std.f64.exp(-1.0 / (body.rate * tau))
+        let p = body.bank[i]
+        p.goal_a = radius * std.f64.cos(angle)
+        p.goal_b = radius * std.f64.sin(angle)
+        if !body.active {
+            p.a = p.goal_a
+            p.b = p.goal_b
+        }
+        let rolloff = if m == 1 { 0.16 } else if m == 2 { 0.23 } else { 0.30 }
+        p.weight = 1.0 / (1.0 + rolloff * i.to_f64())
+        body.bank[i] = p
+    }
+}

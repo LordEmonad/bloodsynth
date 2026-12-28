@@ -1,0 +1,209 @@
+namespace studio
+
+// All three auditions have the same neutral appearance. No waveform, title,
+// pitch or mode-specific color discloses the assignment before a decision.
+priv fn lab_card(l: Layout) -> Rect {
+    row(l.cx - 326.0, (l.h * 0.5).floor() - 213.0, 652.0, 426.0)
+}
+
+priv fn lab_control(card: Rect, abx: bool, id: u64) -> Rect {
+    let x = card.x + 34.0
+    let y = card.y
+    if id == 10 { return row(x + 524.0, y + 363.0, 60.0, 32.0) }
+    if id == 7 { return row(x, y + 272.0, 81.0, 30.0) }
+    if id == 8 { return row(x + 85.0, y + 272.0, 119.0, 30.0) }
+    if id == 9 { return row(x + 444.0, y + 272.0, 140.0, 30.0) }
+    if id == 11 { return row(x + 196.0, y + 29.0, 192.0, 40.0) }
+    let play = id <= 3
+    let count: f64 = if abx == play { 3.0 } else { 2.0 }
+    let step = 594.0 / count
+    row(x + ((id - 1) % 3).to_f64() * step, y + (if play { 167.0 } else { 29.0 }), step - 10.0, if play { 74.0 } else { 40.0 })
+}
+
+priv fn lab_enabled(q: Listening, id: u64) -> bool {
+    if id == 10 { return true }
+    if q.busy != 0 { return false }
+    if id >= 7 && id <= 9 { return true }
+    if id == 11 { return !q.result.is_empty() }
+    if q.failed || !q.result.is_empty() || id == 0 || id > 6 { return false }
+    if id <= 3 { return id != 3 || q.mode == .Abx }
+    ready_to_vote(q) && (id != 6 || q.mode == .Preference)
+}
+
+priv fn lab_hit(l: Layout, q: Listening, p: Pair) -> u64 {
+    for i in 1..=11 {
+        if lab_enabled(q, i) && inside(lab_control(lab_card(l), q.mode == .Abx, i), p.x, p.y) { return i }
+    }
+    0
+}
+
+priv fn lab_key(key: u16) -> u64 {
+    match key {
+        0 => 1
+        11 => 2
+        7 => 3
+        18 => 4
+        19 => 5
+        20 => 6
+        13 => 7
+        35 => 8
+        45 => 9
+        53 => 10
+        1 => 11
+        _ => 0
+    }
+}
+
+priv fn lab_paint(panel: Id, l: Layout, q: Listening, hover: u64, now: f64) needs { Kit } {
+    let b = lab_card(l)
+    let area = row(0.0, 0.0, l.w, l.h)
+    let image = layer_at(area)
+    let c = context()
+    let x = b.x + 34.0
+    let y = b.y
+    let abx = q.mode == .Abx
+    let done = !q.result.is_empty()
+    dye(c, 0x070709, 0.83)
+    Kit.rect(c, area)
+    tile(c, b, 18.0, 0x141417)
+    outline(c, inset(b, 0.5), 17.5, 0x424248, 1.0)
+    mono("LISTENING BENCH    /    ${q.ordinal + 1}", x, y + 391.0, 11.0, WARM, 0)
+    editorial(if q.fit is .Some(_) { "Compare material" } else { "Compare by ear" }, x - 1.0, y + 347.0, 43.0)
+    let status = if q.failed { "Playback interrupted. Start a new round." }
+        else if done { q.reveal.clone() }
+        else if q.busy != 0 { "Playing through the default output" }
+        else { "Play a letter to hear 2 seconds of level-matched audio on your output." }
+    words(status, l.cx, y + 139.0, 13.0, 0.12, if done { PAPER } else { SUB }, false, 1)
+    let question = if done { "Decision recorded" } else if abx { "Which sound matches X?" } else { "Which sound do you prefer?" }
+    words(question, l.cx, y + 96.0, 18.0, 0.3, PAPER, false, 1)
+    let labels: Vec<str> = ["", "A", "B", "X", "1     A", "2     B", "3     Tie", "ABX", "Preference", "N    New round", "Esc", if q.saved == 1 { "Saved" } else if q.saved == 2 { "Retry save" } else { "S    Save result" }]
+    for id in 1..=11 {
+        if (id == 3 && !abx) || (id == 6 && abx) || (id >= 4 && id <= 6 && done) || (id == 11 && !done) { continue }
+        let rect = lab_control(b, abx, id)
+        let m = middle(rect)
+        let selected = (id == 7 && abx) || (id == 8 && !abx)
+        let playing = q.busy == id
+        let active = lab_enabled(q, id)
+        let light = (id >= 4 && id <= 6 && active) || id == 11
+        let bg = if light { if hover == id { WARM } else { PAPER } } else if selected || playing { 0x45221c } else if hover == id && active { 0x39393e } else { 0x212126 }
+        let ink = if light { CANVAS } else if selected || playing { WARM } else if active { PAPER } else { DIM }
+        tile(c, rect, if id <= 3 { 12.0 } else { 7.0 }, bg)
+        if id <= 3 {
+            if (q.heard & (1u64 << (id - 1))) != 0 { dot(c, rect.x + rect.w - 14.0, rect.y + rect.h - 14.0, 3.0, MINT) }
+            if playing {
+                let fraction = std.num.clamp((now - q.started) * 0.5, 0.0, 1.0)
+                tile(c, row(rect.x + 12.0, rect.y + 8.0, 1.0 + fraction * (rect.w - 25.0), 2.5), 1.0, WARM)
+            } else { tri(c, m.x - 20.0, m.y, 5.5, ink) }
+            words(labels[id], m.x + (if playing { 0.0 } else { 6.0 }), m.y, 24.0, 0.3, ink, false, 1)
+        } else { words(labels[id], m.x, m.y, 13.0, 0.24, ink, false, 1) }
+    }
+    complete(image, panel, area)
+    Kit.accessible_value(panel, text_id("$question $status"))
+}
+
+priv fn stop_clip(mut q: Listening) needs { Kit } {
+    if q.player is .Some(obj) {
+        Kit.set_clip_delegate(obj, .None)
+        let _ = Kit.clip_stop(obj)
+        Kit.release(obj)
+        q.player = .None
+    }
+    q.busy = 0
+}
+
+priv fn arm_clip(mut q: Listening, key: u64) -> Option<Id> needs { Kit } {
+    let .Some(bytes) = audition_wave(mut q, key) else { return .None }
+    let .Some(obj) = make_clip(bytes.view_of()) else { return .None }
+    if !track_completion(obj) { Kit.release(obj); return .None }
+    q.player = .Some(obj)
+    q.busy = key
+    .Some(obj)
+}
+
+priv fn start_clip(mut q: Listening, key: u64, info: Id) -> bool needs { Kit } {
+    let .Some(obj) = arm_clip(mut q, key) else { return false }
+    q.started = Kit.uptime(info)
+    if !Kit.clip_play(obj) { stop_clip(mut q); return false }
+    true
+}
+
+priv fn listen(app: Id, win: Id, surface: u64, fit: Option<Fit>) -> bool needs { Kit, std.sys.Stdio } {
+    let panel = plane(Kit.content(win), "Blind comparison. Play A and B. In ABX play X. Vote with 1 or 2, or 3 for a tie in preference mode. Escape to close.")
+    defer Kit.detach(panel)
+    let info = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let kind = bench.Mode.Abx
+    let ordinal = 0u64
+    while Kit.visible(win) || Kit.minimized(win) {
+        // A saved decision discloses its seed. Never reuse it in another round.
+        let seed = (Kit.draw_seed().to_u64() << 32) | Kit.draw_seed().to_u64()
+        let q = try { listen_pair(surface, kind, seed, ordinal, fit)? } catch {
+            err => { std.sys.Stdio.eprintln(std.text.show(err)); return true }
+        }
+        defer stop_clip(mut q)
+        let hover = 0u64
+        let held = 0u64
+        let width = -1.0
+        let height = -1.0
+        let dirty = true
+        while Kit.visible(win) || Kit.minimized(win) {
+            let pool = Kit.pool()
+            defer Kit.drain(pool)
+            let now = Kit.uptime(info)
+            let l = geometry(win, false)
+            if q.player is .Some(_) {
+                poll_clip(mut q, now, Kit.key_window(win))
+                dirty = true
+            }
+            if dirty || width != l.w || height != l.h {
+                lab_paint(panel, l, q, hover, now)
+                Kit.update(app)
+                dirty = false
+                width = l.w
+                height = l.h
+            }
+            let wait = if q.busy != 0 { 0.045 } else { 0.1 }
+            let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), wait), mode, true) else { continue }
+            let typ = Kit.event_type(e)
+            if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+            let action = 0u64
+            if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+            if typ == 10 {
+                if !Kit.repeat_key(e) && (Kit.modifiers(e) & 0x1c0000) == 0 { action = lab_key(Kit.key(e)) }
+            } else if typ == 5 || typ == 1 || typ == 2 {
+                let hit = lab_hit(l, q, Kit.location(e))
+                if hover != hit {
+                    hover = hit
+                    dirty = true
+                    let k = Kit.cursor_class()
+                    Kit.use_cursor(if hit == 0 { Kit.arrow(k) } else { Kit.hand(k) })
+                }
+                if typ == 1 {
+                    held = hit
+                    if hit == 0 && !inside(lab_card(l), Kit.location(e).x, Kit.location(e).y) { Kit.dispatch(app, e) }
+                }
+                if typ == 2 {
+                    if held == hit { action = hit }
+                    held = 0
+                }
+            } else { Kit.dispatch(app, e) }
+            if action == 10 { return true }
+            if !lab_enabled(q, action) { continue }
+            dirty = true
+            if action <= 3 { q.failed = !start_clip(mut q, action, info) }
+            else if action <= 6 {
+                let choice: bench.Choice = if action == 4 { .A } else if action == 5 { .B } else { .Tie }
+                let _ = vote(mut q, choice, false)
+            } else if action == 11 {
+                let bytes = std.bytes.of_str(q.result)
+                q.saved = save_wav("Bloodsynth comparison ${ordinal + 1}.json", bytes.view_of())
+            } else {
+                if action == 7 { kind = .Abx }
+                if action == 8 { kind = .Preference }
+                ordinal += 1
+                break
+            }
+        }
+    }
+    false
+}

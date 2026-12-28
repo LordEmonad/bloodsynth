@@ -1,0 +1,35 @@
+namespace bloodsynth
+
+test "DNA CLI learns portable mono and stereo WAVs, renders without either original, validates edits and protects existing output" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_dna")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let left = "$base/A.wav"
+        let right = "$base/B.wav"
+        let patch = "$base/voice.json"
+        let edit = "$base/edit.json"
+        let output = "$base/result.wav"
+        let a = cinema.synthesize_sine_stereo(44100, 0.2, 690.0, 0.35)
+        mix_float(base, "A.wav", a)?
+        let mono = Vec.new<f32>()
+        for i in 0..6500 { mono.push((0.2 * std.f64.sin(i.to_f64() * 0.042)).to_f32()) }
+        let b = audio.encode_wav_mono_i16(mono.view_of(), 48000)?
+        std.sys.Fs.write(right, b)?
+        let _ = dna_command(["dna", "analyze", left.clone(), patch.clone(), right.clone()])?
+        assert !std.sys.Fs.read_text(patch)?.contains(base)
+        std.sys.Fs.remove(left)?
+        std.sys.Fs.remove(right)?
+        let _ = dna_command(["dna", "edit", patch.clone(), edit.clone(), "--morph", "1", "--pitch", "-5", "--seed", "227"])?
+        let _ = dna_command(["dna", "check", edit.clone()])?
+        let call: Vec<str> = ["dna", "render", edit.clone(), output.clone()]
+        let _ = dna_command(call)?
+        let bytes = std.sys.Fs.read(output)?
+        let decoded = audio.decode_wav(bytes.view_of())?
+        assert decoded.frames() == 6500 && decoded.all_finite() && decoded.sample_rate == 48000
+        let duplicate: Option<str> = try dna_command(call)
+        let invalid: Option<str> = try dna_command(["dna", "edit", patch.clone(), left.clone(), "--decay", "0"])
+        assert duplicate.is_none() && invalid.is_none()
+        assert !std.sys.Fs.exists(left)?
+    }
+}

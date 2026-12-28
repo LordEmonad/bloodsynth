@@ -1,0 +1,192 @@
+namespace studio
+
+priv fn pilot_key(code: u16, command: bool) -> u64 {
+    if command { return match code { 36 | 76 => 2, 1 => 16, 31 => 5, _ => 0 } }
+    match code {
+        53 => 1, 49 => 11, 18 => 12, 19 => 13, 35 => 14, 30 => 15, 33 => 22,
+        36 | 76 => 18, 126 => 19, 125 => 20, _ => 0
+    }
+}
+
+priv fn pilot_change(mut v: PilotReview, mut d: DirectorRoom, id: u64) needs { std.sys.Fs } {
+    if !pilot_ready(v) { return }
+    let n = v.report.choices.len()
+    if id == 15 || id == 22 {
+        v.selected = (v.selected + (if id == 15 { 1u64 } else { n-1 }))%n
+        v.assessment = ""
+        v.span = 0.0
+        d.scroll = 0
+    }
+    d.comparing = id == 12
+    if v.chain && d.picker.active != "audio" && id != 12 && id != 13 {
+        for i in 0..12 { if PILOT_TRACKS[i] == v.report.choices[v.selected].listen { v.focus = i } }
+    }
+    pilot_trace(mut v,mut d)
+}
+
+priv fn pilot_control(mut v: PilotReview, mut d: DirectorRoom, id: u64, now: f64, field: Id, p: StudioPage, w: Workspace)
+    needs { Kit,std.sys.Fs }
+{
+    d.status = ""
+    if id >= 30 && id < 42 { v.focus = id-30; return }
+    if id == 4 {
+        d.picker.open = true
+        picker_select(mut d.picker,if d.picker.active.is_empty() { 1u64 } else { picker_tab(d.picker.active) })
+        d.hover = 0
+    } else if id == 5 {
+        let .Some(path) = dna_pick(false) else { return }
+        let .Some(plan) = pilot_plan_file(path) else { d.status = "Choose a valid project plan up to 64 KiB."; return }
+        pilot_send(mut v,mut d,p,"Local plan",plan,now)
+    } else if id == 6 { v.variations = !v.variations }
+    else if id == 7 {
+        let key = PILOT_TRACKS[v.focus]
+        for i in 0..v.frozen.len() {
+            if v.frozen[i] == key { let _ = v.frozen.remove(i) ?? return; return }
+        }
+        v.frozen.push(key.clone())
+    } else if id == 8 && pilot_ready(v) {
+        v.chain = !v.chain
+        if d.picker.active == "audio" { return }
+        let name = if v.chain { v.report.choices[v.selected].listen.clone() } else { v.before.clone() }
+        for i in 0..12 { if PILOT_TRACKS[i] == name { v.focus = i } }
+    } else if id == 9 { v.share = !v.share }
+    else if id == 10 {
+        if w.pilot.is_empty() { d.status = "No accepted project directions yet."; return }
+        let i = w.pilot.len()-1-v.recall%w.pilot.len()
+        let h = w.pilot[i]
+        v.recall += 1
+        Kit.set_text(field,text_id(h.brief))
+        d.status = "History   ${i+1} / ${w.pilot.len()}    ·    ${h.listen}    ·    ${h.note}"
+    } else if id == 16 && pilot_ready(v) {
+        let a = v.report.choices[v.selected]
+        let plan = PilotOption { note: a.note.clone(), listen: a.listen.clone(), steps: a.steps.clone() }
+        let bytes = std.bytes.of_str(std.json.encode(plan))
+        if bytes.len() > MODEL_REPLY_LIMIT { d.status = "Plan exceeds the 64 KiB import limit."; return }
+        d.status = match save_wav("Director plan.json",bytes.view_of()) { 1 => "Saved this proposal’s steps.", 2 => "Write failed.", _ => "" }
+    } else if id == 18 {
+        pilot_send(mut v,mut d,p,native_text(Kit.get_text(field)),"",now)
+    } else if id == 19 { d.scroll = d.scroll.saturating_sub(1) }
+    else if id == 20 && d.scroll+1 < v.lines.len() { d.scroll += 1 }
+    else if id == 21 {
+        let recipe = std.json.encode(PilotOption { note: "Local measurements", listen: PILOT_TRACKS[v.focus].clone(), steps: [] })
+        pilot_send(mut v,mut d,p,"Measure",recipe,now)
+    }
+}
+
+priv fn pilot_window(app: Id, win: Id, mut book: StudioBook, mut s: Studio, mut w: Workspace,
+    mut src: Option<session.Source>, mut queue: BounceQueue) -> bool needs { Kit,std.sys.Fs,std.sys.Env,device.Output }
+{
+    let panel = export_plane(Kit.content(win),"Project Director. Tab to type, Return for local edits. Space auditions, 1 and 2 compare, brackets select, arrows review. Command Return accepts. Escape returns.")
+    defer Kit.detach(panel)
+    let field = room_field(win,"Forge glass pulse with cassette finish")
+    defer Kit.detach(field)
+    let v = PilotReview {}
+    let d = DirectorRoom { provider: director_model_name() }
+    if w.desks.direction is .Some(room) { d.picker = room.picker.clone(); d.remote = !d.picker.active.is_empty() }
+    let deck = device.Transport.new()
+    defer {
+        deck.close()
+        if d.job is .Some(j) { job_cleanup(j) }
+        if v.done is .Some(j) { job_cleanup(j) }
+        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+    }
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let width = -1.0
+    let height = -1.0
+    let dirty = true
+    let watch = DeckWatch {}
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let now = Kit.uptime(clock)
+        let l = geometry(win,false)
+        let active = Kit.key_window(win)
+        if !active || l.w != width || l.h != height { d.held = 0 }
+        if d.busy && pilot_poll(mut v,mut d,now,false) { dirty = true }
+        if deck.active() {
+            let t = deck.progress()
+            d.position = preview_position(0,t.position,t.length)
+            if !active || deck_done(mut watch,t,now) { deck.close(); d.position = 0.0 }
+            dirty = true
+        }
+        if dirty || width != l.w || height != l.h {
+            d.playing = deck.active()
+            Kit.hidden(field,d.picker.open)
+            pilot_paint(panel,l,d,mut v)
+            Kit.frame(field,pilot_box(l,17))
+            Kit.update(app)
+            dirty = false
+            width = l.w
+            height = l.h
+        }
+        let delay = if deck.active() { 0.033 } else if d.busy { 0.05 } else { 0.1 }
+        let .Some(e) = Kit.next(app,std.u64.MAX,Kit.after(Kit.date_class(),delay),mode,true) else { continue }
+        let typ = Kit.event_type(e)
+        let cmd = typ == 10 && (Kit.modifiers(e) & 0x100000) != 0
+        if cmd && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app,e); continue }
+        if d.picker.open {
+            if typ == 10 || typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+                let previous = d.hover
+                picker_event(mut d,l,typ,e,now)
+                if typ != 5 || previous != d.hover { dirty = true }
+            } else { Kit.dispatch(app,e) }
+            continue
+        }
+        let id = 0u64
+        if typ == 10 {
+            let key = Kit.key(e)
+            if Kit.editor(field) is .Some(editor) {
+                if cmd && room_shortcut(field,win,key) { continue }
+                if Kit.marked(editor) || (key != 36 && key != 76 && key != 53) { Kit.dispatch(app,e); continue }
+                let _ = Kit.responder(win,.None)
+                if key == 53 { continue }
+            }
+            if key == 48 { Kit.select_text(field,win); continue }
+            id = pilot_key(key,cmd)
+            if Kit.repeat_key(e) && id != 19 && id != 20 { continue }
+            if id == 18 && d.busy { continue }
+            if id == 18 && d.remote { d.status = "Click Send to confirm sharing the request."; dirty = true; continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let p = Kit.location(e)
+            let hit = pilot_hit(l,p)
+            if hit != d.hover {
+                d.hover = hit
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hit == 0 || hit == 17 { Kit.arrow(k) } else { Kit.hand(k) })
+                dirty = true
+            }
+            if typ == 1 {
+                if hit == 0 || hit == 17 { Kit.dispatch(app,e); continue }
+                let _ = Kit.responder(win,.None)
+                d.held = hit
+            }
+            if typ == 2 { if hit == d.held { id = hit }; d.held = 0 }
+        } else { Kit.dispatch(app,e) }
+        if id == 0 { continue }
+        if id == 1 { return true }
+        dirty = true
+        if d.busy { if id == 18 { let _ = pilot_poll(mut v,mut d,now,true) }; continue }
+        if id == 14 { d.looping = !d.looping; deck.repeat(d.looping); continue }
+        if id == 19 || id == 20 { pilot_control(mut v,mut d,id,now,field,book.pages[book.active],w); continue }
+        let running = deck.active()
+        deck.close()
+        d.position = 0.0
+        if id == 2 || id == 3 {
+            d.status = pilot_accept(v,mut book,mut s,mut w,mut src)
+            if !d.status.is_empty() { continue }
+            if id == 3 { s.notice = queue_print(mut queue,book.pages[book.active]) }
+            return true
+        }
+        if id == 11 || id == 12 || id == 13 || id == 15 || id == 22 {
+            if !pilot_ready(v) { continue }
+            if id != 11 { pilot_change(mut v,mut d,id) }
+            if id == 11 && running || id != 11 && !running && typ != 10 { continue }
+            let .Some(pcm) = pilot_listen(v,d.comparing) else { d.status = "Cannot read the comparison."; continue }
+            watch = DeckWatch {}
+            if !deck.play(pcm.view_of(),d.looping) { d.status = "Preview unavailable." }
+        } else { pilot_control(mut v,mut d,id,now,field,book.pages[book.active],w) }
+    }
+    false
+}

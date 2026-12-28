@@ -1,0 +1,91 @@
+/// RIFF prints keep stereo frames together. All sizes are checked before allocation.
+namespace session
+
+priv fn begin_wav(total: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(total)
+    out.push_str("RIFF")
+    out.push_u32_le((total - 8).to_u32())
+    out.push_str("WAVEfmt ")
+    out
+}
+
+priv fn wave_data(mut out: Vec<u8>, frames: u64, stride: u64, floating: bool) {
+    if floating {
+        out.push_str("fact")
+        out.push_u32_le(4)
+        out.push_u32_le(frames.to_u32())
+    }
+    out.push_str("data")
+    out.push_u32_le((frames * stride).to_u32())
+}
+
+/// No gain, conversion, fading or channel reorder. Uncut forward passthrough
+/// preserves the entire file. Edits retain the original fmt chunk and samples.
+pub fn Source.print_native(s: Source) -> Vec<u8> fails { PcmError } {
+    let r = s.range
+    if !r.bypass && r.pan != 0.0 { fail .ActivePan }
+    if !r.reversed && r.first == 0 && r.end == s.frames() { return s.original.clone() }
+    let w = s.wave
+    let n = s.length()
+    let size = 28 + w.fmt_size + w.fmt_size % 2 + n * w.stride + (if w.floating { 12u64 } else { 0u64 })
+    if size > PCM_MAX_BYTES { fail .TooLarge }
+    let out = begin_wav(size)
+    out.push_u32_le(w.fmt_size.to_u32())
+    for i in 0..w.fmt_size { out.push(s.original[w.fmt + i]) }
+    if w.fmt_size % 2 != 0 { out.push(0) }
+    wave_data(mut out, n, w.stride, w.floating)
+    for i in 0..n {
+        let at = w.data + native_index(r, i) * w.stride
+        for j in 0..w.stride { out.push(s.original[at + j]) }
+    }
+    out
+}
+
+priv fn float_header(rate: u32, frames: u64) -> Vec<u8> fails { PcmError } {
+    if frames > (PCM_MAX_BYTES - 58) / 8 { fail .TooLarge }
+    let out = begin_wav(58 + 8 * frames)
+    out.push_u32_le(18)
+    out.push_u16_le(3)
+    out.push_u16_le(2)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * 8)
+    out.push_u16_le(8)
+    out.push_u16_le(32)
+    out.push_u16_le(0)
+    wave_data(mut out, frames, 8, true)
+    out
+}
+
+priv fn stereo(mut out: Vec<u8>, p: PcmFrame) {
+    out.push_u32_le(p.left.to_bits())
+    out.push_u32_le(p.right.to_bits())
+}
+
+/// Print the edited range at the input rate, then append a specified silent handle.
+pub fn Source.print_float(s: Source, tail: u64) -> Vec<u8> fails { PcmError } {
+    if tail > PCM_MAX_FRAMES { fail .TooLarge }
+    let out = float_header(s.rate(), s.length() + tail)?
+    for i in 0..s.length() { stereo(mut out, s.sample(i)) }
+    for _ in 0..tail { out.push_u64_le(0) }
+    out
+}
+
+/// Origin is a signed 48 kHz position. Preserve all source lead and decay.
+/// A zero tail ends at the cue's exclusive endpoint.
+pub fn Source.print_at(s: Source, cue: Placement, origin: i64, tail: u64) -> Vec<u8> fails { PcmError } {
+    check_placement(s, cue)?
+    if origin > cue.start { fail .BadRange }
+    if tail > PCM_MAX_FRAMES { fail .TooLarge }
+    let end = cue.end.checked_add(tail.to_i64()) catch { std.Overflow {} => fail .BadTime }
+    let frames = end.checked_sub(origin) catch { std.Overflow {} => fail .TooLarge }
+    let out = float_header(48000, frames.to_u64())?
+    let scratch: [f32; 514] = [0.0; 514]
+    let at = origin
+    while at < end {
+        let count = std.num.min((end - at).to_u64(), 257u64)
+        s.render(cue, at, mut scratch[0..(count * 2)])?
+        for i in 0..(count * 2) { out.push_u32_le(scratch[i].to_bits()) }
+        at += count.to_i64()
+    }
+    out
+}

@@ -1,0 +1,38 @@
+namespace bloodsynth
+
+test "storm full shuffled simultaneous burst remains bounded, repeated and recoverable" {
+    let order = storm_deck(293771)
+    assert order.len() == 10000 && order != storm_deck(17)
+    let seen = Vec.filled<bool>(10000, false)
+    for id in order {
+        assert id < 10000 && !seen[id]
+        seen[id] = true
+    }
+    for period in [64u64, 128u64] {
+        let one = [0u32; 512]
+        let two = [0u32; 512]
+        let .Some(a) = storm_burst(order.view_of(), period, mut one) else { assert false }
+        let .Some(b) = storm_burst(order.view_of(), period, mut two) else { assert false }
+        assert a == b && one == two && a.signature != 0 && a.accepted == 80 && a.release_count == 16
+        assert a.refused == 9920 && a.steals > 0 && a.active_before_panic == 24
+        assert a.panic_silent && a.recovered && a.emergency_cancellations == 80
+    }
+    let short = [0u32; 512]
+    assert storm_burst(order[0..9999], 128, mut short).is_none()
+    order[99] = 10000
+    assert storm_burst(order.view_of(), 128, mut short).is_none()
+}
+
+test "storm rate and split oracles reject malformed variants and preserve signed midnight" {
+    assert storm_rejections()
+    assert storm_rate(0, 10, 128).is_none() && storm_rate(48000, 1, 32).is_none()
+    assert storm_rate(48000, 14401, 128).is_none() && storm_picture(30001).is_none()
+    let .Some(check) = storm_rate(47999, 61, 128) else { assert false }
+    assert check.engine_frames == 61 * 48000 && check.source_frames == 61 * 47999
+    let .Some(spans) = storm_segments(-1, 0, 691200000) else { assert false }
+    assert spans.len() == 5 && spans[0].length == 1 && spans[0].day == -1
+    assert spans[0].reference == 4147199999 && spans[1].start == 0 && spans[1].day == 0
+    assert spans[4].length == 172799999
+    assert storm_segments(0, session.DELIVERY_DAY, 123).is_none()
+    assert storm_segments(std.i64.MAX, 0, 2).is_none()
+}

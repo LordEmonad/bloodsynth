@@ -1,0 +1,133 @@
+namespace studio
+
+priv fn scope_hit(l: Layout, point: Pair) -> u64 {
+    for i in 1..13 { if inside(scope_box(l, i), point.x, point.y) { return i } }
+    0
+}
+
+priv fn scope_key(code: u16) -> u64 {
+    match code {
+        53 => 1, 18 => 2, 19 => 3, 20 => 4, 38 => 5, 35 => 6,
+        33 => 8, 30 => 9, 34 => 10, 31 => 11, 3 => 12,
+        123 => 13, 124 => 14, 115 => 15, 119 => 16, 48 => 17,
+        _ => 0
+    }
+}
+
+priv fn scope_drag(mut s: Scope, l: Layout, x: f64) {
+    let b = scope_box(l, 7)
+    let fraction = std.num.clamp((x - b.x) / b.w, 0.0, 1.0)
+    scope_seek(mut s, (fraction * s.buf.frames().to_f64()).to_u64())
+}
+
+priv fn scope_action(mut s: Scope, id: u64, fine: bool) {
+    s.message = ""
+    if id >= 2 && id <= 4 { s.tab = id - 2 }
+    if id == 17 { s.tab = (s.tab + 1) % 3 }
+    if id == 8 || id == 9 {
+        let n = s.beats.onsets_ns.len()
+        for i in 0..n {
+            let k = if id == 8 { n - 1 - i } else { i }
+            let frame = audio.ns_to_frame(s.beats.onsets_ns[k], 48000)
+            if (id == 8 && frame < s.at) || (id == 9 && frame > s.at) {
+                scope_seek(mut s, frame)
+                return
+            }
+        }
+        s.message = if id == 8 { "No earlier onset" } else { "No later onset" }
+    }
+    if id >= 10 && id <= 12 {
+        let start = if id == 10 { s.at } else if id == 11 { s.first } else { 0u64 }
+        let end = if id == 11 { s.at + 1 } else if id == 10 { s.end } else { s.buf.frames() }
+        if !scope_select(mut s, start, end) { s.message = "Keep In before Out. Press F to select the whole print." }
+    }
+    let step = if fine { 1u64 } else { 480u64 }
+    if id == 13 { scope_seek(mut s, s.at - std.num.min(s.at, step)) }
+    if id == 14 { scope_seek(mut s, s.at + step) }
+    if id == 15 { scope_seek(mut s, 0) }
+    if id == 16 { scope_seek(mut s, s.buf.frames() - 1) }
+}
+
+priv fn scope_export(mut s: Scope, png: bool) needs { Kit, std.sys.Fs } {
+    let .Some(panel) = Kit.save_panel(Kit.save_panel_class()) else { s.message = "Save panel unavailable"; return }
+    Kit.save_name(panel, text_id(if png { "Bloodsynth Spectrum.png" } else { "Bloodsynth Analysis.json" }))
+    if Kit.save_modal(panel) != 1 { return }
+    s.message = "Choose a new local file. Existing files are preserved."
+    let .Some(url) = Kit.save_url(panel) else { return }
+    if !Kit.is_file(url) { return }
+    let .Some(path) = Kit.path_of(url) else { return }
+    let bytes = if png { scope_png(s) } else { std.bytes.of_str(scope_report(s)) }
+    if shot_save_file(native_text(path), bytes.view_of()) {
+        s.message = if png { "Saved the full waveform and spectrogram" } else { "Saved the print report and selected section" }
+    }
+}
+
+priv fn scope_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
+    q.deck.close()
+    q.held = 0
+    q.hover = 0
+    let .Some(s) = scope_prepare(q) else { q.message = "Analysis unavailable for this render"; return true }
+    scope_events(app, win, mut s)
+}
+
+priv fn scope_events(app: Id, win: Id, mut s: Scope) -> bool needs { Kit, std.sys.Fs } {
+    let panel = plane(Kit.content(win), "Scope. 1 levels, 2 partials, 3 timing. Arrow keys move by ten milliseconds. Shift moves one sample. Brackets seek onsets. I and O mark a range. F selects all. J saves JSON, P saves PNG. Escape returns.")
+    defer Kit.detach(panel)
+    defer Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let dirty = true
+    let w = 0.0
+    let h = 0.0
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        if l.w != w || l.h != h || (!Kit.key_window(win) && s.held != 0) {
+            s.held = 0
+            dirty = true
+        }
+        if dirty {
+            scope_paint(panel, l, mut s)
+            Kit.update(app)
+            w = l.w
+            h = l.h
+            dirty = false
+        }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), 0.1), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        let id = 0u64
+        if typ == 10 {
+            id = scope_key(Kit.key(e))
+            if Kit.repeat_key(e) && id != 13 && id != 14 { continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let point = Kit.location(e)
+            if !point.x.is_finite() || !point.y.is_finite() { continue }
+            let hit = scope_hit(l, point)
+            if hit != s.hover {
+                s.hover = hit
+                dirty = true
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hit == 7 { Kit.cross(k) } else if hit > 0 { Kit.hand(k) } else { Kit.arrow(k) })
+            }
+            if typ == 1 {
+                s.held = hit
+                if hit == 0 { Kit.dispatch(app, e); continue }
+                dirty = true
+            }
+            if s.held == 7 && typ != 5 { scope_drag(mut s, l, point.x); s.message = ""; dirty = true }
+            if typ == 2 {
+                if hit == s.held { id = hit }
+                s.held = 0
+                dirty = true
+            }
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        if id == 1 { return true }
+        dirty = true
+        if id == 5 || id == 6 { scope_export(mut s, id == 6) }
+        else { scope_action(mut s, id, (Kit.modifiers(e) & 0x20000) != 0) }
+    }
+    false
+}

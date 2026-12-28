@@ -1,0 +1,118 @@
+namespace bloodsynth
+
+@derive(Copy, std.Json)
+priv struct GuideEntry { pts: session.Time, at: i64, end: i64 }
+
+@derive(std.Json)
+priv struct GuideReport {
+    exposures: Vec<GuideEntry> = []
+    displays: Vec<picture.Display> = []
+    evidence: Vec<session.Evidence> = []
+}
+
+priv fn example_cut(start: i64) -> session.Cut {
+    session.Cut { id: "wide", source: "camera-a", scale: 24000, source_scale: 24000,
+        pins: [session.Pin { at: start, media: 0 }, session.Pin { at: start + 96096, media: 96096 }] }
+}
+
+priv fn conform_example() -> session.Conform {
+    session.Conform { cuts: [example_cut(0)], spots: [
+        session.Spot { id: "contact", kind: .Source, cut: "wide", source: "camera-a",
+            time: session.Time { ticks: 1001, scale: 24000 }, offset: -240, lead: 120,
+            file: "contact.wav", rights: "unknown", length: 48000 }
+    ] }
+}
+
+priv fn conform_text(path: str) -> str needs { std.sys.Fs } fails { session.ConformError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail .Missing
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? fail .Missing
+    if info.kind != .File || info.len > 16777216 { fail .Limits }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len) ?? fail .Missing
+    bytes.to_str() ?? fail .Invalid
+}
+
+priv fn conform_edit(args: Vec<str>) -> str needs { std.sys.Fs } fails { session.ConformError } {
+    if args.len() == 2 && args[1] == "example" { return std.json.encode_pretty(conform_example()) }
+    if args.len() == 2 && args[1] == "request" {
+        return std.json.encode_pretty(session.ConformRequest { request_id: "move-wide", expected: 0, cuts: .Some([example_cut(48048)]) })
+    }
+    if args.len() < 4 { fail .Invalid }
+    let book = std.json.decode<session.Conform>(conform_text(args[2])?) ?? fail .Invalid
+    if args.len() == 5 && args[1] == "delivery" {
+        let start = std.num.parse_i64(args[3]) ?? fail .Range
+        let length = std.num.parse_u64(args[4]) ?? fail .Range
+        return std.json.encode_pretty(book.delivery(start, length)?)
+    }
+    if args.len() == 5 && args[1] == "undo" {
+        let expected = std.num.parse_u64(args[4]) ?? fail .Range
+        let _ = book.commit(session.ConformRequest { request_id: args[3].clone(), expected, undo: true })?
+    } else if args.len() == 4 && args[1] == "evidence" {
+        let incoming = std.json.decode<Vec<session.Evidence>>(conform_text(args[3])?) ?? fail .Evidence
+        for e in incoming { book.evidence.push(e.clone()) }
+        book.evidence = session.fold_evidence(book.evidence)?
+    } else if args.len() == 4 && (args[1] == "preview" || args[1] == "commit") {
+        let change = std.json.decode<session.ConformRequest>(conform_text(args[3])?) ?? fail .Invalid
+        if args[1] == "preview" { return std.json.encode_pretty(book.preview(change)?) }
+        let _ = book.commit(change)?
+    } else { fail .Invalid }
+    std.json.encode_pretty(book)
+}
+
+priv fn conform_media(args: Vec<str>) -> str
+    needs { std.sys.Fs, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
+    fails { picture.Error }
+{
+    let cancel = Atomic.new(false)
+    if args[1] == "audio" {
+        if args.len() != 5 { fail .Metadata }
+        let revision = std.num.parse_u64(args[4]) ?? fail .Metadata
+        let src = pcm_read(args[2]) catch { _ => fail .Asset }
+        return std.json.encode_pretty(picture.guide_audio(src, args[3], revision, cancel)?)
+    }
+    let guide = picture.read_guide(args[2], cancel)?
+    if args[1] == "detect" {
+        if args.len() != 5 && args.len() != 8 { fail .Metadata }
+        let revision = std.num.parse_u64(args[4]) ?? fail .Metadata
+        let target: Option<picture.Target> = .None
+        if args.len() == 8 {
+            target = .Some(picture.Target { x: std.num.parse_u64(args[5]) ?? fail .Metadata,
+                y: std.num.parse_u64(args[6]) ?? fail .Metadata, line: std.num.parse_u64(args[7]) ?? fail .Metadata })
+        }
+        return std.json.encode_pretty(guide.evidence(args[3], revision, target, cancel)?)
+    }
+    let report = GuideReport { evidence: guide.evidence("preview", 1, .None, cancel)? }
+    for frame in guide.frames { report.exposures.push(GuideEntry { pts: frame.pts, at: frame.at, end: frame.end }) }
+    let clock = picture.GuideClock.new()
+    for i in 3..args.len() {
+        if args[i] == "seek" { clock.seek(); continue }
+        let position = std.num.parse_i64(args[i]) ?? fail .Time
+        report.displays.push(clock.present(guide, position))
+    }
+    std.json.encode_pretty(report)
+}
+
+priv fn conform_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, device.Output, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
+    fails { std.sys.IoError }
+{
+    if args.len() >= 2 && args[1] == "bench" { return conform_bench(args)? }
+    if args.len() < 2 || args[1] == "--help" {
+        std.sys.Stdio.write_out("conform bench [SECONDS [64|128]]\nconform guide VIDEO [SAMPLE ...]\nconform detect VIDEO ID REV [X Y LINE]\nconform audio WAV ID REV\nconform example | request\nconform evidence PROJECT PROPOSALS\nconform preview|commit PROJECT REQUEST\nconform undo PROJECT ID EXPECTED\nconform delivery PROJECT START LENGTH\nSee docs/Conform.md\n")?
+        return if args.len() == 2 { 0u8 } else { 2u8 }
+    }
+    if args.len() >= 3 && (args[1] == "guide" || args[1] == "detect" || args[1] == "audio") {
+        let report = conform_media(args) catch { err => {
+            std.sys.Stdio.eprintln("Guide rejected ($err)")
+            return 1u8
+        } }
+        std.sys.Stdio.write_out("$report\n")?
+    } else {
+        let result = conform_edit(args) catch { err => {
+            std.sys.Stdio.eprintln("Conform rejected ($err). See conform --help.")
+            return 2u8
+        } }
+        std.sys.Stdio.write_out("$result\n")?
+    }
+    0u8
+}

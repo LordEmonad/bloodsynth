@@ -1,0 +1,150 @@
+/// Standalone mix recipe. Edit positions count signed 48 kHz frames. Source
+/// trims use native frames so fractional-rate media retains exact boundaries.
+namespace bloodsynth
+
+@derive(Copy, Show)
+priv enum MixProblem { Usage, Manifest, Format, Limit, Range, Routing, Fader, Duck, Reverb, Master, Existing, Storage }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct MixRegion {
+    file: str
+    bus: str
+    at: i64
+    first: u64 = 0
+    length: u64 = 0
+    gain_db: f32 = 0.0
+    fade_in_ms: f32 = 0.0
+    fade_out_ms: f32 = 0.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct MixEdit {
+    schema: u64 = 1
+    start: i64 = 0
+    length: u64
+    clips: Vec<MixRegion>
+    level_voice: bool = true
+    voice_gain: Vec<cinema.Fader> = []
+    music_gain: Vec<cinema.Fader> = []
+    foley_gain: Vec<cinema.Fader> = []
+    music_duck: cinema.DuckConfig = cinema.DuckConfig {}
+    foley_duck: cinema.DuckConfig = cinema.DuckConfig {}
+    voice_send: f32 = 0.0
+    music_send: f32 = 0.0
+    foley_send: f32 = 0.0
+    reverb: cinema.AuxReverbConfig = cinema.AuxReverbConfig {}
+    impulse: str = ""
+    early_reflections: f32 = 0.0
+    target_lufs: f32 = -16.5
+    ceiling_dbtp: f32 = -1.6
+}
+
+@derive(std.Json)
+priv struct MixReceipt {
+    start: i64
+    length: u64
+    tail: u64
+    target_lufs: f32
+    ceiling_dbtp: f32
+    within_half_lu: bool
+    stems: bool
+    report: cinema.MixReport
+}
+
+priv fn mix_range(x: f32, lo: f32, hi: f32) -> bool { x.is_finite() && x >= lo && x <= hi }
+
+priv fn valid_duck(d: cinema.DuckConfig) -> bool {
+    mix_range(d.depth_db, -60.0, 60.0) && mix_range(d.lookahead_ms, 0.0, 100.0) &&
+        mix_range(d.attack_ms, 0.1, 1000.0) && mix_range(d.release_ms, 1.0, 5000.0) &&
+        mix_range(d.thresh_db, -100.0, 0.0)
+}
+
+priv fn mix_validate(edit: MixEdit) fails { MixProblem } {
+    if edit.schema != 1 || edit.clips.is_empty() { fail .Manifest }
+    if edit.length == 0 || edit.length > 5760000 || edit.clips.len() > 256 { fail .Limit }
+    let _ = edit.start.checked_add(edit.length.to_i64()) ?? fail .Range
+    if !mix_range(edit.target_lufs, -36.0, -6.0) || !mix_range(edit.ceiling_dbtp, -12.0, -0.1) ||
+        edit.target_lufs >= edit.ceiling_dbtp { fail .Master }
+    if !valid_duck(edit.music_duck) || !valid_duck(edit.foley_duck) { fail .Duck }
+    let r = edit.reverb
+    for v in [edit.voice_send, edit.music_send, edit.foley_send, edit.early_reflections, r.damp, r.early_level] {
+        if !mix_range(v, 0.0, 1.0) { fail .Reverb }
+    }
+    if !mix_range(r.decay_s, 0.2, 12.0) || !mix_range(r.predelay_ms, 0.0, 150.0) ||
+        !mix_range(r.size, 0.25, 4.0) || !mix_range(r.input_hpf_hz, 0.0, 2000.0) ||
+        !mix_range(r.lf_ratio, 0.25, 4.0) || !mix_range(r.lf_xover_hz, 20.0, 4000.0) ||
+        !mix_range(r.mod_depth, -1.0, 10.0) || !mix_range(r.return_db, -120.0, 12.0) ||
+        !mix_range(r.tail_s, 0.0, 12.0) { fail .Reverb }
+    if !edit.impulse.is_empty() && std.num.max(edit.voice_send, std.num.max(edit.music_send, edit.foley_send)) <= 0.000001 {
+        fail .Routing
+    }
+}
+
+priv fn mix_load(file: str, mut remaining: u64) -> audio.Buffer needs { std.sys.Fs } fails { MixProblem } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, std.num.min(remaining, 67108864u64)) ?? fail .Format
+    remaining -= data.len()
+    let b = cinema.decode_wav(data.view_of()) ?? fail .Format
+    if b.frames() == 0 || b.frames() > 12000000 || b.sample_rate < 8000 || b.sample_rate > 192000 { fail .Format }
+    for x in b.samples { if !x.is_finite() || x.abs() > 64.0 { fail .Format } }
+    move b
+}
+
+priv fn mix_path(dir: str, file: str) -> str needs { std.sys.Fs } fails { MixProblem } {
+    delivery_path(dir, file) ?? fail .Format
+}
+
+priv fn mix_place(mut graph: cinema.MixGraph, edit: MixEdit, c: MixRegion, source: audio.Buffer) fails { MixProblem } {
+    let at = c.at.checked_sub(edit.start) ?? fail .Range
+    if at < 0 || at.to_u64() >= edit.length || c.first >= source.frames() ||
+        !mix_range(c.gain_db, -120.0, 24.0) || !mix_range(c.fade_in_ms, 0.0, 120000.0) ||
+        !mix_range(c.fade_out_ms, 0.0, 120000.0) { fail .Range }
+    let length = if c.length == 0 { source.frames() - c.first } else { c.length }
+    if length > source.frames() - c.first { fail .Range }
+    let count = audio.resampled_frames(length, source.sample_rate, 48000)
+    if count == 0 || count > edit.length - at.to_u64() { fail .Range }
+    let time = audio.frame_to_ns(at.to_u64(), 48000)
+    let end = c.first + length
+    match c.bus {
+        "voice" => {
+            let clip = audio.Buffer { sample_rate: source.sample_rate, samples: source.samples[(2*c.first)..(2*end)].to_vec() }
+            if edit.level_voice { cinema.level_active_rms(mut clip, -18.0) }
+            audio.mix_resampled(mut graph.voice.samples, 48000, clip, time, 0, length, c.gain_db, c.fade_in_ms, c.fade_out_ms)
+        }
+        "music" => audio.mix_resampled(mut graph.music.samples, 48000, source, time, c.first, end, c.gain_db, c.fade_in_ms, c.fade_out_ms)
+        "foley" => audio.mix_resampled(mut graph.foley.samples, 48000, source, time, c.first, end, c.gain_db, c.fade_in_ms, c.fade_out_ms)
+        _ => fail .Routing
+    }
+}
+
+priv fn mix_bounce(edit: MixEdit, dir: str, stems: bool) -> cinema.MixBounce needs { std.sys.Fs } fails { MixProblem } {
+    mix_validate(edit)?
+    let g = cinema.MixGraph.new(audio.frame_to_ns(edit.length, 48000), 48000)
+    g.target_lufs = edit.target_lufs
+    g.max_dbtp = edit.ceiling_dbtp
+    g.early_reflections_mix = edit.early_reflections
+    g.duck = edit.foley_duck
+    g.music_duck = edit.music_duck
+    g.reverb = edit.reverb
+    g.set_reverb_sends(edit.voice_send, edit.music_send, edit.foley_send)
+    let remaining = 268435456u64
+    for c in edit.clips {
+        let b = mix_load(mix_path(dir, c.file)?, mut remaining)?
+        mix_place(mut g, edit, c, b)?
+    }
+    if !edit.impulse.is_empty() {
+        let ir = mix_load(mix_path(dir, edit.impulse)?, mut remaining)?
+        let count = audio.resampled_frames(ir.frames(), ir.sample_rate, 48000)
+        if count == 0 || count > 192000 { fail .Reverb }
+        g.set_reverb_ir(move ir)
+    }
+    if !cinema.automate(mut g.voice.samples, edit.voice_gain) ||
+        !cinema.automate(mut g.music.samples, edit.music_gain) ||
+        !cinema.automate(mut g.foley.samples, edit.foley_gain) { fail .Fader }
+    let result = if stems { g.bounce_stems() } else { g.bounce_report() }
+    let m = result.report.audio
+    if m.frames < edit.length || !result.buffer.all_finite() || !m.integrated_lufs.is_finite() ||
+        !m.true_peak_dbtp.is_finite() || m.clipped_samples != 0 || m.true_peak_dbtp > edit.ceiling_dbtp { fail .Master }
+    move result
+}

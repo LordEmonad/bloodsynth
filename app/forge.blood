@@ -1,0 +1,105 @@
+namespace bloodsynth
+
+priv fn forge_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  forge list [QUERY]       Search the 1,000 factory patches\n  forge preset N           Print editable JSON, N from 1 to 1000\n  forge render N|JSON WAV  Render a new stereo float WAV\n  forge check [FIRST LAST] Measure a bank range, inclusive\n")?
+}
+
+priv fn forge_gate(first: u64, last: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if first < 1 || first > last || last > studio.FORGE_COUNT { return 2 }
+    let start = std.perf.now_ns()
+    let hashes = Vec.new<str>()
+    let highest = 0.0
+    let quietest = 1.0
+    let longest_dc = 0.0
+    let total = 0u64
+    let rejected = 0u64
+    let times = Vec.new<u64>()
+    let worst = 0u64
+    let slow = 0u64
+    let picks = [0u64; 10]
+    let peaks = [0.0f64; 10]
+    let levels = [0.0f64; 10]
+    let scores = [1000.0f64; 10]
+    for i in (first - 1)..last {
+        let .Some(p) = studio.forge_preset(i) else { return 1 }
+        let tick = std.perf.now_ns()
+        let .Some(pcm) = studio.forge_render(p) else { return 1 }
+        let elapsed = std.perf.now_ns() - tick
+        times.push(elapsed)
+        if elapsed >= worst { worst = elapsed; slow = i + 1 }
+        let peak = 0.0
+        let power = 0.0
+        let bias = [0.0f64; 2]
+        for j in 0..pcm.len() {
+            let v = pcm[j].to_f64()
+            if !v.is_finite() { return 1 }
+            peak = std.num.max(peak, v.abs())
+            power += v * v
+            bias[j % 2] += v
+        }
+        let rms = std.f64.sqrt(power / pcm.len().to_f64())
+        let dc = 2.0 * std.num.max(bias[0].abs(), bias[1].abs()) / pcm.len().to_f64()
+        highest = std.num.max(highest, peak)
+        quietest = std.num.min(quietest, rms)
+        longest_dc = std.num.max(longest_dc, dc)
+        total += pcm.len() / 2
+        let bytes = resonance.stereo_wave(pcm.view_of(), 48000) ?? return 1
+        let digest = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+        if peak > 0.90 || rms < 0.001 || dc > 0.01 || hashes.contains(digest) ||
+            pcm[0] != 0.0 || pcm[1] != 0.0 || pcm[pcm.len()-2] != 0.0 || pcm[pcm.len()-1] != 0.0 {
+            rejected += 1
+            std.sys.Stdio.eprintln("Forge ${i+1} failed. Peak $peak, RMS $rms, DC $dc, WAV $digest")
+        } else {
+            // Pick one starting point from each family by level and crest.
+            let score = (rms - 0.145).abs() / 0.145 + (peak - 0.65).abs() / 0.65 + (peak/rms - 4.5).abs() / 4.5
+            let family = i / 100
+            if score < scores[family] {
+                scores[family] = score
+                picks[family] = i + 1
+                peaks[family] = peak
+                levels[family] = rms
+            }
+        }
+        if !hashes.contains(digest) { hashes.push(move digest) }
+    }
+    let ms = (std.perf.now_ns() - start) / 1000000
+    std.sys.Stdio.write_out("Forge $first–$last, ${hashes.len()} distinct WAV hashes, $rejected rejected, $total frames, $ms ms.\nMax absolute peak $highest, min RMS $quietest, max channel DC $longest_dc.\n")?
+    times.sort()
+    let p95 = times[(times.len() * 95 + 99) / 100 - 1]
+    std.sys.Stdio.write_out("Offline synth render times in µs, p95 ${p95/1000}, worst ${worst/1000} at $slow.\n")?
+    std.sys.Stdio.write_out("Audition candidates by family, measured level and crest factor only\n")?
+    for i in 0..10 {
+        if picks[i] == 0 { continue }
+        std.sys.Stdio.write_out("  ${picks[i]}  ${studio.forge_name(picks[i]-1)}   peak ${peaks[i]}, RMS ${levels[i]}\n")?
+    }
+    if rejected == 0 { 0u8 } else { 1u8 }
+}
+
+priv fn forge_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if args.len() < 2 || args[1] == "--help" { forge_help()?; return 0u8 }
+    if args[1] == "list" && args.len() <= 3 {
+        let q = if args.len() == 3 { args[2].clone() } else { "" }
+        for i in studio.forge_search(q) { std.sys.Stdio.write_out("${i+1}   ${studio.forge_name(i)}\n")? }
+        return 0u8
+    }
+    if args[1] == "check" {
+        if args.len() == 2 { return forge_gate(1, studio.FORGE_COUNT)? }
+        if args.len() == 4 { return forge_gate(number(args, 2) ?? 0, number(args, 3) ?? 0)? }
+        return 2u8
+    }
+    if args.len() < 3 { forge_help()?; return 2u8 }
+    let n = number(args, 2) ?? 0
+    let opt = Option<studio.ForgePatch>.None
+    if n > 0 { opt = studio.forge_preset(n - 1) }
+    else if args[1] == "render" && args.len() == 4 {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(args[2], 32768)?
+        opt = studio.forge_decode(bytes.to_str() ?? "")
+    }
+    let .Some(p) = move opt else { std.sys.Stdio.eprintln("Choose a valid Forge patch or number 1–1000."); return 2u8 }
+    if args[1] == "preset" && args.len() == 3 { std.sys.Stdio.write_out("${std.json.encode(p)}\n")?; return 0u8 }
+    if args[1] != "render" || args.len() != 4 { forge_help()?; return 2u8 }
+    let .Some(wav) = studio.forge_wav(p) else { return 1u8 }
+    pcm_save(args[3], wav.view_of())?
+    std.sys.Stdio.write_out("${studio.forge_name(p.slot)} written to ${args[3]}\n")?
+    0u8
+}

@@ -1,0 +1,74 @@
+namespace bloodsynth
+
+priv fn sampler_refuses(args: Vec<str>) -> bool needs { std.sys.Fs } {
+    let result: Option<SamplerReport> = try sampler_command(args)
+    result.is_none()
+}
+
+test "sampler trims and reverses whole stereo frames and refuses existing destinations, duplicates or invalid settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_sampler")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = "${dir.path()}/input.wav"
+        let output = "${dir.path()}/output.wav"
+        let raw = input_wave()
+        std.sys.Fs.write(input, raw)?
+        assert sampler_refuses(["sampler", input.clone(), "original", input.clone()])
+        assert sampler_refuses(["sampler", input.clone(), "grains", output.clone(), "--grain", "42"])
+        assert sampler_refuses(["sampler", input.clone(), "original", output.clone(), "--speed", "0"])
+        assert sampler_refuses(["sampler", input.clone(), "loop", output.clone(), "--loops", "2", "--loops", "3"])
+        assert sampler_refuses(["sampler", input.clone(), "rebuild", output.clone(), "--speed", "1"])
+        assert sampler_refuses(["sampler", input.clone(), "loop", output.clone(), "--crossfade", "9"])
+        let command: Vec<str> = ["sampler", input.clone(), "loop", output.clone(), "--trim", "1", "3",
+            "--reverse", "--loops", "3", "--crossfade", "0", "--invert"]
+        let report = sampler_command(command)?
+        assert report.frames == 6 && report.inverted && report.selection.reversed
+        assert sampler_refuses(command)
+        assert std.sys.Fs.read(input)? == raw
+        let rendered = pcm_read(output)?
+        assert rendered.rate() == 48000 && rendered.floating() && rendered.frames() == 6
+        for i in 0..3 {
+            assert rendered.sample(2 * i).left == -0.125 && rendered.sample(2 * i).right == 0.25
+            assert rendered.sample(2 * i + 1).left == -0.25 && rendered.sample(2 * i + 1).right == 0.125
+        }
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+test "non-project-rate grain renders are repeatable and independent component exports null against the source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_grains")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = "${dir.path()}/input.wav"
+        let samples = Vec.new<f32>()
+        for i in 0..5500 {
+            let x = 0.2 * std.f64.sin(0.122 * i.to_f64()) + (if i == 2820 { 0.75 } else { 0.0 })
+            samples.push(x.to_f32())
+            samples.push((0.1 * std.f64.cos(0.113 * i.to_f64())).to_f32())
+        }
+        std.sys.Fs.write(input, resonance.stereo_wave(samples.view_of(), 44100)?)?
+        for j in 0..2 {
+            let report = sampler_command(["sampler", input.clone(), "grains", "${dir.path()}/cloud$j.wav",
+                "--grain", "507", "--speed", "0.9", "--overlap", "5", "--duration", "10003",
+                "--seed", "972", "--freeze", "0.4", "--spread", "0.15"])?
+            assert report.hz == 44100 && report.frames == 10003 && report.seed == .Some(972)
+        }
+        assert std.sys.Fs.read("${dir.path()}/cloud0.wav")? == std.sys.Fs.read("${dir.path()}/cloud1.wav")?
+        let modes: [str; 3] = ["transient", "partials", "residual"]
+        let sum = Vec.filled<f64>(samples.len(), 0.0)
+        for mode in modes {
+            let dest = "${dir.path()}/$mode.wav"
+            let report = sampler_command(["sampler", input.clone(), mode.clone(), dest.clone(), "--invert"])?
+            let .Some(info) = report.analysis else { assert false; return }
+            assert info.peaks > 0 && info.attacks > 0
+            let clip = pcm_read(dest)?
+            assert clip.rate() == 44100 && clip.frames() == 5500
+            for j in 0..5500 {
+                let v = clip.sample(j)
+                sum[2 * j] += v.left.to_f64()
+                sum[2 * j + 1] += v.right.to_f64()
+            }
+        }
+        for i in 0..samples.len() { assert (sum[i] + samples[i].to_f64()).abs() < 1e-7 }
+    }
+}

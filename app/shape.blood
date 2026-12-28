@@ -1,0 +1,70 @@
+namespace bloodsynth
+
+priv fn shape_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  shape presets                       List factory sounds\n  shape preset MODEL SLOT             Print editable patch, SLOT 1–3\n  shape example MODEL                 Print a patch as JSON\n  shape plan PATCH.json               Print the compiled graph input\n  shape render PATCH.json IN.wav NEW.wav [draft|pin|delta|match-a|match-b]\n  shape keep PATCH.json ABS.wav ROOT REQUEST EXPECTED\n")?
+    for i in 0..51 { std.sys.Stdio.write_out("    $i   ${studio.model_name(i)}\n")? }
+}
+
+priv fn shape_cmd(args: Vec<str>) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, UsageFault, session.PcmError, session.KeepError }
+{
+    if args.len() == 2 && args[1] == "presets" {
+        let catalog = ""
+        for id in 0..51 {
+            catalog = "$catalog$id  ${studio.model_name(id)}    ${studio.factory_name(id, 0)} / ${studio.factory_name(id, 1)} / ${studio.factory_name(id, 2)}\n"
+        }
+        return catalog
+    }
+    if args.len() == 4 && args[1] == "preset" {
+        let model = number(args, 2)?
+        let slot = number(args, 3)?
+        if model > 50 || slot == 0 || slot > 3 { fail UsageFault.Number }
+        let p = studio.patch(model)
+        if !p.factory(slot - 1) || !p.valid() { fail UsageFault.Option }
+        return std.json.encode_pretty(p)
+    }
+    if args.len() == 3 && args[1] == "example" {
+        let model = number(args, 2)?
+        if model > 50 { fail UsageFault.Number }
+        let p = studio.patch(model)
+        if model > 0 && model <= 16 {
+            p.draft.fx.room = 0.21
+            p.draft.fx.drive = 0.12
+        }
+        if model == 9 || model == 16 { p.draft.protect = true }
+        return std.json.encode_pretty(p)
+    }
+    let .Some(p) = studio.read_patch(arg(args, 2)?) else { fail UsageFault.Option }
+    if args[1] == "plan" && args.len() == 3 { return std.json.encode_pretty(studio.shape_plan(p.draft)) }
+    let path = arg(args, 3)?
+    let s = pcm_read(path)?
+    if args[1] == "keep" && args.len() == 7 && path.starts_with("/") && std.path.normalize(path) == path {
+        s.link_path = path.clone()
+        let rev = studio.keep_shape(args[4], args[5], number(args, 6)?, s, p)?
+        return "Shape saved at revision $rev"
+    }
+    if args[1] != "render" || (args.len() != 5 && args.len() != 6) { fail UsageFault.Option }
+    let mode: studio.Listen = match if args.len() == 6 { args[5] } else { "draft" } {
+        "draft" => .Draft
+        "pin" => .Pin
+        "delta" => .Difference
+        "match-a" => .MatchedPin
+        "match-b" => .MatchedDraft
+        _ => fail UsageFault.Option
+    }
+    let .Some(input) = studio.lab_input(s) else { fail session.PcmError.TooLarge }
+    let .Some(wav) = studio.shape_wav(input.view_of(), p, mode) else { fail UsageFault.Option }
+    pcm_save(args[4], wav.view_of())?
+    "${studio.model_name(p.draft.model)} at 48000 Hz written to ${args[4]}"
+}
+
+priv fn shape_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 || args[1] == "--help" { shape_help()?; return 0u8 }
+    let text = shape_cmd(args) catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("File operation failed ($kind). Use a new destination."); return 1u8 }
+        session.KeepError.Stale => { std.sys.Stdio.eprintln("Keep revision changed. Reload the shelf."); return 2u8 }
+        _ => { std.sys.Stdio.eprintln("Shape rejected. Check the patch, selection (up to 60 s) and destination."); return 2u8 }
+    }
+    std.sys.Stdio.write_out("$text\n")?
+    0u8
+}

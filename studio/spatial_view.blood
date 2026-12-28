@@ -1,0 +1,174 @@
+namespace studio
+
+priv fn orbit_button(c: Id, l: Layout, s: SpatialDesk, id: u64) needs { Kit } {
+    let names = ["", "Back", "Load", "Save layout", "Export game  ↗", "Undo",
+        "‹  Prev", "Next  ›", "A   Start", "B   End", "Reverse", "Reset", "Hold", "Fly-by", "Orbit", "Run path"]
+    let name = if id == 15 && s.motion { "Stop path" } else { names[id].clone() }
+    let b = orbit_box(l, id)
+    let on = id == 4 || (id == 8 && !s.ending) || (id == 9 && s.ending)
+    let ink = if id == 9 || id == 15 { MINT } else { WARM }
+    let base = if on { ink } else if s.held == id { 0x4d4747 } else if s.hover == id { 0x37373e } else { 0x25252b }
+    tile(c, b, 7.0, base)
+    words(name, middle(b).x, middle(b).y, 12.5, 0.3,
+        if on { CANVAS } else if id == 5 && s.edits == 0 { DIM } else if id == 15 { MINT } else { PAPER }, false, 1)
+}
+
+priv fn orbit_grid(c: Id, b: Rect, scale: f64, path: GamePath) needs { Kit } {
+    let o = middle(b)
+    let r = b.w * 0.5
+    dot(c, o.x, o.y, r, 0x11171b)
+    for i in 1..=60 {
+        let a = i.to_f64() * TAU / 60.0
+        let x = std.f64.sin(a)
+        let y = std.f64.cos(a)
+        let start = if i % 5 == 0 { 11.0 } else { r - 4.0 }
+        pen(c, if i % 5 == 0 { 0x293136 } else { 0x445056 }, 1.0, 1.0)
+        Kit.start(c, o.x + start * x, o.y + start * y)
+        Kit.line(c, o.x + r * x, o.y + r * y)
+        Kit.draw(c)
+    }
+    for n in [1.0f64, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0] {
+        if n > scale { break }
+        let radius = r * std.f64.ln(1.0 + 3.0 * n) / std.f64.ln(1.0 + 3.0 * scale)
+        pen(c, 0x435055, if n == scale { 1.6 } else { 1.0 }, 0.82)
+        Kit.circle(c, bounds(o.x, o.y, radius))
+        let label = "${n.to_u64()}m"
+        let right = Pair { x: o.x + radius - 11.0, y: o.y - 10.0 }
+        let left = Pair { x: o.x - radius + 11.0, y: o.y - 10.0 }
+        let a = 1000.0
+        let z = 1000.0
+        for i in 0..=64 {
+            let u = orbit_xy(b, spatial_at(path, i, 65), scale)
+            a = std.num.min(a, orbit_radius(right, u))
+            z = std.num.min(z, orbit_radius(left, u))
+        }
+        if a > 18.0 { mono(label, o.x + radius - 4.0, right.y, 10.0, DIM, 2) }
+        else if z > 18.0 { mono(label, o.x - radius + 4.0, left.y, 10.0, DIM, 0) }
+    }
+    let labels = ["SL", "L", "C", "R", "SR"]
+    let az = [-110.0f64, -30.0, 0.0, 30.0, 110.0]
+    for i in 0..5 {
+        let a = az[i] * TAU / 360.0
+        let x = std.f64.sin(a)
+        let y = std.f64.cos(a)
+        dot(c, o.x + r * x, o.y + r * y, 3.2, MINT)
+        mono(labels[i], o.x + (r + 20.0) * x, o.y + (r + 20.0) * y, 10.5, MINT, 1)
+    }
+    mono("REAR", o.x, o.y - r - 17.0, 10.0, SUB, 1)
+    // Listener faces the centre speaker.
+    dot(c, o.x, o.y, 8.0, 0x313c45)
+    pen(c, PAPER, 2.0, 1.0)
+    Kit.start(c, o.x - 4.0, o.y - 3.0)
+    Kit.line(c, o.x, o.y + 4.0)
+    Kit.line(c, o.x + 4.0, o.y - 3.0)
+    Kit.draw(c)
+}
+
+priv fn orbit_plot(c: Id, b: Rect, s: SpatialDesk, layer: u64) needs { Kit } {
+    let p = s.plan.paths[layer]
+    let scale = if s.held == 16 { s.range } else { orbit_range(p) }
+    orbit_grid(c, b, scale, p)
+    let a = orbit_xy(b, p.start, scale)
+    let z = orbit_xy(b, p.end, scale)
+    let n = 128 + (p.end.azimuth - p.start.azimuth).abs().to_u64() / 3
+    for pass in 0..2 {
+        pen(c, if pass == 0 { HOT } else { WARM }, if pass == 0 { 9.0 } else { 1.8 }, if pass == 0 { 0.12 } else { 0.95 })
+        Kit.start(c, a.x, a.y)
+        for i in 1..=n {
+            let u = orbit_xy(b, spatial_at(p, i, n + 1), scale)
+            Kit.line(c, u.x, u.y)
+        }
+        Kit.draw(c)
+    }
+    for j in 1..10 {
+        let u = orbit_xy(b, spatial_at(p, j, 11), scale)
+        dot(c, u.x, u.y, 1.3 + 0.15 * j.to_f64(), PAPER)
+    }
+    for pass in 0..2 {
+        let ending = if pass == 1 { s.ending } else { !s.ending }
+        let point = if ending { z } else { a }
+        let tint = if ending { MINT } else { WARM }
+        if pass == 1 {
+            pen(c, tint, 1.4, 0.8)
+            Kit.circle(c, bounds(point.x, point.y, 15.5))
+        }
+        dot(c, point.x, point.y, 12.0, CANVAS)
+        dot(c, point.x, point.y, 10.5, tint)
+        words(if ending { "B" } else { "A" }, point.x, point.y, 11.0, 0.64, CANVAS, false, 1)
+    }
+    if s.motion {
+        let current = orbit_xy(b, spatial_at(p, (s.phase * 10000.0).to_u64(), 10001), scale)
+        dot(c, current.x, current.y, 11.0, 0x34464d)
+        dot(c, current.x, current.y, 6.0, PAPER)
+    }
+}
+
+priv fn orbit_caption(id: str) -> str {
+    if id.len() > 18 || id.contains("\n") || id.contains("\r") || id.contains("\u{0}") || id.contains("\t") { return "" }
+    id.clone()
+}
+
+priv fn orbit_paint(panel: Id, l: Layout, d: CueDesk, s: SpatialDesk) needs { Kit } {
+    let area = row(0.0, 0.0, l.w, l.h)
+    let image = layer_at(area)
+    let c = context()
+    let right = l.w - 268.0
+    let p = s.plan.paths[d.selected]
+    let cue = d.sheet.cues[d.selected]
+    let point = if s.ending { p.end } else { p.start }
+    let accent_color = if s.ending { MINT } else { WARM }
+    box(c, area, CANVAS)
+    box(c, row(0.0, 0.0, 198.0, l.h - 78.0), SIDE)
+    box(c, row(right, 0.0, 268.0, l.h - 78.0), 0x151519)
+    box(c, row(0.0, l.h - 78.0, l.w, 1.0), EDGE)
+    editorial("Space", 80.0, l.h - 43.0, 36.0)
+    mono("5.1   /   AMBIX   /   GODOT", 184.0, l.h - 34.0, 10.5, WARM, 0)
+    let unsaved = !d.layout.paths.is_empty() && std.json.encode(d.layout) != d.spatial_saved
+    type_in(if unsaved { "Motion edited  ·  Save layout" } else { "Spatial motion   ·   48 kHz" },
+        184.0, l.h - 53.0, 12.0, SUB)
+    for id in 1..16 { orbit_button(c, l, s, id) }
+    mono("EMITTERS   ${d.selected + 1} / ${d.sheet.cues.len()}", 23.0, l.h - 103.0, 10.5, MINT, 0)
+    for i in 0..7 {
+        let n = d.selected / 7 * 7 + i
+        if n >= d.sheet.cues.len() { break }
+        let b = orbit_box(l, 30 + i)
+        let y = middle(b).y
+        let selected = n == d.selected
+        let item = d.sheet.cues[n]
+        tile(c, b, 8.0, if selected { 0x432822 } else if s.hover == 30 + i { 0x2d2e33 } else { 0x1b1b20 })
+        mono("${n + 1}", b.x + 32.0, y + 7.0, 11.0, if selected { WARM } else { DIM }, 2)
+        words(item.sound, b.x + 42.0, y + 7.0, 13.0, 0.32, if selected { WARM } else { PAPER }, false, 0)
+        mono(seconds_text(item.length.to_f64() / 48000.0), b.x + 42.0, y - 10.0, 10.5, SUB, 0)
+    }
+    orbit_plot(c, orbit_box(l, 16), s, d.selected)
+    let x = right + 25.0
+    title(cue.sound, x, l.h - 106.0, 21.0, PAPER)
+    mono("LAYER ${d.selected + 1}    ${orbit_caption(cue.id)}", x, l.h - 130.0, 10.0, DIM, 0)
+    let labels = ["Azimuth", "Distance", "Elevation", "LFE send"]
+    let values = ["${short_number(point.azimuth)}°", "${short_number(point.meters)} m",
+        "${short_number(point.elevation)}°", pct(p.lfe)]
+    let units = [std.num.clamp((point.azimuth + 180.0) / 360.0, 0.0, 1.0),
+        (point.meters.log10() + 1.0) / 4.0, (point.elevation + 90.0) / 180.0, p.lfe]
+    for i in 0..4 {
+        let b = orbit_box(l, 20 + i)
+        let y = middle(b).y + 11.0
+        let tint = if i == 3 { 0xffc86d } else { accent_color }
+        type_in(labels[i], x, y, 13.0, PAPER)
+        mono(values[i], x + b.w, y, 11.5, tint, 2)
+        let pos = x + b.w * units[i]
+        let zero = if i == 0 || i == 2 { x + b.w * 0.5 } else { x }
+        box(c, row(x, y - 24.0, b.w, 3.0), 0x36363b)
+        box(c, row(std.num.min(pos, zero), y - 24.0, (pos - zero).abs(), 3.0), tint)
+        dot(c, pos, y - 22.5, if s.held == 20 + i || s.hover == 20 + i { 6.0 } else { 4.0 }, tint)
+    }
+    mono("A → B    /    ${seconds_text(cue.length.to_f64() / 48000.0)}", x, 49.0, 10.5, SUB, 0)
+    let hint = if !s.message.is_empty() { s.message.clone() }
+        else if s.hover == 15 || s.motion { "Space    ·    Preview the trajectory without sound" }
+        else if s.hover == 14 { "Orbit makes one full turn around the listener" }
+        else if s.hover == 12 { "Hold fixes both ends at the selected point" }
+        else if s.hover == 4 { "Export mono emitters, Godot, 5.1, AmbiX and stereo" }
+        else { "Drag A or B   ·   Tab switches ends   ·   ↑ ↓ select a layer" }
+    words(hint, (right + 198.0) * 0.5, 39.0, 12.0, 0.1, SUB, false, 1)
+    complete(image, panel, area)
+    Kit.accessible_value(panel, text_id("Space. Layer ${d.selected + 1}. ${cue.sound}. ${if s.ending { "End" } else { "Start" }}. Azimuth ${values[0]}, distance ${values[1]}, elevation ${values[2]}, LFE ${values[3]}. $hint"))
+}

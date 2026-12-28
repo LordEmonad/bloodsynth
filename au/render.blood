@@ -1,0 +1,126 @@
+namespace au
+
+priv fn shape(v: [f64]) -> resonance.VoicePatch {
+    resonance.VoicePatch { color: v[1], motion: v[2], drive: v[3],
+        release: v[4], spread: v[5], mode: v[0].to_u64() }
+}
+
+priv fn sample(x: f32, gain: f32) -> f32 {
+    if !x.is_finite() { return 0.0 }
+    std.num.clamp(x * gain, -1.0f32, 1.0f32)
+}
+
+priv fn synthesize(p: u64, n: u64, left: u64, right: u64, stride: u64) -> bool
+    needs { Native, std.Unsafe, Host }
+{
+    let data = std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK)
+    let s = data.read()
+    let a = std.ffi.MutPtr.from_raw<f32>(left)
+    let b = std.ffi.MutPtr.from_raw<f32>(right)
+    let batch = [0u64; 512]
+    let overflow = false
+    let count = collect(p, mut batch, mut overflow)
+    let params = [0.0f64; 8]
+    if overflow { s.panic() }
+    for i in 0..8 {
+        let src = if overflow { PARAMS } else { APPLIED }
+        params[i] = std.f32.from_bits(get(p + src + 8 * i).to_u32()).to_f64()
+    }
+    s.patch(shape(params))
+    let beat = 0.0
+    let bpm = 0.0
+    let fp = get(p + HOST + 8)
+    let sync = fp != 0 && running(p) && Host.tempo(fp, get(p + HOST), mut beat, mut bpm) == 0 &&
+        beat.is_finite() && beat.abs() < 1.0e12 && bpm >= 1.0 && bpm <= 1000.0
+    let step = if sync { bpm / (60.0 * get(p + RATE).to_f64()) } else { 0.0 }
+    let cursor = 0u64
+    let silent = true
+    for i in 0..n {
+        while cursor < count && batch[cursor] >> 48 == i {
+            let word = batch[cursor]
+            let field = (word >> 32) & 65535
+            if field == 0 {
+                s.midi((word & 255).to_u8(), ((word >> 8) & 127).to_u8(), ((word >> 16) & 127).to_u8())
+            } else {
+                let bits = word & 0xFFFF_FFFF
+                params[field - 1] = std.f32.from_bits(bits.to_u32()).to_f64()
+                put(p + APPLIED + (field - 1) * 8, bits)
+                s.patch(shape(params))
+            }
+            cursor += 1
+        }
+        let pair = s.frame()
+        // Quarter-note tremolo follows the host's absolute beat through loops,
+        // preroll and seeks. No free-running substitute when callbacks are absent.
+        let gain = if sync && params[7] > 0.0 {
+            (1.0 - 0.5 * params[7] * (1.0 - std.f64.cos(6.283185307179586 * (beat + i.to_f64() * step)))).to_f32()
+        } else { 1.0f32 }
+        let level = params[6].to_f32() * gain
+        let l = sample(pair.left, level)
+        let r = sample(pair.right, level)
+        a.write_at(i * stride, l)
+        b.write_at(i * stride, r)
+        if l != 0.0 || r != 0.0 { silent = false }
+    }
+    if overflow {
+        for i in 0..8 { put(p + APPLIED + i * 8, params[i].to_f32().to_bits().to_u64()) }
+    }
+    for i in cursor..count { put(p + PENDING + 8 + 8 * (i - cursor), batch[i] - (n << 48)) }
+    put(p + PENDING, count - cursor)
+    data.write(move s)
+    silent
+}
+
+priv fn draw(p: u64, flags: u64, stamp: u64, bus: u32, frames: u32, list: u64) -> i32
+    needs { Native, std.Unsafe, Host }
+{
+    if get(p + READY) == 0 { return -10867 }
+    if bus != 0 { return -10877 }
+    if list == 0 || list % 8 != 0 { return -50 }
+    let n = frames.to_u64()
+    if n > get(p + MAXIMUM) { return -10874 }
+    let planar = get(p + PLANAR) != 0
+    let buffers = if planar { 2u32 } else { 1u32 }
+    let stride = if planar { 1u32 } else { 2u32 }
+    if std.ffi.Ptr.from_raw<u32>(list).read() != buffers { return -10868 }
+    let planes = [0u64; 2]
+    for i in 0..buffers.to_u64() {
+        let buf = list + 8 + i * 16
+        let fields = std.ffi.MutPtr.from_raw<u32>(buf)
+        let bytes = frames * stride * 4
+        let ptr = std.ffi.MutPtr.from_raw<u64>(buf + 8)
+        let plane = ptr.read()
+        if fields.read() != stride { return -10868 }
+        if plane == 0 {
+            if get(p + OWNS) == 0 { return -50 }
+            plane = p + LANE + i * CAP * 4
+            ptr.write(plane)
+        } else if fields.read_at(1) < bytes || plane % 4 != 0 { return -50 }
+        fields.write_at(1, bytes)
+        planes[i] = plane
+    }
+    if !planar { planes[1] = planes[0] + 4 }
+    let state = if flags == 0 { 0u32 } else { std.ffi.Ptr.from_raw<u32>(flags).read() }
+    observe(p, state | 4, stamp, frames, list)
+    let silent = synthesize(p, n, planes[0], planes[1], stride.to_u64())
+    state = if silent { state | 16 } else { state & 0xFFFF_FFEF }
+    if flags != 0 { std.ffi.MutPtr.from_raw<u32>(flags).write(state) }
+    observe(p, state | 8, stamp, frames, list)
+    0
+}
+
+@c_fn("bsau_render", signal_safe)
+pub fn render(p: u64, flags: u64, stamp: u64, bus: u32, frames: u32, list: u64) -> i32 {
+    render_checked(p, flags, stamp, bus, frames, list)
+}
+
+@c_fn("bsau_render_checked")
+pub fn render_checked(p: u64, flags: u64, stamp: u64, bus: u32, frames: u32, list: u64) -> i32 {
+    provide { Native, std.Unsafe } {
+        provide { Host } {
+            let result = draw(p, flags, stamp, bus, frames, list)
+            if result != 0 { put(p + ERROR, (-result).to_u64()) }
+            result
+        }
+    }
+}

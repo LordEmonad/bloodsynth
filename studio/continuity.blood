@@ -1,0 +1,75 @@
+/// User edits outlive the panels that display them. Only the input-specific
+/// patch, undo stack and arrangement differ between the plate and Source.
+namespace studio
+
+priv struct ShapeMemory {
+    patch_json: str = ""
+    baseline: str = ""
+    changed: bool = false
+    undo: Vec<str> = []
+    cut: Option<Cut> = .None
+    input_key: str = ""
+    matched: bool = true
+    select: u64 = 0
+    bank: u64 = 0
+}
+
+priv struct Workspace {
+    pilot: Vec<PilotMemo> = []
+    finish: Option<Finish> = .None
+    dna: DnaDesk = DnaDesk {}
+    desks: Desks = Desks {}
+    field: ShapeMemory = ShapeMemory {}
+    source: ShapeMemory = ShapeMemory {}
+    effect: u64 = 0
+    edge: u64 = 1
+}
+
+priv fn restore_lab(mut q: Lab, mut last: ShapeMemory, key: str) {
+    q.baseline = if last.baseline.is_empty() { std.json.encode(q.p) } else { last.baseline.clone() }
+    q.undo = std.mem.replace(mut last.undo, Vec.new<str>())
+    let cut = std.mem.replace(mut last.cut, Option<Cut>.None)
+    if cut is .Some(a) {
+        if last.input_key != key {
+            // Force a fresh render without losing the guide, edits or timing.
+            a.patch_key = ""
+            a.saved = ""
+            a.rights = false
+        }
+        q.session_cut = .Some(move a)
+    }
+    last.input_key = key.clone()
+    q.select = last.select
+    q.matched = last.matched
+    if !last.patch_json.is_empty() { q.bank = last.bank }
+}
+
+priv fn park_lab(mut last: ShapeMemory, mut q: Lab) {
+    last.patch_json = std.json.encode(q.p)
+    last.baseline = q.baseline.clone()
+    last.changed = last.patch_json != last.baseline
+    last.undo = std.mem.replace(mut q.undo, Vec.new<str>())
+    last.cut = std.mem.replace(mut q.session_cut, Option<Cut>.None)
+    last.matched = q.matched
+    last.select = q.select
+    last.bank = q.bank
+}
+
+priv fn open_desk(app: Id, win: Id, mut q: Lab, id: u64) -> bool
+    needs { Kit, device.Output, std.sys.Fs, std.sys.Env, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
+{
+    match id {
+        94 => forge_window(app, win, mut q)
+        84 => cues_window(app, win, mut q)
+        85 => rackdesk_window(app, win, mut q)
+        86 => mixdesk_window(app, win, mut q)
+        87 => scope_window(app, win, mut q)
+        88 => director_window(app, win, mut q)
+        15 => arrange_window(app, win, mut q)
+        _ => true
+    }
+}
+
+priv fn workspace_key(code: u16) -> u64 {
+    match code { 18 => 84, 19 => 85, 20 => 86, 21 => 87, 23 => 88, 22 => 15, _ => 0 }
+}

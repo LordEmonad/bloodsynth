@@ -1,0 +1,47 @@
+namespace studio
+
+test "Scope moves by sample, marks an inclusive Out and serializes measured audio without device access" {
+    let b = cinema.synthesize_sine_stereo(48000u32, 0.55, 440.0, 0.24)
+    let .Some(s) = scope_build(move b.samples, "Calibration") else { assert false; return }
+    assert (s.f0 - 440.0).abs() < 1.0
+    scope_seek(mut s, 12000)
+    assert !s.peaks.is_empty() && (s.peaks[0].hz - 440.0).abs() < 1.0
+    scope_action(mut s, scope_key(34), false)
+    scope_action(mut s, scope_key(124), true)
+    scope_action(mut s, scope_key(31), false)
+    assert s.first == 12000 && s.end == 12002 && s.sections[0].frames == 2
+    assert !scope_select(mut s, 12300, 12299)
+    scope_action(mut s, scope_key(3), false)
+    assert s.first == 0 && s.end == 26400
+    let text = scope_report(s)
+    let parsed = std.json.decode<std.json.Value>(text)?
+    assert parsed is std.json.Value.Object { .. }
+    let png = scope_png(s)
+    assert png.len() > 64 && png[0] == 137
+    for l in [layout(960.0, 640.0, false), layout(1280.0, 800.0, false)] {
+        for id in 1..13 {
+            let b0 = scope_box(l, id)
+            assert b0.w > 0.0 && b0.h > 0.0 && scope_hit(l, middle(b0)) == id
+        }
+        scope_drag(mut s, l, -2.0)
+        assert s.at == 0
+        scope_drag(mut s, l, l.w)
+        assert s.at == 26399
+    }
+}
+
+test "Scope handles silence without inventing a pitch and steps between actual transients" {
+    let .Some(s) = scope_build(Vec.filled<f32>(8000, 0.0), "Silence") else { assert false; return }
+    assert s.f0 == 0.0 && s.partials.is_empty() && s.peaks.is_empty() && s.beats.onsets_ns.is_empty()
+    s.beats.onsets_ns = [10000000, 50000000]
+    scope_action(mut s, scope_key(30), false)
+    assert s.at == 480
+    scope_action(mut s, scope_key(30), false)
+    assert s.at == 2400
+    scope_action(mut s, scope_key(33), false)
+    assert s.at == 480
+    scope_action(mut s, scope_key(48), false)
+    assert s.tab == 1
+    scope_action(mut s, scope_key(20), false)
+    assert s.tab == 2
+}

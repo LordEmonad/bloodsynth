@@ -1,0 +1,76 @@
+namespace device
+
+// Poll on the controller. A stopped callback cannot report its own loss.
+@derive(Copy)
+priv struct RouteWatch {
+    device: u32 = 0
+    nominal: u64 = 0
+    polled: u64 = 0
+    beat: u64 = 0
+    progress: u64 = 0
+}
+
+priv fn hal_value(id: u32, selector: u32, scope: u32, bytes: u32) -> Option<u64> needs { Output } {
+    let key: [u32; 3] = [selector, scope, 0u32]
+    let response: [u64; 1] = [0u64]
+    let size = bytes
+    let status = Output.route_property(id, key, 0, .None, mut size, mut response)
+    if status != 0 || size != bytes { return .None }
+    .Some(response[0])
+}
+
+priv fn unit_value(unit: u64, code: u32, scope: u32, bus: u32, bytes: u32) -> Option<u64> needs { Output } {
+    let response: [u64; 1] = [0u64]
+    let size = bytes
+    if Output.read(unit, code, scope, bus, mut response, mut size) != 0 || size != bytes { return .None }
+    .Some(response[0])
+}
+
+priv fn current_output() -> u32 needs { Output } {
+    (hal_value(1, 0x644F7574, GLOBAL, 4) ?? 0u64).to_u32()
+}
+
+priv fn nominal_rate(id: u32) -> f64 needs { Output } {
+    std.f64.from_bits(hal_value(id, 0x6E737274, GLOBAL, 8) ?? 0u64)
+}
+
+priv fn alive(id: u32) -> bool needs { Output } {
+    id != 0 && (hal_value(id, 0x6C69766E, GLOBAL, 4) ?? 0u64) == 1
+}
+
+priv fn same_route(mut watch: RouteWatch, id: u32, bound: u32, present: bool, rate: f64) -> bool {
+    if id == 0 || !present || id != bound || !valid_rate(rate) { return false }
+    if watch.device == 0 {
+        watch.device = id
+        watch.nominal = rate.to_bits()
+    }
+    watch.device == id && watch.nominal == rate.to_bits()
+}
+
+priv fn progressing(mut watch: RouteWatch, now: u64, beat: u64) -> bool {
+    if watch.progress == 0 || beat != watch.beat {
+        watch.progress = now
+        watch.beat = beat
+    }
+    now >= watch.progress && now - watch.progress < 750_000_000
+}
+
+pub fn Live.route_ok(mut live: Live) -> bool needs { Output } {
+    if live.unit == 0 { return live.context is .Some(_) }
+    let .Some(ctx) = live.context else { return false }
+    let now = std.perf.now_ns()
+    let good = progressing(mut live.route, now, take_word(ctx.raw(), CALLS))
+    if good && (live.route.device == 0 || now - live.route.polled >= 100_000_000) {
+        live.route.polled = now
+        let id = current_output()
+        // Some DefaultOutput implementations omit CurrentDevice. In that
+        // case the default route plus callback progress remain authoritative.
+        let bound = unit_value(live.unit, 2000, 0, 0, 4) ?? id.to_u64()
+        good = same_route(mut live.route, id, bound.to_u32(), alive(id), if id != 0 { nominal_rate(id) } else { 0.0 })
+    }
+    if good { return true }
+    put_word(ctx.raw(), STOP, 1)
+    live.code = -4
+    live.close()
+    false
+}

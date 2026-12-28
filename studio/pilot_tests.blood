@@ -1,0 +1,196 @@
+/// End-to-end project transactions with local, synthetic plans only.
+/// Use the real serializer, renderer, layer guards and preview files.
+namespace studio
+
+priv fn pilot_test_snapshot() -> Vec<u8> needs { std.sys.Fs } {
+    let w = Workspace {}
+    w.desks.session_cues = .Some(cue_model())
+    w.desks.direction = .Some(DirectorRoom { locks: ["landing"] })
+    project_bytes(initial(), w, .None) ?? []
+}
+
+priv fn pilot_test_run(raw: [u8], dir: str, recipe: str, locks: Vec<str>) -> PilotReport
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Kit }
+{
+    let report = PilotReport {}
+    let request = PilotRequest { brief: "Review the current signal", recipe: recipe.clone(),
+        locks: locks.clone(), variants: true }
+    let issue = pilot_make(raw, dir, request, mut report)
+    report.issue = move issue
+    move report
+}
+
+test "Project Director requires an exact integer ticket and a single strictly typed plan" {
+    let ok = r#"{"ticket":742803,"listen":"gesture","steps":[]}"#
+    assert pilot_plan(ok, 742803).is_some()
+    assert pilot_plan(ok, 742802).is_none()
+    assert pilot_plan(ok, 0).is_none()
+    let local = r#"{"listen":"gesture","steps":[]}"#
+    assert pilot_plan(local, 0).is_some()
+    assert pilot_plan(local, 742803).is_none()
+    for invalid in [
+        r#"{"ticket":"742803","listen":"gesture","steps":[]}"#,
+        r#"{"ticket":742803.5,"listen":"gesture","steps":[]}"#,
+        r#"{"ticket":742800,"ticket":742803,"listen":"gesture","steps":[]}"#,
+        r#"{"ticket":742803,"listen":"gesture","steps":[],"extra":1}"#,
+        r#"{"ticket":742803,"listen":"gesture","steps":[{"op":"rig.set","unknown":0}]}"#,
+        r#"{"ticket":742803,"listen":"gesture","steps":[],"alternatives":[{"listen":"gesture","steps":[],"ticket":742803}]}"#,
+        r#"{"ticket":742803,"listen":"gesture","steps":[],"alternatives":[{"listen":"gesture","steps":[]},{"listen":"gesture","steps":[]},{"listen":"gesture","steps":[]}]}"#,
+        "$ok$ok", "prefix $ok", "$ok trailing"
+    ] { assert pilot_plan(invalid, 742803).is_none() }
+}
+
+test "Project Director rejects invalid plans, removes partial proposals and preserves the baseline" {
+    provide { std.sys.Host, Kit } {
+        let snapshot = pilot_test_snapshot()
+        assert !snapshot.is_empty()
+        let digest = std.hash.blake3(snapshot.view_of())
+        let too_many = PilotPlan { listen: "gesture", steps: [] }
+        for _ in 0..97 { too_many.steps.push(PilotStep { op: "gesture.loop", value: 1.0 }) }
+        let wide = PilotPlan { listen: "gesture", steps: [PilotStep { op: "gesture.controls", values: Vec.filled(513,0.0f64) }] }
+        for bad in [
+            r#"{"ticket":1,"listen":"gesture","steps":[]}"#,
+            r#"{"listen":"gesture","steps":[{"op":"gesture.loop","value":1},{"op":"gesture.surface","value":8}]}"#,
+            r#"{"listen":"gesture","steps":[{"op":"gesture.unknown"}]}"#,
+            r#"{"listen":"source","steps":[]}"#,
+            r#"{"listen":"missing","steps":[]}"#,
+            r#"{"listen":"gesture","steps":[{"op":"score.grid","name":"kick","text":"\u0000"}]}"#,
+            std.json.encode(too_many), std.json.encode(wide)
+        ] {
+            let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-pilot-reject")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let result = pilot_test_run(snapshot.view_of(),tmp.path(),bad,[])
+            assert !result.issue.is_empty() && result.choices.is_empty()
+            assert !std.sys.Fs.exists(std.path.join(tmp.path(),"1"))?
+        }
+        assert std.hash.blake3(snapshot.view_of()) == digest
+    }
+}
+
+test "Project Director enforces desk aliases, cross-desk locks and frozen spatial layers" {
+    provide { std.sys.Host, Kit } {
+        let raw = pilot_test_snapshot()
+        let .Some(doc) = project_decode(raw.view_of(),"") else { assert false; return }
+        assert !pilot_allowed(doc, PilotStep { op: "score.notes" }, ["rack"], [])
+        assert !pilot_allowed(doc, PilotStep { op: "rig.set" }, ["gesture"], [])
+        assert !pilot_allowed(doc, PilotStep { op: "dna.to_forge" }, ["forge"], [])
+        assert !pilot_allowed(doc, PilotStep { op: "director.scene" }, ["take"], [])
+        let frozen = r#"{"listen":"gesture","steps":[{"op":"rig.set","values":[0.1,0.2,0.3,0.4,0.5]}]}"#
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-pilot-frozen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let refused = pilot_test_run(raw.view_of(),tmp.path(),frozen,["gesture"])
+        assert refused.choices.is_empty() && refused.issue.contains("locked")
+        for plan in [
+            r#"{"listen":"cues","steps":[{"op":"cue.set","index":1,"name":"gain","value":-20}]}"#,
+            r#"{"listen":"cues","steps":[{"op":"space.path","text":"landing","values":[-110,22,2,125,13,3,0.57]}]}"#,
+            r#"{"listen":"cues","steps":[{"op":"cue.remove","index":1}]}"#
+        ] {
+            let scratch = std.r#test.TempDir.new_in("/private/tmp","bs-pilot-layer")?
+            defer std.r#test.TempDir.close_quiet(move scratch)
+            let rejected = pilot_test_run(raw.view_of(),scratch.path(),plan,[])
+            assert rejected.choices.is_empty() && rejected.issue.contains("locked")
+        }
+        let ok = r#"{"listen":"cues","steps":[{"op":"cue.set","index":2,"name":"gain","value":-22}]}"#
+        let good = std.r#test.TempDir.new_in("/private/tmp","bs-pilot-neighbour")?
+        defer std.r#test.TempDir.close_quiet(move good)
+        let accepted = pilot_test_run(raw.view_of(),good.path(),ok,["gesture"])
+        assert accepted.issue.is_empty() && accepted.choices.len() == 1
+        let .Some(after) = project_read(std.path.join(good.path(),"1/Project.bloodstudio"),"") else { assert false; return }
+        let sheet = pilot_sheet(after)
+        assert direct_protected(pilot_sheet(doc),sheet,["landing"])
+        assert sheet.cues[2].gain_db == -22.0
+    }
+}
+
+test "Project Director alternatives start from independent snapshots and skip a failed candidate" {
+    provide { std.sys.Host, Kit } {
+        let raw = pilot_test_snapshot()
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-pilot-variants")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let recipe = r#"{"listen":"gesture","note":"Change surface","steps":[{"op":"gesture.surface","value":2}],
+            "alternatives":[
+              {"listen":"gesture","steps":[{"op":"gesture.surface","value":1},{"op":"rack.step","index":17}]},
+              {"listen":"gesture","note":"Loop original","steps":[{"op":"gesture.loop","value":1}]}]}"#
+        let report = pilot_test_run(raw.view_of(),tmp.path(),recipe,[])
+        assert report.issue.is_empty() && report.choices.len() == 2 && report.rejected.len() == 1
+        assert report.before.frames > 0 && report.choices[1].note == "Loop original"
+        let .Some(first) = project_read(std.path.join(tmp.path(),"1/Project.bloodstudio"),"") else { assert false; return }
+        let .Some(second) = project_read(std.path.join(tmp.path(),"2/Project.bloodstudio"),"") else { assert false; return }
+        assert first.s.mode == 2 && !first.s.looped && second.s.mode == 0 && second.s.looped
+        assert first.work.pilot.len() == 1 && second.work.pilot.len() == 1
+        assert first.work.pilot[0].steps[0].op == "gesture.surface"
+        assert second.work.pilot[0].steps[0].op == "gesture.loop" && second.work.desks.rack_state.is_none()
+        let before = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(tmp.path(),"Before.wav"),16777216)?
+        let preview = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(tmp.path(),"2/Preview.wav"),16777216)?
+        assert !before.is_empty() && std.hash.blake3(before.view_of()) == std.hash.blake3(preview.view_of())
+        assert std.sys.Fs.exists(std.path.join(tmp.path(),"2/Plan.json"))?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(),"3"))?
+    }
+}
+
+test "Project Director local critique adds no history and changes no stored controls" {
+    provide { std.sys.Host, Kit } {
+        let raw = pilot_test_snapshot()
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-pilot-critique")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let report = pilot_test_run(raw.view_of(),tmp.path(),"",["gesture"])
+        assert report.issue.is_empty() && report.choices.len() == 1
+        assert report.choices[0].steps.is_empty() && !report.choices[0].note.is_empty()
+        let .Some(doc) = project_read(std.path.join(tmp.path(),"1/Project.bloodstudio"),"") else { assert false; return }
+        assert doc.work.pilot.is_empty() && doc.s.mode == 0 && !doc.s.looped
+        let .Some(original) = project_decode(raw.view_of(),"") else { assert false; return }
+        assert std.json.encode(pilot_sheet(doc)) == std.json.encode(pilot_sheet(original))
+    }
+}
+
+test "Project Director prompt omits private names, paths and memories unless history is selected" {
+    let doc = LoadedStudio { s: initial(), work: Workspace {} }
+    doc.s.take.name = "PRIVATE_TAKE"
+    let a = session.Source.take(recipe_input())?
+    a.link_path = "/private/tmp/PRIVATE_SOURCE.wav"
+    doc.audio = .Some(move a)
+    let c = cue_model()
+    c.sheet.cues[1].id = "PRIVATE_CUE"
+    c.sheet.cues[1].body = "PRIVATE_ASSET.wav"
+    c.root = "/private/tmp/PRIVATE_FOLDER"
+    doc.work.desks.session_cues = .Some(move c)
+    doc.work.desks.direction = .Some(DirectorRoom { locks: ["PRIVATE_CUE"], prompt: "PRIVATE_DIRECTION", provider: "PRIVATE_PROVIDER" })
+    for i in 0..6 {
+        doc.work.pilot.push(PilotMemo { brief: "PRIOR_REQUEST_$i", note: "PRIOR_RESULT_$i",
+            listen: "gesture", level: -16.0, steps: [PilotStep { op: "gesture.path", text: "PRIVATE_STEP" }] })
+    }
+    let r = PilotRequest { brief: "This request is public", model: "PRIVATE_MODEL", recipe: "PRIVATE_RECIPE" }
+    let prompt = pilot_prompt(doc,r,EarReport {},742803)
+    assert prompt.contains("This request is public") && prompt.contains("742803")
+    assert !prompt.contains("PRIVATE_") && !prompt.contains("PRIOR_")
+    r.share_history = true
+    let shared = pilot_prompt(doc,r,EarReport {},742803)
+    assert !shared.contains("PRIVATE_") && !shared.contains("PRIOR_REQUEST_1")
+    assert shared.contains("PRIOR_REQUEST_2") && shared.contains("PRIOR_RESULT_5")
+}
+
+test "Replacing the sheet with an identical frozen layer cannot silently discard its spatial path" {
+    provide { std.sys.Host, Kit } {
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        let cue = PilotStep { op: "cue.new", name: "hit", input: "Metal", value: 96000.0 }
+        assert pilot_scene(mut doc, cue)
+        assert pilot_scene(mut doc, PilotStep { op: "space.path", text: "hit",
+            values: [-110.0,22.0,2.0,125.0,13.0,3.0,0.57] })
+        doc.work.desks.direction = .Some(DirectorRoom { locks: ["hit"] })
+        let .Some(b) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(original) = project_decode(b.view_of(),"") else { assert false; return }
+        let .Some(first) = original.work.desks.session_cues else { assert false; return }
+        assert first.layout.paths.len() == 1 && first.layout.paths[0].lfe == 0.57
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-pilot-replace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let recipe = std.json.encode(PilotPlan { listen: "cues", steps: [cue] })
+        let report = pilot_test_run(b.view_of(),tmp.path(),recipe,[])
+        if report.choices.is_empty() {
+            assert report.issue.contains("locked")
+        } else {
+            let .Some(saved) = project_read(std.path.join(tmp.path(),"1/Project.bloodstudio"),"") else { assert false; return }
+            let .Some(after) = saved.work.desks.session_cues else { assert false; return }
+            assert std.json.encode(first.layout) == std.json.encode(after.layout)
+        }
+    }
+}

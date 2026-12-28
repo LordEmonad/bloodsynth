@@ -1,0 +1,319 @@
+namespace studio
+priv fn color(r: f64, g: f64, b: f64) -> Id needs { Kit } {
+    return Kit.color(Kit.color_class(), r, g, b, 1.0)
+}
+
+priv fn plane(parent: Id, name: str) -> Id needs { Kit } {
+    plane_of(parent, name, Kit.image_view_class())
+}
+
+priv fn plane_of(parent: Id, name: str, k: Id) -> Id needs { Kit } {
+    let v = Kit.init_frame(Kit.alloc(k), row(0.0, 0.0, 1.0, 1.0))
+    Kit.scaling(v, 1)
+    Kit.add(parent, v)
+    Kit.accessible(v, !name.is_empty())
+    if !name.is_empty() { Kit.accessible_label(v, text_id(name)) }
+    Kit.release(v)
+    v
+}
+
+priv struct Panels {
+    plate: Id
+    aim: Id
+    overlay: Id
+    tools: Id
+    left: Id
+    right: Id
+    graph: Id
+    head: Id
+    bar: Id
+    clock: Id
+    footer: Id
+    caption: Id
+    name: Id
+    sheet: Id
+}
+
+priv fn install(root: Id) -> Panels needs { Kit } {
+    let panel = Panels {
+        plate: plane(root, ""), overlay: plane_of(root, "Resonant field", drop_class()), aim: plane(root, ""), tools: plane(root, ""),
+        left: plane(root, "Gesture library"), right: plane(root, "Touch controls"),
+        graph: plane(root, "Gesture timeline"), head: plane(root, ""),
+        bar: plane(root, "Transport. R records gestures. Return plays or pauses. Command K opens Studio."),
+        clock: plane(root, "Play position"), footer: plane(root, "Gesture status"),
+        caption: plane(root, ""), name: name_field(root), sheet: plane(root, "Keyboard shortcuts")
+    }
+    Kit.receive_types(panel.overlay, Kit.array_one(Kit.array_class(), text_id("public.file-url")))
+    Kit.accessible_help(panel.overlay, text_id("Drop a bloodtake file here. Space strikes. Arrow keys move. Press slash for shortcuts."))
+    Kit.accessible_help(panel.left, text_id("1 to 3 select the surface. 4 to 6 load a gesture. 7 restores your take."))
+    Kit.accessible_help(panel.right, text_id("S toggles grid snapping. T toggles the path. G toggles crosshairs."))
+    panel
+}
+
+priv fn shortcuts(l: Layout) needs { Kit } {
+    let c = context()
+    dye(c, 0x050609, 0.74)
+    Kit.rect(c, row(0.0, 0.0, l.w, l.h))
+    let b = row((l.w * 0.5 - 319.0).floor(), (l.h * 0.5 - 235.0).floor(), 638.0, 470.0)
+    tile(c, b, 16.0, 0x1b1c20)
+    outline(c, b, 16.0, 0x494951, 1.0)
+    title("Keyboard shortcuts", b.x + 30.0, b.y + 432.0, 22.0, PAPER)
+    mono("⌘ K   STUDIO      ESC   CLOSE", b.x + b.w - 30.0, b.y + 432.0, 12.0, SUB, 2)
+    box(c, row(b.x + 28.0, b.y + 400.0, b.w - 56.0, 1.0), EDGE)
+    let keys: Vec<str> = ["Space", "←↑↓→", "1–3", "4–6", "7", "Esc", "F", "[  ]", "⇧ [  ]", "R", "Return", "L", "⌘ Z", "G", "S", "T", "⌥ ← →", "Home", "D", ",  .", "⇧ ,  .", "⌘ E"]
+    let tasks: Vec<str> = ["Strike or hold", "Move the target", "Switch surface", "Load example gesture", "Recall my take", "Reset position and count", "Toggle focus", "Adjust impact", "Adjust trail length", "Record or stop", "Play or pause", "Loop playback", "Swap with previous take", "Toggle crosshairs", "Snap to grid", "Show or hide path", "Seek by 0.1 seconds", "Return to start", "Damp the instrument", "Adjust tension", "Adjust decay", "Save take as WAV"]
+    for i in 0..22 {
+        let x = b.x + 30.0 + (i / 11).to_f64() * 302.0
+        let y = b.y + 370.0 - (i % 11).to_f64() * 27.0
+        tile(c, row(x, y - 11.0, 60.0, 22.0), 5.0, 0x313238)
+        mono(keys[i], x + 30.0, y, 12.0, PAPER, 1)
+        type_in(tasks[i], x + 72.0, y, 13.0, PAPER)
+    }
+    box(c, row(b.x + 28.0, b.y + 81.0, b.w - 56.0, 1.0), EDGE)
+    type_in("⌘ L   Name gesture        ⌘ S   Save gesture        ⌘ O   Open gesture        B   Compare", b.x + 30.0, b.y + 54.0, 13.0, SUB)
+    type_in("H   Practice      V   Finger      M   Material      I   Source      P   Shape      ⇧ ⌘ E   24-bit WAV", b.x + 30.0, b.y + 30.0, 13.0, WARM)
+}
+
+// The transport, dials, gesture plot and playhead can remain cached while the
+// field moves. A hover never rasterizes a resting field.
+priv struct Cache {
+    silk_cache: SilkCache = SilkCache {}
+    ready: bool = false
+    sound: bool = false
+    saved: u64 = 0
+    notice: str = ""
+    silences: u64 = 0
+    fault: i32 = 0
+    w: f64 = 0.0
+    h: f64 = 0.0
+    scale: f64 = 0.0
+    focus: bool = false
+    mode: u64 = 0
+    revision: u64 = 0
+    hover: Hit = .None
+    hold: Hit = .None
+    play: bool = false
+    rec: bool = false
+    looped: bool = false
+    help: bool = false
+    launcher: bool = false
+    tool: u64 = 0
+    shown: bool = false
+    g: Gesture = Gesture {}
+    v: Visual = Visual {}
+    graph_at: f64 = 0.0
+    time: f64 = -1.0
+    path_live: bool = false
+}
+
+priv fn hint(l: Layout, s: Studio) -> str {
+    if s.fault != 0 { return "Output unavailable  ·  ${s.fault}" }
+    if s.lesson.step != .Off { return lesson_text(s.lesson) }
+    if s.finger.enabled { return "Touch over the field   ·   V exits trackpad" }
+    if !s.notice.is_empty() { return s.notice.clone() }
+    if s.v.hover == .Surface && s.fault == 0 && !s.showing_take && !pressed(s.g) && !s.take.recording { return "Click to strike   ·   Rays show resonance" }
+    for i in 0..3 {
+        if s.v.hover == surface_hit(i) { return "${i + 1}   /   ${surface_name(i)}" }
+        if s.v.hover == pattern_hit(i) { return "${i + 4}   /   ${pattern_name(i)}" }
+    }
+    if s.v.hover == .Motion { return "Show the recorded motion" }
+    if s.v.hover == .Material { return "M   /   Shape the pickup and plate" }
+    if s.v.hover == .Keep {
+        if s.take.recording { return "Stop recording to open Keeps" }
+        if s.pending { return "K   /   Resume your reserved phrase" }
+        return if s.armed { "K   /   Keep the last phrase" } else { "K   /   Open Keeps or arm 60 seconds of instrument history" }
+    }
+    if s.v.hover == .Direct { return if s.take.recording { "Stop recording to open Director" } else { "⌘ 5   /   Describe a sound, audition it and refine the layers" } }
+    if s.v.hover == .Lab { return if s.take.recording { "Stop recording to open Shape" } else { "P   /   Shape the current gesture into a new sound" } }
+    if s.v.hover == .Source { return if s.take.recording { "Stop recording to open Source" } else { "I   /   Edit a linked stereo WAV" } }
+    if s.v.hover == .Pickup { return "Move the stereo pickup   ·   Double-click to center" }
+    if s.v.hover == .Grip { return "Tighten the grip to shorten the ring" }
+    if s.v.hover == .Support { return "Change how the plate is mounted" }
+    if s.v.hover == .Grain { return "Set the texture felt during a slide" }
+    if s.v.hover == .Sound { return if s.sound { "Mute and close audio output" } else { "Enable speaker or headphone output" } }
+    if s.v.hover == .Damp { return "D   /   Stop and damp all resonances" }
+    if s.v.hover == .Compare && !s.take.recording && audition_fit(s) is .Some(_) { return "B   /   Hear this fit against the original" }
+    if s.v.hover == .Compare { return if s.take.recording { "Stop recording to compare" } else { "B   /   Compare surfaces by ear" } }
+    if s.v.hover == .Export { return if s.take.recording { "Stop recording to save a WAV" } else { "Render gesture   ·   48 kHz   /   32-bit float" } }
+    if s.v.hover == .Tension || s.v.hover == .Decay { return "Drag vertically   ·   Double-click to reset" }
+    if s.v.hover == .Snap { return "S   /   Snap to grid" }
+    if s.v.hover == .Trace { return "T   /   Toggle motion trail" }
+    if s.take.recording { return "Recording touch   ·   30 s maximum" }
+    if s.showing_take && s.take.playing { return "Playing   ·   ${pattern_name(s.pattern)}" }
+    if s.v.hover == .Size || s.v.hover == .Trail { return "Drag horizontally   ·   Double-click to reset" }
+    if s.v.hover == .Own && !has_take(s) { return "Record a gesture to create your take" }
+    if s.v.hover == .Undo && !s.previous.points.is_empty() { return "Swap with your previous take" }
+    if s.v.hover == .Record { return "Record movement   ·   Two takes in memory" }
+    if s.v.hover == .Play { return "Return   /   Play or pause the gesture" }
+    if s.v.hover == .Tools { return if s.take.recording { "Stop recording to open Studio" } else { "⌘ K   /   Studio tools and shortcuts" } }
+    if s.v.hover == .Help { return "Keyboard shortcuts" }
+    if s.v.hover == .Seek { return "Drag to scrub the gesture" }
+    if s.v.hover == .Focus { return "F   /   Toggle focus" }
+    if s.v.hover == .Loop { return "L   /   Loop playback" }
+    if s.v.hover == .Guides { return "G   /   Toggle crosshairs" }
+    if s.v.hover == .Reset { return "Esc   /   Return to center" }
+    if s.v.hover == .Home { return "Return to the beginning" }
+    if l.left == 0.0 { return "F   /   Exit focus" }
+    if s.showing_take { return "Drag the timeline to scrub   ·   Return to play" }
+    "Click to strike   ·   Drag to slide   ·   H to learn"
+}
+
+priv fn animating(s: Studio, now: f64) -> bool {
+    if s.take.playing || s.take.recording { return true }
+    let window = std.num.max(if s.reduced { 0.0 } else { ring_time(s) }, if s.v.trace { 2.0 * s.v.trail } else { 0.0 })
+    if s.showing_take { return s.ended_at >= 0.0 && now < s.ended_at + window }
+    let i = s.history.len()
+    while i > 0 {
+        i -= 1
+        let p = s.history[i]
+        if now >= p.at + window { return false }
+        if p.down { return true }
+    }
+    false
+}
+
+priv fn display(panel: Panels, mut cache: Cache, l: Layout, s: Studio, now: f64, scale: f64) needs { Kit } {
+    let g = visible_gesture(s)
+    let all = !cache.ready || cache.w != l.w || cache.h != l.h || cache.focus != s.focus || cache.scale != scale
+    let tuned = cache.revision != s.revision || cache.v.tension != s.v.tension || cache.v.decay != s.v.decay
+    let chrome = all || cache.launcher != s.launcher || cache.notice != s.notice || cache.silences != s.silences || cache.sound != s.sound || cache.fault != s.fault || cache.saved != s.saved || cache.revision != s.revision || cache.mode != s.mode || cache.hover != s.v.hover ||
+        cache.hold != s.captured || cache.play != s.take.playing || cache.rec != s.take.recording ||
+        cache.looped != s.looped || cache.shown != s.showing_take || cache.v.guides != s.v.guides
+    let moved = cache.g.pressure != g.pressure || cache.g.x != g.x || cache.g.y != g.y || cache.g.count != g.count ||
+        pressed(cache.g) != pressed(g) || cache.g.sliding != g.sliding
+    let adjust = cache.v.size != s.v.size || cache.v.trail != s.v.trail ||
+        cache.v.snap != s.v.snap || cache.v.trace != s.v.trace
+    let fresh = now - cache.graph_at >= 0.05
+    let active = animating(s, now)
+    if all {
+        for v in [panel.left, panel.right, panel.graph, panel.head, panel.tools, panel.caption] { Kit.hidden(v, s.focus) }
+        let b = body_box(l)
+        let bg = layer_at(b)
+        box(context(), b, CANVAS)
+        complete(bg, panel.plate, b)
+    }
+    if all || cache.help != s.help || cache.launcher != s.launcher || cache.revision != s.revision {
+        sync_name(panel.name, l, s)
+    }
+    if chrome {
+        let bar = row(0.0, l.h - BAR, l.w, BAR)
+        let top = layer_at(bar)
+        toolbar(l, s)
+        complete(top, panel.bar, bar)
+        Kit.accessible_value(panel.bar, text_id(if s.armed { "Sound enabled. History armed." } else if s.sound { "Sound enabled" } else { "Sound off" }))
+        if !s.focus {
+            let left = row(0.0, FOOT, l.left, l.bottom - FOOT)
+            let lib = layer_at(left)
+            library(l, s)
+            complete(lib, panel.left, left)
+            Kit.accessible_value(panel.left, text_id("${surface_name(s.mode)}. ${s.take.name}."))
+        }
+    }
+    if !s.focus && (chrome || tuned) {
+        let height = (117.0 * space(l)).floor()
+        let b = row(0.0, l.h - BAR - height, l.w, height)
+        let im = layer_at(b)
+        catalog(l, s)
+        let c = context()
+        sections(c, l, s)
+        ins_dial(c, l, 0, s.v.tension, s.v.hover == .Tension || s.captured == .Tension, s.mode, s.rig)
+        ins_dial(c, l, 1, s.v.decay, s.v.hover == .Decay || s.captured == .Decay, s.mode, s.rig)
+        complete(im, panel.tools, b)
+    }
+    if !s.focus && (chrome || moved || adjust) {
+        let sub = row(0.0, l.bottom, l.w, 61.0)
+        let note = layer_at(sub)
+        coordinate_bar(l, s, g)
+        field_tools(l, s)
+        words(hint(l, s), l.cx, l.bottom + 31.0, 12.5, 0.10, if s.take.recording { WARM } else { SUB }, false, 1)
+        complete(note, panel.caption, sub)
+        Kit.accessible_label(panel.caption, text_id(hint(l, s)))
+    }
+    if all || moved || tuned || adjust || active || cache.path_live || cache.mode != s.mode ||
+        cache.shown != s.showing_take || cache.v.guides != s.v.guides || cache.silences != s.silences ||
+        (s.showing_take && cache.time != s.take.head) {
+        let b = row(0.0, l.cy - l.r - 20.0, l.w, 2.0 * l.r + 40.0)
+        let im = layer_at(b)
+        let r = if s.showing_take { response(s, s.take.points.view_of(), visual_head(s, now)) }
+            else { response(s, s.history.view_of(), now) }
+        field(l, s, g, r, mut cache.silk_cache)
+        contact(l, s, g, now, r)
+        complete(im, panel.overlay, b)
+        if chrome || moved {
+            let count = if g.count == 1 { "1 strike" } else { "${g.count} strikes" }
+            Kit.accessible_value(panel.overlay, text_id("${caption(g)}. X ${percent(g.x)}%, Y ${percent(g.y)}%, radius ${percent(distance(g))}%. ${count}. Pressure ${percent(g.pressure)}%."))
+            if cache.ready && (pressed(cache.g) != pressed(g) || (!pressed(g) && moved)) {
+                Kit.notify_value(panel.overlay, text_id("AXValueChanged"))
+            }
+        }
+    }
+    if !s.focus && (chrome || adjust || tuned) {
+        let b = row(l.right, FOOT, l.w - l.right, l.bottom - FOOT)
+        let im = layer_at(b)
+        inspect(l, s)
+        complete(im, panel.right, b)
+        Kit.accessible_value(panel.right, text_id("Impact ${percent(s.v.size)}%. Trail ${ins_seconds(s.v.trail)}. Tension ${percent(s.v.tension)}%. Decay ${percent(s.v.decay)}%."))
+    }
+    if !s.focus && (chrome || (s.take.recording && fresh)) {
+        let b = row(l.left, FOOT, l.right - l.left, l.bottom - FOOT)
+        let im = layer_at(b)
+        if s.material {
+            material_strip(l, s)
+            Kit.accessible_label(panel.graph, text_id("Material"))
+            Kit.accessible_value(panel.graph, text_id("Pickup ${percent(s.rig.pickup_x)}, ${percent(s.rig.pickup_y)}. Grip ${percent(s.rig.grip)}%. Support ${percent(s.rig.support)}%. Roughness ${percent(s.rig.roughness)}%."))
+        } else {
+            timeline(l, s)
+            Kit.accessible_label(panel.graph, text_id("Gesture timeline"))
+            Kit.accessible_value(panel.graph, text_id(s.take.name))
+        }
+        complete(im, panel.graph, b)
+        cache.graph_at = now
+    }
+    if chrome { Kit.hidden(panel.head, s.focus || s.material) }
+    if chrome || cache.time != s.take.head {
+        let b = row((l.w * 0.5).floor() + 67.0, l.h - BAR + 12.0, 112.0, 42.0)
+        let im = layer_at(b)
+        let time = timestamp(s.take.head)
+        mono(time, middle(b).x, middle(b).y, 16.0, if s.take.recording { HOT } else { PAPER }, 1)
+        complete(im, panel.clock, b)
+        Kit.accessible_value(panel.clock, text_id(time))
+        if !s.focus {
+            let head = scrub_frame(l, s.take)
+            if all {
+                let thumb = layer_at(head)
+                playhead(head)
+                complete(thumb, panel.head, head)
+            } else { Kit.frame(panel.head, head) }
+        }
+    }
+    if chrome || cache.g.count != g.count || pressed(cache.g) != pressed(g) || cache.g.sliding != g.sliding {
+        let b = row(0.0, 0.0, l.w, FOOT)
+        let im = layer_at(b)
+        foot(l, s, g)
+        complete(im, panel.footer, b)
+    }
+    let aim = !s.finger.enabled && s.v.hover == .Surface && s.captured == .None && !pressed(g) && !s.showing_take && !s.help
+    Kit.hidden(panel.aim, !aim)
+    if aim { preview_touch(l, s, panel.aim) }
+    if all || cache.help != s.help || cache.launcher != s.launcher || (s.launcher && s.tool != cache.tool) {
+        Kit.hidden(panel.sheet, !s.help && !s.launcher)
+        if s.help || s.launcher {
+            let b = row(0.0, 0.0, l.w, l.h)
+            let im = layer_at(b)
+            if s.launcher {
+                paint_tools(l, s)
+                Kit.accessible_label(panel.sheet, text_id("Studio tools. Use arrows to select and Return to open. Escape closes."))
+                Kit.accessible_value(panel.sheet, text_id("Project ${s.project_label}. ${tool_name(s.tool)}. ${tool_detail(s.tool)}. ${tool_key(s.tool)}."))
+            } else {
+                Kit.accessible_label(panel.sheet, text_id("Keyboard shortcuts"))
+                Kit.accessible_value(panel.sheet, text_id("Command K opens Studio. Command 1 through 9 for Cues, Rack, Mix, Inspect, Director, Arrange, Forge, Sound DNA and Finish. Shift Command S saves a project."))
+                shortcuts(l)
+            }
+            complete(im, panel.sheet, b)
+        }
+    }
+    let silk_cache = std.mem.replace(mut cache.silk_cache, SilkCache {})
+    cache = Cache { silk_cache: move silk_cache, ready: true, sound: s.sound, fault: s.fault, notice: s.notice.clone(), saved: s.saved, silences: s.silences, w: l.w, h: l.h, scale, focus: s.focus, mode: s.mode, revision: s.revision,
+        hover: s.v.hover, hold: s.captured, play: s.take.playing, rec: s.take.recording, looped: s.looped,
+        help: s.help, launcher: s.launcher, tool: s.tool, shown: s.showing_take, g, v: s.v, graph_at: cache.graph_at, time: s.take.head, path_live: active }
+}

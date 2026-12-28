@@ -1,0 +1,133 @@
+namespace session
+
+// Scale-independent descriptors from both microphones, without phase cancellation.
+// Compare a leading and trailing eighth to the whole and measure 10 ms motion.
+priv fn describe_region(s: Source, first: u64, end: u64) -> Features {
+    let n = end - first
+    let edge = std.num.max(1u64, n / 8)
+    let width = s.rate().to_u64() / 100
+    let energy = 0.0
+    let begin = 0.0
+    let tail = 0.0
+    let high = 0.0
+    let prev = PcmFrame {}
+    let block = 0.0
+    let last = 0.0
+    let motion = 0.0
+    let samples: [f64; 512] = [0.0; 512]
+    let stride = std.num.max(1u64, s.rate().to_u64() / 8000)
+    let offset = if n > stride * 512 { (n - stride * 512) / 2 } else { 0u64 }
+    let count: u64 = 0
+    for i in 0..n {
+        let x = s.original_at(first + i)
+        let a = x.left.to_f64()
+        let b = x.right.to_f64()
+        if count < 512 && i == offset + count * stride {
+            samples[count] = 0.61 * a + 0.39 * b
+            count += 1
+        }
+        let e = a * a + b * b
+        energy += e
+        if i < edge { begin += e }
+        if i >= n - edge { tail += e }
+        if i > 0 {
+            let l = a - prev.left.to_f64()
+            let r = b - prev.right.to_f64()
+            high += l * l + r * r
+        }
+        prev = x
+        block += e
+        if (i + 1) % width == 0 || i + 1 == n {
+            if i >= width { motion += (block - last).abs() }
+            last = block
+            block = 0.0
+        }
+    }
+    let periodicity = 0.0
+    for lag in 5..std.num.min(count / 2, 128u64) {
+        let dot = 0.0
+        let norm = 1e-30
+        for i in lag..count {
+            let a = samples[i]
+            let b = samples[i - lag]
+            dot += 2.0 * a * b
+            norm += a * a + b * b
+        }
+        periodicity = std.num.max(periodicity, dot / norm)
+    }
+    let total = energy + 1e-30
+    let seconds = n.to_f64() / s.rate().to_f64()
+    Features {
+        duration: seconds / (seconds + 1.0),
+        brightness: std.num.min(1.0, std.f64.sqrt(high / total) * s.rate().to_f64() / 32500.0),
+        attack: std.f64.sqrt(begin / total), release: std.f64.sqrt(tail / total),
+        tone: std.num.min(1.0, periodicity), motion: std.num.min(1.0, motion / (2.0 * total))
+    }
+}
+
+pub fn describe(s: Source) -> Features { describe_region(s, s.state().first, s.state().end) }
+
+@derive(Copy, std.Json)
+pub struct Match {
+    pub id: u64
+    pub distance: f64
+}
+
+priv fn weighted(x: f64, y: f64, weight: f64) -> f64 {
+    let d = x - y
+    d * d * weight
+}
+
+priv fn feature_distance(x: Features, y: Features, w: Features) -> f64 {
+    weighted(x.duration, y.duration, w.duration) + weighted(x.attack, y.attack, w.attack) +
+        weighted(x.brightness, y.brightness, w.brightness) + weighted(x.tone, y.tone, w.tone) +
+        weighted(x.release, y.release, w.release) + weighted(x.motion, y.motion, w.motion)
+}
+
+/// Exact weighted squared distance. Stable ID ordering breaks ties.
+pub fn Library.search(c: Library, query: Features, weights: Features, origin: str, rights: str, limit: u64)
+    -> Vec<Match> fails { LibraryError }
+{
+    if limit == 0 || limit > 64 || !metrics_ok(query, 1.0) || !metrics_ok(weights, 1000.0) ||
+        weights.duration + weights.attack + weights.brightness + weights.tone + weights.release + weights.motion <= 0.0 {
+        fail .Weights
+    }
+    let hits = Vec.with_capacity<Match>(limit)
+    for id in 0..c.count() {
+        let r = c.regions[id]
+        if r.group >= c.recordings() { fail .Invalid }
+        let g = c.groups[r.group]
+        if (!origin.is_empty() && g.origin != origin) || (!rights.is_empty() && g.rights != rights) { continue }
+        let d = feature_distance(query, r.features, weights)
+        if hits.len() == limit && d >= hits[limit - 1].distance { continue }
+        let hit = Match { id, distance: d }
+        if hits.len() < limit { hits.push(hit) }
+        let j = hits.len() - 1
+        while j > 0 && hits[j - 1].distance > d {
+            hits[j] = hits[j - 1]
+            j -= 1
+        }
+        hits[j] = hit
+    }
+    hits
+}
+
+/// Synthetic resident metadata for reproducible search timing. No file is opened.
+pub fn search_fixture() -> Library {
+    let c = Library.new()
+    for group in 0..1000 {
+        let version = std.enc.hex_32(std.hash.blake3("fixture-$group"))
+        c.groups.push(Recording { origin: if group % 2 == 0 { "field" } else { "studio" },
+            rights: if group % 3 == 0 { "review" } else { "cleared" }, rate: 48000, frames: 4800000,
+            mics: [Microphone { label: "main", path: "/fixture/$group.wav", version: move version }] })
+        for j in 0..100 {
+            let i = group * 100 + j
+            c.regions.push(Indexed { group, first: j * 48000, end: (j + 1) * 48000,
+                features: Features {
+                    duration: 0.5, brightness: (i % 97).to_f64() / 97.0, attack: (i % 179).to_f64() / 179.0,
+                    tone: (i % 313).to_f64() / 313.0, release: (i % 43).to_f64() / 43.0, motion: i.to_f64() / 100000.0
+                } })
+        }
+    }
+    c
+}

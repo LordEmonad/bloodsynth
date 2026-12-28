@@ -1,0 +1,96 @@
+namespace engine
+
+// Evaluate an absolute-gain majorant at each delayed return. A positive
+// vector w with A w < w proves strict contraction in weighted peak norm.
+// This handles sums of repeated paths and coupled loops, not just edges.
+priv fn path_bound(n: Node, s: FilterCell, ir: Vec<f32>) -> f64 {
+    if n.bypass { return 1.0 }
+    match n.op {
+        .Gain => n.value.abs()
+        .Saturate => 1.0 + 7.0 * n.value * n.value
+        .Mask => {
+            if !s.legacy && n.hz < 900.0 && n.value != 0.0 { return std.f64.MAX }
+            let norm = 0.0
+            for a in s.taps { norm += a.abs() }
+            1.0 + norm * n.value.abs()
+        }
+        .Convolve => {
+            let left = 0.0
+            let right = 0.0
+            for i in 0..(ir.len()/2) {
+                left += ir[2*i].to_f64().abs()
+                right += ir[2*i+1].to_f64().abs()
+            }
+            std.num.max(left, right)
+        }
+        // These operations need a separate state bound. Permit them on
+        // feedforward sends, but refuse an unproved recurrent audio path.
+        .DynamicEq | .Motion | .Room | .LoFi => std.f64.MAX
+        _ => 1.0
+    }
+}
+
+priv fn validate_component(g: Graph, steps: Vec<Work>, gains: [f64], group: u64) fails { GraphFault } {
+    let weights = [1.0f64; 32]
+    let values = [0.0f64; 32]
+    let bad = 0u64
+    for _ in 0..128 {
+        for step in steps {
+            let i = step.index
+            if (group & (1u64 << i)) == 0 { continue }
+            let n = g.nodes[i]
+            values[i] = match n.op {
+                .Input => 0.0
+                .Feedback => weights[i] * n.value.abs()
+                .Mix => if n.bypass { values[n.a] } else { values[n.a] + values[n.b] * n.value.abs() }
+                _ => values[n.a] * gains[i]
+            }
+        }
+        let stable = true
+        for i in 0..g.nodes.len() {
+            if (group & (1u64 << i)) == 0 { continue }
+            let n = g.nodes[i]
+            if n.op != .Feedback || n.value == 0.0 { continue }
+            let bound = values[n.a]
+            if !bound.is_finite() || bound > 1.0e100 { fail problem(i, .Unstable) }
+            if bound >= weights[i] { stable = false; bad = i }
+            weights[i] = 1.0 + bound
+        }
+        if stable { return }
+    }
+    fail problem(bad, .Unstable)
+}
+
+priv fn validate_feedback(g: Graph, steps: Vec<Work>, cells: Vec<FilterCell>) fails { GraphFault } {
+    let any = false
+    for n in g.nodes { if n.op == .Feedback { any = true } }
+    if !any { return }
+    // Compute mutual reachability over audio edges. Compressor sidechains
+    // affect reduction only and cannot add energy to their primary input.
+    let count = g.nodes.len()
+    let reach = [0u64; 32]
+    let gains = [1.0f64; 32]
+    for i in 1..count {
+        let n = g.nodes[i]
+        gains[i] = path_bound(n, cells[i], g.impulse)
+        if (n.op == .Feedback && n.value == 0.0) || gains[i] == 0.0 { continue }
+        reach[i] = 1u64 << n.a
+        if n.op == .Mix && !n.bypass && n.value != 0.0 { reach[i] |= 1u64 << n.b }
+    }
+    for k in 0..count {
+        for i in 0..count {
+            if (reach[i] & (1u64 << k)) != 0 { reach[i] |= reach[k] }
+        }
+    }
+    let done = 0u64
+    for i in 1..count {
+        let bit = 1u64 << i
+        if g.nodes[i].op != .Feedback || (reach[i] & bit) == 0 || (done & bit) != 0 { continue }
+        let group = 0u64
+        for k in 1..count {
+            if (reach[k] & bit) != 0 && (reach[i] & (1u64 << k)) != 0 { group |= 1u64 << k }
+        }
+        validate_component(g, steps, gains, group)?
+        done |= group
+    }
+}

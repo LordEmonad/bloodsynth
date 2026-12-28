@@ -1,0 +1,128 @@
+/// Offline object panning. Positive azimuth goes clockwise from screen centre.
+/// Keep spatial motion on the *source* clock even when a cue is trimmed.
+namespace studio
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GamePoint {
+    pub azimuth: f64 = 0.0
+    pub elevation: f64 = 0.0
+    pub meters: f64 = 1.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GamePath {
+    pub id: str
+    pub start: GamePoint
+    pub end: GamePoint
+    pub lfe: f64 = 0.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GameLayout {
+    pub schema: u64 = 1
+    pub paths: Vec<GamePath> = []
+}
+
+priv fn spatial_point_ok(p: GamePoint) -> bool {
+    p.azimuth.is_finite() && p.azimuth.abs() <= 1440.0 && p.elevation.is_finite() &&
+        p.elevation.abs() <= 90.0 && p.meters.is_finite() && p.meters >= 0.1 && p.meters <= 1000.0
+}
+
+priv fn spatial_default(c: SpotSound) -> GamePath {
+    let front = GamePoint { azimuth: c.pan * 30.0 }
+    let a = front
+    let b = front
+    let bass: f64 = 0.0
+    if c.sound == "Sub drop" || c.sound == "Rumble" || c.sound == "Impact" { bass = 0.25 }
+    if c.sound == "Room tone" || c.sound == "Rainfall" || c.sound == "Bed" {
+        a.azimuth = if c.pan < 0.0 { -110.0 } else { 110.0 }
+        a.elevation = if c.sound == "Rainfall" { 55.0 } else { 15.0 }
+        b = a
+    } else if c.sound == "Whoosh" || c.sound == "Sweep" || c.sound == "Glide" {
+        let turn: f64 = if c.pan < 0.0 { -1.0 } else { 1.0 }
+        a.azimuth = -110.0 * turn
+        b.azimuth = 110.0 * turn
+        b.elevation = 25.0
+    } else if c.sound == "Riser" {
+        a.azimuth = if c.pan < 0.0 { -145.0 } else { 145.0 }
+        a.meters = 3.0
+        a.elevation = -20.0
+    }
+    GamePath { id: c.id.clone(), start: a, end: b, lfe: bass }
+}
+
+pub fn game_layout(sheet: FoleySheet, layout: GameLayout) -> GameLayout fails { GameFault } {
+    if !spot_valid(sheet) || layout.schema != 1 || layout.paths.len() > sheet.cues.len() { fail .Invalid }
+    let result = GameLayout {}
+    for c in sheet.cues { result.paths.push(spatial_default(c)) }
+    let seen = Set.new<str>()
+    for p in layout.paths {
+        if !seen.insert(p.id.clone()) || !spatial_point_ok(p.start) || !spatial_point_ok(p.end) ||
+            !p.lfe.is_finite() || p.lfe < 0.0 || p.lfe > 1.0 { fail .Invalid }
+        let i = for j in 0..result.paths.len() {
+            if result.paths[j].id == p.id { break j }
+        } else { fail .Invalid }
+        result.paths[i] = p.clone()
+    }
+    result
+}
+
+priv fn spatial_at(path: GamePath, index: u64, length: u64) -> GamePoint {
+    let t = index.to_f64() / (length - 1).to_f64()
+    let a = path.start
+    let b = path.end
+    GamePoint { azimuth: a.azimuth + t * (b.azimuth - a.azimuth),
+        elevation: a.elevation + t * (b.elevation - a.elevation),
+        meters: a.meters + t * (b.meters - a.meters) }
+}
+
+priv struct SpatialMix {
+    sides: Vec<f32>
+    sphere: Vec<f32>
+}
+
+priv fn spatial_mix(n: u64) -> SpatialMix {
+    SpatialMix { sides: Vec.filled<f32>(6 * n, 0.0), sphere: Vec.filled<f32>(4 * n, 0.0) }
+}
+
+// Equal power over five main speakers, with no bass management on those
+// channels. The optional effects send has its own filter across the full cut.
+priv fn spatial_frame(mut mix: SpatialMix, frame: u64, point: GamePoint, mono: f64, lfe: f64) {
+    let x = mono / std.num.max(1.0, point.meters)
+    let deg = point.azimuth
+    while deg < -110.0 { deg += 360.0 }
+    while deg >= 250.0 { deg -= 360.0 }
+    let (left, right, t) = if deg < -30.0 { (4u64, 0u64, (deg + 110.0) / 80.0) }
+        else if deg < 0.0 { (0u64, 2u64, (deg + 30.0) / 30.0) }
+        else if deg < 30.0 { (2u64, 1u64, deg / 30.0) }
+        else if deg < 110.0 { (1u64, 5u64, (deg - 30.0) / 80.0) }
+        else { (5u64, 4u64, (deg - 110.0) / 140.0) }
+    let theta = t * 1.5707963267948966
+    mix.sides[6 * frame + left] += (x * std.f64.cos(theta)).to_f32()
+    mix.sides[6 * frame + right] += (x * std.f64.sin(theta)).to_f32()
+    mix.sides[6 * frame + 3] += (x * lfe).to_f32()
+    // First order ACN / SN3D. X points ahead, Y left and Z up.
+    let az = deg * 0.017453292519943295
+    let el = point.elevation * 0.017453292519943295
+    let xy = x * std.f64.cos(el)
+    mix.sphere[4 * frame] += x.to_f32()
+    mix.sphere[4 * frame + 1] -= (xy * std.f64.sin(az)).to_f32()
+    mix.sphere[4 * frame + 2] += (x * std.f64.sin(el)).to_f32()
+    mix.sphere[4 * frame + 3] += (xy * std.f64.cos(az)).to_f32()
+}
+
+priv fn spatial_filter(mut mix: SpatialMix) {
+    // Two identical low-pass stages, each with a 100 Hz pole.
+    let alpha = 1.0 - std.f64.exp(-6.283185307179586 * 100.0 / 48000.0)
+    let first = 0.0
+    let second = 0.0
+    for i in 0..(mix.sides.len() / 6) {
+        let j = i * 6 + 3
+        first += alpha * (mix.sides[j].to_f64() - first)
+        second += alpha * (first - second)
+        mix.sides[j] = second.to_f32()
+    }
+}

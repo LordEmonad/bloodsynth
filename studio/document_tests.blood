@@ -1,0 +1,70 @@
+namespace studio
+
+test "gesture reload preserves Unicode, coincident events, pressure and the old user take" {
+    let s = initial()
+    record(mut s, 0.0)
+    record(mut s, 1.0)
+    s.take.name = "Previous"
+    choose(mut s, 0, 1.0)
+    let take = Take {}
+    take_record(mut take, 0.0, 0.0, 0.0, false)
+    take_force(mut take, 1.0, 0.0, 0.0, true, 0.25)
+    take_force(mut take, 1.0, 0.0, 0.0, true, 0.5)
+    take_force(mut take, 2.0, 0.0, 0.0, true, 1.0)
+    take_stop(mut take, 3.0)
+    take.name = "Lumière · 響き"
+    let .Some(restored) = decoded_take(encoded_take(take)) else { assert false; return }
+    adopt_take(mut s, move restored, 3.0)
+    assert s.take.name == "Lumière · 響き" && s.take.points.len() == 5
+    assert !s.take.playing && !s.take.recording && s.take.head == 0.0
+    jump(mut s, 1.5)
+    assert visible_gesture(s).pressure == 0.75
+    jump(mut s, 3.0)
+    assert visible_gesture(s).pressure == 0.0
+    undo(mut s, 4.0)
+    assert s.take.name == "Previous"
+    undo(mut s, 5.0)
+    assert s.take.name == "Lumière · 響き"
+}
+
+test "malformed or unbounded gesture input cannot enter the transport" {
+    assert !valid_title("../Test") && !valid_title("   ") && !valid_title("bad\nname")
+    assert decoded_take("{}") is .None
+    let t = Take {}
+    take_record(mut t, 0.0, 0.0, 0.0, true)
+    take_force(mut t, 1.0, 0.0, 0.0, true, 0.75)
+    take_stop(mut t, 2.0)
+    assert decoded_take(encoded_take(t)) is .Some(_)
+    t.points[0].at = 0.5
+    assert decoded_take(encoded_take(t)) is .None
+    t.points[0].at = 0.0
+    t.points[2].down = true
+    assert decoded_take(encoded_take(t)) is .None
+    t.points[2].down = false
+    t.points[1].at = 2.25
+    assert decoded_take(encoded_take(t)) is .None
+    t.points[1].at = 1.0
+    t.points[1].pressure = 1.25
+    assert decoded_take(encoded_take(t)) is .None
+    t.points[1].pressure = 0.0
+    t.points[1].x = 1.0
+    t.points[1].y = 1.0
+    assert decoded_take(encoded_take(t)) is .None
+    t.points[1].y = 0.0
+    t.points[2].at = 30.5
+    assert decoded_take(encoded_take(t)) is .None
+}
+
+test "the full point budget survives serialization and one extra point is refused" {
+    let t = Take {}
+    take_record(mut t, 0.0, 0.0, 0.0, true)
+    for i in 1..(TAKE_MAX_POINTS - 1) {
+        let u = i.to_f64() / 8192.0
+        take_force(mut t, u, u, -0.001, true, u)
+    }
+    assert t.points.len() == TAKE_MAX_POINTS && !t.recording
+    let json = encoded_take(t)
+    assert json.len() < FILE_LIMIT && decoded_take(json) is .Some(_)
+    t.points.push(Knot { at: 1.0, x: 0.0, y: 0.0, down: false })
+    assert decoded_take(encoded_take(t)) is .None
+}

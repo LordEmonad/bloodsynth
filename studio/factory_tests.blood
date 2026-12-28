@@ -1,0 +1,77 @@
+namespace studio
+
+test "Shape factory offers 51 named sounds with distinct valid drafts and stable pins" {
+    let s = session.Source.take(recipe_input())?
+    let .Some(input) = lab_input(s) else { assert false; return }
+    for model in 0..17 {
+        let p = patch(model)
+        assert p.schema == 2 && p.valid()
+        p.controls[0].name = "My motion"
+        p.controls[0].cc = 11
+        let before = std.json.encode(p.pin)
+        let prior = Vec.new<f32>()
+        for slot in 0..3 {
+            assert !factory_name(model, slot).is_empty()
+            assert p.factory(slot) && p.valid()
+            assert p.controls[0].name == "My motion" && p.controls[0].cc == 11
+            assert std.json.encode(p.pin) == before
+            let .Some(draft) = shape_render(input.view_of(), p, .Draft) else { assert false; return }
+            let (peak, rms) = levels(draft)
+            assert peak.is_finite() && rms > 0.0 && draft != prior
+            prior = move draft
+        }
+        assert !p.factory(3)
+        p.schema = 1
+        assert !p.factory(1) && p.valid()
+        p.schema = 3
+        assert !p.valid()
+    }
+}
+
+test "Shape keyboard edits the mask and effect, learns MIDI, adjusts limits, undoes and saves a reusable patch" {
+    let s = session.Source.take(recipe_input())?
+    let .Some(q) = lab_model(s, patch(9)) else { assert false; return }
+    let first = std.json.encode(q.p)
+    let id = shape_key(q, 21, 0)
+    assert id == 70
+    lab_change(mut q, id)
+    assert q.p.draft.model == 9 && std.json.encode(q.p) != first
+    lab_revert(mut q)
+    assert first == std.json.encode(q.p)
+    assert shape_key(q, 44, 0) == 39 && !shortcut_text().is_empty()
+    for code in [123u16, 125] {
+        let shift = shape_key(q, code, 0x20000)
+        lab_change(mut q, shift)
+    }
+    assert q.p.draft.fx.mask < 0.0 && q.p.draft.fx.frequency < 2400.0
+    assert shape_key(q, 125, 0x80000) == 37
+    q.fx_focus = true
+    q.fx_slot = 3
+    let value = dial(q.p.draft, 9)
+    lab_change(mut q, 32)
+    assert q.p.draft.fx.room > value
+    assert map_cc(mut q.p, 0, 11, 120)
+    lab_change(mut q, 78)
+    lab_change(mut q, 79)
+    assert q.p.controls[0].low == 0.05 && q.p.controls[0].high == 0.95
+    lab_change(mut q, 102)
+    assert q.p.controls[3].name == "Spread" && q.p.controls[0].cc == 11
+    assert load_patch(std.json.encode(q.p)).is_some()
+}
+
+test "transport watchdog drains final buffers and detects faults or stalled device" {
+    let watch = DeckWatch {}
+    let t = device.Progress { position: 0, length: 8, callbacks: 1 }
+    assert !deck_done(mut watch, t, 1.0)
+    assert deck_done(mut watch, t, 2.0)
+    t.callbacks = 5
+    t.position = 8
+    assert !deck_done(mut watch, t, 3.0)
+    t.callbacks = 6
+    assert !deck_done(mut watch, t, 3.1)
+    t.callbacks = 7
+    assert deck_done(mut watch, t, 3.2)
+    t.error = -1
+    t.position = 0
+    assert deck_done(mut watch, t, 3.3)
+}

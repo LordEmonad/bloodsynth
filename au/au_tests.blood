@@ -1,0 +1,136 @@
+namespace au
+
+priv fn description() -> u64 needs { Native, std.Unsafe } {
+    let ptr = Native.alloc(1, 24)
+    assert ptr != 0
+    let d = std.ffi.MutPtr.from_raw<u32>(ptr)
+    d.write(0x61756d75)
+    d.write_at(1, 0x4273796e)
+    d.write_at(2, 0x426c6461)
+    ptr
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded(p: u64, frames: u32, list: u64) -> i32 needs { Native, Host, std.Unsafe } {
+    draw(p, 0, 0, 0, frames, list)
+}
+
+test "AU factory validates identity, stream negotiation, live rate protection and reset" {
+    provide { Native, std.Unsafe } {
+        let d = description()
+        defer Native.free(d)
+        let p = factory(d)
+        assert p != 0 && get(p) != 0 && get(p + 24) == 0
+        std.ffi.MutPtr.from_raw<u32>(d).write_at(1, 0)
+        assert factory(d) == 0 && factory(0) == 0
+        assert midi(p, 0x90, 48, 88, 0) == -10867
+        assert set_parameter(p, 0, 0, 0, 3.0, 0) == 0
+        assert set_parameter(p, 8, 0, 0, 0.0, 0) == -10878
+        assert set_parameter(p, 1, 0, 0, 1.1, 0) == -66743
+        let hz = std.ffi.MutPtr.from_raw<f64>(d)
+        hz.write(8000.0)
+        assert set_property(p, 2, 2, 0, d, 8) == -10868
+        hz.write(96000.0)
+        assert set_property(p, 2, 2, 0, d, 8) == 0
+        assert initialize(p) == 0
+        hz.write(44100.0)
+        assert set_property(p, 2, 2, 0, d, 8) == -10849 && get(p + RATE) == 96000
+        assert get(p + APPLIED) == 3.0f32.to_bits().to_u64()
+        assert reset(p, 0, 0) == 0
+        assert uninitialize(p) == 0
+        assert close_unit(p) == 0
+    }
+}
+
+test "AU half-open MIDI and automation cross blocks, honor ties, panic on overflow and preserve guards" {
+    provide { Native, std.Unsafe } {
+        let d = description()
+        defer Native.free(d)
+        let p = factory(d)
+        assert p != 0
+        put(p + PLANAR, 0)
+        let out = Native.alloc(258, 4)
+        assert out != 0
+        defer Native.free(out)
+        let samples = std.ffi.MutPtr.from_raw<f32>(out)
+        samples.write(8.0)
+        samples.write_at(257, 9.0)
+        put(d, 1)
+        put(d + 8, (1024u64 << 32) | 2)
+        put(d + 16, out + 4)
+        assert initialize(p) == 0
+        assert midi(p, 0x91, 72, 98, 128) == 0
+        assert set_parameter(p, 6, 0, 0, 0.0, 128) == 0
+        assert set_parameter(p, 6, 0, 0, 0.7, 192) == 0
+        assert set_parameter(p, 6, 0, 0, 0.8, 192) == 0
+        assert midi(p, 0xb1, 74, 82, 130) == 0
+        provide { Host } {
+            assert guarded(p, 128, d) == 0
+            assert get(p + PENDING) == 5
+            for i in 1..257 { assert samples.read_at(i) == 0.0 }
+            assert guarded(p, 128, d) == 0
+            assert get(p + PENDING) == 0
+            assert get(p + APPLIED + 48) == 0.8f32.to_bits().to_u64()
+            for i in 1..129 { assert samples.read_at(i) == 0.0 }
+            let any = false
+            for i in 129..257 { if samples.read_at(i) != 0.0 { any = true } }
+            assert any
+        }
+        for _ in 0..SLOTS { assert midi(p, 0x91, 60, 99, 4) == 0 }
+        assert midi(p, 0x81, 72, 0, 0) == -10863
+        provide { Host } { assert guarded(p, 128, d) == 0 }
+        for i in 1..257 { assert samples.read_at(i) == 0.0 }
+        assert get(p + IN) == get(p + OUT)
+        assert render(p, 0, 0, 1, 128, d) == -10877
+        assert render(p, 0, 0, 0, 8193, d) == -10874
+        assert render(p, 0, 0, 0, 129, d) == -50
+        assert samples.read() == 8.0 && samples.read_at(257) == 9.0
+        assert close_unit(p) == 0
+    }
+}
+
+test "AU factory presets retain names beyond instance life and recall before the next note" {
+    provide { Native, std.Unsafe, CF, Presets } {
+        let d = description()
+        defer Native.free(d)
+        let p = factory(d)
+        assert p != 0 && initialize(p) == 0
+        let list = catalog()
+        assert list != 0 && Presets.count(list) == 12
+        defer CF.release(list)
+        for i in 0..12 {
+            let record = Presets.record(list, i.to_i64())
+            assert get(record) == i && get(record + 8) != 0
+            assert set_property(p, 36, 0, 0, record, 16) == 0
+            assert get(p + PARAMS) == (i / 3).to_f32().to_bits().to_u64()
+        }
+        assert midi(p, 0x90, 60, 110, 0) == 0
+        let events = [0u64; 512]
+        let reload = false
+        assert collect(p, mut events, mut reload) == 1 && reload
+        assert close_unit(p) == 0
+        assert get(Presets.record(list, 11)) == 11
+    }
+}
+
+test "AU state preserves all normalized parameters and rejects a foreign dictionary" {
+    provide { Native, std.Unsafe, CF } {
+        let d = description()
+        defer Native.free(d)
+        let p = factory(d)
+        assert p != 0
+        assert set_parameter(p, 5, 0, 0, 0.75, 0) == 0
+        let state = save_state(p)
+        assert state != 0
+        defer CF.release(state)
+        assert set_parameter(p, 5, 0, 0, 0.5, 0) == 0
+        let other = CF.key(0, c"broken", 0x08000100)
+        assert other != 0
+        defer CF.release(other)
+        assert !load_state(p, other)
+        assert get(p + PARAMS + 40) == 0.5f32.to_bits().to_u64()
+        assert load_state(p, state)
+        assert get(p + PARAMS + 40) == 0.75f32.to_bits().to_u64()
+        assert close_unit(p) == 0
+    }
+}

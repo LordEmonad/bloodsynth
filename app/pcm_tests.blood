@@ -1,0 +1,63 @@
+namespace bloodsynth
+
+// Three asymmetric frames with a single frame of lead, for file-only tests.
+priv fn input_wave() -> Vec<u8> {
+    let b: [u8; 56] = [
+        82,73,70,70,48,0,0,0,87,65,86,69,102,109,116,32,
+        16,0,0,0,1,0,2,0,128,187,0,0,0,238,2,0,4,0,16,0,
+        100,97,116,97,12,0,0,0,0,0,0,0,0,32,0,240,0,16,0,224
+    ]
+    let out = Vec.new<u8>()
+    for v in b { out.push(v) }
+    out
+}
+
+priv fn rejected(args: Vec<str>) -> bool needs { std.sys.Fs } {
+    let outcome: Option<Summary> = try pcm_command(args)
+    outcome.is_none()
+}
+
+test "CLI uses ordered edits and refuses to overwrite either input or existing print" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_pcm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = "${dir.path()}/stereo input.wav"
+        let print = "${dir.path()}/output.wav"
+        let raw = input_wave()
+        std.sys.Fs.write(input, raw)?
+        let command: Vec<str> = ["pcm", input.clone(), "--trim", "1", "3", "--reverse", "--pan", "-0.5",
+            "--bypass", "--undo", "--place", "129", "48000", "--origin", "0", "--tail", "17",
+            "--write", print.clone()]
+        let report = pcm_command(command)?
+        let .Some(cue) = report.placed else { assert false; return }
+        assert cue.attack == 129 && cue.start == 129 && cue.end == 131
+        assert report.input_frames == 3 && report.output_hz == 48000
+        let clip = pcm_read(print)?
+        assert clip.frames() == 148 && clip.attack() == .Some(129)
+        assert clip.sample(129).left == 0.125 && clip.sample(129).right == -0.125
+        assert clip.sample(130).left == 0.25 && clip.sample(130).right == -0.0625
+        let alias: Vec<str> = ["pcm", input.clone(), "--reverse", "--write", input.clone()]
+        assert rejected(alias)
+        assert rejected(command)
+        assert std.sys.Fs.read(input)? == raw
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+test "CLI rejects malformed flags and honors a native bypass after balance" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_native")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = "${dir.path()}/original.wav"
+        let copy = "${dir.path()}/copy.wav"
+        std.sys.Fs.write(input, input_wave())?
+        assert rejected(["pcm", input.clone(), "--undo"])
+        assert rejected(["pcm", input.clone(), "--trim", "4"])
+        assert rejected(["pcm", input.clone(), "--place", "1", "0"])
+        assert rejected(["pcm", input.clone(), "--origin", "-99"])
+        assert rejected(["pcm", input.clone(), "--native", "--pan", "0.5"])
+        let result = pcm_command(["pcm", input.clone(), "--native", "--pan", "0.5", "--bypass", "--write", copy.clone()])?
+        assert result.edit.pan == 0.5 && result.edit.bypass
+        assert std.sys.Fs.read(copy)? == std.sys.Fs.read(input)?
+    }
+}

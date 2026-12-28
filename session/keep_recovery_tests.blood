@@ -1,0 +1,88 @@
+namespace session
+
+test "stale complete stages recover as independent audio-only copies without deleting the original stage" {
+    provide { std.sys.Host } {
+        let root = scratch_archive()?
+        let first = pairs(48000)?.print_float(0)?
+        let second = pairs(48000)?.print_float(29)?
+        assert save_keep(root, demo_keep("first", 0), first.view_of())? == 1
+        let original = std.sys.Fs.read(keep_path(root, 1))?
+        let failed = demo_keep("pending", 1)
+        failed.source = "/private/tmp/never-open-this.wav"
+        let rec = save_record(failed, second.view_of())
+        assert (try commit_record(root, move rec, second.view_of(), .Synced)) is .Err(.Pending)
+        let pending = recover(root)?
+        assert pending.pending.len() == 1
+        let leaf = pending.pending[0]
+        let prior = std.sys.Fs.read(std.path.join(root, leaf))?
+        assert (try salvage_keep(root, "early", 1, leaf)) is .Err(.Stale)
+        assert trim_keep(root, "competing", 1, 1, 1, 3)? == 2
+        assert (try retry_pending(root, leaf)) is .Err(.Stale)
+        assert (try salvage_keep(root, "escape", 2, "../outside")) is .Err(.Missing)
+        assert salvage_keep(root, "copy", 2, leaf)? == 3
+        assert salvage_keep(root, "copy", 2, leaf)? == 3
+        let item = open_keep(root, 3)?
+        assert item.keep.log.is_empty() && item.keep.source.is_empty() && item.keep.start == failed.start
+        assert item.wav == second && verify_keep(item, second.view_of()) == .AudioOnly
+        assert open_keep(root, 1)?.first == 1 && open_keep(root, 1)?.end == 3
+        assert std.sys.Fs.read(keep_path(root, 1))? == original
+        assert std.sys.Fs.read(std.path.join(root, leaf))? == prior
+        assert recover(root)?.takes.len() == 2
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a torn stage or stale edit cannot be rescued as an unrelated sound" {
+    provide { std.sys.Host } {
+        let data = pairs(48000)?.print_float(0)?
+        for damaged in [true, false] {
+            let root = scratch_archive()?
+            assert save_keep(root, demo_keep("take", 0), data.view_of())? == 1
+            if damaged {
+                let rec = save_record(demo_keep("pending", 1), data.view_of())
+                assert (try commit_record(root, move rec, data.view_of(), .Partial)) is .Err(.DiskFull)
+            } else {
+                let rec = Record { operation: .Trim, keep: edit_key("uncommitted", 1), target: 1,
+                    first: 1, end: 4, audio: keep_hash([]) }
+                assert (try commit_record(root, move rec, [], .Synced)) is .Err(.Pending)
+            }
+            assert save_keep(root, demo_keep("next", 1), data.view_of())? == 2
+            let state = recover(root)?
+            let rejected = try salvage_keep(root, "rescue", 2, state.pending[0])
+            if damaged { assert rejected is .Err(.Corrupt) } else { assert rejected is .Err(.Unsupported) }
+            assert recover(root)?.revision == 2 && open_keep(root, 1)?.first == 0
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "relink checks the complete version before a verifier runs and rejects forged linked copies in recovery" {
+    provide { std.sys.Host } {
+        let root = scratch_archive()?
+        let s = pairs(44100)?
+        let wav = s.print_float(0)?
+        let link = std.path.join(root, "source.wav")
+        let source = s.print_native()?
+        let k = demo_keep("original", 0)
+        k.source = std.path.join(root, "missing.wav")
+        k.log = "sample/v1 {\"blake3\":\"${s.byte_version()}\"}"
+        assert save_keep(root, k, wav.view_of())? == 1
+        std.sys.Fs.write(link, wav)?
+        let wrong = try relink_keep(root, "different", 1, 1, link) { _ => .Verified }
+        assert wrong is .Err(.InvalidPrint)
+        std.sys.Fs.write(link, source)?
+        let revision = relink_keep(root, "ok", 1, 1, link) { o => verify_keep(o, wav.view_of()) }?
+        assert revision == 2
+        let relinked = open_keep(root, 2)?
+        assert relinked.keep.log == k.log && relinked.wav == wav
+        let duplicate = relinked.keep.clone()
+        duplicate.request_id = "tampered"
+        duplicate.expected = 2
+        duplicate.log.push(" ")
+        let fake = save_record(duplicate, wav.view_of())
+        fake.target = 1
+        assert (try commit_record(root, move fake, wav.view_of(), .None)) is .Err(.Invalid)
+        assert recover(root)?.revision == 2
+        std.sys.Fs.remove_tree(root)?
+    }
+}

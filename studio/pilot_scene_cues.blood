@@ -1,0 +1,176 @@
+namespace studio
+
+priv fn pilot_scene_index(sheet: FoleySheet, p: PilotStep) -> Option<u64> {
+    if p.text.is_empty() {
+        if p.index >= sheet.cues.len() { return .None }
+        return .Some(p.index)
+    }
+    for i in 0..sheet.cues.len() {
+        if sheet.cues[i].id == p.text {
+            if p.index != 0 && p.index != i { return .None }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pilot_scene_voice(mut c: SpotSound, sound: str) -> bool {
+    let .Some(n) = spot_type(sound) else { return false }
+    if !spot_generated(n) { return false }
+    c.sound = sound.clone()
+    c.body = ""
+    c.edge = ""
+    true
+}
+
+priv fn pilot_scene_parameter(mut c: SpotSound, key: str, x: f64, start: i64) -> bool {
+    match key {
+        "at" | "nudge" => {
+            if !pilot_scene_integer(x,-5760000.0,5760000.0) { return false }
+            let base = if key == "at" { start } else { c.at.samples() ?? return false }
+            c.at = session.Time { ticks: base + x.to_i64(), scale: 48000 }
+        }
+        "length" => {
+            if !pilot_scene_integer(x,128.0,1440000.0) { return false }
+            c.length = x.to_u64()
+        }
+        "gain" => { c.gain_db = x }
+        "pan" => { c.pan = x }
+        "pitch" => { c.pitch = x }
+        "color" => { c.color = x }
+        "force" => { c.force = x }
+        "seed" => {
+            if !pilot_scene_integer(x,0.0,9007199254740991.0) { return false }
+            c.seed = x.to_u64()
+        }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn pilot_scene_insert(mut d: CueDesk, p: PilotStep) -> bool {
+    if !valid_title(p.name) || p.name == "." || p.name == ".." || p.name.contains("\\") ||
+        p.values.len() > 8 || d.sheet.cues.len() >= 512 { return false }
+    let v = SpotSound { id: p.name.clone(), sound: "", at: session.Time { ticks: d.sheet.start, scale: 48000 } }
+    if p.op == "cue.copy" {
+        let .Some(i) = pilot_scene_index(d.sheet,p) else { return false }
+        v = d.sheet.cues[i].clone()
+        v.id = p.name.clone()
+        if !p.input.is_empty() && !pilot_scene_voice(mut v,p.input) { return false }
+        let inherited = for path in d.layout.paths {
+            if path.id == d.sheet.cues[i].id { break Option<GamePath>.Some(path.clone()) }
+        } else { Option<GamePath>.None }
+        if inherited is .Some(path) {
+            path.id = p.name.clone()
+            d.layout.paths.push(move path)
+        }
+    } else if !p.text.is_empty() || p.index != 0 || !pilot_scene_voice(mut v,p.input) { return false }
+    let parameters = ["at", "length", "gain", "pan", "pitch", "color", "force", "seed"]
+    for j in 0..p.values.len() {
+        if !pilot_scene_parameter(mut v,parameters[j],p.values[j],d.sheet.start) { return false }
+    }
+    d.selected = d.sheet.cues.len()
+    d.sheet.cues.push(move v)
+    true
+}
+
+// Links are copied from the active sheet only, never decoded from model text.
+// The same no-follow regular WAV checks as a real print run before adoption.
+priv fn pilot_scene_link(mut d: CueDesk, i: u64, a: Vec<f64>) -> bool needs { std.sys.Fs } {
+    if d.root.is_empty() || a.is_empty() || a.len() > 2 { return false }
+    let files = Vec.new<str>()
+    for x in a {
+        if !pilot_scene_integer(x,0.0,511.0) || x.to_u64() >= d.sheet.cues.len() { return false }
+        let src = d.sheet.cues[x.to_u64()]
+        let file = if files.len() == 1 && !src.edge.is_empty() { src.edge.clone() } else { src.body.clone() }
+        if !valid_title(file) || file.contains("\\") || file.starts_with(".") || (try spot_file(d.root,file)).is_err() { return false }
+        files.push(move file)
+    }
+    d.sheet.cues[i].body = files[0].clone()
+    d.sheet.cues[i].edge = if files.len() == 2 { files[1].clone() } else { "" }
+    d.sheet.cues[i].sound = if files.len() == 2 { "Kit impact" } else { "Sample" }
+    true
+}
+
+priv fn pilot_scene_sync(mut d: CueDesk, p: PilotStep, i: u64, w: Workspace) -> bool {
+    if !p.name.is_empty() && p.name != "all" { return false }
+    if p.input != "shape" && p.input != "source" && !p.input.is_empty() { return false }
+    let frame = if p.input == "source" { pilot_scene_frame(p,w.source) } else { pilot_scene_frame(p,w.field) }
+    let .Some(at) = frame else { return false }
+    let base = d.sheet.cues[i].at.samples() ?? return false
+    let delta = at - base
+    for j in 0..d.sheet.cues.len() {
+        if p.name == "all" || j == i {
+            let old = d.sheet.cues[j].at.samples() ?? return false
+            d.sheet.cues[j].at = session.Time { ticks: old + delta, scale: 48000 }
+        }
+    }
+    true
+}
+
+priv fn pilot_scene_space(mut d: CueDesk, i: u64, p: PilotStep) -> bool {
+    if !p.name.is_empty() || !p.input.is_empty() { return false }
+    let v = p.values
+    let path = spatial_default(d.sheet.cues[i])
+    let j = for k in 0..d.layout.paths.len() {
+        if d.layout.paths[k].id == path.id { break k }
+    } else { d.layout.paths.len() }
+    if j < d.layout.paths.len() { path = d.layout.paths.remove(j) ?? return false }
+    if p.op == "space.reset" { return v.is_empty() && p.value == 0.0 }
+    if p.op == "space.path" {
+        if v.len() != 7 || p.value != 0.0 { return false }
+        path.start = GamePoint { azimuth: v[0], elevation: v[1], meters: v[2] }
+        path.end = GamePoint { azimuth: v[3], elevation: v[4], meters: v[5] }
+        path.lfe = v[6]
+    } else if p.op == "space.lfe" && v.is_empty() {
+        path.lfe = p.value
+    } else { return false }
+    d.layout.paths.push(move path)
+    true
+}
+
+priv fn pilot_scene_cues(mut doc: LoadedStudio, p: PilotStep) -> bool needs { std.sys.Fs } {
+    let d = if doc.work.desks.session_cues is .Some(old) { old.clone() }
+        else { CueDesk { sheet: FoleySheet { frames: 192000, cues: [] } } }
+    if p.op == "cue.new" || p.op == "cue.range" {
+        if !pilot_scene_integer(p.value,128.0,5760000.0) { return false }
+        if p.op == "cue.new" {
+            d.layout = GameLayout {}
+            d.sheet = FoleySheet { frames: p.value.to_u64(), cues: [] }
+            d.head = 0
+        } else {
+            if !p.values.is_empty() || p.index != 0 || !p.input.is_empty() || !p.name.is_empty() || !p.text.is_empty() { return false }
+            d.sheet.frames = p.value.to_u64()
+            d.head = std.num.min(d.head,d.sheet.frames-1)
+        }
+    }
+    if p.op == "cue.add" || p.op == "cue.new" || p.op == "cue.copy" {
+        if p.op != "cue.new" && p.value != 0.0 { return false }
+        if !pilot_scene_insert(mut d,p) { return false }
+    } else if p.op != "cue.range" {
+        let .Some(i) = pilot_scene_index(d.sheet,p) else { return false }
+        d.selected = i
+        if p.op.starts_with("space.") {
+            if !pilot_scene_space(mut d,i,p) { return false }
+        } else if p.op == "cue.sync" {
+            if p.value != 0.0 || !pilot_scene_sync(mut d,p,i,doc.work) { return false }
+        } else if p.op == "cue.link" {
+            if !p.input.is_empty() || !p.name.is_empty() || p.value != 0.0 || !pilot_scene_link(mut d,i,p.values) { return false }
+        } else if p.op == "cue.remove" {
+            if d.sheet.cues.len() < 2 || !p.values.is_empty() || !p.input.is_empty() || !p.name.is_empty() || p.value != 0.0 { return false }
+            let _ = d.sheet.cues.remove(i) ?? return false
+            d.selected = std.num.min(i,d.sheet.cues.len()-1)
+            retain_layout(mut d)
+        } else if p.op == "cue.set" && p.values.is_empty() {
+            if p.name == "sound" {
+                if p.value != 0.0 || !pilot_scene_voice(mut d.sheet.cues[i],p.input) { return false }
+            } else {
+                let start = d.sheet.start
+                if !p.input.is_empty() || !pilot_scene_parameter(mut d.sheet.cues[i],p.name,p.value,start) { return false }
+            }
+        } else { return false }
+    }
+    let _ = game_layout(d.sheet,d.layout) ?? return false
+    doc.work.desks.session_cues = .Some(move d)
+    true
+}

@@ -1,0 +1,168 @@
+/// Native arm64 AudioComponentPlugInInterface. The first four words belong to
+/// AudioToolbox. Every other byte is owned by exactly one plug-in instance.
+namespace au
+
+priv extern service Native {
+    fn alloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn zero(p: u64, value: i32, n: u64) -> u64 = "memset"
+    fn load(p: u64, order: i32) -> u64 = "__atomic_load_8"
+    fn store(p: u64, value: u64, order: i32) = "__atomic_store_8"
+    fn swap(p: u64, value: u64, order: i32) -> u64 = "__atomic_exchange_8"
+    @c_symbol("bsau_open") fn open() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bsau_close") fn close() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bsau_lookup") fn lookup() -> std.ffi.CFn<fn(i16) -> u64>
+}
+
+priv const RATE: u64 = 40
+priv const MAXIMUM: u64 = 48
+priv const READY: u64 = 56
+priv const PLANAR: u64 = 64
+priv const OWNS: u64 = 72
+priv const OFFLINE: u64 = 80
+priv const ERROR: u64 = 88
+priv const HOST: u64 = 96
+priv const RECALL: u64 = 136
+priv const PARAMS: u64 = 144
+priv const APPLIED: u64 = 208
+priv const IN: u64 = 272
+priv const OUT: u64 = 280
+priv const PANIC: u64 = 288
+priv const WRITER: u64 = 296
+priv const SUBSCRIBERS: u64 = 320
+priv const EVENTS: u64 = 1024
+priv const SLOTS: u64 = 512
+priv const CAP: u64 = 8192
+priv const PENDING: u64 = EVENTS + 8 * SLOTS
+priv const LANE: u64 = PENDING + 16 + 8 * SLOTS
+priv const BANK: u64 = LANE + CAP * 8
+
+priv fn get(p: u64) -> u64 needs { Native } { Native.load(p, 2) }
+priv fn put(p: u64, v: u64) needs { Native } { Native.store(p, v, 3) }
+
+priv fn initial(i: u64) -> f32 {
+    let v: [f32; 8] = [0.0, 0.61, 0.64, 0.48, 0.37, 0.24, 0.85, 0.0]
+    v[i]
+}
+
+@export("BloodsynthAUFactory")
+pub fn factory(description: u64) -> u64 {
+    provide { Native, std.Unsafe } {
+        if description == 0 { return 0 }
+        let desc = std.ffi.Ptr.from_raw<u32>(description)
+        if desc.read() != 0x61756d75 || desc.read_at(1) != 0x4273796e || desc.read_at(2) != 0x426c6461 { return 0 }
+        let p = Native.alloc(1, BANK + std.mem.size_of<resonance.Synth>())
+        if p == 0 { return 0 }
+        put(p, Native.open().raw())
+        put(p + 8, Native.close().raw())
+        put(p + 16, Native.lookup().raw())
+        put(p + RATE, 48000)
+        put(p + MAXIMUM, 4096)
+        put(p + PLANAR, 1)
+        put(p + OWNS, 1)
+        put(p + PRESET, 1)
+        for i in 0..8 { put(p + PARAMS + i * 8, initial(i).to_bits().to_u64()) }
+        p
+    }
+}
+
+@c_fn("bsau_open")
+pub fn open_unit(p: u64, instance: u64) -> i32 {
+    provide { Native } { put(p + 32, instance); 0 }
+}
+
+@c_fn("bsau_close")
+pub fn close_unit(p: u64) -> i32 {
+    provide { Native, CF } {
+        if get(p + USER_NAME) != 0 { CF.release(get(p + USER_NAME)) }
+        Native.free(p)
+        0
+    }
+}
+
+priv extern service Methods {
+    @c_symbol("bsau_init") fn start() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bsau_uninit") fn stop() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bsau_info") fn info() -> std.ffi.CFn<fn(u64, u32, u32, u32, u64, u64) -> i32>
+    @c_symbol("bsau_get") fn read() -> std.ffi.CFn<fn(u64, u32, u32, u32, u64, u64) -> i32>
+    @c_symbol("bsau_set") fn write() -> std.ffi.CFn<fn(u64, u32, u32, u32, u64, u32) -> i32>
+    @c_symbol("bsau_param_read") fn value() -> std.ffi.CFn<fn(u64, u32, u32, u32, u64) -> i32>
+    @c_symbol("bsau_param_set") fn param() -> std.ffi.CFn<fn(u64, u32, u32, u32, f32, u32) -> i32>
+    @c_symbol("bsau_schedule") fn schedule() -> std.ffi.CFn<fn(u64, u64, u32) -> i32>
+    @c_symbol("bsau_reset") fn reset() -> std.ffi.CFn<fn(u64, u32, u32) -> i32>
+    @c_symbol("bsau_render") fn render() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>
+    @c_symbol("bsau_midi") fn midi() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32) -> i32>
+    @c_symbol("bsau_add") fn add() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+    @c_symbol("bsau_remove") fn remove() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>
+    @c_symbol("bsau_drop") fn drop() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+    @c_symbol("bsau_monitor") fn monitor() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bsau_detach") fn detach() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+}
+
+@c_fn("bsau_lookup")
+pub fn lookup(selector: i16) -> u64 {
+    provide { Methods } {
+        match selector {
+            1 => Methods.start().raw()
+            2 => Methods.stop().raw()
+            3 => Methods.info().raw()
+            4 => Methods.read().raw()
+            5 => Methods.write().raw()
+            6 => Methods.value().raw()
+            7 => Methods.param().raw()
+            9 => Methods.reset().raw()
+            10 => Methods.add().raw()
+            11 => Methods.remove().raw()
+            14 => Methods.render().raw()
+            15 => Methods.monitor().raw()
+            16 => Methods.detach().raw()
+            17 => Methods.schedule().raw()
+            18 => Methods.drop().raw()
+            257 => Methods.midi().raw()
+            _ => 0u64
+        }
+    }
+}
+
+@c_fn("bsau_init")
+pub fn initialize(p: u64) -> i32 {
+    provide { Native, std.Unsafe } {
+        if get(p + READY) == 0 {
+            std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK).write(resonance.Synth.new(get(p + RATE)))
+            for i in 0..8 { put(p + APPLIED + 8 * i, get(p + PARAMS + 8 * i)) }
+            put(p + OUT, get(p + IN))
+            put(p + PENDING, 0)
+            put(p + PANIC, 0)
+            put(p + RECALL, 0)
+            put(p + READY, 1)
+        }
+        0
+    }
+}
+
+@c_fn("bsau_uninit")
+pub fn uninitialize(p: u64) -> i32 {
+    provide { Native } { put(p + READY, 0); 0 }
+}
+
+@c_fn("bsau_reset", signal_safe)
+pub fn reset(p: u64, scope: u32, elem: u32) -> i32 {
+    reset_checked(p, scope, elem)
+}
+
+@c_fn("bsau_reset_checked")
+pub fn reset_checked(p: u64, scope: u32, elem: u32) -> i32 {
+    provide { Native, std.Unsafe } {
+        if scope > 2 || elem != 0 { return -10877 }
+        if get(p + READY) != 0 {
+            let bank = std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK)
+            let s = bank.read()
+            s.panic()
+            bank.write(move s)
+            put(p + OUT, get(p + IN))
+            put(p + PENDING, 0)
+            for i in 0..8 { put(p + APPLIED + 8 * i, get(p + PARAMS + 8 * i)) }
+        }
+        0
+    }
+}

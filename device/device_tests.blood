@@ -1,0 +1,105 @@
+namespace device
+
+test "Core Audio scalar query lengths and little-endian field order" {
+    let good = Reply { status: 0, bytes: 8 }
+    let bad = Reply { status: -50, bytes: 8 }
+    assert complete(good, 8)
+    assert !complete(bad, 8)
+    assert !complete(good, 4)
+    let v: [u64; 1] = [0xFFFF_FFFF_0000_0009u64]
+    assert word(v, 0) == 9
+    assert word(v, 1) == std.u32.MAX
+    assert !valid_rate(0.0) && !valid_rate(-1.0)
+    assert !valid_rate(std.f64.from_bits(0x7FF8_0000_0000_0000u64))
+}
+
+test "stereo float32 validation distinguishes packed and planar strides" {
+    let f: [u64; 5] = [0x40E7700000000000u64, 0x000000096C70636Du64, 0x100000008u64, 0x200000008u64, 32u64]
+    assert float_output(f)
+    f[1] = 0x000000296C70636Du64
+    assert !float_output(f)
+    f[2] = 0x100000004u64
+    f[3] = 0x200000004u64
+    assert float_output(f)
+    f[1] = 0x0000002C6C70636Du64
+    assert !float_output(f)
+    assert !float_output(f[0..4])
+}
+
+test "callback layout guards and null pointers return an error" {
+    assert std.mem.size_of<Counts>() <= 64
+    assert std.mem.size_of<Plane>() == 16
+    assert !supported(Plane { channels: 2, bytes: 1024, data: 0 }, 128)
+    assert !supported(Plane { channels: 2, bytes: 1024, data: 6 }, 128)
+    assert !supported(Plane { channels: 2, bytes: 1024, data: 8 }, LIMIT + 1)
+    assert !supported(Plane { channels: 2, bytes: 1024, data: 8 }, 0)
+    assert silent_render(.None, .None, .None, 0, 128, .None) == BAD_LAYOUT
+}
+
+test "clear real planar and interleaved spans without overwriting guard samples" {
+    provide { Output, std.Unsafe } {
+        let .Some(ctx) = Output.allocate(1, std.mem.size_of<Counts>()) else {
+            assert false
+            return
+        }
+        defer Output.release(ctx)
+        let .Some(list) = Output.allocate(1, 40) else {
+            assert false
+            return
+        }
+        defer Output.release(list)
+        let .Some(out) = Output.allocate(260, 4) else {
+            assert false
+            return
+        }
+        defer Output.release(out)
+        let .Some(flags) = Output.allocate(1, 4) else {
+            assert false
+            return
+        }
+        defer Output.release(flags)
+        let slot = std.ffi.MutPtr.from_raw<Counts>(ctx.raw())
+        let mark = std.ffi.MutPtr.from_raw<u32>(flags.raw())
+        let samples = std.ffi.MutPtr.from_raw<u32>(out.raw())
+        let length = std.ffi.MutPtr.from_raw<u32>(list.raw())
+        let planes = std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8)
+        slot.write(Counts {})
+        mark.write(2)
+        for i in 0..260 { samples.write_at(i, 7) }
+        length.write(2)
+        planes.write(Plane { channels: 1, bytes: 512, data: out.raw() + 4 })
+        planes.write_at(1, Plane { channels: 1, bytes: 511, data: out.raw() + 524 })
+        assert silent_render(.Some(ctx), .Some(mark), .None, 0, 128, .Some(list)) == BAD_LAYOUT
+        assert samples.read_at(1) == 7 && mark.read() == 2
+        planes.write_at(1, Plane { channels: 1, bytes: 512, data: out.raw() + 524 })
+        assert silent_render(.Some(ctx), .Some(mark), .None, 0, 128, .Some(list)) == 0
+        assert mark.read() == 18
+        for i in 0..260 {
+            let guard = i == 0 || i == 129 || i == 130 || i == 259
+            assert samples.read_at(i) == (if guard { 7u32 } else { 0u32 })
+            samples.write_at(i, 7)
+        }
+        length.write(1)
+        planes.write(Plane { channels: 2, bytes: 512, data: out.raw() + 4 })
+        assert silent_render(.Some(ctx), .None, .None, 0, 64, .Some(list)) == 0
+        for i in 1..129 { assert samples.read_at(i) == 0 }
+        assert samples.read() == 7 && samples.read_at(129) == 7
+        let result = slot.read()
+        assert result.worst_ns >= result.first_ns
+        assert result.calls == 2 && result.frames == 192 && result.rejected == 1
+        assert result.minimum == 64 && result.maximum == 128 && result.checked == 192
+    }
+}
+
+test "only an explicit silence request may start one to ten bounded cycles" {
+    let empty: Vec<str> = []
+    assert cycles(empty) == .Some(0u64)
+    assert cycles(["--silence"]) == .Some(1u64)
+    assert cycles(["--silence", "--cycles", "10"]) == .Some(10u64)
+    assert cycles(["--cycles", "1"]) is .None
+    assert cycles(["--silence", "--cycles", "0"]) is .None
+    assert cycles(["--silence", "--cycles", "11"]) is .None
+    assert cycles(["--silence", "--cycles", ""]) is .None
+    assert cycles(["--silence", "--cycles", "N"]) is .None
+    assert cycles(["--silence", "--cycles", "18446744073709551616"]) is .None
+}

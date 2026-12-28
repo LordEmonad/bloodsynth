@@ -1,0 +1,56 @@
+/// kAudioUnitProperty_ClassInfo is a property-list dictionary. Persist the
+/// exact float bits, never a voice, callback, queue or machine-specific pointer.
+namespace au
+
+priv extern service CF {
+    fn key(allocator: u64, name: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    fn release(ref: u64) = "CFRelease"
+    fn data(allocator: u64, @ptr data: [u8], length: i64) -> u64 = "CFDataCreate"
+    fn parse(allocator: u64, data: u64, options: u64, format: u64, error: u64) -> u64 = "CFPropertyListCreateWithData"
+    fn find(ref: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    fn type_id(ref: u64) -> u64 = "CFGetTypeID"
+    fn dict() -> u64 = "CFDictionaryGetTypeID"
+    fn number() -> u64 = "CFNumberGetTypeID"
+    fn integer(ref: u64, kind: i64, mut value: i64) -> u8 = "CFNumberGetValue"
+}
+
+priv fn save_state(p: u64) -> u64 needs { CF, Native } {
+    let text = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>"#
+    text.push("<key>name</key><string>Bloodsynth</string><key>version</key><integer>0</integer>")
+    text.push("<key>type</key><integer>${0x61756d75u32}</integer><key>subtype</key><integer>${0x4273796eu32}</integer>")
+    text.push("<key>manufacturer</key><integer>${0x426c6461u32}</integer>")
+    for i in 0..8 { text.push("<key>bs1.$i</key><integer>${get(p + PARAMS + 8 * i)}</integer>") }
+    text.push("</dict></plist>")
+    let data = CF.data(0, std.bytes.of_str(text), text.len().to_i64())
+    if data == 0 { return 0 }
+    defer CF.release(data)
+    CF.parse(0, data, 0, 0, 0)
+}
+
+priv fn read_integer(dict: u64, name: std.ffi.CStr) -> i64 needs { CF } {
+    let key = CF.key(0, name, 0x08000100)
+    if key == 0 { return -1 }
+    defer CF.release(key)
+    let ref = CF.find(dict, key)
+    let n = 0i64
+    if ref == 0 || CF.type_id(ref) != CF.number() || CF.integer(ref, 4, mut n) == 0 { return -1 }
+    n
+}
+
+priv fn load_state(p: u64, dict: u64) -> bool needs { CF, Native } {
+    if dict == 0 || CF.type_id(dict) != CF.dict() || read_integer(dict, c"type") != 0x61756d75 ||
+        read_integer(dict, c"subtype") != 0x4273796e || read_integer(dict, c"manufacturer") != 0x426c6461 { return false }
+    let bits = [0u64; 8]
+    let keys = [c"bs1.0", c"bs1.1", c"bs1.2", c"bs1.3", c"bs1.4", c"bs1.5", c"bs1.6", c"bs1.7"]
+    for i in 0..8 {
+        let n = read_integer(dict, keys[i])
+        if n < 0 || n > 0xFFFF_FFFF || !valid_parameter(i.to_u32(), std.f32.from_bits(n.to_u32())) { return false }
+        bits[i] = n.to_u64()
+    }
+    for i in 0..8 { put(p + PARAMS + 8 * i, bits[i]) }
+    put(p + PRESET, 0)
+    let old = Native.swap(p + USER_NAME, 0, 4)
+    if old != 0 { CF.release(old) }
+    put(p + RECALL, get(p + IN) + 1)
+    true
+}

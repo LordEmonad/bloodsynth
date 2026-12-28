@@ -1,0 +1,76 @@
+/// A starting point replaces only the draft voice. Keep the pin, current
+/// routing, macro assignments, gestures and modulation limits intact.
+namespace studio
+
+pub fn factory_name(model: u64, slot: u64) -> str {
+    if slot >= 3 || model > 50 { return "" }
+    if model >= 17 { return cinema_name(model, slot) }
+    if model == 0 { return match slot { 0 => "Close", 1 => "Behind glass", _ => "Long hall" } }
+    if model < 5 { return resonance.voice_name(model - 1, slot) }
+    resonance.world_preset_name(world_kind(model), slot)
+}
+
+priv fn dial_name(model: u64, i: u64) -> str {
+    if model >= 17 { return cinema_label(model, i) }
+    let generic = ["Color", "Motion", "Texture", "Tuning", "Air", "Blend"]
+    let keys = ["Color", "Motion", "Drive", "Spread", "Release", "Blend"]
+    let source = ["Dynamics", "Drive", "Wall", "Room", "Pitch", "Time"]
+    if model == 0 { return source[i].clone() }
+    if model <= 4 { return keys[i].clone() }
+    generic[i].clone()
+}
+
+priv fn macro_index(p: Patch, i: u64) -> u64 {
+    let id = p.draft.model
+    if id == 50 && i >= 2 && i < 6 { return i + 4 }
+    if (id == 43 || id == 48) && i < 3 { return if i == 2 { 9 } else { i + 6 } }
+    if (id == 47 || id == 49) && i > 0 && i < 4 { return if i == 3 { 9 } else { 8 - i } }
+    if p.schema == 2 && p.draft.model == 0 && i < 6 { i + 6 } else { i }
+}
+
+priv fn parameter(q: Lab) -> u64 {
+    if q.fx_focus { q.fx_slot + 6 } else { macro_index(q.p, q.select) }
+}
+
+priv fn select_model(mut p: Patch, model: u64) {
+    let was = p.draft.model
+    for i in 0..6 {
+        if p.schema == 2 && p.controls[i].name == dial_name(was, i) { p.controls[i].name = dial_name(model, i) }
+    }
+    p.draft.model = model
+    if model >= 17 && was != model { cinema_preset(mut p.draft, 0) }
+}
+
+pub fn Patch.factory(mut p: Patch, slot: u64) -> bool {
+    let id = p.draft.model
+    if p.schema != 2 || slot > 2 || id > 50 { return false }
+    let t = p.draft
+    if id >= 17 { cinema_preset(mut t, slot) }
+    else if id == 0 {
+        t.fx = if slot == 0 { engine.Shape { drive: 0.21, dynamics: 0.35 } }
+            else if slot == 1 { engine.Shape { occlusion: 0.78, room: 0.21, mask: -0.3, frequency: 3200.0 } }
+            else { engine.Shape { room: 0.76, dynamics: 0.18 } }
+        t.bypass = 0
+    } else if id <= 4 {
+        let v = resonance.voice_preset(id - 1, slot)
+        t.color = v.color
+        t.motion = v.motion
+        t.grain = v.drive
+        t.tuning = v.spread
+        t.air = v.release
+        t.blend = v.blend
+    } else {
+        let w = resonance.world_preset(world_kind(id), slot)
+        t.seed = w.seed
+        t.motion = w.motion
+        t.grain = w.grain
+        t.color = w.color
+        t.tuning = w.pitch
+        t.air = w.breath
+        t.blend = w.voice
+        t.answer = w.answer
+        t.protect = w.protect
+    }
+    p.draft = t
+    true
+}

@@ -1,0 +1,29 @@
+namespace engine
+
+test "schedule never banks idle time, drains stereo in order and detects cumulative starvation" {
+    for n in [64u64, 128] {
+        let x = [0.0f32; 256]
+        let r = Schedule.new(n)
+        assert !r.offer([], 0)
+        let a = std.perf.heap_allocs()
+        let c = std.perf.buffer_copies()
+        let energy = 0.0
+        for i in 0..(RESERVE / n * 4) {
+            x[0] = i.to_f32()
+            x[1] = -i.to_f32()
+            energy += 2.0 * i.to_f64() * i.to_f64()
+            assert r.offer(x[0..(2 * n)], if i == RESERVE / n * 2 { 70000000u64 } else { 1000u64 })
+            if i == RESERVE / n { assert r.energy == 0.0 }
+            if i == RESERVE / n + 1 { assert r.energy == 2.0 }
+        }
+        assert r.low < RESERVE - 3300 && r.low > RESERVE - 3600
+        assert r.finish() && r.energy == energy && r.drained == 4 * RESERVE
+        assert std.perf.heap_allocs() == a && std.perf.buffer_copies() == c
+        let q = Schedule.new(n)
+        for _ in 0..(RESERVE / n) { assert q.offer(x[0..(n * 2)], 0) }
+        assert q.offer(x[0..(n * 2)], 150000000)
+        assert q.missing == 0
+        assert q.offer(x[0..(n * 2)], 150000000)
+        assert !q.finish() && q.missing > 1900 && q.missing < 2200
+    }
+}

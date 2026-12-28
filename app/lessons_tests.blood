@@ -1,0 +1,97 @@
+namespace bloodsynth
+
+test "factory lessons regenerate every member, reject changed bytes, preserve existing work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_lessons")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/work"
+        lessons_pack(root, false)?
+        lessons_pack(root, true)?
+        assert std.sys.Fs.list(root)?.len() == 9
+        let last = ""
+        for i in 1..9 {
+            let l = lesson(i)
+            let folder = std.path.join(root, l.folder)
+            let text = std.sys.Fs.read_text("$folder/cues.json")?
+            let sheet = std.json.decode<LessonSheet>(text)?
+            let .Some(p) = studio.read_patch("$folder/design.json") else { assert false }
+            let .Some(start) = studio.read_patch("$folder/start.json") else { assert false }
+            assert start.draft.model == 0 && p.valid() && sheet.rate == 48000
+            assert sheet.source_frames > 0 && sheet.reference_frames >= sheet.source_frames
+            assert sheet.source_hash != last && sheet.source_hash != sheet.reference_hash
+            last = sheet.source_hash.clone()
+            let before = 0u64
+            for m in sheet.markers {
+                assert m.frame >= before && m.frame < sheet.source_frames
+                before = m.frame
+            }
+        }
+        let path = "$root/01-chair/design.json"
+        std.sys.write_text(path, "{}")?
+        let changed: Option<str> = try lessons_command(["lessons", "verify", root.clone()])
+        let existing: Option<str> = try lessons_command(["lessons", root.clone()])
+        assert changed.is_none() && existing.is_none()
+        assert std.sys.Fs.read_text(path)? == "{}"
+        let bad = "${tmp.path()}/invalid.json"
+        let dest = "${tmp.path()}/bad"
+        std.sys.write_text(bad, "{\"schema\":1}")?
+        let invalid: Option<str> = try lessons_command(["lessons", "render", bad.clone(), dest.clone()])
+        assert invalid.is_none()
+        assert !std.sys.Fs.exists(dest)?
+        std.sys.Fs.write(bad, Vec.filled<u8>(4097, 0))?
+        let large: Option<str> = try lessons_command(["lessons", "render", bad.clone(), dest.clone()])
+        assert large.is_none()
+        assert !std.sys.Fs.exists(dest)?
+    }
+}
+
+test "lesson revisions keep earlier heels, chair question, door hand and exact gap" {
+    let r = lesson(4).recipe
+    let steps = field_source(r)
+    r.cue = 83520
+    let later = field_source(r)
+    for i in 0..149760 { assert steps[i].to_bits() == later[i].to_bits() }
+    assert steps[149760] != later[149760]
+    let c = field_source(lesson(1).recipe)
+    let .Some(delta) = studio.shape_render(c.view_of(), lesson_patch(1), .Difference) else { assert false }
+    for i in 0..120000 { assert delta[i] == 0.0 }
+    let changed = false
+    for i in 120000..240000 { if delta[i] != 0.0 { changed = true } }
+    assert changed
+    let door = lesson(7).recipe
+    let normal = field_source(door)
+    door.cue -= 12000
+    let early = field_source(door)
+    for i in 0..36800 { assert normal[i] == early[i] }
+    let patch = lesson_patch(7)
+    let .Some(room) = studio.shape_render(early.view_of(), patch, .Difference) else { assert false }
+    let .Some(full) = studio.shape_render(early.view_of(), patch, .Draft) else { assert false }
+    assert full.len() == room.len() && room.len() > early.len()
+    for i in 0..room.len() {
+        let dry = if i < early.len() { early[i] } else { 0.0f32 }
+        assert (room[i] + dry - full[i]).abs() < 0.000001f32
+    }
+    let bed = field_source(lesson(8).recipe)
+    let .Some(gap) = studio.shape_render(bed.view_of(), lesson_patch(8), .Draft) else { assert false }
+    assert bed[138000] != 0.0
+    for i in 120000..158400 { assert gap[i] == 0.0 }
+}
+
+test "factory recipe bounds cover every focus, malformed inputs fail before deriving paths" {
+    for i in 1..9 {
+        let l = lesson(i)
+        let r = l.recipe
+        assert valid_recipe(r)
+        r.cue = l.first - 1
+        assert !valid_recipe(r)
+        r.cue = l.last + 1
+        assert !valid_recipe(r)
+        r.cue = l.last
+        assert valid_recipe(r)
+        r.seed = 0
+        assert !valid_recipe(r)
+        r.seed = 1
+        r.force = std.f64.from_bits(0x7FF8000000000000u64)
+        assert !valid_recipe(r)
+    }
+}

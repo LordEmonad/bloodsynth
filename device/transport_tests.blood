@@ -1,0 +1,85 @@
+namespace device
+
+test "transport repeats within a callback across irregular partitions and one-shot ends in silence" {
+    provide { Output, std.Unsafe } {
+        let signal = [0.21f32, -0.21f32, 0.12f32, -0.12f32, 0.08f32, -0.08f32]
+        for muted in [false, true] {
+            let .Some(c) = seed_transport(signal, 2, 128, true, muted) else { assert false }
+            defer Output.release(c)
+            let .Some(list) = Output.allocate(1, 24) else { assert false }
+            defer Output.release(list)
+            let .Some(out) = Output.allocate(258, 4) else { assert false }
+            defer Output.release(out)
+            let pcm = std.ffi.MutPtr.from_raw<f32>(out.raw())
+            pcm.write(9.0)
+            pcm.write_at(257, 9.0)
+            std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+            std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8).write(Plane { channels: 2, bytes: 1024, data: out.raw() + 4 })
+            assert transport_render(.Some(c), .None, .None, 0, 128, .Some(list)) == 0
+            for i in 1..257 { assert pcm.read_at(i) == 0.0 }
+            let n = 0u64
+            let allocs = std.perf.heap_allocs()
+            let copies = std.perf.buffer_copies()
+            for frames in [1u32, 7, 64, 3, 128, 63, 1] {
+                std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8).write(Plane { channels: 2, bytes: frames * 8, data: out.raw() + 4 })
+                assert transport_render(.Some(c), .None, .None, 0, frames, .Some(list)) == 0
+                for i in 0..(frames.to_u64() * 2) {
+                    let v = if muted { 0.0f32 } else { signal[(2 * n + i) % 6] }
+                    assert pcm.read_at(i + 1) == v
+                }
+                n += frames.to_u64()
+                assert take_word(c.raw(), DELIVERED) == n
+                assert take_word(c.raw(), WRAPS) == n / 3
+                assert take_word(c.raw(), RETIRED) == n % 3
+                assert take_word(c.raw(), PLAYHEAD) == ((n / 3) << 24) | (n % 3)
+            }
+            std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8).write(Plane { channels: 2, bytes: 1024, data: out.raw() + 4 })
+            put_word(c.raw(), CONTROL, 0)
+            assert transport_render(.Some(c), .None, .None, 0, 128, .Some(list)) == 0
+            assert take_word(c.raw(), RETIRED) == 3
+            for i in 7..257 { assert pcm.read_at(i) == 0.0 }
+            assert pcm.read() == 9.0 && pcm.read_at(257) == 9.0
+            assert std.perf.heap_allocs() == allocs && std.perf.buffer_copies() == copies
+        }
+    }
+}
+
+test "editable loops crossfade through the old seam and shortened one-shots reach their final sample" {
+    provide { Output, std.Unsafe } {
+        let .Some(list) = Output.allocate(1, 24) else { assert false }
+        defer Output.release(list)
+        let .Some(out) = Output.allocate(10, 4) else { assert false }
+        defer Output.release(out)
+        let pcm = std.ffi.MutPtr.from_raw<f32>(out.raw())
+        pcm.write(8.0)
+        pcm.write_at(9, 8.0)
+        std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+        let plane = std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8)
+        plane.write(Plane { channels: 2, bytes: 32, data: out.raw() + 4 })
+        let signal = [0.125f32; 10]
+        let .Some(c) = seed_transport(signal, 2, 4, true, false, true) else { assert false }
+        defer Output.release(c)
+        let t = Transport { context: .Some(c), frames: 5 }
+        for _ in 0..2 { assert transport_render(.Some(c), .None, .None, 0, 4, .Some(list)) == 0 }
+        assert t.progress().position == 4
+        assert t.replace_print([-0.125f32; 10], false)
+        let allocations = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        assert transport_render(.Some(c), .None, .None, 0, 4, .Some(list)) == 0
+        assert std.perf.heap_allocs() == allocations && std.perf.buffer_copies() == copies
+        assert t.progress().position == 3 && t.progress().wraps == 1 && !t.pending()
+        assert pcm.read_at(1) == 0.0625 && pcm.read_at(3) == 0.0
+        assert pcm.read_at(5) == -0.0625 && pcm.read_at(7) == -0.125
+        t.repeat(false)
+        assert t.replace_print([0.25f32, -0.25], true)
+        assert transport_render(.Some(c), .None, .None, 0, 4, .Some(list)) == 0
+        assert pcm.read_at(1) == 0.25 && pcm.read_at(2) == -0.25
+        for i in 3..9 { assert pcm.read_at(i) == 0.0 }
+        assert t.progress().position == 1 && t.progress().length == 1
+        t.repeat(true)
+        assert transport_render(.Some(c), .None, .None, 0, 4, .Some(list)) == 0
+        for i in 0..4 { assert pcm.read_at(1+2*i) == 0.25 && pcm.read_at(2+2*i) == -0.25 }
+        assert t.progress().position == 0 && t.progress().wraps == 6
+        assert pcm.read() == 8.0 && pcm.read_at(9) == 8.0
+    }
+}

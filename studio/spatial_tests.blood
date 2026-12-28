@@ -1,0 +1,69 @@
+namespace studio
+
+test "Space keeps the emitting layer selected, unwraps the rear seam and groups a drag into one undo" {
+    let d = cue_model()
+    let s = SpatialDesk { plan: game_layout(d.sheet, d.layout)? }
+    let l = layout(960.0, 640.0, false)
+    let b = orbit_box(l, 16)
+    let a = s.plan.paths[0].start
+    orbit_press(l, orbit_xy(b, a, 10.0), 16, mut s, mut d)
+    assert !s.ending && s.edits == 0
+    for az in [175.0f64, 179.0, -179.0, -170.0] {
+        orbit_drag(l, orbit_xy(b, GamePoint { azimuth: az, meters: 2.0 }, 10.0), mut s, mut d)
+    }
+    assert (s.plan.paths[0].start.azimuth - 190.0).abs() < 0.0001
+    assert (s.plan.paths[0].start.meters - 2.0).abs() < 0.0001
+    assert s.plan.paths[0].start.elevation == a.elevation
+    assert s.edits == 1 && d.undo.len() == 1
+    orbit_action(mut s, mut d, 7)
+    assert d.selected == 1
+    orbit_action(mut s, mut d, 5)
+    assert d.selected == 0 && d.layout.paths.is_empty()
+    assert s.plan.paths[0].start == a
+}
+
+test "Space sliders, presets and click targets remain distinct at minimum and launch sizes" {
+    let d = cue_model()
+    let s = SpatialDesk { plan: game_layout(d.sheet, d.layout)? }
+    for l in [layout(960.0, 640.0, false), layout(1320.0, 824.0, false)] {
+        for id in 1..37 {
+            let b = orbit_box(l, id)
+            if b.w > 0.0 { assert orbit_hit(l, middle(b)) == id }
+        }
+        orbit_action(mut s, mut d, 9)
+        for id in 20..24 {
+            let b = orbit_box(l, id)
+            orbit_press(l, Pair { x: b.x + b.w * 0.75, y: middle(b).y }, id, mut s, mut d)
+        }
+        assert s.plan.paths[0].end.elevation == 45.0 && s.plan.paths[0].lfe == 0.75
+        orbit_action(mut s, mut d, 12)
+        assert s.plan.paths[0].start == s.plan.paths[0].end
+        orbit_action(mut s, mut d, 14)
+        assert s.plan.paths[0].end.azimuth - s.plan.paths[0].start.azimuth == 360.0
+        orbit_action(mut s, mut d, 10)
+        assert s.plan.paths[0].end.azimuth - s.plan.paths[0].start.azimuth == -360.0
+        assert std.json.encode(game_layout(d.sheet, d.layout)?) == std.json.encode(s.plan)
+    }
+}
+
+test "Space loads by stable layer ID, rejects stale trajectories and restores the prior layout" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_space")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = std.path.join(temp.path(), "Layout.json")
+        let d = cue_model()
+        let s = SpatialDesk { plan: game_layout(d.sheet, d.layout)? }
+        orbit_action(mut s, mut d, 13)
+        let before = std.json.encode(s.plan)
+        std.sys.write_text(file, before)?
+        orbit_action(mut s, mut d, 11)
+        let original = std.json.encode(s.plan)
+        assert orbit_read(file, mut s, mut d) && std.json.encode(s.plan) == before
+        let other = s.plan.clone()
+        other.paths[0].id = "removed"
+        std.sys.write_text(file, std.json.encode(other))?
+        assert !orbit_read(file, mut s, mut d) && std.json.encode(s.plan) == before
+        orbit_action(mut s, mut d, 5)
+        assert std.json.encode(s.plan) == original
+    }
+}

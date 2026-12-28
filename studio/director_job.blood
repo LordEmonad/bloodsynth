@@ -1,0 +1,103 @@
+/// The standalone binary is its own helper. No shell, imported executable,
+/// network request by default, or sample processing on the device callback.
+namespace studio
+
+priv struct DirectionJob {
+    task: Id
+    dir: str
+    start: f64
+    cancel: bool = false
+}
+
+priv fn dir_write(dir: str, name: str, text: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    shot_save_file(std.path.join(dir, name), bytes.view_of())
+}
+
+priv fn dir_audio(dir: str, name: str, samples: Vec<f32>) -> bool needs { std.sys.Fs } {
+    if samples.is_empty() { return true }
+    let wav = resonance.stereo_wave(samples.view_of(), 48000) ?? return false
+    shot_save_file(std.path.join(dir, name), wav.view_of())
+}
+
+pub fn director_write(dir: str, result: Directed, include_original: bool) -> bool needs { std.sys.Fs } {
+    if !dir_write(dir, "Cues.json", std.json.encode_pretty(result.sheet)) { return false }
+    if !dir_audio(dir, "Take.wav", result.samples) { return false }
+    if include_original && !dir_audio(dir, "Original.wav", result.original) { return false }
+    dir_write(dir, "Review.json", std.json.encode_pretty(result.info))
+}
+
+pub fn is_direction_job(arg: str) -> bool {
+    arg.starts_with("--director-local=") || arg.starts_with("--director-send=")
+}
+
+pub fn direction_worker(arg: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, Kit } {
+    if !is_direction_job(arg) { return 2 }
+    let model = arg.starts_with("--director-send=")
+    let offset = if model { 16u64 } else { 17u64 }
+    let dir = arg[offset..arg.len()].clone()
+    if !dir.starts_with("/private/tmp/bloodsynth-director-") || dir.len() > 128 ||
+        std.path.normalize(dir) != dir || (std.path.parent(dir) ?? "") != "/private/tmp" { return 2 }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/Request.json", 2097152) ?? return 2
+    let text = bytes.to_str() ?? return 2
+    let r = std.json.decode<Direction>(text) ?? return 2
+    if r.mode == "project" { return pilot_worker(dir,model) }
+    if r.mode == "providers" || r.mode == "connect" {
+        if model || r.model || !r.provider.is_empty() || !r.selection.is_empty() { return 2 }
+        let data = if r.mode == "providers" { director_accounts() } else { std.json.encode(Accounts { note: account_open(r.brief) }) }
+        return if dir_write(dir, "Accounts.json", data) { 0u8 } else { 1u8 }
+    }
+    if model != (r.model || !r.provider.is_empty()) { return 2 }
+    let out = direct(r)
+    if director_write(dir, out, true) { 0u8 } else { 1u8 }
+}
+
+priv fn job_start(r: Direction, now: f64) -> Option<DirectionJob> needs { Kit, std.sys.Fs } {
+    job_spawn(r,now,[], "")
+}
+
+priv fn job_spawn(r: Direction, now: f64, project: [u8], request: str) -> Option<DirectionJob> needs { Kit, std.sys.Fs } {
+    let .Some(url) = Kit.director_exe(Kit.director_bundle(Kit.director_bundle_class())) else { return .None }
+    let .Some(task) = Kit.object_init(Kit.alloc(Kit.director_task())) else { return .None }
+    let started = false
+    defer { if !started { Kit.release(task) } }
+    let (pid, tag) = std.sys.Fs.temp_seed("director")
+    let dir = "/private/tmp/bloodsynth-director-$pid-$tag"
+    std.sys.Fs.create_dir_mode(dir, 448u32) ?? return .None
+    defer { if !started { let _ = try std.sys.Fs.remove_tree(dir) } }
+    if r.mode == "project" && (project.len == 0 || !shot_save_file("$dir/Base.bloodstudio",project) || !dir_write(dir,"Direction.json",request)) { return .None }
+    if !dir_write(dir, "Request.json", std.json.encode(r)) { return .None }
+    let arg = if r.model || !r.provider.is_empty() { "--director-send=$dir" } else { "--director-local=$dir" }
+    Kit.director_url(task, url)
+    Kit.director_args(task, Kit.array_one(Kit.array_class(), text_id(arg)))
+    if !Kit.director_launch(task, .None) { return .None }
+    started = true
+    .Some(DirectionJob { task, dir: dir.clone(), start: now })
+}
+
+priv fn job_cleanup(job: DirectionJob) needs { Kit, std.sys.Fs } {
+    if Kit.director_running(job.task) { Kit.director_stop(job.task) }
+    Kit.release(job.task)
+    std.sys.Fs.remove_tree(job.dir) ?? return
+}
+
+priv fn job_audio(path: str, frames: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if frames == 0 { return .Some([]) }
+    if frames > 6000000 { return .None }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 8 * frames + 256) ?? return .None
+    let b = cinema.decode_wav(raw.view_of()) ?? return .None
+    if b.frames() != frames || !b.all_finite() || b.sample_rate != 48000 { return .None }
+    .Some(move b.samples)
+}
+
+priv fn job_read(dir: str) -> Option<Directed> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/Review.json", 1048576) ?? return .None
+    let raw = bytes.to_str() ?? return .None
+    let info = std.json.decode<DirectionReport>(raw) ?? return .None
+    let .Some(sheet) = director_snapshot("$dir/Cues.json") else { return .None }
+    let .Some(original) = job_audio("$dir/Original.wav", info.original.frames) else { return .None }
+    let count = if info.action == "critique" { 0u64 } else { info.after.frames }
+    let .Some(samples) = job_audio("$dir/Take.wav", count) else { return .None }
+    if count != 0 && count != sheet.frames { return .None }
+    .Some(Directed { info: move info, sheet: move sheet, original: move original, samples: move samples })
+}

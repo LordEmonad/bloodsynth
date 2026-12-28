@@ -1,0 +1,359 @@
+namespace studio
+
+priv fn geometry(win: Id, focus: bool) -> Layout needs { Kit } {
+    let b = Kit.view_bounds(Kit.content(win))
+    layout(std.num.max(MIN_W, b.w), std.num.max(MIN_H, b.h), focus)
+}
+
+priv fn cursor(s: Studio) needs { Kit } {
+    let k = Kit.cursor_class()
+    let h = if s.captured == .None { s.v.hover } else { s.captured }
+    let pointer = match h {
+        .None => Kit.arrow(k)
+        .Surface => Kit.cross(k)
+        .Seek | .AxisX | .AxisY | .Radius => Kit.horizontal(k)
+        .Tension | .Decay => Kit.vertical(k)
+        .Size | .Trail | .Grip | .Grain | .Support => Kit.horizontal(k)
+        .Pickup => Kit.cross(k)
+        .Own if !has_take(s) => Kit.arrow(k)
+        .Undo if s.previous.points.is_empty() => Kit.arrow(k)
+        .Compare | .Export if s.take.recording => Kit.arrow(k)
+        _ => Kit.hand(k)
+    }
+    Kit.use_cursor(if s.help { Kit.arrow(k) } else { pointer })
+}
+
+priv fn events(app: Id, win: Id, panel: Panels, smoke: bool) needs { Kit, device.Output, std.sys.Stdio, std.sys.Fs, std.sys.Env, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe } {
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let date = Kit.date_class()
+    let info = Kit.process(Kit.process_class())
+    let start = Kit.uptime(info)
+    let s = initial()
+    s.reduced = Kit.reduce_motion(Kit.workspace(Kit.workspace_class()))
+    let cache = Cache {}
+    let source: Option<session.Source> = .None
+    let draft: Option<Draft> = .None
+    let live = device.Live.new()
+    defer live.close()
+    let work = Workspace {}
+    let book = StudioBook {}
+    let queue = BounceQueue {}
+    defer queue_close(mut queue)
+    if !smoke { project_start(mut book,mut s,work,source) }
+    let mon = Monitor {}
+    let dirty = true
+    let previous = start - 1.0
+    let focused = Kit.key_window(win)
+    loop {
+        while Kit.visible(win) || Kit.minimized(win) {
+            let pool = Kit.pool()
+            defer Kit.drain(pool)
+            let now = Kit.uptime(info)
+            if !smoke && queue_tick(mut queue,mut s) { dirty = true }
+            if !smoke && book.due > 0.0 && now >= book.due && !s.take.recording && !s.take.playing &&
+                !pressed(s.g) && s.captured == .None && Kit.editor(panel.name) is .None {
+                let _ = project_checkpoint(mut book,mut s,work,source)
+                dirty = true
+            }
+            if pending_file(panel.overlay, mut s, now) {
+                book.due = now + 0.5
+                if Kit.editor(panel.name) is .Some(_) { finish_name(win, panel.name, mut s, true) }
+                dirty = true
+            }
+            let current = geometry(win, s.focus)
+            let scale = Kit.scale(win)
+            let resized = !cache.ready || current.w != cache.w || current.h != cache.h || scale != cache.scale
+            if resized && cache.ready { cancel_capture(mut s, now) }
+            if focused && !Kit.key_window(win) { lost_focus(mut s, now); dirty = true }
+            focused = Kit.key_window(win)
+            if finger_sync(panel.overlay, mut s, current, !smoke && focused && Kit.editor(panel.name) is .None, now) {
+                dirty = true
+                if !smoke && s.sound { update_audio(mut live, mut mon, mut s) }
+            }
+            if lesson_tick(mut s, now) { dirty = true }
+            let active = animating(s, now)
+            if !smoke && s.sound && !active {
+                update_audio(mut live, mut mon, mut s)
+                if !s.sound { dirty = true }
+            }
+            if s.armed && (!s.sound || !live.active()) {
+                s.armed = false
+                s.dimmed = false
+                s.revision += 1
+                dirty = true
+            }
+            if dirty || active || cache.path_live || resized {
+                if now - previous >= 0.0155 || resized || !active {
+                    advance(mut s, now)
+                    if !smoke && s.sound { update_audio(mut live, mut mon, mut s) }
+                    if !smoke && dirty && focused && Kit.editor(panel.name) is .None { cursor(s) }
+                    if s.launcher && !book.pages.is_empty() {
+                        let page = book.pages[book.active]
+                        let label = orbit_caption(page.title)
+                        let star = if project_dirty(page) { " *" } else { "" }
+                        s.project_label = "${book.active+1}/${book.pages.len()}    $label$star"
+                        Kit.title(win,text_id("Bloodsynth · ${page.title}$star"))
+                    }
+                    display(panel, mut cache, current, s, now, scale)
+                    Kit.update(app)
+                    dirty = false
+                    previous = now
+                }
+            }
+            if smoke && now - start > 0.32 { break }
+            let wait = if dirty || active || cache.path_live { std.num.max(0.0002, 0.016 - (Kit.uptime(info) - previous)) } else { 0.10 }
+            let next = Kit.next(app, std.u64.MAX, Kit.after(date, wait), mode, true)
+            if next is .Some(e) {
+                let kind = Kit.event_type(e)
+                if kind == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { break }
+                let stamp = Kit.stamp(e)
+                let before = Kit.uptime(info)
+                let at = if stamp >= start && stamp <= before { stamp } else { before }
+                if (Kit.event_window(e) ?? Id { raw: 0 }).raw == win.raw && (finger_mouse(e, mut s, current, at) || route_window(e, win, panel.name, mut s, current, at)) {
+                    if !smoke && (kind == 2 || kind == 10 || kind == 11) { book.due = now + 0.8 }
+                    if (s.document == 10 || s.document == 21) && !smoke {
+                        let fx = s.document == 21
+                        s.document = 0
+                        lost_focus(mut s,at)
+                        s.silences += 1
+                        update_audio(mut live,mut mon,mut s)
+                        Kit.hidden(panel.name,true)
+                        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+                        if fx {
+                            if !finish_window(app,win,s,mut work,source) { break }
+                        } else if !dna_window(app,win,mut work.dna) { break }
+                        book.due = now
+                        cache.ready = false
+                    } else if s.document == 19 && !smoke {
+                        s.document = 0
+                        if project_checkpoint(mut book,mut s,work,source) { s.notice = queue_print(mut queue,book.pages[book.active]) }
+                    } else if s.document == 23 && !smoke {
+                        s.document = 0
+                        work.desks.project_ai = true
+                    } else if s.document == 22 && !smoke {
+                        s.document = 0
+                        if book.recovery.is_empty() || (try std.sys.Fs.make_dir_all(book.recovery)).is_err() ||
+                            !Kit.show_bounces(Kit.workspace(Kit.workspace_class()),Kit.location_url(Kit.url_class(),text_id(book.recovery))) {
+                            s.notice = "Cannot show Recovery folder"
+                        }
+                    } else if s.document == 20 && !smoke {
+                        s.document = 0
+                        if !queue_root(mut queue) || !Kit.show_bounces(Kit.workspace(Kit.workspace_class()),Kit.location_url(Kit.url_class(),text_id(queue.root))) {
+                            s.notice = "Cannot show Bounces folder"
+                        }
+                    } else if s.document >= 11 && !smoke {
+                        let id = s.document
+                        s.document = 0
+                        lost_focus(mut s,at)
+                        s.silences += 1
+                        update_audio(mut live,mut mon,mut s)
+                        if project_command(id,mut book,mut s,mut work,mut source) {
+                            live.close()
+                            mon = Monitor {}
+                            s.pending = draft.is_some()
+                        }
+                        cache.ready = false
+                    } else if s.document != 0 && !smoke {
+                        update_audio(mut live, mut mon, mut s)
+                        let save = s.document == 1
+                        s.document = 0
+                        file_panel(mut s, save, at)
+                    } else if s.keeping && !smoke {
+                        s.keeping = false
+                        let shelf = make_shelf()
+                        if draft.is_none() && live.active() && s.armed {
+                            draft = reserve_phrase(live, mut shelf, s.mode)
+                        }
+                        if !shelf.ready { refresh_shelf(mut shelf) }
+                        lost_focus(mut s, at)
+                        s.silences += 1
+                        update_audio(mut live, mut mon, mut s)
+                        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+                        Kit.hidden(panel.name, true)
+                        if !keep_window(app, win, mut s, mut live, mut draft, mut shelf, mut work) { break }
+                        s.pending = draft.is_some()
+                        s.armed = live.active() && live.history().armed
+                        s.sound = live.active()
+                        if !s.sound { s.dimmed = false }
+                        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+                        cache.ready = false
+                    } else if s.shaping && !smoke {
+                        let first = if s.directing { 88u64 } else { s.destination }
+                        s.destination = 0
+                        s.directing = false
+                        s.shaping = false
+                        lost_focus(mut s, at)
+                        s.silences += 1
+                        update_audio(mut live, mut mon, mut s)
+                        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+                        Kit.hidden(panel.name, true)
+                        s.pcm24 = false
+                        if render_take(s) is .Some(wav) {
+                            if (try session.Source.take(move wav)) is .Ok(clip) {
+                                if !shape_window(app, win, clip, false, mut work.field, mut work.desks, first) { break }
+                            }
+                        } else { s.notice = "Unable to render this gesture" }
+                        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+                        cache.ready = false
+                    } else if s.sourcing && !smoke {
+                        s.sourcing = false
+                        lost_focus(mut s, at)
+                        s.silences += 1
+                        update_audio(mut live, mut mon, mut s)
+                        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+                        Kit.hidden(panel.name, true)
+                        if !source_editor(app, win, mut source, s.mode, mut work) { break }
+                        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+                        cache.ready = false
+                    } else if s.comparing && !smoke {
+                        s.comparing = false
+                        lost_focus(mut s, at)
+                        update_audio(mut live, mut mon, mut s)
+                        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+                        Kit.hidden(panel.name, true)
+                        if !listen(app, win, s.mode, audition_fit(s)) { break }
+                        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+                        cache.ready = false
+                    } else if s.exporting && !smoke {
+                        s.exporting = false
+                        lost_focus(mut s, at)
+                        update_audio(mut live, mut mon, mut s)
+                        s.saved = export_take(s)
+                    } else if !smoke { update_audio(mut live, mut mon, mut s) }
+                    if work.desks.project_ai && !smoke {
+                        work.desks.project_ai = false
+                        lost_focus(mut s,at)
+                        s.silences += 1
+                        update_audio(mut live,mut mon,mut s)
+                        Kit.hidden(panel.name,true)
+                        if project_checkpoint(mut book,mut s,work,source) {
+                            live.close()
+                            mon = Monitor {}
+                            s.sound = false
+                            s.armed = false
+                            if !pilot_window(app,win,mut book,mut s,mut work,mut source,mut queue) { break }
+                            s.pending = draft.is_some()
+                        }
+                        cache.ready = false
+                    }
+                    dirty = true
+                } else { Kit.dispatch(app, e) }
+            }
+        }
+        if smoke { break }
+        lost_focus(mut s, Kit.uptime(info))
+        if s.sound { update_audio(mut live, mut mon, mut s) }
+        let ok = project_checkpoint(mut book,mut s,work,source)
+        let pending = pending_edits(s,work,draft.is_some())
+        if ok && !book.pages.is_empty() {
+            let changed = project_changed(book)
+            pending = if draft.is_some() { "Reserved phrase  ·  K" } else { "" }
+            if !changed.is_empty() { pending.push("\nProjects  ·  $changed   (⇧⌘S to save)") }
+        } else { pending.push("\nProject checkpoint unavailable. Save your edits before quitting.") }
+        if !queue.pending.is_empty() { pending.push("\n${queue.pending.len()} queued renders. Snapshots are in Bounces.") }
+        if pending.is_empty() || confirm_loss("Quit with unsaved work?\n\n$pending\n\nCancel to return and save. Temporary auditions will also close.", "Discard and quit") { break }
+        if !Kit.visible(win) { Kit.front(win, app) }
+        cache.ready = false
+        dirty = true
+    }
+}
+
+pub fn run(smoke: bool) -> u8 needs { std.sys.Stdio, Kit, device.Output, std.sys.Fs, std.sys.Env, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe } {
+    launch_field(smoke, false)
+}
+
+pub fn director_check() -> u8 needs { std.sys.Stdio, Kit, device.Output, std.sys.Fs, std.sys.Env, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe } {
+    launch_field(true, true)
+}
+
+// macOS can place a system tile behind the file icon. Give the running
+// application the unframed artwork directly, including its transparent wave.
+priv fn install_dock_icon(app: Id) -> bool needs { Kit } {
+    let bundle = Kit.director_bundle(Kit.director_bundle_class())
+    let .Some(id) = Kit.bundle_id(bundle) else { return true }
+    if !Kit.identical(id,text_id("local.bloodsynth.studio")) { return true }
+    let .Some(url) = Kit.resource_url(bundle,text_id("Bloodsynth-Dock"),text_id("png")) else { return false }
+    let .Some(icon) = Kit.load_icon(Kit.alloc(Kit.image_class()),url) else { return false }
+    defer Kit.release(icon)
+    if !Kit.image_valid(icon) { return false }
+    Kit.application_icon(app,icon)
+    let .Some(current) = Kit.current_icon(app) else { return false }
+    // AppKit can return a scale-adjusted copy of the assigned artwork.
+    Kit.image_valid(current)
+}
+
+priv fn launch_field(smoke: bool, check_director: bool) -> u8 needs { std.sys.Stdio, Kit, device.Output, std.sys.Fs, std.sys.Env, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe } {
+    let p = Kit.pool()
+    defer Kit.drain(p)
+    let app = Kit.app(Kit.app_class())
+    let _ = Kit.policy(app, if smoke { 1 } else { 0 })
+    Kit.launch(app)
+    if !install_dock_icon(app) && smoke {
+        std.sys.Stdio.eprintln("Bloodsynth could not load the Dock icon.")
+        return 1
+    }
+    let .Some(w) = Kit.window(Kit.alloc(Kit.window_class()), row(0.0, 0.0, WIDTH, HEIGHT), 32783, 2, false) else {
+        std.sys.Stdio.eprintln("Bloodsynth could not open the AppKit window.")
+        return 1
+    }
+    Kit.minimum(w, Pair { x: MIN_W, y: MIN_H })
+    if Kit.screen(Kit.screen_class()) is .Some(screen) {
+        let visible = Kit.usable(screen)
+        let width = std.num.clamp(visible.w - 36.0, MIN_W, WIDTH)
+        let height = std.num.clamp(visible.h - 36.0, MIN_H, HEIGHT)
+        if width < WIDTH || height < HEIGHT { Kit.resize(w, Pair { x: width, y: height }) }
+    }
+    Kit.tracking(w, true)
+    Kit.release_on_close(w, false)
+    defer Kit.release(w)
+    Kit.title(w, text_id("Bloodsynth · Resonant field"))
+    Kit.hide_title(w, 1)
+    Kit.transparent(w, true)
+    Kit.set_appearance(w, Kit.appearance(Kit.appearance_class(), text_id("NSAppearanceNameDarkAqua")))
+    Kit.background(w, color(0.044, 0.044, 0.055))
+    let panel = install(Kit.content(w))
+    Kit.center(w)
+    if smoke { Kit.show(w, app) } else {
+        Kit.front(w, app)
+        Kit.activate(app)
+    }
+    let _ = Kit.responder(w, .None)
+    if !Kit.visible(w) {
+        std.sys.Stdio.eprintln("Bloodsynth window was not visible.")
+        return 1
+    }
+    if check_director {
+        defer Kit.close(w)
+        if !room_check(app, w) { return 2 }
+        std.sys.Stdio.eprintln("Director worker, preview, cancel, apply and undo passed.")
+        return 0
+    }
+    events(app, w, panel, smoke)
+    if !smoke { Kit.use_cursor(Kit.arrow(Kit.cursor_class())) }
+    if Kit.visible(w) || Kit.minimized(w) { Kit.close(w) }
+    if smoke { std.sys.Stdio.eprintln("Bloodsynth field opened and closed.") }
+    return 0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, Kit, device.Output, TestEvents, WindowProof, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe } {
+        let args = std.os.args()
+        if args.is_empty() {
+            if director_login_document() is .Some(status) { return status }
+        }
+        if args.len() == 1 && args[0].starts_with("--studio-bounce=") { return studio_bounce_worker(args[0]) }
+        if args.len() == 1 && is_direction_job(args[0]) { return direction_worker(args[0]) }
+        if args.len() >= 1 && args[0] == "--recall-check" {
+            if args.len() != 3 || (args[1] != "write" && args[1] != "read") { return 2 }
+            return recall_check(args[2], args[1] == "write")?
+        }
+        if args.len() >= 1 && args[0] == "--touch" {
+            if args.len() != 3 { return 2 }
+            return touch_run(std.num.parse_u64(args[1]) ?? 0u64, std.num.parse_u64(args[2]) ?? 0u64)?
+        }
+        if args.contains("--window-check") { return window_check() }
+        if args.len() == 1 && args[0] == "--stress" { return stress()? }
+        if args.contains("--bench-check") { return bench_check()? }
+        return run(args.contains("--smoke"))
+    }
+}

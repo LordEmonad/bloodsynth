@@ -1,0 +1,87 @@
+namespace device
+
+priv fn await_audio(live: Live, frames: u64) -> bool needs { Output } {
+    for _ in 0..1100 {
+        if live.history().end >= frames { return true }
+        let _ = Output.pause(1000u32)
+    }
+    false
+}
+
+/// Real HAL, forced mute before registration. Never use Live.open here.
+priv fn history_check() -> u8 needs { Output, std.sys.Stdio } fails { std.sys.IoError } {
+    let h = Live.new()
+    if !h.open_muted() { return 1 }
+    defer h.close()
+    if h.history().armed || !h.arm_history() { return 2 }
+    let rate = h.rate().to_u64()
+    h.monitor(.Dim, 0.2f32, -0.4f32)
+    h.shape(resonance.Rig { pickup_x: 0.44, support: 0.36 }, 0.72)
+    h.update(1, 0.52, 0.64, -0.45, 0.0, true)
+    if !h.pulse(-0.45, 0.0, 0.65) || !await_audio(h, rate / 8) { return 3 }
+    h.update(1, 0.52, 0.64, 0.41, 0.0, true)
+    if !await_audio(h, rate / 4) { return 4 }
+    h.update(1, 0.52, 0.64, 0.41, 0.0, false)
+    if !await_audio(h, rate / 2) { return 5 }
+    let first = h.history()
+    let began = std.perf.now_ns()
+    let .Some(k) = h.reserve_history(first.generation, 0, first.end) else { return 6 }
+    let reserve_ns = std.perf.now_ns() - began
+    if k.events < 3 || first.last_strike == std.u64.MAX || first.gaps != 0 || first.event_gaps != 0 { return 7 }
+    if verify_history(k.pcm.view_of(), k.log.view_of()) != 1 { return 8 }
+    let lo = rate / 6
+    let hi = rate / 3
+    let .Some(log) = trim_history(k.log.view_of(), lo, hi) else { return 9 }
+    if verify_history(k.pcm[(lo * 2)..(hi * 2)], log.view_of()) != 1 { return 10 }
+    h.disarm_history()
+    if h.history().armed || h.reserve_history(first.generation, 0, 10) is .Some(_) { return 11 }
+    if !h.arm_history() || !await_audio(h, rate / 10) { return 12 }
+    let fresh = h.history()
+    if fresh.generation == first.generation || h.reserve_history(first.generation, 0, 10) is .Some(_) { return 13 }
+    let .Some(tail) = h.reserve_history(fresh.generation, 0, fresh.end) else { return 14 }
+    if verify_history(tail.pcm.view_of(), tail.log.view_of()) != 1 { return 15 }
+    h.disarm_history()
+    h.damp()
+    let t = h.snapshot()
+    h.close()
+    std.sys.Stdio.write_out("history_frames,events,trim_frames,rearm_frames,capacity_bytes,checkpoint_bytes,reserve_ns,${trace_header()}\n")?
+    std.sys.Stdio.write_out("${k.end},${k.events},${hi-lo},${fresh.end},${first.bytes},${first.checkpoint_bytes},$reserve_ns,${t.csv()}\n")?
+    if h.error() != 0 || t.coherent != 1 || t.foreign != 1 || t.muted != 1 || t.nonzero != 0 ||
+        t.energized != 1 || t.late != 0 || t.allocs != 0 || t.copies != 0 || t.faults != 0 { return 16 }
+    0
+}
+
+priv fn fixture_check() -> u8 needs { Output, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(k) = history_fixture() else { return 1 }
+    if verify_history(k.pcm.view_of(), k.log.view_of()) != 1 { return 2 }
+    let start = std.perf.now_ns()
+    let .Some(data) = replay_history(k.log.view_of(), 41011, 93000) else { return 3 }
+    let elapsed = std.perf.now_ns() - start
+    for i in 0..data.len() {
+        if data[i].to_bits() != k.pcm[82022 + i].to_bits() { return 4 }
+    }
+    for i in 0..10 {
+        let .Some(phrase) = history_phrase(i) else { return 5 }
+        let first = (240 + i * 7) * 256
+        let .Some(log) = trim_history(phrase.log.view_of(), first, phrase.end) else { return 6 }
+        if verify_history(phrase.pcm[(2 * first)..phrase.pcm.len()], log.view_of()) != 1 { return 7 }
+    }
+    let .Some(page) = Output.allocate(1, STRIDE) else { return 8 }
+    defer Output.release(page)
+    let .Some(decoded) = restore(k.log.view_of()) else { return 9 }
+    let cursor = Writing { token: 1, slab: page.raw(), slots: 1 }
+    let total = 0u64
+    let peak = 0u64
+    for j in 0..1024 {
+        advance_replay(mut decoded, k.log.view_of())
+        let a = std.perf.now_ns()
+        open_page(mut cursor, j * PAGE, decoded.voice, decoded.body)
+        let cost = std.perf.now_ns() - a
+        total += cost
+        peak = std.num.max(peak, cost)
+    }
+    if take_word(page.raw(), INDEX) != 1023 { return 10 }
+    std.sys.Stdio.write_out("1024 synthetic checkpoint stores including timer overhead. Mean ${total / 1024} ns, max $peak ns. Ten trimmed phrases verified.\n")?
+    std.sys.Stdio.write_out("Headless fixture. ${k.end} stereo frames, ${k.events} applied batches, ${k.log.len()} log bytes. Verified 51989-frame seek in $elapsed ns.\n")?
+    0
+}

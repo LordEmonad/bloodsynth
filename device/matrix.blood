@@ -1,0 +1,154 @@
+/// Snapshot output streams only. Never change a route or set a HAL property.
+namespace device
+
+priv struct Table {
+    reply: Reply
+    words: Vec<u64>
+}
+
+priv fn has_default(r: Reply, id: u32) -> bool { complete(r, 4) && id != 0 }
+
+priv fn bounded_table(bytes: u32, stride: u32) -> bool {
+    stride != 0 && bytes <= 1_048_576 && bytes % stride == 0
+}
+
+/// Exact byte counts permit an odd number of 32-bit object identifiers.
+/// Refuse shrinking or expanding replies if the system changes under us.
+priv fn table(id: u32, selector: u32, scope: u32, stride: u32) -> Table needs { Hardware } {
+    let address: [u32; 3] = [selector, scope, 0u32]
+    let size = 0u32
+    let status = Hardware.size(id, address, 0u32, .None, mut size)
+    if status != 0 || size == 0 || !bounded_table(size, stride) {
+        return Table { reply: Reply { status, bytes: size }, words: [] }
+    }
+    let words = Vec.filled<u64>((size.to_u64() + 7) / 8, 0)
+    let actual = size
+    status = Hardware.query(id, address, 0u32, .None, mut actual, mut words)
+    let r = Reply { status, bytes: actual }
+    if !complete(r, size) { return Table { reply: r, words: [] } }
+    Table { reply: r, words: move words }
+}
+
+priv fn issue(kind: str, id: u32, stream: u32, r: Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("error_$kind,$id,$stream,,,,,,,,,,,,,,,${r.status},${r.bytes}\n")?
+}
+
+priv fn range_ok(lo: f64, hi: f64) -> bool { valid_rate(lo) && valid_rate(hi) && lo <= hi }
+
+priv fn formats(id: u32, stream: u32, selector: u32, name: str, ranged: bool) -> bool
+    needs { Hardware, std.sys.Stdio } fails { std.sys.IoError } {
+    let stride = if ranged { 56u32 } else { 40u32 }
+    let rows = table(stream, selector, GLOBAL, stride)
+    if rows.words.len() == 0 || (!ranged && rows.reply.bytes != 40) {
+        issue(name, id, stream, rows.reply)?
+        return false
+    }
+    let ok = true
+    for i in 0..(rows.reply.bytes / stride).to_u64() {
+        let base = i * (stride / 8).to_u64()
+        let j = 2 * base
+        let hz = std.f64.from_bits(rows.words[base])
+        let lo = if ranged { std.f64.from_bits(rows.words[base + 5]) } else { hz }
+        let hi = if ranged { std.f64.from_bits(rows.words[base + 6]) } else { hz }
+        let code = word(rows.words, j + 2)
+        let flags = word(rows.words, j + 3)
+        let bytes = word(rows.words, j + 6)
+        let channels = word(rows.words, j + 7)
+        let bits = word(rows.words, j + 8)
+        if !range_ok(lo, hi) || code == 0 || channels == 0 {
+            issue(name, id, stream, rows.reply)?
+            ok = false
+            continue
+        }
+        std.sys.Stdio.write_out("$name,$id,$stream,,,,,,,,$lo,$hi,$code,$flags,$bytes,$channels,$bits,0,${rows.reply.bytes}\n")?
+    }
+    ok
+}
+
+priv fn timing(id: u32, primary: bool) -> bool needs { Hardware, std.sys.Stdio } fails { std.sys.IoError } {
+    let v: [u64; 1] = [0u64]
+    let t = read_property(id, 0x7472616E, GLOBAL, mut v) // tran
+    let bus = word(v, 0)
+    let f = read_property(id, 0x6673697A, GLOBAL, mut v) // fsiz
+    let frames = word(v, 0)
+    let n = read_property(id, 0x6E737274, GLOBAL, mut v) // nsrt
+    let hz = std.f64.from_bits(v[0])
+    let pair: [u64; 2] = [0u64; 2]
+    let r = read_property(id, 0x66737A23, GLOBAL, mut pair) // fsz#
+    let lo = std.f64.from_bits(pair[0])
+    let hi = std.f64.from_bits(pair[1])
+    let ok = true
+    if !complete(t, 4) {
+        issue("transport", id, 0, t)?
+        ok = false
+    }
+    if !complete(f, 4) || frames == 0 {
+        issue("frames", id, 0, f)?
+        ok = false
+    }
+    if !complete(n, 8) || !valid_rate(hz) {
+        issue("rate", id, 0, n)?
+        ok = false
+    }
+    if !complete(r, 16) || !range_ok(lo, hi) {
+        issue("bounds", id, 0, r)?
+        ok = false
+    }
+    if ok {
+        let ms = 1_000.0 * frames.to_f64() / hz
+        std.sys.Stdio.write_out("device,$id,0,$primary,$bus,$frames,$lo,$hi,$hz,$ms,,,,,,,,0,0\n")?
+    }
+    let rates = table(id, 0x6E737223, GLOBAL, 16) // nsr#
+    if rates.words.len() == 0 {
+        issue("rates", id, 0, rates.reply)?
+        return false
+    }
+    for i in 0..(rates.reply.bytes.to_u64() / 16) {
+        let low = std.f64.from_bits(rates.words[2 * i])
+        let high = std.f64.from_bits(rates.words[2 * i + 1])
+        if range_ok(low, high) {
+            std.sys.Stdio.write_out("rates,$id,0,,,,,,,,$low,$high,,,,,,0,${rates.reply.bytes}\n")?
+        } else {
+            issue("rates", id, 0, rates.reply)?
+            ok = false
+        }
+    }
+    ok
+}
+
+pub fn matrix() -> u8 needs { Hardware, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("kind,device_id,stream_id,is_default,transport,frames,min_frames,max_frames,nominal_hz,period_ms,min_hz,max_hz,format_id,flags,bytes_per_frame,channels,bits,status,reply_bytes\n")?
+    let v: [u64; 1] = [0u64]
+    let d = read_property(1u32, 0x644F7574, GLOBAL, mut v)
+    let primary = if has_default(d, word(v, 0)) { word(v, 0) } else { 0u32 }
+    if primary == 0 { issue("no_default", 0, 0, d)? }
+    let devices = table(1u32, 0x64657623, GLOBAL, 4) // dev#
+    if devices.words.len() == 0 {
+        issue("devices", 0, 0, devices.reply)?
+        return 1u8
+    }
+    let matched = false
+    let ok = true
+    for i in 0..(devices.reply.bytes.to_u64() / 4) {
+        let id = word(devices.words, i)
+        let streams = table(id, 0x73746D23, OUTPUT, 4) // stm#
+        if streams.words.len() == 0 {
+            if !complete(streams.reply, 0) {
+                issue("streams", id, 0, streams.reply)?
+                ok = false
+            }
+            continue
+        }
+        if id == primary && primary != 0 { matched = true }
+        if !timing(id, id == primary)? { ok = false }
+        for j in 0..(streams.reply.bytes.to_u64() / 4) {
+            let s = word(streams.words, j)
+            if !formats(id, s, 0x73666D74, "virtual", false)? { ok = false }
+            if !formats(id, s, 0x73666D61, "virtual_range", true)? { ok = false }
+            if !formats(id, s, 0x70667420, "physical", false)? { ok = false }
+            if !formats(id, s, 0x70667461, "physical_range", true)? { ok = false }
+        }
+    }
+    if primary != 0 && !matched { issue("default_missing", primary, 0, d)? }
+    if matched && ok { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,52 @@
+/// Stereo log-frequency power overview. The two channels are transformed
+/// independently so polarity and pan do not erase visible features.
+namespace resonance
+
+pub const COLUMNS: u64 = 224
+pub const BANDS: u64 = 60
+
+pub fn overview(input: [f32]) -> Vec<f64> {
+    let display = Vec.filled<f64>(COLUMNS * BANDS, 0.0)
+    if input.len < 2 || input.len % 2 != 0 { return move display }
+    let left = Vec.filled<Bin>(WINDOW, Bin {})
+    let right = Vec.filled<Bin>(WINDOW, Bin {})
+    let roots = Vec.with_capacity<Bin>(WINDOW)
+    let win = Vec.with_capacity<f64>(WINDOW)
+    for i in 0..WINDOW {
+        let phase = TURN * i.to_f64() / WINDOW.to_f64()
+        roots.push(Bin { re: std.f64.cos(phase), im: std.f64.sin(phase) })
+        win.push(0.5 - 0.5 * std.f64.cos(phase))
+    }
+    let peak = 0.0
+    for j in 0..COLUMNS {
+        let center = (input.len / 2 - 1) * j / (COLUMNS - 1)
+        for k in 0..WINDOW {
+            let at = center + k
+            if at < WINDOW / 2 || at >= input.len / 2 + WINDOW / 2 {
+                left[k] = Bin {}
+                right[k] = Bin {}
+            } else {
+                let i = at * 2 - WINDOW
+                left[k] = Bin { re: input[i].to_f64() * win[k] }
+                right[k] = Bin { re: input[i + 1].to_f64() * win[k] }
+            }
+        }
+        fft(mut left, roots, false)
+        fft(mut right, roots, false)
+        for b in 0..BANDS {
+            let a = 80.0 * std.f64.exp(std.f64.ln(200.0) * b.to_f64() / BANDS.to_f64())
+            let lo = std.f64.round(a * WINDOW.to_f64() / 48000.0).to_u64()
+            let hi = std.f64.round(a * std.f64.exp(std.f64.ln(200.0) / BANDS.to_f64()) * WINDOW.to_f64() / 48000.0).to_u64()
+            let v = 0.0
+            for k in lo..std.num.max(hi, lo + 1) { v = std.num.max(v, power(left[k]) + power(right[k])) }
+            display[j * BANDS + b] = v
+            peak = std.num.max(peak, v)
+        }
+    }
+    if peak > 0.0 {
+        for v in mut display {
+            v = std.num.max(0.0, 1.0 + std.f64.ln(v / peak + 1e-12) / 16.58)
+        }
+    }
+    move display
+}

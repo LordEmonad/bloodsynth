@@ -1,0 +1,153 @@
+namespace studio
+
+priv fn timbre_dna_set(mut c: DnaControls, s: PilotStep) -> bool {
+    let x = s.value
+    match s.name {
+        "morph" => { c.morph = x }
+        "tone" => { c.tone = x }
+        "noise" => { c.noise = x }
+        "transient" => { c.transient = x }
+        "pitch" => { c.pitch = x }
+        "brightness" => { c.brightness = x }
+        "width" => { c.width = x }
+        "decay" => { c.decay = x }
+        "seed" => {
+            if !timbre_integer(x, 0.0, 4294967295.0) { return false }
+            c.seed = x.to_u64()
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn timbre_fit(doc: LoadedStudio, s: PilotStep) -> Option<DnaPatch> needs { std.sys.Fs } {
+    if s.op == "dna.demo" && timbre_args(s, "") { return dna_example() }
+    let desk = doc.work.dna
+    if s.op == "dna.analyze" && timbre_args(s, "nia") {
+        if (s.name != "a" && s.name != "b") || (s.name == "b" && desk.patch.is_none()) { return .None }
+        let pcm = pilot_scene_clip(doc,s,1440000) ?? return .None
+        let profile = dna_fit(pcm.view_of()) ?? return .None
+        if desk.patch.is_none() || (desk.demo && s.name == "a") {
+            return .Some(DnaPatch { a: move profile })
+        }
+        let p = desk.patch.clone() ?? return .None
+        if s.name == "a" { p.a = move profile }
+        else {
+            if p.b.is_none() { p.controls.morph = 0.5 }
+            p.b = .Some(move profile)
+        }
+        return .Some(move p)
+    }
+    let p = desk.patch.clone() ?? return .None
+    if s.op == "dna.set" && timbre_args(s, "nv") {
+        if !timbre_dna_set(mut p.controls, s) { return .None }
+    } else if s.op == "dna.swap" && timbre_args(s, "") {
+        let b = std.mem.replace(mut p.b, Option<DnaProfile>.None) ?? return .None
+        let a = std.mem.replace(mut p.a, move b)
+        p.b = .Some(move a)
+        p.controls.morph = 1.0 - p.controls.morph
+    } else { return .None }
+    .Some(move p)
+}
+
+priv fn timbre_dna(mut doc: LoadedStudio, s: PilotStep) -> bool needs { std.sys.Fs } {
+    if s.op == "dna.to_forge" && timbre_args(s, "") {
+        let p = timbre_translate(doc.work.dna) ?? return false
+        let f = doc.work.desks.forge.clone() ?? forge_model()
+        forge_start_edit(mut f)
+        f.book.patch = move p
+        f.book.lane = 5
+        return timbre_forge_commit(mut doc, move f)
+    }
+    let p = timbre_fit(doc,s) ?? return false
+    if !dna_valid(p) || std.json.encode(p).len() > DNA_LIMIT { return false }
+    dna_remember(mut doc.work.dna)
+    dna_install(mut doc.work.dna, move p, false)
+}
+
+// Derive the strongest fitted ridge in semitones relative to MIDI key zero.
+// Match Sound DNA's pitch-space morph and its post-peak stretch timeline.
+priv fn timbre_ridge(a: DnaSlice, b: DnaSlice, c: DnaControls) -> (f64,f64) {
+    if a.peaks.is_empty() && b.peaks.is_empty() { return (0.0,0.0) }
+    let fa = if a.peaks.is_empty() { b.hz10[0] } else { a.hz10[0] }
+    let fb = if b.peaks.is_empty() { fa } else { b.hz10[0] }
+    let left = if a.peaks.is_empty() { 0.0 } else { dna_value(a.peaks[0]) }
+    let right = if b.peaks.is_empty() { 0.0 } else { dna_value(b.peaks[0]) }
+    let pitch = dna_lerp((fa.to_f64()/4400.0).ln(), (fb.to_f64()/4400.0).ln(), c.morph)
+    (69.0 + c.pitch + 17.31234049066756 * pitch, dna_lerp(left, right, c.morph) * c.tone)
+}
+
+// Each half contributes the cycle surrounding its strongest event. For a
+// silent half use the surviving oscillator, never a stale preset waveform.
+priv fn timbre_half(pcm: [f32], first: u64, end: u64) -> Option<Vec<f64>> {
+    let peak = 0.0f32
+    let at = first
+    for i in first..end {
+        let x = std.num.max(pcm[i*2].abs(),pcm[i*2+1].abs())
+        if x > peak { peak = x; at = i }
+    }
+    if peak < 0.000001f32 { return .None }
+    let length = std.num.min(end-first, 24000u64)
+    let lo = std.num.min(end-length, std.num.max(first + length/3, at) - length/3)
+    timbre_cycle(pcm[2*lo..2*(lo+length)])
+}
+
+priv fn timbre_translate(d: DnaDesk) -> Option<ForgePatch> {
+    let .Some(p) = d.patch else { return .None }
+    let n = d.pcm.len()/2
+    if !dna_valid(p) || n < 32 || n > 4320000 || d.pcm.len() != n*2 { return .None }
+    let first = timbre_half(d.pcm.view_of(),0,n/2)
+    let last = timbre_half(d.pcm.view_of(),n/2,n)
+    let wave_a = first.clone() ?? last.clone() ?? return .None
+    let wave_b = last ?? move first ?? return .None
+    let c = p.controls
+    let b = if p.b is .Some(other) { other } else { p.a }
+    let span = dna_lerp(p.a.frames.to_f64(), b.frames.to_f64(), c.morph).round().to_u64()
+    let peak = dna_lerp(dna_profile_peak(p.a).to_f64(), dna_profile_peak(b).to_f64(), c.morph)
+    let draft = forge_preset(0) ?? return .None
+    draft.duration_ms = std.num.clamp((n+24)/48,100u64,8000u64)
+    draft.curves[0] = move wave_a
+    draft.curves[1] = move wave_b
+    let anchor = 60.0
+    let confidence = 0.0
+    let notes = [0.0f64; 65]
+    let max_level = 0.0
+    let tonal = 0.0
+    let total = 0.0
+    for i in 0..65 {
+        let lo = i*n/65
+        let hi = (i+1)*n/65
+        let energy = 0.0
+        let change = 0.0
+        for j in (lo*2)..(hi*2) {
+            let x = d.pcm[j].to_f64()
+            let delta = if j >= 2 { x - d.pcm[j-2].to_f64() } else { 0.0 }
+            energy += x*x
+            change += delta*delta
+        }
+        let level = std.f64.sqrt(energy / (2*(hi-lo)).to_f64())
+        let t = ((lo+hi)/2).to_f64()
+        let at = if t <= peak { t } else { peak + (t-peak)/c.decay }
+        let a_slice = p.a.slices[dna_slice_at(p.a,at.to_u64(),span)]
+        let b_slice = b.slices[dna_slice_at(b,at.to_u64(),span)]
+        let (pitch,strength) = timbre_ridge(a_slice,b_slice,c)
+        if level*strength > confidence { confidence = level*strength; anchor = std.num.clamp(pitch,24.0,96.0) }
+        if strength > 0.0001 { notes[i] = pitch }
+        let body = dna_lerp(dna_level(a_slice),dna_level(b_slice),c.morph)
+        tonal += std.num.min(body,strength)
+        total += body
+        draft.curves[2][i] = i.to_f64()/64.0
+        draft.curves[4][i] = forge_unit(0.24 + 1.65*std.f64.sqrt(change/std.num.max(1e-16,energy)))
+        draft.curves[5][i] = level
+        max_level = std.num.max(max_level,level)
+    }
+    if max_level < 0.000001 { return .None }
+    draft.note = anchor.round().to_u64()
+    draft.modulation.cents = ((anchor-draft.note.to_f64()) * 100.0).round().to_i64()
+    draft.macros = [0.85,0.08,c.width,0.0,forge_unit(c.noise*(1.0-tonal/std.num.max(1e-12,total))*0.65),0.0,0.0,1.0]
+    for i in 0..65 {
+        draft.curves[3][i] = if notes[i] == 0.0 { 0.5 } else { forge_unit(0.5 + (notes[i]-anchor)/24.0) }
+        draft.curves[5][i] = forge_unit(draft.curves[5][i]/max_level)
+    }
+    .Some(move draft)
+}

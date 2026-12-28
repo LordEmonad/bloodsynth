@@ -1,0 +1,115 @@
+/// Read-only Core Audio discovery. The address is a three-field AudioObjectPropertyAddress.
+namespace device
+
+pub extern service Hardware {
+    fn size(id: u32, @ptr address: [u32], count: u32, qualifier: Option<std.ffi.Ptr<u8>>, mut bytes: u32) -> i32 = "AudioObjectGetPropertyDataSize";
+    fn query(id: u32, @ptr address: [u32], count: u32, qualifier: Option<std.ffi.Ptr<u8>>, mut size: u32, @ptr mut dest: [u64]) -> i32 = "AudioObjectGetPropertyData";
+}
+
+priv const GLOBAL: u32 = 0x676C6F62 // glob
+priv const OUTPUT: u32 = 0x6F757470 // outp
+priv const PCM: u32 = 0x6C70636D // lpcm
+
+@derive(Copy)
+priv struct Reply {
+    status: i32
+    bytes: u32
+}
+
+priv fn complete(r: Reply, bytes: u32) -> bool {
+    r.status == 0 && r.bytes == bytes
+}
+
+priv fn read_property(id: u32, selector: u32, scope: u32, mut dest: [u64]) -> Reply needs { Hardware } {
+    let key: [u32; 3] = [selector, scope, 0u32]
+    let size = if selector == 0x644F7574 || selector == 0x6673697A { 4u32 } else { (dest.len() * 8).to_u32() }
+    let status = Hardware.query(id, key, 0u32, .None, mut size, mut dest)
+    Reply { status, bytes: size }
+}
+
+priv fn valid_rate(hz: f64) -> bool {
+    hz.is_finite() && hz > 0.0
+}
+
+priv fn trouble(label: str, r: Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$label unavailable (OSStatus ${r.status}, ${r.bytes} bytes).\n")?
+}
+
+priv fn list_rates(id: u32) needs { Hardware, std.sys.Stdio } fails { std.sys.IoError } {
+    let rates: [u64; 64] = [0u64; 64]
+    let r = read_property(id, 0x6E737223, GLOBAL, mut rates) // nsr#
+    if r.status != 0 || r.bytes == 0 || r.bytes > 512 || r.bytes % 16 != 0 {
+        trouble("Nominal rates", r)?
+        return
+    }
+    for i in 0..(r.bytes.to_u64() / 16) {
+        let lo = std.f64.from_bits(rates[2 * i])
+        let hi = std.f64.from_bits(rates[2 * i + 1])
+        if valid_rate(lo) && valid_rate(hi) && lo <= hi {
+            if lo == hi {
+                std.sys.Stdio.write_out("  $lo Hz\n")?
+            } else {
+                std.sys.Stdio.write_out("  $lo to $hi Hz\n")?
+            }
+        } else { std.sys.Stdio.write_out("  Invalid rate range\n")? }
+    }
+}
+
+priv fn list_streams(id: u32) needs { Hardware, std.sys.Stdio } fails { std.sys.IoError } {
+    let streams: [u64; 16] = [0u64; 16]
+    let r = read_property(id, 0x73746D23, OUTPUT, mut streams) // stm#
+    if r.status != 0 || r.bytes == 0 || r.bytes > 128 || r.bytes % 4 != 0 {
+        trouble("Output streams", r)?
+        return
+    }
+    for i in 0..(r.bytes.to_u64() / 4) {
+        let stream = word(streams, i)
+        let asbd: [u64; 5] = [0u64; 5]
+        let f = read_property(stream, 0x73666D74, GLOBAL, mut asbd) // sfmt
+        if complete(f, 40) {
+            let kind = if word(asbd, 2) == PCM { "linear PCM" } else { "other format" }
+            let hz = std.f64.from_bits(asbd[0])
+            std.sys.Stdio.write_out("Output stream $stream  $kind  $hz Hz  ${word(asbd, 7)} channels  ${word(asbd, 8)} bits  ${word(asbd, 6)} bytes/frame  flags ${word(asbd, 3)}\n")?
+        } else { trouble("Output stream format", f)? }
+    }
+}
+
+/// Little-endian UInt32 fields within 64-bit aligned Core Audio query storage.
+priv fn word(words: [u64], index: u64) -> u32 {
+    let v = words[index / 2]
+    if index % 2 == 0 { (v & 0xFFFF_FFFFu64).to_u32() } else { (v >> 32).to_u32() }
+}
+
+/// Prints current default output, nominal size and advertised ranges. Never starts the device.
+pub fn report() -> u8 needs { Hardware, std.sys.Stdio } fails { std.sys.IoError } {
+    let v: [u64; 1] = [0u64]
+    let d = read_property(1u32, 0x644F7574, GLOBAL, mut v) // dOut
+    if !has_default(d, word(v, 0)) {
+        trouble("Default output", d)?
+        return 1u8
+    }
+    let id = word(v, 0)
+    let b = read_property(id, 0x6673697A, GLOBAL, mut v) // fsiz
+    if !complete(b, 4) || word(v, 0) == 0 {
+        trouble("Buffer size", b)?
+        return 1u8
+    }
+    let frames = word(v, 0)
+    let f = read_property(id, 0x6E737274, GLOBAL, mut v) // nsrt
+    let hz = std.f64.from_bits(v[0])
+    if !complete(f, 8) || !valid_rate(hz) {
+        trouble("Nominal sample rate", f)?
+        return 1u8
+    }
+    std.sys.Stdio.write_out("Default output $id  $frames frames at $hz Hz  nominal period ${1000.0 * frames.to_f64() / hz} ms\n")?
+    let range: [u64; 2] = [0u64; 2]
+    let r = read_property(id, 0x66737A23, GLOBAL, mut range) // fsz#
+    let lo = std.f64.from_bits(range[0])
+    let hi = std.f64.from_bits(range[1])
+    if complete(r, 16) && valid_rate(lo) && valid_rate(hi) && lo <= hi {
+        std.sys.Stdio.write_out("Advertised buffer range $lo to $hi frames\n")?
+    } else { trouble("Buffer range", r)? }
+    list_rates(id)?
+    list_streams(id)?
+    0u8
+}

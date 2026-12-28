@@ -1,0 +1,273 @@
+/// Single control-thread owner. Only open() opts into output. The producer and
+/// consumer publish separate cache lines in a stable slab allocated before start.
+namespace device
+
+priv const CONTROL: u64 = 0
+priv const WRITTEN: u64 = 8
+priv const CUT: u64 = 16
+priv const STOP: u64 = 24
+priv const HZ: u64 = 32
+priv const MUTED: u64 = 40
+priv const CAP: u64 = 48
+priv const CHANNELS: u64 = 56
+priv const RETIRED: u64 = 128
+priv const FAULT: u64 = 136
+priv const CALLS: u64 = 144
+priv const ENERGIZED: u64 = 152
+priv const ACK: u64 = 160
+priv const WARM: u64 = 336
+priv const SHAPE: u64 = 344
+priv const PRESSURE: u64 = 352
+priv const QUEUE: u64 = 512
+priv const SLOTS: u64 = 64
+priv const STATE: u64 = QUEUE + SLOTS * 8
+priv const BANK: u64 = STATE + 64
+
+/// Darwin libSystem atomic ABI. Aligned, eight-byte acquire loads and release stores.
+/// Never alias these fields through ordinary loads inside the callback.
+priv fn take_word(base: u64, offset: u64) -> u64 needs { Output } {
+    Output.load(base + offset, 2)
+}
+
+priv fn put_word(base: u64, offset: u64, value: u64) needs { Output } {
+    Output.store(base + offset, value, 3)
+}
+
+pub struct Live {
+    priv route: RouteWatch = RouteWatch {}
+    priv unit: u64 = 0
+    priv context: Option<std.ffi.MutPtr<u8>> = .None
+    priv pages: Option<std.ffi.MutPtr<u8>> = .None
+    priv hz: f64 = 0.0
+    priv code: i32 = 0
+    priv sent: u64 = 0
+    priv dropped: u64 = 0
+    priv epoch: u64 = 0
+    priv held_off: bool = false
+    priv touching: bool = false
+    priv lift: u64 = 0
+}
+
+pub fn Live.new() -> Live { Live {} }
+pub fn Live.active(live: Live) -> bool { live.unit != 0 && live.code == 0 }
+pub fn Live.error(live: Live) -> i32 { live.code }
+pub fn Live.rate(live: Live) -> f64 { live.hz }
+
+priv fn init_context(hz: f64, limit: u32, channels: u32, muted: bool) -> Option<std.ffi.MutPtr<u8>> needs { Output } {
+    if std.mem.size_of<Voice>() > BANK - STATE { return .None }
+    let size = BANK + std.mem.size_of<resonance.Body>()
+    let .Some(ctx) = Output.allocate(1, size) else { return .None }
+    let base = ctx.raw()
+    for i in 0..(size / 8) { put_word(base, i * 8, 0) }
+    put_word(base, HZ, hz.to_u64())
+    put_word(base, SHAPE, encode_rig(resonance.Rig {}))
+    put_word(base, OWNER, std.perf.thread_id())
+    put_word(base, CAP, limit.to_u64())
+    put_word(base, CHANNELS, channels.to_u64())
+    put_word(base, MUTED, if muted { 1 } else { 0 })
+    put_word(base, CONTROL, controls(0, 0.5, 0.5, 0.0, 0.0, false))
+    .Some(ctx)
+}
+
+priv fn teardown(unit: u64, ctx: Option<std.ffi.MutPtr<u8>>, started: bool, prepared: bool) -> i32 needs { Output } {
+    if ctx is .Some(c) { put_word(c.raw(), STOP, 1) }
+    let stop = if started { Output.stop(unit) } else { 0i32 }
+    let uninit = if prepared { Output.uninitialize(unit) } else { 0i32 }
+    let dispose = Output.dispose(unit)
+    // Retain the muted allocation on failure rather than risking a dangling host pointer.
+    if stop != 0 { return stop }
+    if uninit != 0 { return uninit }
+    if dispose != 0 { return dispose }
+    if ctx is .Some(c) { Output.release(c) }
+    0
+}
+
+pub fn Live.close(mut live: Live) needs { Output } {
+    if live.unit == 0 { return }
+    if live.context is .Some(c) {
+        let base = c.raw()
+        // Let the callback finish a short fade before stopping a ringing unit.
+        // Poll on the control thread only. A stalled device never holds us indefinitely.
+        if take_word(base, STOP) == 0 && take_word(base, FAULT) == 0 && take_word(base, ENERGIZED) != 0 {
+            live.damp()
+            let requested = take_word(base, CUT)
+            for _ in 0..20 {
+                if take_word(base, ACK) == requested { break }
+                if Output.pause(1000u32) != 0 { break }
+            }
+        }
+    }
+    let code = teardown(live.unit, live.context, true, true)
+    if code == 0 { release_history(mut live) }
+    live = Live { code: if code != 0 { code } else { live.code } }
+}
+
+/// Only the control thread waits. The first complete client span has to be
+/// silent before the UI may publish contacts. A stalled device fails closed.
+priv fn await_prime(base: u64, limit_ns: u64) -> i32 needs { Output } {
+    let start = std.perf.now_ns()
+    for _ in 0..350 {
+        if take_word(base, FAULT) != 0 { return BAD_LAYOUT }
+        if take_word(base, WARM) == 2 { return 0 }
+        if std.perf.now_ns() - start >= limit_ns { break }
+        if Output.pause(1000u32) != 0 { break }
+    }
+    -3
+}
+
+priv fn begin(mut live: Live, muted: bool, measure: bool) -> bool needs { Output } {
+    start_output(mut live, muted, measure, false)
+}
+
+priv fn start_output(mut live: Live, muted: bool, measure: bool, control: bool) -> bool needs { Output } {
+    if control && (!muted || measure) { return false }
+    if live.unit != 0 { return live.active() }
+    let desc: [u32; 5] = [0x61756F75u32, 0x64656620u32, 0x6170706Cu32, 0u32, 0u32]
+    let .Some(component) = Output.find(.None, desc) else {
+        live.code = -1
+        return false
+    }
+    let unit = 0u64
+    let create = Output.create(component, mut unit)
+    if create != 0 || unit == 0 {
+        live.code = if create != 0 { create } else { -2i32 }
+        return false
+    }
+    let run = Run {}
+    inspect_unit(unit, mut run)
+    let ctx = if run.ready && run.hz >= 32000.0 && run.hz <= 192000.0 {
+        init_context(run.hz, run.cap, run.channels, muted)
+    } else { Option<std.ffi.MutPtr<u8>>.None }
+    if ctx is .Some(c) {
+        if !muted { put_word(c.raw(), WARM, 1) }
+        let entry = if muted && measure { Output.measured_address().raw() }
+            else if control { Output.framed_address().raw() } else { Output.live_address().raw() }
+        attach(unit, c, entry, mut run)
+    }
+    if !run.started {
+        let code = teardown(unit, ctx, false, run.prepared)
+        live.code = if code != 0 { code } else if run.status != 0 { run.status } else { BAD_LAYOUT }
+        return false
+    }
+    if !muted && ctx is .Some(c) {
+        let ready = await_prime(c.raw(), 350_000_000)
+        if ready != 0 {
+            let code = teardown(unit, ctx, true, true)
+            live.code = if code != 0 { code } else { ready }
+            return false
+        }
+    }
+    live = Live { unit, context: ctx, hz: run.hz }
+    live.route_ok()
+}
+
+pub fn Live.open(mut live: Live) -> bool needs { Output } { begin(mut live, false, false) }
+
+priv fn normalized(x: f64) -> u64 {
+    if !x.is_finite() { return 0 }
+    (std.num.clamp(x, 0.0, 1.0) * 4094.0 + 0.5).to_u64()
+}
+
+priv fn position(x: f64, y: f64) -> u64 {
+    normalized(x * 0.5 + 0.5) | (normalized(y * 0.5 + 0.5) << 12)
+}
+
+priv fn controls(mode: u64, tension: f64, decay: f64, x: f64, y: f64, down: bool) -> u64 {
+    let held = if down { 1u64 } else { 0u64 }
+    position(x, y) | (normalized(tension) << 24) | (normalized(decay) << 36)
+        | (std.num.min(mode, 2u64) << 60) | (held << 62)
+}
+
+/// Continuous controls coalesce. A release is independent of the strike ring.
+pub fn Live.update(mut live: Live, mode: u64, tension: f64, decay: f64, x: f64, y: f64, down: bool) needs { Output } {
+    if !live.route_ok() { return }
+    let .Some(c) = live.context else { return }
+    let base = c.raw()
+    if take_word(base, FAULT) != 0 {
+        live.code = BAD_LAYOUT
+        live.close()
+        return
+    }
+    if !down { live.held_off = false }
+    let held = down && !live.held_off && x.is_finite() && y.is_finite()
+    // Retain a lift across a rapid up/down pair in the same callback interval.
+    if live.touching && !held { live.lift = (live.lift + 1) & 4095u64 }
+    live.touching = held
+    put_word(base, CONTROL, controls(mode, tension, decay, x, y, held) | (live.lift << 48))
+}
+
+/// Returns false on a closed unit, invalid coordinates or full ring.
+pub fn Live.pulse(mut live: Live, x: f64, y: f64, force: f64) -> bool needs { Output } {
+    let .Some(c) = live.context else { return false }
+    if !x.is_finite() || !y.is_finite() || !force.is_finite() || force <= 0.0 { return false }
+    let base = c.raw()
+    let done = take_word(base, RETIRED)
+    if live.sent >= 0xFFFF_FFFFu64 || live.sent >= done + SLOTS || take_word(base, FAULT) != 0 {
+        live.dropped += 1
+        return false
+    }
+    put_word(base, QUEUE + (live.sent % SLOTS) * 8, position(x, y) | (std.num.max(1u64, normalized(force)) << 24))
+    live.sent += 1
+    live.held_off = false
+    put_word(base, WRITTEN, live.sent)
+    true
+}
+
+/// Cancel all older strikes even if the ring is full. Suppress the held contact
+/// until the pointer lifts or a fresh strike explicitly starts another gesture.
+pub fn Live.damp(mut live: Live) needs { Output } {
+    let .Some(c) = live.context else { return }
+    let base = c.raw()
+    live.held_off = true
+    live.touching = false
+    live.epoch = (live.epoch + 1) & 0xFFFF_FFFFu64
+    put_word(base, CONTROL, take_word(base, CONTROL) & 0x3FFF_FFFF_FFFF_FFFFu64)
+    put_word(base, CUT, (live.epoch << 32) | live.sent)
+}
+
+/// Explicit development proof. The immutable mute bit is set before the host
+/// obtains the callback pointer. Only the synthetic tests exercise nonzero writes.
+priv fn muted_proof() -> u8 needs { Output, std.sys.Stdio } fails { std.sys.IoError } {
+    let live = Live.new()
+    return trace_proof(mut live, false)?
+}
+
+priv fn muted_control() -> u8 needs { Output, std.sys.Stdio } fails { std.sys.IoError } {
+    let live = Live.new()
+    trace_proof(mut live, true)?
+}
+
+priv fn trace_proof(mut live: Live, control: bool) -> u8 needs { Output, std.sys.Stdio } fails { std.sys.IoError } {
+    // Register the production symbol directly to expose cold thread-local
+    // initialization to system allocation profilers without an observer frame.
+    if !start_output(mut live, true, false, control) {
+        std.sys.Stdio.write_out("Muted output unavailable (status ${live.error()}).\n")?
+        return 1u8
+    }
+    let .Some(c) = live.context else {
+        live.close()
+        return 1u8
+    }
+    let hz = live.rate()
+    live.update(0, 0.4, 0.7, -0.25, 0.5, true)
+    let attack = live.pulse(-0.25, 0.5, 0.7)
+    let a = Output.pause(160_000u32)
+    live.update(1, 0.8, 0.4, 0.1, -0.3, true)
+    let b = Output.pause(80_000u32)
+    if !live.active() { return 1u8 }
+    let before = take_word(c.raw(), CALLS)
+    // Retain the live instance for an external malloc_history snapshot.
+    let _ = Output.pause(850_000u32)
+    // Read only the atomic summary while the context is owned by this live instance.
+    if !live.active() || !live.route_ok() { return 1u8 }
+    let callbacks = take_word(c.raw(), CALLS)
+    let signal = take_word(c.raw(), ENERGIZED)
+    let muted = take_word(c.raw(), MUTED)
+    let bad = take_word(c.raw(), FAULT)
+    live.damp()
+    live.close()
+    std.sys.Stdio.write_out("Muted instrument  $hz Hz  $callbacks callbacks  internal signal $signal  mute $muted  fault $bad  close ${live.error()}\n")?
+    if attack && a == 0 && b == 0 && callbacks > before && signal == 1 && muted == 1 && bad == 0 && live.error() == 0 {
+        0u8
+    } else { 1u8 }
+}

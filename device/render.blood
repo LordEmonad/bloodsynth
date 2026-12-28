@@ -1,0 +1,102 @@
+/// Apple-silicon AudioBufferList contains UInt32 count, four padding bytes and 16-byte entries.
+/// Only Apple's serial DefaultOutput callback owns the counters until teardown completes.
+namespace device
+
+priv const LIMIT: u32 = 8192
+priv const BAD_LAYOUT: i32 = -50
+
+// CLOCK_UPTIME_RAW from the Darwin SDK. This times work inside the callback.
+// Runtime entry, scheduler delays before dispatch and return are outside it.
+priv extern service Timing {
+    fn nanos(id: u32) -> u64 = "clock_gettime_nsec_np";
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Counts {
+    calls: u32 = 0
+    rejected: u32 = 0
+    frames: u64 = 0
+    clock: engine.ClientClock = engine.ClientClock.identity()
+    checked: u64 = 0
+    first_ns: u64 = 0
+    worst_ns: u64 = 0
+    minimum: u32 = LIMIT
+    maximum: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Plane {
+    channels: u32
+    bytes: u32
+    data: u64
+}
+
+priv fn supported(entry: Plane, frames: u32) -> bool {
+    if frames == 0 || frames > LIMIT || entry.channels < 1 || entry.channels > 2 { return false }
+    let bytes = frames * entry.channels * 4u32
+    entry.bytes == bytes && entry.data != 0 && entry.data % 4 == 0 && entry.data <= std.u64.MAX - bytes.to_u64()
+}
+
+/// The host owns list memory and its valid output spans. Validate both planes before writing.
+priv fn clear_output(list: u64, frames: u32) -> bool needs { std.Unsafe } {
+    if list == 0 || list % 8 != 0 || list > std.u64.MAX - 40 { return false }
+    let count = std.ffi.Ptr.from_raw<u32>(list).read()
+    if count == 0 || count > 2 { return false }
+    let planes = std.ffi.Ptr.from_raw<Plane>(list + 8)
+    for i in 0..count.to_u64() {
+        let p = planes.read_at(i)
+        if !supported(p, frames) || (count == 2 && p.channels != 1) { return false }
+    }
+    for i in 0..count.to_u64() {
+        let p = planes.read_at(i)
+        let samples = std.ffi.MutPtr.from_raw<u32>(p.data)
+        for k in 0..(p.bytes.to_u64() / 4) { samples.write_at(k, 0u32) }
+    }
+    true
+}
+
+@c_fn("bloodsynth_silent_render")
+pub fn silent_render(
+    ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    _time: Option<std.ffi.Ptr<u8>>, bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    provide { std.Unsafe, Timing } {
+        let began = Timing.nanos(8u32)
+        let .Some(c) = ctx else { return BAD_LAYOUT }
+        if c.raw() % 8 != 0 { return BAD_LAYOUT }
+        let slot = std.ffi.MutPtr.from_raw<Counts>(c.raw())
+        let s = slot.read()
+        let list = if data is .Some(p) { p.raw() } else { 0u64 }
+        if bus != 0 || !clear_output(list, frames) {
+            if s.rejected < std.u32.MAX { s.rejected += 1 }
+            slot.write(move s)
+            return BAD_LAYOUT
+        }
+        if flags is .Some(f) {
+            if f.raw() % 4 == 0 { f.write(f.read() | 16u32) }
+        }
+        // Host spans are already silent. Exercise the transport with internal
+        // scratch only, accumulating the fractional client-to-engine position.
+        let logical = s.clock.advance(frames)
+        if !engine.check_span(s.checked, logical) {
+            if s.rejected < std.u32.MAX { s.rejected += 1 }
+            slot.write(move s)
+            return BAD_LAYOUT
+        }
+        s.checked += logical
+        if s.calls < std.u32.MAX { s.calls += 1 }
+        if s.frames <= std.u64.MAX - frames.to_u64() { s.frames += frames.to_u64() }
+        s.minimum = std.num.min(s.minimum, frames)
+        s.maximum = std.num.max(s.maximum, frames)
+        let finished = Timing.nanos(8u32)
+        if finished >= began {
+            let elapsed = finished - began
+            if s.calls == 1 { s.first_ns = elapsed }
+            s.worst_ns = std.num.max(s.worst_ns, elapsed)
+        }
+        slot.write(move s)
+        0
+    }
+}

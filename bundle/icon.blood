@@ -1,0 +1,81 @@
+/// Straight-alpha sRGB PNGs plus classic small slots in a macOS ICNS container.
+namespace bundle
+
+priv fn chunk(mut out: std.bytes.Bytes, name: str, payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let begin = out.len()
+    out.push_str(name)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_of()[begin..out.len()])
+    out.push_u32_be(crc)
+}
+
+priv fn png(side: u64) -> Vec<u8> {
+    let raw = raster(side)
+    let rows = Vec.with_capacity<u8>(raw.len() + side)
+    for y in 0..side {
+        rows.push(1) // PNG Sub filter, one pixel back
+        let base = y * side * 4
+        for j in 0..(side * 4) {
+            let prev = if j < 4 { 0u8 } else { raw[base + j - 4] }
+            rows.push(((256u32 + raw[base + j].to_u32() - prev.to_u32()) & 255u32).to_u8())
+        }
+    }
+    let compressed = std.compress.deflate.deflate_zlib(rows)
+    let out = std.bytes.Bytes.with_capacity(compressed.len() + 70)
+    out.push_bytes([137u8, 80, 78, 71, 13, 10, 26, 10])
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(side.to_u32())
+    header.push_u32_be(side.to_u32())
+    header.push_bytes([8u8, 6, 0, 0, 0])
+    chunk(mut out, "IHDR", header.view_of())
+    chunk(mut out, "sRGB", [0u8])
+    chunk(mut out, "IDAT", compressed)
+    chunk(mut out, "IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn append_size(mut images: std.bytes.Bytes, tag: str, data: [u8]) {
+    images.push_str(tag)
+    images.push_u32_be((data.len() + 8).to_u32())
+    images.push_bytes(data)
+}
+
+priv fn app_icon(large: [u8]) -> Vec<u8> {
+    let images = std.bytes.Bytes.new()
+    small(mut images, 16, "is32", "s8mk")
+    let s32 = png(32)
+    small(mut images, 32, "il32", "l8mk")
+    append_size(mut images, "ic11", s32)
+    append_size(mut images, "ic12", png(64))
+    append_size(mut images, "ic07", png(128))
+    let s256 = png(256)
+    append_size(mut images, "ic08", s256)
+    append_size(mut images, "ic13", s256)
+    let s512 = png(512)
+    append_size(mut images, "ic09", s512)
+    append_size(mut images, "ic14", s512)
+    append_size(mut images, "ic10", large)
+    let file = std.bytes.Bytes.with_capacity(images.len() + 8)
+    append_size(mut file, "icns", images.view_of())
+    std.bytes.Bytes.into_vec(move file)
+}
+
+/// Apple decodes the 16- and 32-point 1x entries as planar RGB plus a separate mask.
+/// Each literal packet carries exactly one row, prefixed by its length minus one.
+priv fn small(mut images: std.bytes.Bytes, side: u64, rgb_tag: str, alpha_tag: str) {
+    let rgba = raster(side)
+    let rgb = std.bytes.Bytes.with_capacity(3 * side * (side + 1))
+    let mask = std.bytes.Bytes.with_capacity(side * side)
+    for channel in 0..3 {
+        for y in 0..side {
+            rgb.push_byte((side - 1).to_u8())
+            for x in 0..side {
+                rgb.push_byte(rgba[4 * (y * side + x) + channel])
+            }
+        }
+    }
+    for i in 0..(side * side) { mask.push_byte(rgba[4 * i + 3]) }
+    append_size(mut images, rgb_tag, rgb.view_of())
+    append_size(mut images, alpha_tag, mask.view_of())
+}

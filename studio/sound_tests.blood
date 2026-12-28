@@ -1,0 +1,109 @@
+namespace studio
+
+test "opt-in, panic and export stay separate from gesture transport" {
+    let s = initial()
+    let l = layout(MIN_W, MIN_H, false)
+    assert !s.sound && !s.exporting
+    let point = surface_point(l, 0.23, -0.67)
+    assert mouse_input(mut s, l, 5, point, 0, 0.0)
+    assert (s.aim_x - 0.23).abs() < 0.00001 && (s.aim_y + 0.67).abs() < 0.00001
+    assert s.history.is_empty() && s.g.count == 0
+    record(mut s, 0.0)
+    click_target(mut s, l, middle(key_box(l, .Export)), 0.01)
+    assert !s.exporting && s.take.recording
+    assert mouse_input(mut s, l, 1, point, 1, 0.2)
+    let mon = Monitor {}
+    let hot = transitions(mut mon, s, visible_gesture(s))
+    assert hot.held && hot.strikes.len() == 1 && !s.sound
+    assert transitions(mut mon, s, s.g).strikes.is_empty()
+    assert key_input(mut s, 2, true, false, 0, 0.25)
+    let stop = transitions(mut mon, s, s.g)
+    assert stop.damp && !stop.held && stop.strikes.is_empty() && !s.take.recording
+    assert key_input(mut s, 14, true, false, 0x100000, 0.26)
+    assert s.exporting && !s.sound
+    let .Some(wav) = render_take(s) else { assert false; return }
+    assert wav.len() > 44 + 12000 * 6
+    click_target(mut s, l, middle(key_box(l, .Sound)), 0.3)
+    assert s.sound
+    act(mut s, .Sound, 0.4)
+    assert !s.sound
+}
+
+test "between-frame attacks and releases keep their order across playback and loop" {
+    let s = initial()
+    record(mut s, 0.0)
+    for i in 0..3 {
+        let t = i.to_f64() * 0.003
+        take_push(mut s.take, t, 0.1, 0.2, true)
+        take_push(mut s.take, t + 0.001, 0.1, 0.2, false)
+    }
+    record(mut s, 0.1)
+    play(mut s, 1.0)
+    let mon = Monitor {}
+    assert transitions(mut mon, s, visible_gesture(s)).strikes.len() == 1
+    advance(mut s, 1.02)
+    let b = transitions(mut mon, s, visible_gesture(s))
+    assert b.lift && !b.held && b.strikes.len() == 2 && visible_gesture(s).count == 3
+    assert transitions(mut mon, s, visible_gesture(s)).strikes.is_empty()
+    s.looped = true
+    advance(mut s, 1.12)
+    assert transitions(mut mon, s, visible_gesture(s)).strikes.len() == 3
+    jump(mut s, 0.003)
+    let seek = transitions(mut mon, s, visible_gesture(s))
+    assert seek.damp && !seek.held && seek.strikes.is_empty()
+    lost_focus(mut s, 2.0)
+    assert transitions(mut mon, s, visible_gesture(s)).damp
+}
+
+test "a sub-frame tap has a visible tail, and reduced motion freezes the sheet" {
+    let s = initial()
+    assert key_input(mut s, 49, true, false, 0, 1.0)
+    assert key_input(mut s, 49, false, false, 0, 1.001)
+    let r = response(s, s.history.view_of(), 1.015)
+    assert r.energy > 0.0 && r.flash > 0.0 && r.wave > 0.0
+    assert response(s, s.history.view_of(), 8.0).energy == 0.0
+    assert !animating(s, 8.0)
+    s.reduced = true
+    assert response(s, s.history.view_of(), 1.015).energy == 0.0
+}
+
+test "resting raster matches a fresh render after strike, tuning and resize" {
+    let cache = SilkCache {}
+    let fresh = SilkCache {}
+    silk_raster(320, 160, 0, 0.0, 0.0, 0.0, 0.0, 0.31, 0.5, mut cache)
+    silk_raster(320, 160, 1, 0.2, 0.0, 0.0, 0.3, 0.44, 0.5, mut cache)
+    silk_raster(311, 136, 1, 0.2, 0.0, 0.0, 0.0, 0.44, 0.5, mut cache)
+    silk_raster(311, 136, 1, 0.0, 0.0, 0.0, 0.0, 0.71, 0.5, mut cache)
+    silk_raster(311, 136, 1, 0.0, 0.0, 0.0, 0.0, 0.71, 0.5, mut fresh)
+    for i in 0..fresh.data.len() { assert cache.data[i] == fresh.data[i] }
+}
+
+
+test "end-of-take scrubbing stays silent and a natural end preserves the last impact" {
+    let s = initial()
+    choose(mut s, 2, 0.0)
+    let mon = Monitor {}
+    play(mut s, 0.0)
+    let _ = transitions(mut mon, s, visible_gesture(s))
+    jump(mut s, s.take.duration)
+    let seek = transitions(mut mon, s, visible_gesture(s))
+    assert seek.strikes.is_empty() && seek.damp && !animating(s, 0.01)
+    play(mut s, 1.0)
+    let _ = transitions(mut mon, s, visible_gesture(s))
+    advance(mut s, 4.0)
+    let last = transitions(mut mon, s, visible_gesture(s))
+    assert last.strikes.len() == 5 && !last.damp && !s.take.playing
+    assert animating(s, 4.05) && visual_head(s, 4.5) == 3.5 && !animating(s, 10.0)
+}
+
+test "a held contact excites a newly selected surface only once" {
+    let s = initial()
+    let mon = Monitor {}
+    play(mut s, 0.0)
+    let _ = transitions(mut mon, s, visible_gesture(s))
+    advance(mut s, 0.5)
+    act(mut s, .Fold, 0.5)
+    let b = transitions(mut mon, s, visible_gesture(s))
+    assert b.damp && b.held && b.strikes.len() == 1
+    assert transitions(mut mon, s, visible_gesture(s)).strikes.is_empty()
+}

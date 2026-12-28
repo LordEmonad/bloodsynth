@@ -1,0 +1,87 @@
+namespace resonance
+
+priv fn bounded_pair(data: [f32]) -> bool {
+    let width = 0.0
+    for j in 0..(data.len / 2) {
+        let a = data[2 * j]
+        let b = data[2 * j + 1]
+        if !a.is_finite() || !b.is_finite() || a.abs() > 0.901 || b.abs() > 0.901 { return false }
+        width += (a - b).abs().to_f64()
+    }
+    width > 0.0
+}
+
+test "three named variations per model are distinct, stereo, repeatable and their stems sum to Mix" {
+    let input = world_probe(9600)
+    for kind in [World.Scrape, .Roll, .Stick, .Tear, .Break, .Engine, .Gear, .Wind, .Water, .Fire, .Cloud, .Creature] {
+        let original = world_legacy(input, 48000, kind, Shape {})?
+        assert original != world(input, 48000, kind, Shape {})?
+        let previous = Vec.new<f32>()
+        for j in 0..3 {
+            let name = world_preset_name(kind, j)
+            assert name != "" && name != world_preset_name(kind, j + 1)
+            let p = world_preset(kind, j)
+            let sound = world(input, 48000, kind, p)?
+            assert bounded_pair(sound) && sound != previous
+            assert world(input, 48000, kind, world_preset(kind, j + 3))? == sound
+            let d = world_stem(input, 48000, kind, p, .Detail)?
+            let b = world_stem(input, 48000, kind, p, .Bed)?
+            for i in 0..sound.len() { assert (d[i] + b[i] - sound[i]).abs() < 1.2e-7f32 }
+            previous = move sound
+        }
+    }
+}
+
+test "a fracture follows the exciter, spends its attack in a crack and leaves a separate landing tail" {
+    let data = Vec.filled<f32>(96000, 0.0)
+    data[4800] = 0.5
+    data[4801] = -0.25
+    let direct = world_stem(data, 48000, .Break, Shape {}, .Detail)?
+    let room = world_stem(data, 48000, .Break, Shape {}, .Bed)?
+    let attack = 0.0
+    let edges = 0.0
+    let late = 0.0
+    let tail = 0.0
+    for i in 0..48000 {
+        if i < 2400 { assert direct[2 * i] == 0.0 && room[2 * i] == 0.0 }
+        let x = direct[2 * i].to_f64()
+        let y = room[2 * i].to_f64()
+        if i >= 2400 && i < 3360 {
+            attack += x * x
+            let diff = x - direct[2 * i - 2].to_f64()
+            edges += diff * diff
+        }
+        if i > 19200 { late += x * x; tail += y * y }
+    }
+    assert attack > 1.0 && edges > 0.19 * attack
+    assert late < attack * 0.001 && tail > 0.001
+}
+
+test "world rate limits, extreme controls and single frames retain bounds and reject invalid blocks atomically" {
+    let data = world_probe(8192)
+    let p = Shape { seed: 0xffffffffffffffffu64, motion: 1.0, grain: 1.0, color: 1.0,
+        pitch: 1.0, breath: 1.0, voice: 1.0, answer: 1.0 }
+    for kind in [World.Scrape, .Roll, .Stick, .Tear, .Break, .Engine, .Gear, .Wind, .Water, .Fire, .Cloud, .Creature] {
+        for rate in [8000u32, 44100u32, 384000u32] {
+            let v = WorldVoice.new(data, rate, kind)?
+            let tmp: [f32; 3] = [0.25; 3]
+            assert !v.render(data, p, .Mix, mut tmp)
+            assert !v.render(data, Shape { answer: std.f64.NAN }, .Mix, mut tmp[0..2])
+            assert tmp[0] == 0.25 && v.at == 0
+            let out = Vec.filled<f32>(data.len(), 0.0)
+            live_world(mut v, data, p, mut out.items.slice_mut(0, data.len()))
+            assert bounded_pair(out)
+            assert !v.render(data, p, .Mix, mut tmp[0..2])
+            let one = world(data[0..2], rate, kind, p)?
+            assert one.len() == 2 && one[0] == 0.0 && one[1] == 0.0
+        }
+    }
+}
+
+test "windowed Cloud never folds a silent channel onto the populated channel" {
+    let data = world_probe(48000)
+    for i in 0..48000 { data[2 * i + 1] = 0.0 }
+    let sound = world(data, 48000, .Cloud, Shape { motion: 1.0, grain: 1.0, pitch: 1.0 })?
+    assert bounded_pair(sound)
+    for i in 0..48000 { assert sound[2 * i + 1] == 0.0 }
+}

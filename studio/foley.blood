@@ -1,0 +1,212 @@
+/// Signed picture contacts to layered stereo Foley. This stage stays
+/// unmastered. All clip offsets are rounded once on the session clock.
+namespace studio
+
+@derive(Copy, Eq)
+pub enum SpotFault { Option, Number }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct SpotSound {
+    pub id: str
+    pub at: session.Time
+    pub sound: str
+    pub length: u64 = 48000
+    pub color: f64 = 0.73
+    pub force: f64 = 0.7
+    pub pitch: f64 = 0.5
+    pub pan: f64 = 0.0
+    pub gain_db: f64 = -6.0
+    pub seed: u64 = 41
+    pub body: str = ""
+    pub edge: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct FoleySheet {
+    pub schema: u64 = 1
+    pub start: i64 = 0
+    pub frames: u64
+    pub cues: Vec<SpotSound>
+}
+
+pub const SPOT_COUNT: u64 = 55
+
+priv fn spot_generated(id: u64) -> bool { id < SPOT_COUNT && id != 41 && id != 42 }
+
+pub fn spot_name(id: u64) -> str {
+    if id < 26 { return cinema.effect_name(id) }
+    let extra = ["Tap", "Chime", "Brush", "Key tick", "Click", "Thunk", "Zip", "Pop", "Tab",
+        "Coin", "Swipe", "Room tone", "Bed", "Cascade", "Confirm", "Sample", "Kit impact",
+        "Ice crack", "Rumble", "Rainfall", "Growl", "Vent",
+        "Masonry", "Bubble plume", "Stress", "Turbine", "Gale", "Bellow", "Vault echo"]
+    if id < SPOT_COUNT { extra[id - 26].clone() } else { "" }
+}
+
+pub fn spot_type(name: str) -> Option<u64> {
+    for id in 0..SPOT_COUNT { if spot_name(id) == name { return .Some(id) } }
+    .None
+}
+
+pub fn spot_example() -> FoleySheet {
+    let at = session.Time { ticks: 1, scale: 2 }
+    FoleySheet { frames: 96000, cues: [
+        SpotSound { id: "lead", at, sound: "Riser", length: 21600, gain_db: -12.0 },
+        SpotSound { id: "landing", at, sound: "Impact", length: 48000, pitch: 0.32, gain_db: -4.0 },
+        SpotSound { id: "ring", at, sound: "Metal", length: 64000, pan: 0.25, gain_db: -13.0 },
+        SpotSound { id: "debris", at: session.Time { ticks: 63, scale: 100 },
+            sound: "Clatter", length: 25200, pan: -0.36, gain_db: -9.0 }
+    ] }
+}
+
+priv fn spot_file(root: str, leaf: str) -> audio.Buffer needs { std.sys.Fs } fails { SpotFault } {
+    if leaf.is_empty() || leaf.contains("/") || leaf.contains("\\") || leaf.contains("\u{0}") ||
+        leaf == "." || leaf == ".." { fail .Option }
+    let parent = std.sys.Fs.resolve(root) ?? fail .Option
+    let path = std.path.join(parent, leaf)
+    let resolved = std.sys.Fs.resolve(path) ?? fail .Option
+    if resolved != path { fail .Option }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail .Option
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? fail .Option
+    if info.kind != .File || info.len < 44 || info.len > session.PCM_MAX_BYTES { fail .Option }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len) ?? fail .Option
+    let s = session.Source.take(move bytes) ?? fail .Option
+    let .Some(samples) = lab_input(s) else { fail .Option }
+    audio.Buffer { sample_rate: 48000, samples: move samples }
+}
+
+priv fn spot_render(root: str, c: SpotSound, id: u64) -> audio.Buffer needs { std.sys.Fs } fails { SpotFault } {
+    if id < 26 {
+        // The ramp's end, including very short leads, is the hit boundary.
+        let h = cinema.Hit { color: c.color, speed: c.force,
+            span: std.num.clamp(std.f64.sqrt(std.num.max(0.0, c.length.to_f64() / 48.0 - 45.0) / 2955.0), 0.0, 1.0),
+            pitch: c.pitch, pan: (1.0 + c.pan) * 0.5, seed: c.seed, fit: true }
+        return cinema.effect(id, c.length, h) ?? fail .Option
+    }
+    if id >= 43 && id < SPOT_COUNT { return spot_texture(c, id) }
+    let tr = audio.sfx.Track.new(audio.frame_to_ns(c.length, 48000), 48000)
+    let f = 220.0 * std.f64.pow(2.0, 4.0 * c.pitch - 2.0)
+    let d = c.length.to_f64() / 48.0
+    let g = 0.1 + c.force * 0.5
+    tr.rng = std.rand.splitmix_word(c.seed, id) | 1
+    match id {
+        26 => tr.tap(0, f * 3.0, 0.7, d, c.color, 0.0, g)
+        27 => tr.chime(0, f * 2.0, d, c.color, 0.0, g)
+        28 => tr.brush(0, d, f * 4.0, 0.0, g)
+        29 => tr.key_tick(0, 0.0, g)
+        30 => tr.mouse_click(0, 0.0, g)
+        31 => tr.stamp_thunk(0, 0.0, g)
+        32 => tr.wipe_zip(0, d, 0.0, g)
+        33 => tr.modal_pop(0, g)
+        34 => tr.tab_switch(0, 0.0, g)
+        35 => tr.cha_ching(0, g)
+        36 => tr.highlighter_swipe(0, d, -0.75, 0.75, g)
+        37 => tr.add_room_tone(-48.0f32 + 24.0f32 * c.force.to_f32())
+        38 => tr.add_studio_bed(d / 1000.0, f, -20.0)
+        39 => tr.cascade_tick(0, (c.pitch * 12.0).to_u64(), 0.0, .Accent)
+        40 => tr.verify_chime(0, .Hero)
+        41 => {
+            let clip = spot_file(root, c.body)?
+            tr.sample_hit(clip, 0, 0.0, 0.0, f / 220.0)
+        }
+        42 => {
+            let body = spot_file(root, c.body)?
+            let edge = spot_file(root, c.edge)?
+            tr.add_cinema_impact_with(body.samples.view_of(), 48000, edge.samples.view_of(), 48000, 0.0, f / 220.0, -6.0)
+        }
+        _ => { fail .Option }
+    }
+    if (id >= 29 && id <= 37) || id == 40 {
+        cinema.tune_event(mut tr.samples, c.length, f / 220.0, false)
+    }
+    let gain = if id >= 38 { 0.3 + c.force } else { 1.0 }
+    if id >= 28 {
+        let cutoff = 0.025 + c.color * 0.975
+        let l = 0.0
+        let r = 0.0
+        for j in 0..c.length {
+            l += cutoff * (tr.samples[2 * j].to_f64() - l)
+            r += cutoff * (tr.samples[2 * j + 1].to_f64() - r)
+            tr.samples[2 * j] = l.to_f32()
+            tr.samples[2 * j + 1] = r.to_f32()
+        }
+    }
+    cinema.position(mut tr.samples[0..(c.length * 2)], c.pan, gain)
+    tr.to_buffer()
+}
+
+pub fn spot_first(c: SpotSound) -> i64 fails { SpotFault } {
+    let at = c.at.samples() ?? fail .Number
+    if at < -1000000000000 || at > 1000000000000 || c.length < 128 || c.length > 1440000 { fail .Number }
+    if c.sound == "Riser" { at - c.length.to_i64() } else { at }
+}
+
+pub fn spot_valid(sheet: FoleySheet) -> bool {
+    if sheet.schema != 1 || sheet.frames < 128 || sheet.frames > 5760000 ||
+        sheet.start < -1000000000000 || sheet.start > 1000000000000 ||
+        sheet.cues.is_empty() || sheet.cues.len() > 512 { return false }
+    let cost = 0u64
+    for i in 0..sheet.cues.len() {
+        let c = sheet.cues[i]
+        if c.id.is_empty() || c.id.len() > 200 { return false }
+        for j in 0..i { if sheet.cues[j].id == c.id { return false } }
+        let .Some(k) = spot_type(c.sound) else { return false }
+        if (k == 41 || k == 42) != !c.body.is_empty() || (k == 42) != !c.edge.is_empty() { return false }
+        if !c.pan.is_finite() || c.pan.abs() > 1.0 || !c.gain_db.is_finite() || c.gain_db < -96.0 || c.gain_db > 6.0 { return false }
+        for v in [c.color, c.pitch, c.force] { if !v.is_finite() || v < 0.0 || v > 1.0 { return false } }
+        let first = spot_first(c) ?? return false
+        if first >= sheet.start + sheet.frames.to_i64() || first + c.length.to_i64() <= sheet.start { return false }
+        cost += c.length
+        if cost > 28800000 { return false }
+    }
+    true
+}
+
+pub fn spot_mix(sheet: FoleySheet, root: str) -> Vec<f32> needs { std.sys.Fs } fails { SpotFault } {
+    if !spot_valid(sheet) { fail .Option }
+    let stereo = Vec.filled<f32>(sheet.frames * 2, 0.0)
+    for c in sheet.cues {
+        let offset = spot_first(c)? - sheet.start
+        let first = std.num.max(0i64, offset).to_u64()
+        let skip = std.num.max(0i64, -offset).to_u64()
+        let samples = spot_render(root, c, spot_type(c.sound) ?? fail .Option)?
+        if samples.frames() != c.length || !samples.all_finite() { fail .Option }
+        let count = std.num.min(sheet.frames - first, c.length - skip)
+        let gain = audio.db_to_lin(c.gain_db.to_f32())
+        for j in 0..(2 * count) { stereo[2 * first + j] += samples.samples[2 * skip + j] * gain }
+    }
+    for x in stereo.view_of() { if !x.is_finite() { fail .Option } }
+    stereo
+}
+
+pub fn spot_contacts(raw: Vec<session.Evidence>, sound: str) -> FoleySheet fails { SpotFault } {
+    let .Some(id) = spot_type(sound) else { fail .Option }
+    if id > 40 { fail .Option }
+    let folded = session.fold_evidence(raw) ?? fail .Option
+    let start = 0i64
+    let end = -1000000000000i64
+    let cues = Vec.new<SpotSound>()
+    for e in folded {
+        // Ignore superseded observations. Simultaneous distinct IDs remain distinct.
+        let stale = for v in folded {
+            if v.id == e.id && v.revision > e.revision { break true }
+        } else { false }
+        if stale { continue }
+        let at = e.time.samples() ?? fail .Number
+        if at < -1000000000000 || at > 1000000000000 { fail .Number }
+        let anchor = if id == 1 { at - 48000 } else { at }
+        if cues.is_empty() { start = anchor; end = anchor }
+        start = std.num.min(start, anchor)
+        end = std.num.max(end, anchor + 48000)
+        let force = if e.strength == 0 { 0.7 } else { std.num.min(1.0, e.strength.to_f64() / 1000.0) }
+        cues.push(SpotSound { id: e.id.clone(), at: e.time, sound: sound.clone(),
+            seed: std.rand.splitmix_word(e.revision, cues.len()), force, gain_db: -18.0 + 12.0 * force })
+    }
+    if cues.is_empty() || end - start > 5760000 { fail .Option }
+    let sheet = FoleySheet { start: if start > 0 && end <= 5760000 { 0 } else { start },
+        frames: if start > 0 && end <= 5760000 { end.to_u64() } else { (end - start).to_u64() }, cues: move cues }
+    if !spot_valid(sheet) { fail .Option }
+    sheet
+}

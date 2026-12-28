@@ -1,0 +1,174 @@
+/// One linear producer and one linear consumer. All shared payload fields are
+/// atomic. No pointer casts, locks, retries or reference transfers during use.
+namespace engine
+
+priv struct Slot {
+    priv at: Atomic<i64>
+    priv generation: Atomic<u64>
+    priv source: Atomic<u64>
+    priv action: Atomic<u8>
+    priv value: Atomic<u32>
+}
+
+priv fn Slot.new() -> Slot {
+    Slot {
+        at: Atomic.new<i64>(0), generation: Atomic.new<u64>(0),
+        source: Atomic.new<u64>(0), action: Atomic.new<u8>(0), value: Atomic.new<u32>(0)
+    }
+}
+
+priv fn Slot.write(slot: Slot, e: Event) {
+    let tag: u8 = match e.action { .Release => 0, .Gain => 1, .Hit => 2, .Hold => 3 }
+    slot.at.store(e.at, .Relaxed)
+    slot.generation.store(e.generation, .Relaxed)
+    slot.source.store(e.source, .Relaxed)
+    slot.action.store(tag, .Relaxed)
+    slot.value.store(e.value.to_bits(), .Relaxed)
+}
+
+priv fn Slot.read(slot: Slot) -> Event {
+    let action: Action = match slot.action.load(.Relaxed) {
+        0 => .Release, 1 => .Gain, 2 => .Hit, _ => .Hold
+    }
+    Event {
+        at: slot.at.load(.Relaxed), generation: slot.generation.load(.Relaxed),
+        source: slot.source.load(.Relaxed), action,
+        value: std.f32.from_bits(slot.value.load(.Relaxed))
+    }
+}
+
+@align(128)
+priv struct Cursor { priv index: Atomic<u64> }
+
+priv struct Ring {
+    priv put: Cursor
+    priv slots: Vec<Slot>
+    priv take: Cursor
+}
+
+priv fn Ring.new(capacity: u64) -> Ring {
+    // Keep an extra slot to distinguish a full ring from an empty one.
+    let slots = Vec.with_capacity<Slot>(capacity + 1)
+    for _ in 0..=capacity { slots.push(Slot.new()) }
+    Ring { put: Cursor { index: Atomic.new<u64>(0) }, slots: move slots, take: Cursor { index: Atomic.new<u64>(0) } }
+}
+
+priv fn Ring.advance(r: Ring, i: u64) -> u64 {
+    if i + 1 == r.slots.len() { 0 } else { i + 1 }
+}
+
+// Only the producer writes put. The acquire pairs with the consumer's slot
+// retirement before any wrapped slot can be written a second time.
+priv fn Ring.offer(r: Ring, e: Event) -> bool {
+    let i = r.put.index.load(.Relaxed)
+    let next = r.advance(i)
+    if next == r.take.index.load(.Acquire) { return false }
+    r.slots[i].write(e)
+    r.put.index.store(next, .Release)
+    true
+}
+
+// Only the consumer writes take. It reads payload after acquiring publication
+// and retires the slot only after copying every field.
+priv fn Ring.poll(r: Ring) -> Option<Event> {
+    let i = r.take.index.load(.Relaxed)
+    if i == r.put.index.load(.Acquire) { return .None }
+    let e = r.slots[i].read()
+    r.take.index.store(r.advance(i), .Release)
+    .Some(e)
+}
+
+priv struct Pipe {
+    priv normal: Ring
+    priv releases: Ring
+    priv stop: Atomic<u64>
+}
+
+pub linear struct Producer {
+    priv shared: Shared<Pipe>
+    priv full: u64 = 0
+    priv invalid: u64 = 0
+    priv emergencies: u64 = 0
+}
+
+pub linear struct Consumer {
+    priv shared: Shared<Pipe>
+    priv seen: u64 = 0
+}
+
+pub fn pipe() -> (Producer, Consumer) {
+    let p = Shared.new(Pipe {
+        normal: Ring.new(NORMAL_CAPACITY), releases: Ring.new(RELEASE_CAPACITY),
+        stop: Atomic.new<u64>(0)
+    })
+    let sender = Producer { shared: p.share() }
+    (move sender, Consumer { shared: move p })
+}
+
+pub fn Producer.close(move tx: Producer) {
+    let Producer { shared, .. } = move tx
+    Shared.release(move shared)
+}
+pub fn Consumer.close(move rx: Consumer) {
+    let Consumer { shared, .. } = move rx
+    Shared.release(move shared)
+}
+
+pub fn Producer.full(tx: Producer) -> u64 { tx.full }
+pub fn Producer.invalid(tx: Producer) -> u64 { tx.invalid }
+pub fn Producer.emergencies(tx: Producer) -> u64 { tx.emergencies }
+
+/// Out-of-band stop. Multiple requests before a drain coalesce into a stop.
+pub fn Producer.panic(tx: Producer) {
+    tx.shared.with { p => let _ = p.stop.fetch_add(1, .Release) }
+}
+
+/// Accepted here means transferred to the pipe. The driver validates generation,
+/// timing and capacity separately at drain. Inspect Driver.stats after draining.
+pub fn Producer.send(mut tx: Producer, event: Event) -> Admission {
+    if !event.valid() {
+        tx.invalid += 1
+        return .Invalid
+    }
+    let release = event.action == .Release
+    let sent = tx.shared.with { p =>
+        if release { p.releases.offer(event) } else { p.normal.offer(event) }
+    }
+    if sent { return .Accepted }
+    if release {
+        tx.emergencies += 1
+        tx.panic()
+        return .EmergencyStop
+    }
+    tx.full += 1
+    .Full
+}
+
+priv fn Consumer.stop_if_requested(mut rx: Consumer, mut d: Driver) {
+    let stop = rx.shared.with { p => p.stop.load(.Acquire) }
+    if stop != rx.seen {
+        rx.seen = stop
+        d.panic()
+    }
+}
+
+/// Drain at most one lane capacity per lane, even under continuous refill.
+/// Stop is sampled on both sides so panic dominates the batch just received.
+pub fn Consumer.drain(mut rx: Consumer, mut d: Driver) -> u64 {
+    rx.stop_if_requested(mut d)
+    let n: u64 = 0
+    for _ in 0..RELEASE_CAPACITY {
+        let next = rx.shared.with { p => p.releases.poll() }
+        let .Some(e) = next else { break }
+        let _ = d.push(e)
+        n += 1
+    }
+    for _ in 0..NORMAL_CAPACITY {
+        let next = rx.shared.with { p => p.normal.poll() }
+        let .Some(e) = next else { break }
+        let _ = d.push(e)
+        n += 1
+    }
+    rx.stop_if_requested(mut d)
+    n
+}

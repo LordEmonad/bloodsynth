@@ -1,0 +1,201 @@
+namespace studio
+
+// Counterclockwise angles, measured from the positive x-axis. The dial uses a
+// clockwise sweep with the same endpoint for the ridge, scale and pointer.
+priv fn ins_arc(c: Id, x: f64, y: f64, r: f64, start: f64, sweep: f64) needs { Kit } {
+    for i in 0..=84 {
+        let a = start + sweep * i.to_f64() / 84.0
+        let px = x + r * std.f64.cos(a)
+        let py = y + r * std.f64.sin(a)
+        if i == 0 { Kit.start(c, px, py) } else { Kit.line(c, px, py) }
+    }
+    Kit.draw(c)
+}
+
+priv fn ins_reset(c: Id, l: Layout, hover: bool) needs { Kit } {
+    let rect = key_box(l, .Reset)
+    let p = middle(rect)
+    if hover { tile(c, inset(rect, 1.0), 7.0, 0x33343c) }
+    let ink = if hover { PAPER } else { SUB }
+    pen(c, ink, 1.65, 1.0)
+    ins_arc(c, p.x, p.y, 6.6, 2.52, -5.1)
+    Kit.start(c, p.x - 5.5, p.y + 8.0)
+    Kit.line(c, p.x - 5.5, p.y + 3.4)
+    Kit.line(c, p.x - 0.9, p.y + 3.4)
+    Kit.draw(c)
+}
+
+priv fn ins_seconds(trail: f64) -> str {
+    let ticks = percent(trail * 2.0)
+    let secs = ticks / 100
+    let sub = ticks % 100
+    let lead = if sub < 10 { "0" } else { "" }
+    return "$secs.$lead$sub s"
+}
+
+priv fn ins_body(c: Id, p: Pair, s: f64, hover: bool) needs { Kit } {
+    // Recess and cast shadow under the knurled edge.
+    for i in 0..6 {
+        dye(c, 0x010104, 0.16)
+        Kit.disc(c, bounds(p.x, p.y - 2.7 * s, (27.5 - 0.75 * i.to_f64()) * s))
+    }
+    dot(c, p.x, p.y, 26.2 * s, 0x0d0d10)
+    dot(c, p.x, p.y, 24.3 * s, 0x25272e)
+    for i in 0..78 {
+        let a = TAU * i.to_f64() / 78.0
+        let x = std.f64.cos(a) * s
+        let y = std.f64.sin(a) * s
+        let light = 0.20 + 0.12 * std.f64.sin(a - 0.4)
+        pen(c, 0xc9cad1, 0.84 * s, light)
+        segment(c, p.x + x * 21.9, p.y + y * 21.9, p.x + x * 24.0, p.y + y * 24.0)
+    }
+    // Offset nested discs place the key light above and left of the knob.
+    dot(c, p.x, p.y, 22.6 * s, 0x121317)
+    dot(c, p.x, p.y + 0.55 * s, 22.0 * s, if hover { 0xb6b7bd } else { 0x7e8088 })
+    for i in 0..42 {
+        let t = i.to_f64() / 42.0
+        let shade = 0.142 + 0.17 * t + (if hover { 0.058 } else { 0.0 })
+        Kit.fill(c, shade, shade + 0.007, shade + 0.037, 1.0)
+        Kit.disc(c, bounds(p.x - 5.6 * t * s, p.y + 18.6 * t * s, (21.6 - 21.2 * t) * s))
+    }
+    pen(c, 0xe1e2ea, 0.7, 0.36)
+    ins_arc(c, p.x, p.y, 21.1 * s, 1.17, 1.24)
+}
+
+priv fn ins_dial(c: Id, l: Layout, i: u64, value: f64, hover: bool, mode: u64, rig: resonance.Rig) needs { Kit } {
+    let p = dial_center(l, i)
+    let s = space(l) * 0.94
+    let start = 0.625 * TAU
+    let sweep = -0.75 * TAU
+    let angle = start + sweep * value
+    let x = std.f64.cos(angle) * s
+    let y = std.f64.sin(angle) * s
+    for j in 0..=30 {
+        let f = j.to_f64() / 30.0
+        let a = start + sweep * f
+        let dx = std.f64.cos(a) * s
+        let dy = std.f64.sin(a) * s
+        let big = j % 5 == 0
+        let reach: f64 = if big { 39.0 } else { 37.4 }
+        pen(c, if f <= value { accent(mode) } else { DIM }, if big { 1.5 } else { 0.9 }, if big { 1.0 } else { 0.74 })
+        segment(c, p.x + 35.2 * dx, p.y + 35.2 * dy, p.x + reach * dx, p.y + reach * dy)
+    }
+    pen(c, 0x41434c, 3.1 * s, 1.0)
+    ins_arc(c, p.x, p.y, 30.5 * s, start, sweep)
+    if value > 0.0 {
+        pen(c, accent(mode), 6.5 * s, if hover { 0.23 } else { 0.10 })
+        ins_arc(c, p.x, p.y, 30.5 * s, start, sweep * value)
+        pen(c, if hover { PAPER } else { accent(mode) }, 3.1 * s, 1.0)
+        ins_arc(c, p.x, p.y, 30.5 * s, start, sweep * value)
+    }
+    ins_body(c, p, s, hover)
+    pen(c, 0x19191d, 4.0 * s, 1.0)
+    segment(c, p.x + 11.1 * x, p.y + 11.1 * y, p.x + 19.6 * x, p.y + 19.6 * y)
+    pen(c, PAPER, 2.5 * s, 1.0)
+    segment(c, p.x + 11.4 * x, p.y + 11.4 * y, p.x + 19.3 * x, p.y + 19.3 * y)
+    let tag = if i == 0 { "TENSION" } else { "DECAY" }
+    let hz = resonance.fitted_frequency(mode, 0, value, rig)
+    let seconds = resonance.fitted_lifetime(mode, 0, value, rig)
+    let number = if i == 0 { "${(hz + 0.5).floor().to_u64()} Hz" } else { ins_seconds(seconds * 0.5) }
+    mono(tag, p.x + 48.0 * s, p.y + 11.0, 10.5, SUB, 0)
+    mono(number, p.x + 48.0 * s, p.y - 10.0, 13.0, if hover { accent(mode) } else { PAPER }, 0)
+}
+
+priv fn inspect(l: Layout, s: Studio) needs { Kit } {
+    let c = context()
+    let hot = accent(s.mode)
+    box(c, row(l.right, FOOT, l.w - l.right, l.bottom - FOOT), SIDE)
+    box(c, row(l.right, FOOT + 18.0, 1.0, l.bottom - FOOT - 36.0), EDGE)
+    for i in 0..2 {
+        let b = comb_box(l, i)
+        let is_size = i == 0
+        let u = if is_size { s.v.size } else { s.v.trail }
+        let hover = if is_size { s.v.hover == .Size } else { s.v.hover == .Trail }
+        let y = (b.y + b.h * 0.72).floor()
+        title(if is_size { "Impact" } else { "Trail" }, b.x, y, 13.0, PAPER)
+        let label = if is_size { "${percent(u)}%" } else { ins_seconds(u) }
+        mono(label, b.x + b.w, y, 11.5, if hover { hot } else { SUB }, 2)
+        let n = (b.w / 4.1).floor().to_u64()
+        let cy = (b.y + b.h * 0.29).floor()
+        let pos = b.x + u * b.w
+        for j in 0..=n {
+            let t = j.to_f64() / n.to_f64()
+            let xx = b.x + b.w * t
+            let e = if is_size { 1.6 + t * 4.0 } else { 1.6 + (1.0 - t) * 4.0 }
+            pen(c, if t <= u { hot } else { 0x4f5055 }, 1.4, if hover { 1.0 } else { 0.85 })
+            segment(c, xx, cy - e, xx, cy + e)
+        }
+        tile(c, row(pos - 2.0, cy - 8.6, 4.0, 17.2), 2.0, PAPER)
+    }
+}
+
+priv fn coordinate_bar(l: Layout, s: Studio, g: Gesture) needs { Kit } {
+    let c = context()
+    let hot = accent(s.mode)
+    for i in 0..3 {
+        let b = axis_track(l, i)
+        let pos = if i == 0 { g.x } else if i == 1 { g.y } else { distance(g) }
+        let y = middle(b).y
+        let key = if i == 0 { "X" } else if i == 1 { "Y" } else { "R" }
+        mono(key, b.x, y + 4.0, 11.5, if i == 0 { hot } else if i == 1 { second_ink(s.mode) } else { SUB }, 0)
+        let hover = s.v.hover == axis_hit(i)
+        mono("${percent(pos)}%", b.x + b.w, y + 4.0, 12.0, if hover { PAPER } else { SUB }, 2)
+        let a = if i == 2 { b.x } else { middle(b).x }
+        let v = a + pos * (b.x + b.w - a)
+        pen(c, if hover { DIM } else { 0x35363b }, 1.3, 1.0)
+        segment(c, b.x, y - 9.0, b.x + b.w, y - 9.0)
+        pen(c, hot, 1.6, 1.0)
+        segment(c, a, y - 9.0, v, y - 9.0)
+        dot(c, v, y - 9.0, if hover { 3.1 } else { 2.0 }, PAPER)
+    }
+}
+
+priv fn field_tools(l: Layout, s: Studio) needs { Kit } {
+    let c = context()
+    let hot = accent(s.mode)
+    let b = key_box(l, .Damp)
+    let m = middle(b)
+    let hover = s.v.hover == .Damp
+    tile(c, b, 17.0, if hover { shade(s.mode) } else { 0x18181b })
+    outline(c, inset(b, 0.5), 16.0, if hover { hot } else { 0x36363c }, 1.0)
+    for i in 0..3 {
+        let x = b.x + 14.0 + 3.5 * i.to_f64()
+        let height = 6.0 - i.to_f64() * 1.7
+        pen(c, hot, 1.6, 1.0)
+        segment(c, x, m.y - height, x, m.y + height)
+    }
+    title("Damp", b.x + 31.0, m.y, 12.5, PAPER)
+    let p = button_bg(c, l, s, .Guides)
+    pen(c, if s.v.guides { hot } else { SUB }, 1.5, 1.0)
+    Kit.circle(c, bounds(p.x, p.y, 6.0))
+    for j in 0..4 {
+        let u = std.f64.cos(j.to_f64() * TAU * 0.25)
+        let v = std.f64.sin(j.to_f64() * TAU * 0.25)
+        segment(c, p.x + 4.0 * u, p.y + 4.0 * v, p.x + 9.0 * u, p.y + 9.0 * v)
+    }
+    for i in 0..2 {
+        let b0 = switch_box(l, i)
+        let a = middle(b0)
+        let on = if i == 0 { s.v.snap } else { s.v.trace }
+        let over = s.v.hover == (if i == 0 { Hit.Snap } else { Hit.Trace })
+        if over || on { tile(c, inset(b0, 1.0), 7.0, if on { shade(s.mode) } else { EDGE }) }
+        let k = if on { hot } else { SUB }
+        if i == 0 {
+            for j in 0..9 {
+                dot(c, a.x - 6.0 + 6.0 * (j % 3).to_f64(), a.y - 6.0 + 6.0 * (j / 3).to_f64(), 1.38, k)
+            }
+        } else {
+            pen(c, k, 1.55, 1.0)
+            for j in 0..=45 {
+                let t = j.to_f64() / 45.0
+                let x = a.x - 8.0 + t * 16.0
+                let y = a.y - 4.0 * std.f64.sin(TAU * t) + 6.0 * (t - 0.5)
+                if j == 0 { Kit.start(c, x, y) } else { Kit.line(c, x, y) }
+            }
+            Kit.draw(c)
+            dot(c, a.x + 8.0, a.y + 3.0, 2.0, k)
+        }
+    }
+    box(c, row(l.w - margin(l) - 49.0, m.y - 8.0, 1.0, 16.0), EDGE)
+    ins_reset(c, l, s.v.hover == .Reset)
+}

@@ -1,0 +1,30 @@
+namespace engine
+
+test "rate bank validates inputs and bounds worst-case odd-rate storage" {
+    assert RateBank.offline(0) is .None
+    assert RateBank.offline(std.u32.MAX) is .None
+    assert RateBank.new(48000, 384001) is .None
+    let .Some(native) = RateBank.offline(48000) else { assert false; return }
+    assert native.bank.is_empty()
+    let .Some(odd) = RateBank.offline(383999) else { assert false; return }
+    assert odd.radius() == 512 && odd.bank.len() == 1024 * 513
+    let data: [f32; 2] = [0.25, -0.75]
+    assert odd.frame(data, 0, 0).right == -0.75
+    assert odd.frame(data, 0, std.u64.MAX).right == 0.0
+    assert odd.frame(data, 1, 0).right == 0.0
+    assert odd.frame(data[0..1], 0, 0).left == 0.0
+}
+
+test "rate bank keeps finite IEEE headroom when the filter overshoots" {
+    let .Some(bank) = RateBank.offline(44100) else { assert false; return }
+    let data: [f32; 512] = [0.0; 512]
+    let peak = std.f32.from_bits(0x7f7fffffu32)
+    for i in 0..256 {
+        data[i * 2] = if i < 128 { peak } else { -peak }
+        data[i * 2 + 1] = 2.25f32
+    }
+    for i in 0..279 {
+        let p = bank.frame(data, 0, i)
+        assert p.left.is_finite() && p.right == 2.25
+    }
+}

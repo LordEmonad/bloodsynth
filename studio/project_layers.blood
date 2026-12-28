@@ -1,0 +1,205 @@
+namespace studio
+
+// Save review evidence and the actual A/B prints. Never record account,
+// provider, worker, authentication or hardware state.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ProjectDirection {
+    prompt: str
+    layer: u64
+    selected: u64
+    seed: u64
+    locks: Vec<str>
+    source: str
+    reference: Option<EarGoal>
+    takes: Vec<ProjectReview> = []
+}
+
+@derive(std.Json)
+priv struct ProjectReview {
+    sheet: FoleySheet
+    info: DirectionReport
+    brief: str
+    name: str
+}
+
+priv fn project_director(d: DirectorRoom, mut data: Vec<u8>) -> Option<ProjectDirection> {
+    let p = ProjectDirection { prompt: d.prompt.clone(), layer: d.layer, selected: d.selected, seed: d.seed,
+        locks: d.locks.clone(), source: d.source.clone(), reference: d.reference }
+    for t in d.takes {
+        if !project_pcm(mut data, t.print.samples) || !project_pcm(mut data, t.print.original) { return .None }
+        p.takes.push(ProjectReview { sheet: t.print.sheet.clone(), info: t.print.info.clone(),
+            name: t.name.clone(), brief: t.brief.clone() })
+    }
+    .Some(move p)
+}
+
+priv fn project_undirect(p: ProjectDirection, b: [u8], mut pos: u64) -> Option<DirectorRoom> {
+    if p.takes.len() > 5 || p.locks.len() > 512 || p.seed < 41 || p.seed > 1000000000 ||
+        p.selected >= std.num.max(1u64, p.takes.len()) || p.prompt.len() > 65536 || p.layer >= 512 { return .None }
+    if p.reference is .Some(g) { if !g.valid() { return .None } }
+    let d = DirectorRoom { prompt: p.prompt.clone(), seed: p.seed, locks: p.locks.clone(),
+        reference: p.reference, source: p.source.clone() }
+    let count = 0u64
+    for t in p.takes {
+        if !spot_valid(t.sheet) || t.name.len() > 128 || t.brief.len() > 65536 { return .None }
+        let samples = project_samples(b, mut pos, SHOT_MAX) ?? return .None
+        let original = project_samples(b, mut pos, SHOT_MAX) ?? return .None
+        count += samples.len() + original.len()
+        if samples.len() != t.sheet.frames * 2 || count > 36000000 { return .None }
+        let trace = director_trace(samples)
+        let first = director_trace(original)
+        let print = Directed { sheet: t.sheet.clone(), info: t.info.clone(), samples: move samples, original: move original }
+        d.takes.push(ReviewTake { saved: true, print: move print, brief: t.brief.clone(), name: t.name.clone(),
+            trace: move trace, first: move first })
+    }
+    if !d.takes.is_empty() {
+        if p.layer >= d.takes[p.selected].print.sheet.cues.len() { return .None }
+        review_pick(mut d, p.selected)
+    }
+    d.layer = p.layer
+    .Some(move d)
+}
+
+priv fn project_leaves(sheet: FoleySheet, mut names: Vec<str>) -> bool {
+    for cue in sheet.cues {
+        for file in [cue.body.clone(), cue.edge.clone()] {
+            if file.is_empty() || names.contains(file) { continue }
+            if !valid_title(file) || file == "." || file == ".." || file.contains("\\") || file.starts_with(".") ||
+                names.len() >= 1024 { return false }
+            for j in 0..file.len() { if file.byte(j) < 32 || file.byte(j) == 127 { return false } }
+            names.push(file.clone())
+        }
+    }
+    true
+}
+
+priv fn project_assets(d: Desks) -> Option<Vec<str>> {
+    let names = Vec.new<str>()
+    if d.session_cues is .Some(c) { if !project_leaves(c.sheet, mut names) { return .None } }
+    if d.direction is .Some(room) {
+        for t in room.takes { if !project_leaves(t.print.sheet, mut names) { return .None } }
+    }
+    .Some(move names)
+}
+
+// Gather each root separately. A Director A/B take can still refer to the
+// previous media directory after the user loads a new sheet in Cues.
+priv fn project_embed(root: str, file: str, mut bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    if root.is_empty() { return false }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root,file),session.PCM_MAX_BYTES) ?? return false
+    let s = session.Source.take(std.bytes.Bytes.into_vec(move data)) ?? return false
+    s.frames() <= s.rate().to_u64()*60 && project_put(mut bytes, s.original_bytes())
+}
+
+priv fn project_media(d: Desks, mut h: ProjectHeader, mut bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let root = ""
+    let used = Set.new<str>()
+    if d.session_cues is .Some(c) {
+        root = c.root.clone()
+        if !project_leaves(c.sheet,mut h.media) { return false }
+        for file in h.media {
+            if !used.insert(file.ascii_lower_str()) || !project_embed(root,file,mut bytes) { return false }
+        }
+    }
+    let active = h.media.len()
+    let .Some(r) = d.direction else { return true }
+    let names = Vec.new<str>()
+    for t in r.takes { if !project_leaves(t.print.sheet,mut names) { return false } }
+    if names.is_empty() { return true }
+    if d.session_cues.is_none() { return false }
+    let .Some(review) = std.mem.replace(mut h.direction,Option<ProjectDirection>.None) else { return false }
+    let aliases = Vec.new<str>()
+    let serial = 0u64
+    for file in names {
+        let shared = for i in 0..active { if h.media[i] == file { break true } } else { false }
+        if r.root == root && shared {
+            aliases.push(file.clone())
+            continue
+        }
+        if h.media.len() >= 1024 || !project_embed(r.root,file,mut bytes) { return false }
+        let leaf = file.clone()
+        // Distinct files with the same basename must never become the same
+        // sound after unpacking into one directory, including on macOS.
+        while !used.insert(leaf.ascii_lower_str()) {
+            serial += 1
+            leaf = "Review-$serial.wav"
+        }
+        aliases.push(leaf.clone())
+        h.media.push(move leaf)
+    }
+    if aliases != names {
+        for take in mut review.takes {
+            for cue in mut take.sheet.cues {
+                for i in 0..names.len() {
+                    if names[i] == cue.body { cue.body = aliases[i].clone(); break }
+                }
+                for i in 0..names.len() {
+                    if names[i] == cue.edge { cue.edge = aliases[i].clone(); break }
+                }
+            }
+        }
+    }
+    h.direction = .Some(move review)
+    true
+}
+
+@derive(Copy)
+priv struct ProjectWave { first: u64, end: u64 }
+
+// Never overwrite a user-edited cache entry. Reuse a complete directory
+// when possible. A stale file, partial extraction or symlink selects a new
+// private directory, leaving both the old entry and project untouched.
+priv fn project_materialize(cache: str, digest: str, names: Vec<str>, waves: Vec<ProjectWave>, b: [u8])
+    -> Option<str> needs { std.sys.Fs }
+{
+    std.sys.Fs.make_dir_all(cache) ?? return .None
+    let root = std.sys.Fs.resolve(cache) ?? return .None
+    let initial = digest.clone()
+    for n in 0..=8 {
+        let label = if n == 0 { initial } else if n < 8 { "$digest-$n" } else {
+            let (pid,id) = std.sys.Fs.temp_seed("restore")
+            "$digest-$pid-$id"
+        }
+        let dir = std.path.join(root,label)
+        let fresh = (try std.sys.Fs.create_dir_mode(dir,448u32)).is_ok()
+        if (std.sys.Fs.resolve(dir) ?? "") != dir { continue }
+        let complete = for i in 0..names.len() {
+            let path = std.path.join(dir,names[i])
+            let wave = b[waves[i].first..waves[i].end]
+            if fresh {
+                if !shot_save_file(path,wave) {
+                    // Leave cleanup to the owner. Never recurse into a live cache.
+                    return .None
+                }
+            } else if !same_print(path,wave) { break false }
+        } else { true }
+        if complete { return .Some(std.path.join(cache,label)) }
+    }
+    .None
+}
+
+priv fn project_unmedia(mut d: Desks, names: Vec<str>, b: [u8], mut pos: u64, cache: str, digest: str) -> bool needs { std.sys.Fs } {
+    let expected = project_assets(d) ?? return false
+    let unique = Set.new<str>()
+    for name in expected { if !unique.insert(name.ascii_lower_str()) { return false } }
+    if expected != names { return false }
+    if names.is_empty() { return pos == b.len }
+    if d.session_cues.is_none() { return false }
+    let waves = Vec.new<ProjectWave>()
+    // Check every sample and the exact end of the payload before doing any
+    // filesystem work. The offsets borrow the original verified image.
+    for _ in names {
+        let first = pos + 8
+        let wave = project_get(b, mut pos, session.PCM_MAX_BYTES) ?? return false
+        let input = session.Source.take(move wave) ?? return false
+        if input.frames() > input.rate().to_u64()*60 { return false }
+        waves.push(ProjectWave { first, end: pos })
+    }
+    if pos != b.len { return false }
+    if cache.is_empty() { return true }
+    let dir = project_materialize(cache,digest,names,waves,b) ?? return false
+    if std.mem.replace(mut d.session_cues, Option<CueDesk>.None) is .Some(old) { let c = move old; c.root = dir.clone(); d.session_cues = .Some(move c) }
+    if std.mem.replace(mut d.direction, Option<DirectorRoom>.None) is .Some(old) { let r = move old; r.root = dir.clone(); d.direction = .Some(move r) }
+    true
+}

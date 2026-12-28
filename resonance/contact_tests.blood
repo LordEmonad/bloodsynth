@@ -1,0 +1,99 @@
+namespace resonance
+
+/// Compare the geometric work integral across different point densities and
+/// the reverse stroke. Isolate displacement differences from normal loading.
+priv fn traverse(mut body: Body, start: f64, end: f64, count: u64) -> f64 {
+    let integral = 0.0
+    let deepest = 0.0
+    let dark_x = start
+    for i in 1..=(count + 6000) {
+        if i <= count {
+            let x = start + (end - start) * i.to_f64() / count.to_f64()
+            body.press(x, 0.0, true, 0.0)
+        } else if body.motion == 0.0 { break }
+        let before = body.scan_x
+        integral += friction(mut body)
+        assert (body.scan_x - before).abs() <= body.max_step + 1e-12
+        if body.height < deepest {
+            deepest = body.height
+            dark_x = body.scan_x
+        }
+    }
+    assert body.motion == 0.0 && (body.scan_x - end).abs() < 1e-12
+    assert deepest < -1.0 && (dark_x - NICK_X).abs() < 0.008
+    integral
+}
+
+test "roughness follows distance across the same nick in both directions and three time scales" {
+    assert nick(NICK_X, 0.0) == -1.65
+    assert nick(NICK_X, 0.5) == 0.0 && nick(-0.4, 0.0) == 0.0
+    let rates: [f64; 3] = [32000.0, 48000.0, 96000.0]
+    for rate in rates {
+        for mode in 0..3 {
+            let b = Body.new(rate)
+            b.control(mode, 0.4, 0.6)
+            b.press(0.0, 0.0, true, 0.0)
+            let forward = traverse(mut b, 0.0, 0.36, 480)
+            let reverse = traverse(mut b, 0.36, 0.0, 2800)
+            let fast = traverse(mut b, 0.0, 0.36, 210)
+            let expected = 0.035 * (relief(mode, 0.36, 0.0) - relief(mode, 0.0, 0.0))
+            assert (forward - expected).abs() < 1e-11
+            assert (forward + reverse).abs() < 1e-11 && (forward - fast).abs() < 1e-11
+        }
+    }
+}
+
+test "pressure modulates the attack, holding loss and moving force independently" {
+    assert attack(0.65, 0.0) == 0.65 && attack(0.65, 0.8) > 0.65
+    assert attack(0.0, 1.0) == 0.0 && attack(1.0, 1.0) == 1.0
+    let light = Body.new(48000.0)
+    let firm = Body.new(48000.0)
+    light.strike(0.35, 0.5, 0.75)
+    firm.strike(0.35, 0.5, 0.75)
+    light.press(0.35, 0.5, true, 0.0)
+    firm.press(0.35, 0.5, true, 1.0)
+    let _ = energy_for(mut light, 6000)
+    let _ = energy_for(mut firm, 6000)
+    assert energy_for(mut firm, 2000) < energy_for(mut light, 2000) * 0.5
+    assert firm.pressure > light.pressure
+    light.press(0.25, 0.5, true, 0.0)
+    firm.press(0.25, 0.5, true, 1.0)
+    let a = friction(mut light)
+    let b = friction(mut firm)
+    assert a.abs() > 0.0 && b.abs() > a.abs()
+}
+
+test "reversing, lifting and relocating on the plate does not retune or inject a step" {
+    let body = Body.new(48000.0)
+    let smooth = Body.new(48000.0)
+    smooth.setup(Rig { roughness: 0.0 })
+    let initial = body.bank[0]
+    let previous = 0.0
+    let peak_step = 0.0
+    let energy = 0.0
+    for i in 0..4800 {
+        let x = if i < 2400 { i.to_f64() * 0.00015 } else { (4800 - i).to_f64() * 0.00015 }
+        body.press(x, 0.0, true, 0.8)
+        smooth.press(x, 0.0, true, 0.8)
+        let sample = body.frame().left.to_f64()
+        peak_step = std.num.max(peak_step, (sample - previous).abs())
+        previous = sample
+        energy += sample * sample
+        let quiet = smooth.frame()
+        assert quiet.left == 0.0 && quiet.right == 0.0
+        assert initial.a == body.bank[0].a && initial.b == body.bank[0].b
+    }
+    assert energy > 0.01 && peak_step < 0.025
+    body.press(0.9, 0.5, true, 0.3)
+    let old = body.bank[0]
+    body.press(0.9, 0.5, false, 0.0)
+    body.press(-0.7, -0.5, true, 0.6)
+    assert body.motion == 0.0 && friction(mut body) == 0.0
+    assert body.bank[0].velocity == old.velocity && body.bank[0].displacement == old.displacement
+    body.clear()
+    body.press(0.8, 0.0, true, 0.0)
+    body.press(0.8, 0.0, true, 1.0)
+    assert energy_for(mut body, 500) == 0.0
+    body.press(0.1, -0.3, true, 0.5)
+    assert energy_for(mut body, 500) > 0.01
+}

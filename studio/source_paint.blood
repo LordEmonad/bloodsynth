@@ -1,0 +1,145 @@
+namespace studio
+
+priv fn source_channel(c: Id, q: SourceUi, strip: Rect, left: bool, tint: u64) needs { Kit } {
+    let y = strip.y + (if left { 138.0 } else { 46.0 })
+    let balance = if left { q.edit.pan } else { -q.edit.pan }
+    let gain = if q.edit.bypass || balance <= 0.0 { 1.0 } else { 1.0 - balance }
+    let lo = source_x(strip, q.edit.first, q.total)
+    let hi = source_x(strip, q.edit.end, q.total)
+    mono(if left { "L" } else { "R" }, strip.x - 22.0, y, 12.0, tint, 1)
+    box(c, row(strip.x, y, strip.w, 0.5), 0x505057)
+    for layer in 0..2 {
+        pen(c, if layer == 0 { 0x52535c } else { tint }, 1.0, 0.96)
+        for i in 0..q.bins.len() {
+            let x = strip.x + i.to_f64()
+            let selected = x < hi && x + 1.0 > lo
+            if selected != (layer == 1) { continue }
+            let peak = if left { q.bins[i].left } else { q.bins[i].right }
+            let scale = q.zoom * (if selected { gain } else { 1.0 })
+            let bottom = y + std.num.max(-1.0, peak.lo.to_f64() * scale) * 40.0
+            let top = y + std.num.min(1.0, peak.hi.to_f64() * scale) * 40.0
+            if top > bottom {
+                Kit.start(c, x + 0.5, bottom)
+                Kit.line(c, x + 0.5, top)
+            }
+        }
+        Kit.draw(c)
+    }
+}
+
+priv fn source_overview(c: Id, b: Rect, s: session.Source, q: SourceUi, mode: u64) needs { Kit } {
+    let strip = source_strip(b)
+    let first = source_x(strip, q.edit.first, q.total)
+    let end = source_x(strip, q.edit.end, q.total)
+    let tint = accent(mode)
+    tile(c, row(b.x + 25.0, strip.y - 7.0, 810.0, 198.0), 11.0, CANVAS)
+    dye(c, tint, 0.075)
+    Kit.rect(c, row(first, strip.y, end - first, strip.h))
+    for i in 0..=8 {
+        let x = strip.x + i.to_f64() * 95.0
+        box(c, row(x, strip.y, 0.5, strip.h), 0x28292f)
+        if i % 2 == 0 {
+            let time = q.total.to_f64() * i.to_f64() / (s.rate().to_f64() * 8.0)
+            mono(seconds_text(time), x, strip.y + 206.0, 10.5, SUB, if i == 0 { 0 } else if i == 8 { 2 } else { 1 })
+        }
+    }
+    source_channel(c, q, strip, true, tint)
+    source_channel(c, q, strip, false, second_ink(mode))
+    for id in 1..=2 {
+        let x = if id == 1 { first } else { end }
+        let ink = if q.hover == id || q.held == id || q.edge == id { PAPER } else { SUB }
+        box(c, row(x - 0.8, strip.y, 1.6, strip.h), ink)
+        let y = if id == 1 { strip.y + strip.h - 17.0 } else { strip.y + 17.0 }
+        tile(c, row(x - 5.0, y - 14.0, 10.0, 28.0), 4.0, ink)
+        box(c, row(x - 0.6, y - 6.0, 1.2, 12.0), CANVAS)
+    }
+    if q.sound.is_some() {
+        let t = if q.edit.reversed { 1.0 - q.progress } else { q.progress }
+        let x = first + t * (end - first)
+        box(c, row(x - 0.75, strip.y - 2.0, 1.5, strip.h + 4.0), PAPER)
+        dot(c, x, strip.y + strip.h + 2.0, 3.5, PAPER)
+    }
+}
+
+priv fn source_buttons(c: Id, b: Rect, s: session.Source, q: SourceUi, tint: u64) needs { Kit } {
+    let play = q.sound.is_some()
+    let labels: Vec<str> = ["Reverse", "Undo", "Select all", "Bypass", if play { "Stop" } else { "Play" },
+        "⠿  WAV  ↗", "Replace…", "Done"]
+    for id in 5..=12 {
+        let r = source_control(b, id)
+        let center = middle(r)
+        let active = (id == 5 && q.edit.reversed) || (id == 8 && q.edit.bypass)
+        let enabled = id != 6 || s.can_undo()
+        let light = id == 9 || id == 10 || active
+        let bg = if active || id == 9 { tint } else if id == 10 { PAPER } else { 0x28282e }
+        let ink = if !enabled { DIM } else if light { CANVAS } else { PAPER }
+        tile(c, r, 8.0, bg)
+        if enabled && q.hover == id {
+            outline(c, inset(r, 0.7), 7.5, if light { SUB } else { tint }, 1.4)
+        }
+        if id == 9 {
+            if play { box(c, row(center.x - 30.0, center.y - 4.5, 9.0, 9.0), ink) }
+            else { tri(c, center.x - 25.0, center.y, 5.0, ink) }
+        }
+        words(labels[id - 5], center.x + (if id == 9 { 8.0 } else { 0.0 }), center.y, 13.0, 0.25, ink, false, 1)
+    }
+}
+
+priv fn source_paint(panel: Id, l: Layout, s: session.Source, q: SourceUi, mode: u64) needs { Kit } {
+    let area = row(0.0, 0.0, l.w, l.h)
+    let image = layer_at(area)
+    let c = context()
+    let b = source_card(l)
+    let x = b.x + 34.0
+    let y = b.y
+    let tint = accent(mode)
+    dye(c, 0x070709, 0.83)
+    Kit.rect(c, area)
+    tile(c, b, 18.0, 0x141417)
+    outline(c, inset(b, 0.5), 17.5, 0x424248, 1.0)
+    let encoding = if s.floating() { "FLOAT" } else { "PCM" }
+    mono("LINKED STEREO    /    ${s.rate()} Hz    /    ${s.bits()}-BIT $encoding", x, y + 568.0, 11.0, tint, 0)
+    editorial("Source editor", x - 1.0, y + 529.0, 39.0)
+    source_overview(c, b, s, q, mode)
+    let n = q.edit.end - q.edit.first
+    let dur = seconds_text(n.to_f64() / s.rate().to_f64())
+    let detail = "${q.total}  →  $n frames    ·    $dur"
+    mono("IN   ${q.edit.first}", x, y + 245.0, 12.0, if q.edge == 1 { PAPER } else { SUB }, 0)
+    mono(detail, l.cx, y + 245.0, 12.0, PAPER, 1)
+    mono("OUT   ${q.edit.end}", b.x + 826.0, y + 245.0, 12.0, if q.edge == 2 { PAPER } else { SUB }, 2)
+    let rail = source_control(b, 4)
+    let mid = middle(rail)
+    let knob = mid.x + q.edit.pan * rail.w * 0.5
+    let amount = (q.edit.pan.abs() * 100.0 + 0.5).floor().to_u64()
+    let value = if amount == 0 { "Center" } else if q.edit.pan < 0.0 { "L $amount%" } else { "R $amount%" }
+    mono("PAN   $value", b.x + 402.0, mid.y, 12.0, if q.edit.bypass { DIM } else { PAPER }, 0)
+    tile(c, row(rail.x, mid.y - 1.5, rail.w, 3.0), 1.5, 0x4c4c54)
+    box(c, row(mid.x - 0.5, mid.y - 6.0, 1.0, 12.0), SUB)
+    if amount != 0 {
+        box(c, row(std.num.min(mid.x, knob), mid.y - 1.5, (knob - mid.x).abs(), 3.0), if q.edit.bypass { DIM } else { tint })
+    }
+    dot(c, knob, mid.y, if q.hover == 4 || q.held == 4 { 8.0 } else { 6.5 }, if q.edit.bypass { DIM } else { PAPER })
+    box(c, row(x, y + 91.0, 792.0, 1.0), EDGE)
+    source_buttons(c, b, s, q, tint)
+    let lab = source_control(b, 24)
+    tile(c, lab, 8.0, if q.hover == 24 { PAPER } else { tint })
+    words("P   Shape", middle(lab).x, middle(lab).y, 13.0, 0.35, CANVAS, false, 1)
+    let keep = source_control(b, 23)
+    tile(c, keep, 8.0, if q.hover == 23 { shade(mode) } else { 0x26262d })
+    words(if q.request.is_empty() { "K   Keep take" } else { "K   Retry save" }, middle(keep).x, middle(keep).y, 12.5, 0.25, tint, false, 1)
+    for i in 0..7 {
+        let btn = source_control(b, i + 16)
+        let on = q.effect == i
+        let hover = q.hover == i + 16
+        tile(c, btn, 6.0, if on { shade(mode) } else if hover { 0x303036 } else { 0x202024 })
+        if on { outline(c, inset(btn, 0.5), 5.5, tint, 1.0) }
+        words(effect_name(i), middle(btn).x, middle(btn).y, 12.6, 0.21, if on { tint } else if hover { PAPER } else { SUB }, false, 1)
+    }
+    let help = if q.hover == 10 { "Drag the selection into another app or click to save" } else if q.sound.is_some() { "Preview through the default output at up to 25% gain" }
+        else if !q.message.is_empty() { q.message.clone() }
+        else if q.effect > 0 { "Play and export ${effect_name(q.effect)}   ·   Waveform shows the original" }
+        else { "Drag to trim   ·   Tab swaps edges   ·   ← → nudge one frame" }
+    type_in(help, b.x + 169.0, y + 51.0, 12.5, SUB)
+    complete(image, panel, area)
+    Kit.accessible_value(panel, text_id("$detail. ${effect_name(q.effect)}. In ${q.edit.first}. Out ${q.edit.end}. Pan $value. $help"))
+}

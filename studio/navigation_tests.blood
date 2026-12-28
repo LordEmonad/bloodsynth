@@ -1,0 +1,68 @@
+namespace studio
+
+test "Studio menu and main surface honor the same project and instrument shortcuts" {
+    let codes = [18u16,19,20,21,23,22,26,28,25,29,45,1,31,30,6,16]
+    let ids = [1u64,2,3,4,5,6,9,10,21,23,15,11,12,16,13,14]
+    for i in 0..codes.len {
+        let mods = if i >= 14 { 0x180000u64 } else if i >= 11 { 0x120000u64 } else { 0x100000u64 }
+        let s = initial()
+        let reference = initial()
+        select_tool(mut reference, ids[i], 1.0)
+        assert studio_shortcut(codes[i],mods) == ids[i]
+        assert key_input(mut s,40,true,false,0x100000,0.0)
+        assert key_input(mut s,codes[i],true,true,mods,0.5) && s.launcher
+        assert key_input(mut s,codes[i],true,false,mods,1.0)
+        assert !s.launcher && !pressed(s.g)
+        assert s.destination == reference.destination && s.shaping == reference.shaping
+        assert s.document == reference.document && s.directing == reference.directing
+        let direct = initial()
+        assert key_input(mut direct,codes[i],true,false,mods,1.0)
+        assert direct.document == s.document && direct.destination == s.destination
+    }
+}
+
+test "Studio Tab reaches the AI header and Back closes without opening a tool or touching the gesture" {
+    let s = initial()
+    let before = encoded_take(s.take)
+    let l = layout(960.0,640.0,false)
+    assert tool_at(l,middle(tool_box(l,23))) == 23
+    act(mut s,.Tools,0.0)
+    let seen = [false; 24]
+    for _ in 0..23 {
+        assert s.launcher && s.tool > 0 && s.tool <= 23 && !seen[s.tool]
+        seen[s.tool] = true
+        assert key_input(mut s,48,true,false,0,0.1)
+    }
+    assert s.tool == 1 && key_input(mut s,48,true,false,0x20000,0.2)
+    assert s.tool == 23 && key_input(mut s,53,true,false,0,0.3)
+    assert !s.launcher && !s.shaping && s.document == 0 && encoded_take(s.take) == before
+    act(mut s,.Tools,0.4)
+    assert key_input(mut s,35,true,false,0x100000,0.5) && s.launcher
+    assert key_input(mut s,36,true,false,0,0.6) && !s.launcher && s.document == 23
+}
+
+test "Rack Back escapes a captured slider, repeat keys cannot toggle playback and pitch limits do not retrigger" {
+    assert rackdesk_shortcut(53,0,52,false) == 1
+    for code in [49u16,36,76,37] {
+        let id = if code == 37 { 6u64 } else { 5u64 }
+        assert rackdesk_shortcut(code,0,0,false) == id
+        assert rackdesk_shortcut(code,0,0,true) == 0
+        assert rackdesk_shortcut(code,0,50,false) == 0
+        assert rackdesk_shortcut(code,0x100000,0,false) == 0
+    }
+    assert rackdesk_shortcut(1,0x100000,0,false) == 3
+    assert rackdesk_shortcut(123,0,0,true) == 80
+    let d = rackdesk_model()
+    d.playing = true
+    d.pitch = 24
+    rackdesk_arrow(mut d,80)
+    assert !d.replace_pending
+    d.pitch = 96
+    rackdesk_arrow(mut d,81)
+    assert !d.replace_pending
+    rackdesk_arrow(mut d,80)
+    assert d.pitch == 95 && d.replace_pending
+    let .Some(pcm) = rackdesk_monitor(d) else { assert false; return }
+    assert pcm.len() == 2*d.frames
+    for x in pcm { assert x.is_finite() && x.abs() <= 0.251 }
+}

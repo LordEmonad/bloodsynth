@@ -1,0 +1,147 @@
+namespace studio
+
+test "material replaces only the timeline and is safe at the smallest width" {
+    for size in [Pair { x: 960.0, y: 640.0 }, Pair { x: 960.0, y: 1200.0 }, Pair { x: 1600.0, y: 720.0 }] {
+        let l = layout(size.x, size.y, false)
+        let s = initial()
+        let a = catalog_item(l, 2)
+        let z = section_box(l, .Source)
+        assert a.x + a.w < section_box(l, .Motion).x && z.x + z.w < dial_box(l, 0).x
+        click_target(mut s, l, middle(section_box(l, .Material)), 0.0)
+        assert s.material && !s.sound
+        let pad = fit_box(l, .Pickup)
+        assert mouse_input(mut s, l, 1, middle(pad), 1, 0.1)
+        assert s.captured == .Pickup
+        assert mouse_input(mut s, l, 6, Pair { x: 0.0, y: l.h }, 1, 0.2)
+        assert mouse_input(mut s, l, 2, Pair { x: 0.0, y: l.h }, 1, 0.3)
+        assert s.rig.pickup_x == -1.0 && s.rig.pickup_y == 1.0
+        assert s.captured == .None && s.take.head == 0.0 && !pressed(s.g)
+        for h in [Hit.Grip, Hit.Support, Hit.Grain] {
+            let r = fit_rail(fit_box(l, h))
+            click_target(mut s, l, middle(r), 0.4)
+        }
+        assert (s.rig.grip - 0.5).abs() < 1e-10 && (s.rig.support - 0.5).abs() < 1e-10
+        assert mouse_input(mut s, l, 1, middle(pad), 2, 0.5)
+        assert s.rig.pickup_x == 0.0 && s.rig.pickup_y == 0.0
+        assert key_input(mut s, 46, true, false, 0, 0.6) && !s.material
+        assert playing_hit(s, l, middle(track(l))) == .Seek
+        assert key_input(mut s, 34, true, false, 0, 0.7) && s.sourcing
+    }
+}
+
+test "pressure survives a keyboard record and has a matching automation attack" {
+    let s = initial()
+    let mon = Monitor {}
+    record(mut s, 0.0)
+    assert key_input(mut s, 49, true, false, 0x20000, 0.0)
+    let a = transitions(mut mon, s, s.g)
+    assert a.held && a.strikes.len() == 1 && a.strikes[0].pressure == 1.0
+    assert key_input(mut s, 125, true, false, 0x20000, 0.1)
+    assert s.g.y == 0.0 && s.g.pressure == 0.9
+    assert key_input(mut s, 49, false, false, 0, 0.2)
+    assert !pressed(s.g) && s.g.pressure == 0.0
+    record(mut s, 0.3)
+    play(mut s, 0.4)
+    let again = Monitor {}
+    let b = transitions(mut again, s, visible_gesture(s))
+    assert b.held && b.strikes.len() == 1 && b.strikes[0].pressure == a.strikes[0].pressure
+    lost_focus(mut s, 0.5)
+    let stop = transitions(mut again, s, visible_gesture(s))
+    assert stop.damp && !stop.held
+}
+
+test "gesture print and console agree exactly on float samples and the 24 bit shortcut survives" {
+    let s = initial()
+    s.rig = resonance.Rig { pickup_x: -0.3, pickup_y: 0.6, grip: 0.1, support: 0.2, roughness: 0.8 }
+    let args: [f64; 5] = [-0.3, 0.6, 0.1, 0.2, 0.8]
+    let .Some(console) = print_document(encoded_take(s.take), "Bloom", args) else { assert false; return }
+    let .Some(wav) = render_take(s) else { assert false; return }
+    assert console == wav
+    let file = session.Source.open(wav.view_of())?
+    assert file.print_float(0)? == wav
+    assert file.rate() == 48000 && file.floating() && file.bits() == 32
+    assert file.frames() > (s.take.duration * 48000.0).to_u64()
+    assert key_input(mut s, 14, true, false, 0x120000, 0.0) && s.pcm24
+    let .Some(legacy) = render_take(s) else { assert false; return }
+    let pcm = session.Source.open(legacy.view_of())?
+    assert !pcm.floating() && pcm.bits() == 24 && pcm.frames() == file.frames()
+}
+
+test "touch fixture follows sample time and preserves every scheduled release across partitions" {
+    let a = touch_scene()
+    let b = touch_scene()
+    let before = std.perf.heap_allocs()
+    assert touch_block(mut a, 48000)
+    for _ in 0..375 { assert touch_block(mut b, 128) }
+    assert std.perf.heap_allocs() == before
+    assert a.frame == b.frame && a.attacks == 2 && a.lifts == 2 && b.lifts == 2
+    assert a.sum == b.sum && a.sum > 0.0 && a.peak == b.peak
+}
+
+test "guided strike slide and damp needs a continuous manual gesture and expires at 60 seconds" {
+    let s = initial()
+    assert key_input(mut s, 4, true, false, 0, 0.0)
+    assert !s.sound && s.lesson.step == .Strike
+    play(mut s, 0.1)
+    advance(mut s, 1.1)
+    assert s.lesson.step == .Strike
+    assert key_input(mut s, 49, true, false, 0, 1.2)
+    assert s.lesson.step == .Slide
+    assert key_input(mut s, 124, true, false, 0, 3.0)
+    assert s.lesson.step == .Slide
+    for i in 1..=10 {
+        assert key_input(mut s, 123, true, true, 0, 3.0 + i.to_f64() * 0.13)
+    }
+    assert s.lesson.step == .Damp
+    assert key_input(mut s, 2, true, false, 0, 4.5)
+    assert s.lesson.step == .Done && s.lesson.elapsed == 4.5 && !pressed(s.g)
+    lesson_start(mut s, 5.0)
+    assert s.lesson.step == .Off
+    lesson_start(mut s, 6.0)
+    assert !lesson_tick(mut s, 65.99) && lesson_tick(mut s, 66.0)
+    assert s.lesson.step == .Timeout
+}
+
+test "switching modes or losing focus cannot leave a held key running" {
+    let mon = Monitor {}
+    let s = initial()
+    let l = layout(960.0, 640.0, false)
+    for i in 0..512 {
+        let now = i.to_f64() * 0.02
+        if i % 2 == 0 {
+            assert key_input(mut s, 49, true, false, 0, now)
+        } else {
+            assert mouse_input(mut s, l, 1, surface_point(l, -0.4, 0.35), 1, now)
+        }
+        let on = transitions(mut mon, s, visible_gesture(s))
+        assert on.held && on.strikes.len() == 1
+        if i % 4 == 0 { lost_focus(mut s, now + 0.01) }
+        else if i % 4 == 1 { act(mut s, .Damp, now + 0.01) }
+        else if i % 4 == 2 { assert key_input(mut s, 49, false, false, 0, now + 0.01) }
+        else { assert mouse_input(mut s, l, 2, Pair { x: -12.0, y: 710.0 }, 1, now + 0.01) }
+        let off = transitions(mut mon, s, visible_gesture(s))
+        assert !off.held && !mon.held && !pressed(s.g) && off.strikes.is_empty()
+    }
+}
+
+test "material comparison isolates the edited rig and records an exact reproducible fit" {
+    let s = initial()
+    assert audition_fit(s).is_none()
+    s.material = true
+    assert audition_fit(s).is_none()
+    s.rig.roughness = 0.83
+    let fit = audition_fit(s)
+    let q = listen_pair(0, .Abx, 177, 0, fit)?
+    let .Some(a) = audition_wave(mut q, 1) else { assert false; return }
+    heard(mut q, 1)
+    let .Some(b) = audition_wave(mut q, 2) else { assert false; return }
+    heard(mut q, 2)
+    assert a != b && !ready_to_vote(q)
+    let .Some(x) = audition_wave(mut q, 3) else { assert false; return }
+    heard(mut q, 3)
+    assert vote(mut q, if a == x { .A } else { .B }, true)
+    let d = std.json.decode<FitDecision>(q.result)?
+    assert d.synthetic && d.fit.roughness == 0.83 && d.result.correct == .Some(true)
+    assert d.result.reference_id == "Bloom original" && d.result.candidate_id == "Bloom edited"
+    assert d.result.reference_start == 127 && d.result.candidate_start == 421
+}

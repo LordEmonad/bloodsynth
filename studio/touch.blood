@@ -1,0 +1,142 @@
+/// Reproducible offline implementation of the Touch workload. The two
+/// 16-mode resonators are independent. One stereo sample loops through a
+/// feedback room with two decorrelated, cross-fed paths. No host is opened.
+namespace studio
+
+priv struct Touch {
+    plate: resonance.Body
+    rim: resonance.Body
+    scratch: [f32; 256] = [0.0f32; 256]
+    source: [f32; 8192] = [0.0f32; 8192]
+    left: [f32; 1559] = [0.0f32; 1559]
+    right: [f32; 1867] = [0.0f32; 1867]
+    frame: u64 = 0
+    attacks: u64 = 0
+    lifts: u64 = 0
+    peak: f32 = 0.0f32
+    sum: f64 = 0.0
+}
+
+priv fn touch_scene() -> Touch {
+    let t = Touch { plate: resonance.Body.new(48000.0), rim: resonance.Body.new(48000.0) }
+    t.plate.control(0, 0.43, 0.68)
+    t.rim.control(1, 0.63, 0.24)
+    t.plate.setup(resonance.Rig { pickup_x: -0.35, support: 0.24, roughness: 0.72 })
+    t.rim.setup(resonance.Rig { pickup_x: 0.5, grip: 0.13 })
+    let sample = resonance.Body.new(48000.0)
+    sample.control(2, 0.33, 0.14)
+    sample.strike(-0.3, -0.6, 0.5)
+    for i in 0..4096 {
+        let p = sample.frame()
+        let gain = std.num.min(1.0f32, (4095 - i).to_f32() / 256.0f32)
+        t.source[2 * i] = p.left * gain
+        t.source[2 * i + 1] = p.right * gain
+    }
+    t
+}
+
+// Schedule X, Y and pressure in absolute sample time. One strike and one
+// explicit lift per contact per second, independent of the block split.
+priv fn touch_events(mut t: Touch) {
+    let phase = t.frame % 48000
+    let a = t.frame.to_f64() * TAU / 48000.0
+    let x = std.f64.sin(a) * 0.75
+    let y = std.f64.cos(a * 1.5) * 0.55
+    let pressure = 0.5 + 0.43 * std.f64.sin(a * 0.25)
+    let held = phase < 45000
+    t.plate.press(x, y, held, pressure)
+    t.rim.press(-y, x, held, 1.0 - pressure)
+    if phase == 0 {
+        t.plate.strike(x, y, resonance.attack(0.59, pressure))
+        t.rim.strike(-y, x, resonance.attack(0.42, 1.0 - pressure))
+        t.attacks += 2
+    }
+    if phase == 45000 { t.lifts += 2 }
+}
+
+priv fn touch_block(mut t: Touch, frames: u64) -> bool {
+    for index in 0..frames {
+        if t.frame % 200 == 0 { touch_events(mut t) }
+        let a = t.plate.frame()
+        let b = t.rim.frame()
+        let i = t.frame % 1559
+        let j = t.frame % 1867
+        let k = (t.frame % 4096) * 2
+        let m = t.left[i]
+        let n = t.right[j]
+        let l = (a.left + b.left + t.source[k]) * 0.25f32 + 0.18f32 * m
+        let r = (a.right + b.right + t.source[k + 1]) * 0.25f32 + 0.18f32 * n
+        t.left[i] = l + 0.37f32 * n
+        t.right[j] = r - 0.37f32 * m
+        if !l.is_finite() || !r.is_finite() { return false }
+        t.scratch[(index % 128) * 2] = l
+        t.scratch[(index % 128) * 2 + 1] = r
+        t.sum += (l * l + r * r).to_f64()
+        t.peak = std.num.max(t.peak, std.num.max(l.abs(), r.abs()))
+        t.frame += 1
+    }
+    true
+}
+
+priv fn touch_run(seconds: u64, period: u64) -> u8 needs { std.sys.Stdio, device.Output } fails { std.sys.IoError } {
+    if seconds == 0 || seconds > 1800 || !(period == 64 || period == 128) { return 2 }
+    // Dedicated command-line process only. Use the interactive scheduling class
+    // for this thread. Never call from an audio callback or the GUI.
+    let qos = device.instrument_qos()
+    let deadline = period * 1000000000 / 48000
+    let worst_cpu = 0u64
+    let late_cpu = 0u64
+    let total_cpu = 0u64
+    let debt = 0u64
+    let worst_debt = 0u64
+    let plan = resonance.signal_plan(48000.0)
+    let t = touch_scene()
+    let count = seconds * 48000 / period
+    let slow = 0u64
+    let longest = 0u64
+    let queue = engine.Schedule.new(period)
+    let alloc = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let started = std.perf.now_ns()
+    let origin = started
+    for _ in 0..count {
+        let start = std.perf.now_ns()
+        let cpu = device.thread_cpu_ns()
+        if !touch_block(mut t, period) { return 3 }
+        let cost = device.thread_cpu_ns() - cpu
+        let done = std.perf.now_ns()
+        let span = done - start
+        if !queue.offer(t.scratch[0..(period * 2)], done - origin) { return 3 }
+        origin = done
+        total_cpu += cost
+        if cost > deadline { late_cpu += 1 }
+        worst_cpu = std.num.max(worst_cpu, cost)
+        if span > deadline { slow += 1 }
+        // Maximum *cumulative* render deficit in 1/48000 ns units.
+        // A fast block recovers debt, it cannot bank unlimited credit.
+        debt = render_debt(debt, span, period)
+        worst_debt = std.num.max(worst_debt, debt)
+        longest = std.num.max(longest, span)
+    }
+    let served = queue.finish()
+    let duration = std.perf.now_ns() - started
+    let allocations = std.perf.heap_allocs() - alloc
+    let moved = std.perf.buffer_copies() - copies
+    std.sys.Stdio.write_out("plan,mode_count,period,frames,blocks,wall_ns,worst_block_ns,over_budget,allocs,copies,strikes,lifts,peak,energy,thread_ns,worst_thread_ns,thread_over_budget,lead_frames,qos_result,reserve_frames,low_frames,missing_frames,drained_frames,drained_energy\n")?
+    std.sys.Stdio.write_out("${plan.name},${plan.modes * 2},$period,${t.frame},$count,$duration,$longest,$slow,$allocations,$moved,${t.attacks},${t.lifts},${t.peak},${t.sum},$total_cpu,$worst_cpu,$late_cpu,${(worst_debt + 999999999) / 1000000000},$qos,${engine.RESERVE},${queue.low},${queue.missing},${queue.drained},${queue.energy}\n")?
+    if !served || total_cpu == 0 || qos != 0 || allocations != 0 || moved != 0 || t.sum <= 0.0 || t.frame != seconds * 48000 ||
+        t.attacks != seconds * 2 || t.lifts != t.attacks || t.peak >= 1.0f32 { 4u8 } else { 0u8 }
+}
+
+priv fn render_debt(prior: u64, elapsed: u64, period: u64) -> u64 {
+    let work = prior + elapsed * 48000
+    work - std.num.min(work, period * 1000000000)
+}
+
+test "offline timing counts consecutive stalls and never saves unbounded credit" {
+    assert render_debt(0, 1000, 64) == 0
+    let a = render_debt(0, 2000000, 64)
+    assert a == 32000000000
+    assert render_debt(a, 2000000, 64) == 2 * a
+    assert render_debt(a, 1000, 64) == 0
+}

@@ -1,0 +1,102 @@
+namespace studio
+
+priv fn brief_layers(sheet: FoleySheet, voice: str) -> u64 {
+    let count = 0u64
+    for c in sheet.cues { if c.sound == voice { count += 1 } }
+    count
+}
+
+test "Director stages the submerged cathedral in three acts around a reproducible picture contact" {
+    let prompt = "A cathedral collapsing underwater over 8 seconds. Hit at sample 133337."
+    let base = spot_example()
+    let a = director_plan(base, 0, prompt, 41)
+    let b = director_plan(base, 0, prompt, 41)
+    let alt = director_plan(base, 0, prompt, 42)
+    assert a.action == "create" && a.title == "Sunken cathedral" && spot_valid(a.sheet)
+    assert std.json.encode(a) == std.json.encode(b) && std.json.encode(a.sheet) != std.json.encode(alt.sheet)
+    let contact = brief_first(a.sheet)
+    assert a.sheet.frames == 384000 && a.sheet.cues[contact].at.samples()? == 133337
+    assert a.goal.brightness == 0.10 && brief_layers(a.sheet, "Bubble plume") == 3
+    assert brief_layers(a.sheet, "Vault echo") == 2 && brief_layers(a.sheet, "Masonry") >= 3
+    assert brief_layers(a.sheet, "Stress") == 2 && brief_layers(a.sheet, "Bell") == 1
+    assert a.sheet.cues.len() == alt.sheet.cues.len()
+    for i in 0..a.sheet.cues.len() {
+        let c = a.sheet.cues[i]
+        let t = c.at.samples()?
+        assert t == alt.sheet.cues[i].at.samples()?
+        assert c.body.is_empty() && c.edge.is_empty()
+        if c.id == "load" || c.id == "window" { assert t < 133337 }
+        if c.id == "settling" || c.id == "air-pocket" { assert t > 133337 }
+    }
+    let dry = director_plan(base, 0, "Cathedral collapse", 41)
+    assert dry.title == "Falling nave" && brief_layers(dry.sheet, "Bubble plume") == 0
+    assert dry.sheet.cues[0].color > a.sheet.cues[0].color
+}
+
+test "Director combines environment and physical materials without displacing familiar gestures" {
+    let s = spot_example()
+    let steel = director_plan(s, 0, "A steel bridge collapsing in a thunderstorm", 24)
+    assert steel.title == "Buckling steel" && brief_layers(steel.sheet, "Metal") >= 2
+    assert brief_layers(steel.sheet, "Gale") == 2 && brief_layers(steel.sheet, "Rainfall") == 1
+    let wood = director_plan(s, 0, "A wooden pier falling apart", 24)
+    assert wood.title == "Splintering timbers" && brief_layers(wood.sheet, "Wood") >= 2
+    assert brief_layers(wood.sheet, "Rainfall") == 0
+    let ice = director_plan(s, 0, "A colossal mechanical creature waking under a frozen lake", 41)
+    assert ice.title == "Under the ice" && brief_layers(ice.sheet, "Bellow") == 0
+    assert director_plan(s, 0, "A glass bottle shattering", 41).title == "Fracture"
+    assert director_plan(s, 0, "A wooden door opening", 41).title == "Old hinge"
+    assert director_plan(s, 0, "A heavy airlock", 41).title == "Pressure seal"
+    for id in 48..SPOT_COUNT {
+        let voice = spot_name(id)
+        let p = director_plan(s, 0, voice, 12)
+        assert p.action == "create" && brief_layers(p.sheet, voice) >= 1
+    }
+    assert spot_name(41) == "Sample" && spot_name(42) == "Kit impact" && spot_name(47) == "Vent"
+}
+
+test "Director edits named clouds of rubble or bubbles without moving the walls" {
+    let a = director_plan(spot_example(), 0, "Sunken cathedral", 41)
+    let b = director_plan(a.sheet, 0, "Make the rubble 3 dB quieter", 12)
+    assert b.action == "edit" && b.locked.len() == a.sheet.cues.len()
+    for i in 0..a.sheet.cues.len() {
+        if a.sheet.cues[i].sound == "Masonry" {
+            assert b.sheet.cues[i].gain_db == a.sheet.cues[i].gain_db - 3.0
+        } else {
+            assert std.json.encode(a.sheet.cues[i]) == std.json.encode(b.sheet.cues[i])
+        }
+    }
+    let dry = director_plan(b.sheet, 0, "Remove the bubbles", 8)
+    assert dry.action == "edit" && dry.sheet.cues.len() + 3 == b.sheet.cues.len()
+    let c = director_plan(dry.sheet, 0, "Add bubbles at 2.5 seconds", 9)
+    assert c.action == "edit" && c.sheet.cues[dry.sheet.cues.len()].sound == "Bubble plume"
+    assert c.sheet.cues[dry.sheet.cues.len()].at.samples()? == 120000
+}
+
+test "Director physical models stay finite and deterministic even at control extremes" {
+    for id in 48..SPOT_COUNT {
+        for x in [0.0f64, 1.0] {
+            let c = SpotSound { id: "detail", at: session.Time { ticks: 0, scale: 48000 },
+                sound: spot_name(id), length: 28107, pitch: x, color: x, force: x, pan: 2.0 * x - 1.0 }
+            let a = spot_texture(c, id)
+            let b = spot_texture(c, id)
+            assert a.samples == b.samples && a.samples.len() == 56214
+            let (peak, rms) = levels(a.samples)
+            assert peak.is_finite() && rms > 0.000001
+            for v in a.samples { assert v.is_finite() }
+        }
+    }
+}
+
+test "Director scores for weather, machinery, animal calls and destruction print independent stereo audio" {
+    provide { std.sys.Host } {
+        for prompt in ["A cathedral collapsing underwater", "A turbine failing in a factory",
+            "A leviathan bellowing under the sea", "An arctic blizzard", "A hail storm", "A concrete tower crumbling"] {
+            let d = director_plan(spot_example(), 0, prompt, 41)
+            assert d.action == "create" && spot_valid(d.sheet)
+            let x = spot_mix(d.sheet, ".")?
+            assert x.len() == 2 * d.sheet.frames
+            let .Some(report) = ear_measure(x.view_of()) else { assert false; return }
+            assert report.lufs > -55.0 && report.true_peak.is_finite() && report.width > 0.01
+        }
+    }
+}

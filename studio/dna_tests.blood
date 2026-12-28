@@ -1,0 +1,134 @@
+namespace studio
+
+priv fn dna_test_voice(hz: f64, rate: u32) -> audio.Buffer {
+    let n = rate.to_u64() / 3
+    let samples = Vec.with_capacity<f32>(2 * n)
+    for i in 0..n {
+        let value = (0.34 * std.f64.sin(TAU * hz * i.to_f64() / rate.to_f64())).to_f32()
+        samples.push(value)
+        samples.push(-value)
+    }
+    audio.Buffer { sample_rate: rate, samples: move samples }
+}
+
+priv fn dna_test_hz(out: Vec<f32>) -> f64 {
+    let n = out.len() / 2
+    let begin = n / 4
+    let end = n * 3 / 4
+    let crossings = 0u64
+    for i in begin..end {
+        if out[2 * i - 2] <= 0.0f32 && out[2 * i] > 0.0f32 { crossings += 1 }
+    }
+    crossings.to_f64() * 48000.0 / (end - begin).to_f64()
+}
+
+test "Sound DNA preserves opposing channels in analysis and interpolates a new pitch at midpoint" {
+    let .Some(a) = dna_analyze(dna_test_voice(440.0, 44100)) else { assert false }
+    let .Some(b) = dna_analyze(dna_test_voice(880.0, 48000)) else { assert false }
+    assert a.frames == 16000 && b.frames == a.frames
+    assert (a.slices[8].hz10[0].to_f64() - 4400.0).abs() < 9.0
+    let patch = DnaPatch { a: move a, b: .Some(move b) }
+    patch.controls.noise = 0.0
+    patch.controls.transient = 0.0
+    for (amount, hz) in [(0.0f64, 440.0f64), (0.5, 622.254), (1.0, 880.0)] {
+        patch.controls.morph = amount
+        let .Some(pcm) = dna_render(patch) else { assert false }
+        assert (dna_test_hz(pcm) - hz).abs() < 8.0
+        assert pcm.len() == 32000
+    }
+    patch.controls.pitch = -12.0
+    let .Some(lower) = dna_render(patch) else { assert false }
+    assert (dna_test_hz(lower) - 440.0).abs() < 8.0
+}
+
+test "Sound DNA deterministic render, independent layers, decay and bounded peaks" {
+    let .Some(p) = dna_example() else { assert false }
+    let .Some(one) = dna_render(p) else { assert false }
+    let .Some(two) = dna_render(p) else { assert false }
+    assert one == two
+    for value in one.view_of() { assert value.is_finite() && value.abs() <= 0.800001f32 }
+    p.controls.decay = 1.7
+    let .Some(longer) = dna_render(p) else { assert false }
+    assert longer.len() > one.len()
+    p.controls.decay = 1.0
+    for i in 1..4 {
+        p.controls.tone = 0.0
+        p.controls.noise = 0.0
+        p.controls.transient = 0.0
+        dna_set(mut p.controls, i, 0.5)
+        let .Some(solo) = dna_render(p) else { assert false }
+        let energy = 0.0
+        for x in solo.view_of() { energy += x.to_f64() * x.to_f64() }
+        assert energy > 0.0001 && solo != one
+    }
+    p.controls.transient = 0.0
+    let .Some(muted) = dna_render(p) else { assert false }
+    for x in muted.view_of() { assert x == 0.0f32 }
+}
+
+test "Sound DNA rejects oversized timing, malformed feature counts, empty audio and unsafe controls" {
+    let input = audio.Buffer.silent(48000, 4800)
+    assert dna_analyze(input).is_none()
+    let .Some(profile) = dna_analyze(dna_test_voice(325.0, 48000)) else { assert false }
+    let patch = DnaPatch { a: move profile }
+    patch.controls.morph = 0.25
+    assert dna_render(patch).is_none()
+    patch.controls.morph = 0.0
+    patch.controls.pitch = 25.0
+    assert dna_restore(std.json.encode(patch)).is_none()
+    patch.controls.pitch = 0.0
+    patch.a.frames = std.u64.MAX
+    assert dna_restore(std.json.encode(patch)).is_none()
+    patch.a.frames = 16000
+    patch.a.slices[0].bands = []
+    assert dna_restore(std.json.encode(patch)).is_none()
+}
+
+test "Sound DNA snapshots restore the sound and drop playback, undo returns to the clean patch" {
+    let .Some(d) = dna_restore("") else { assert false }
+    assert dna_snapshot(d).is_empty()
+    let .Some(p) = dna_example() else { assert false }
+    assert dna_install(mut d, move p, true)
+    let raw = dna_snapshot(d)
+    let .Some(reopened) = dna_restore(raw) else { assert false }
+    assert reopened.pcm == d.pcm && !reopened.unsaved && !reopened.playing
+    dna_remember(mut d)
+    dna_change(mut d, 2, 0.1)
+    dna_commit(mut d)
+    assert d.unsaved && d.pcm != reopened.pcm
+    dna_undo(mut d)
+    assert !d.unsaved && d.pcm == reopened.pcm
+}
+
+test "DNA controls and hit regions at minimum size, undo after slider edit, swap and loop-safe replacement" {
+    let d = DnaDesk {}
+    let .Some(p) = dna_example() else { assert false }
+    assert dna_install(mut d, move p, true)
+    for l in [layout(960.0, 640.0, false), layout(1320.0, 824.0, false)] {
+        for id in 1..38 {
+            let b = dna_box(l, id)
+            if b.w > 0.0 {
+                assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= l.w && b.y + b.h <= l.h
+                assert dna_hit(l, middle(b)) == id
+            }
+        }
+    }
+    let original = dna_snapshot(d)
+    d.playing = true
+    d.looped = true
+    d.held = 30
+    d.start_value = dna_control_value(d, 0)
+    dna_remember(mut d)
+    dna_change(mut d, 0, 0.1)
+    dna_change(mut d, 0, 0.4)
+    dna_release(mut d)
+    assert d.unsaved && d.pending && d.looped && d.playing && d.undo.len() == 1
+    dna_undo(mut d)
+    assert dna_snapshot(d) == original && !d.unsaved
+    dna_action(mut d, 13, false)
+    assert (dna_control_value(d, 0) - 0.62).abs() < 0.00001
+    dna_action(mut d, 12, false)
+    assert d.pcm.len() == 2 * 76800
+    dna_action(mut d, 11, false)
+    assert d.pcm.len() == 2 * 96000
+}

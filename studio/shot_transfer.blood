@@ -1,0 +1,78 @@
+/// HD60 picture units. Each WAV starts on a picture boundary and owns its
+/// fractional-frame lead-in. Gain, source clipping and pan match Cues.
+namespace studio
+
+@derive(std.Json)
+priv struct ShotLane {
+    id: str
+    src: str
+    track: u64
+    at: u64
+    duration: u64
+    r#in: u64 = 0
+}
+
+priv fn print_shot_lane(sheet: FoleySheet, i: u64, last: bool, root: str, folder: str) -> Option<ShotLane> needs { std.sys.Fs } {
+    let cue = sheet.cues[i]
+    let rel = (spot_first(cue) ?? return .None) - sheet.start
+    let first = std.num.max(0i64, rel).to_u64()
+    let at = first / 800
+    let end = if last { sheet.frames } else { std.num.min(sheet.frames, (rel + cue.length.to_i64()).to_u64()) }
+    let duration = (end + 799) / 800 - at
+    let one = FoleySheet { start: sheet.start + (at * 800).to_i64(), frames: std.num.max(128u64, end - at * 800), cues: [cue.clone()] }
+    let out = spot_mix(one, root) ?? return .None
+    for j in (2 * (end - at * 800))..out.len() { out[j] = 0.0 }
+    let padded = duration * 1600
+    if out.len() < padded {
+        out.reserve(padded - out.len())
+        while out.len() < padded { out.push(0.0) }
+    }
+    let bytes = resonance.stereo_wave(out.view_of(), 48000) ?? return .None
+    let tag = "layer${i + 1}"
+    if !shot_save_file(std.path.join(folder, "$tag.wav"), bytes.view_of()) { return .None }
+    .Some(ShotLane { id: "cue${i + 1}", src: tag, track: i, at, duration })
+}
+
+priv fn shot_layers(sheet: FoleySheet, root: str, folder: str) -> bool needs { std.sys.Fs } {
+    let latest = 0u64
+    let finish = std.i64.MIN
+    for i in 0..sheet.cues.len() {
+        let cue = sheet.cues[i]
+        let tail = (spot_first(cue) ?? return false) + cue.length.to_i64()
+        if tail > finish { latest = i; finish = tail }
+    }
+    let lanes = Vec.new<ShotLane>()
+    let media = Vec.new<str>()
+    let markers = Vec.new<str>()
+    for i in 0..sheet.cues.len() {
+        let .Some(layer) = print_shot_lane(sheet, i, i == latest, root, folder) else { return false }
+        let tag = layer.src
+        media.push("\"$tag\":\"$tag.wav\"")
+        let contact = (sheet.cues[i].at.samples() ?? return false) - sheet.start
+        if contact >= 0 && contact < sheet.frames.to_i64() {
+            markers.push("\"hit${i + 1}\":${contact.to_u64() / 800}")
+        }
+        lanes.push(move layer)
+    }
+    let assets = std.text.join(media, ",")
+    let hits = std.text.join(markers, ",")
+    let project = "{\"version\":1,\"size\":[1920,1080],\"rate\":\"60\",\"media\":{$assets},\"markers\":{$hits},\"clips\":${std.json.encode(lanes)}}"
+    shot_save_file(std.path.join(folder, "edit.json"), project)
+}
+
+pub fn export_shot(sheet: FoleySheet, root: str, folder: str) -> bool needs { std.sys.Fs } {
+    if !spot_valid(sheet) || folder.is_empty() || folder.ends_with("/") || folder.contains("\u{0}") { return false }
+    if std.sys.Fs.exists(folder) ?? return false { return false }
+    let (pid, token) = std.sys.Fs.temp_seed("shot")
+    let stage = std.path.join(std.path.parent(folder) ?? ".", ".bloodsynth-shot-$pid-$token")
+    if (try std.sys.Fs.create_dir_mode(stage, 448u32)).is_err() { return false }
+    let published = false
+    defer { if !published { let _ = try std.sys.Fs.remove_tree(stage) } }
+    if !shot_layers(sheet, root, stage) || (try std.sys.Fs.create_dir_mode(folder, 448u32)).is_err() { return false }
+    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(stage), std.path.OsPath.from_str(folder))).is_err() {
+        if (try std.sys.Fs.remove(folder)).is_err() { return false }
+        return false
+    }
+    published = true
+    true
+}

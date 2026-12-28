@@ -1,0 +1,27 @@
+/// G0 exercise for a variable-size host callback. Render a diagnostic pulse
+/// every 257 engine frames. There is deliberately no output parameter. Neither
+/// the temporary reference signal nor the gain of the host can reach a speaker.
+namespace engine
+
+pub fn check_span(first: u64, frames: u64) -> bool {
+    if frames > 49152 || first > std.i64.MAX.to_u64() - frames { return false }
+    let d = Driver.new(first.to_i64())
+    let pcm: [f32; 256] = [0.0; 256]
+    let done: u64 = 0
+    while done < frames {
+        let start = first + done
+        let size = std.num.min(frames - done, 128u64)
+        let offset = (257 + 129 - (start % 257)) % 257
+        if offset < size {
+            let event = Event { at: (start + offset).to_i64(), action: .Hit, value: 0.25 }
+            if d.push(event) != .Accepted { return false }
+        }
+        if !d.render(start.to_i64(), mut pcm[0..(2 * size)]) { return false }
+        for i in 0..size {
+            let expected: f32 = if (start + i) % 257 == 129 { 0.25 } else { 0.0 }
+            if pcm[i * 2] != expected || pcm[i * 2 + 1] != expected { return false }
+        }
+        done += size
+    }
+    d.pending() == 0 && d.position() == (first + frames).to_i64()
+}

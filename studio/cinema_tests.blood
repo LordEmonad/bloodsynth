@@ -1,0 +1,167 @@
+namespace studio
+
+test "cinema banks render 102 presets through the normal patch path and survive JSON replay" {
+    let s = session.Source.take(recipe_input())?
+    let .Some(input) = lab_input(s) else { assert false; return }
+    for id in 17..51 {
+        let p = patch(id)
+        assert !model_name(id).is_empty()
+        assert p.valid()
+        for slot in 0..3 {
+            assert p.factory(slot) && p.valid()
+            assert !factory_name(id, slot).is_empty()
+            let raw = std.json.encode(p)
+            let .Some(saved) = load_patch(raw) else { assert false; return }
+            let .Some(a) = shape_render(input.view_of(), p, .Draft) else { assert false; return }
+            let .Some(b) = shape_render(input.view_of(), saved, .Draft) else { assert false; return }
+            let (peak, rms) = levels(a)
+            assert a == b && a.len() == input.len() && peak.is_finite() && rms > 0.0
+        }
+        p.schema = 1
+        assert !p.valid()
+    }
+    assert !patch(51).valid()
+}
+
+test "cinema buttons fit both layouts and bank selection preserves the pin and mapped control" {
+    let source = session.Source.take(recipe_input())?
+    let .Some(q) = lab_model(source, patch(2)) else { assert false; return }
+    for w in [960.0f64, 1280.0] {
+        let l = layout(w, w * 0.66 + 10.0, false)
+        for id in 81..88 { assert shape_hit(l, middle(lab_box(l,id))) == id }
+        for id in 1..46 {
+            let b = cue_rect(l, id)
+            if b.w > 0.0 {
+                assert b.x >= 0.0 && b.x + b.w <= l.w && b.y >= 0.0 && b.y + b.h <= l.h
+                assert cue_hit(l, middle(b)) == id
+            }
+        }
+    }
+    q.p.anchor()
+    q.p.controls[0].name = "Custom"
+    q.bank = 1
+    let go = shape_key(q, 30, 0)
+    lab_change(mut q, go)
+    assert q.p.draft.model == 17 && q.p.pin.model == 2
+    assert q.p.controls[0].name == "Custom"
+    lab_revert(mut q)
+    assert q.bank == 0 && q.p.draft.model == 2
+}
+
+test "cue sheets preserve anticipation, overlap and signed clip boundaries while rejecting malformed hits" {
+    provide { std.sys.Host } {
+        let sheet = spot_example()
+        assert spot_first(sheet.cues[0])? == 2400
+        let a = spot_mix(sheet, ".")?
+        for i in 0..4800 { assert a[i] == 0.0 }
+        sheet.start = 24000
+        sheet.frames = 48000
+        assert !spot_valid(sheet)
+        let _ = sheet.cues.remove(0)?
+        let b = spot_mix(sheet, ".")?
+        for i in 0..b.len() { assert b[i] == a[i + 48000] }
+        sheet.cues[0].at.scale = 0
+        assert !spot_valid(sheet)
+        sheet.cues[0].at.scale = 2
+        sheet.cues[0].gain_db = 120.0
+        assert !spot_valid(sheet)
+        sheet.cues[0].gain_db = 0.0
+        sheet.cues[0].id = "debris"
+        assert !spot_valid(sheet)
+        let d = cue_model()
+        let before = std.json.encode(d.sheet)
+        cue_edit(mut d, 12, true)
+        assert d.sheet.cues[0].at.samples()? == 23999
+        cue_undo(mut d)
+        assert std.json.encode(d.sheet) == before
+        d.head = 12345
+        cue_edit(mut d, 8, false)
+        assert d.sheet.cues[d.selected].at.samples()? == 12345
+        cue_edit(mut d, 9, false)
+        assert std.json.encode(d.sheet) == before
+    }
+}
+
+test "cinema contact exchange chooses latest revision and first shutter without collapsing simultaneous IDs" {
+    let a = session.Evidence { id: "contact", source: "sim", detector: "impact", revision: 1, kind: .Native,
+        time: session.Time { ticks: 11, scale: 24 } }
+    let b = a.clone()
+    b.revision = 2
+    b.time.ticks = -1
+    let c = b.clone()
+    c.shutter = 3
+    c.time.ticks = 0
+    let e = b.clone()
+    e.id = "second"
+    let sheet = spot_contacts([move a, move c, move b, move e], "Glass")?
+    assert sheet.cues.len() == 2 && sheet.start == -2000 && sheet.frames == 48000
+    assert sheet.cues[0].at.samples()? == sheet.cues[1].at.samples()?
+}
+
+test "all synthetic Foley events render nonempty stereo, are deterministic and bound their writes" {
+    provide { std.sys.Host } {
+        for i in 0..SPOT_COUNT {
+            if !spot_generated(i) { continue }
+            let c = SpotSound { id: "single", at: session.Time { ticks: 0, scale: 1 }, sound: spot_name(i), length: 18000 }
+            let a = spot_render(".", c, i)?
+            let b = spot_render(".", c, i)?
+            assert a.frames() == c.length && a.all_finite() && a.samples == b.samples
+            let (_, rms) = levels(a.samples)
+            assert rms > 0.0
+        }
+    }
+}
+
+test "cinema routes cue sheet and rack prints into Mix without changing the imported bed" {
+    provide { std.sys.Host } {
+        let source = session.Source.take(recipe_input())?
+        let .Some(q) = lab_model(source, patch(20)) else { assert false; return }
+        let d = MixDesk {}
+        mixdesk_set(mut d, 2, [0.125f32, 0.25f32])
+        for i in 0..4 { assert shape_key(q, 18 + i.to_u16(), 0x100000) == 84 + i }
+        for i in [1u64, 2, 0] {
+            assert desk_route(mut d, mut q, i)
+            assert d.source == i && d.report.is_none() && !d.lanes[0].audio.is_empty()
+            assert d.lanes[2].audio == [0.125f32, 0.25f32]
+            if i == 1 { assert d.lanes[0].audio == spot_mix(spot_example(), ".")? }
+            assert mixdesk_render(mut d)
+        }
+        let old = d.lanes[0].audio.clone()
+        let bad = cue_model()
+        bad.sheet.frames = 1
+        q.desks.session_cues = .Some(move bad)
+        assert !desk_route(mut d, mut q, 1) && d.source == 0 && d.lanes[0].audio == old
+    }
+}
+
+test "cinema undo clamps the insertion point and tuned risers end at their contact" {
+    provide { std.sys.Host } {
+        let d = cue_model()
+        cue_edit(mut d, 21, false)
+        d.head = d.sheet.frames - 1
+        cue_undo(mut d)
+        assert d.head == 95999
+        let c = d.sheet.cues[0]
+        let a = spot_render(".", c, 1)?
+        c.pitch = 0.75
+        let b = spot_render(".", c, 1)?
+        assert a.samples != b.samples && a.frames() == b.frames()
+        assert spot_first(c)? + b.frames().to_i64() == 24000
+        for i in 0..(b.frames()/2) { assert b.samples[2 * i] == 0.0 }
+    }
+}
+
+test "cinema one-shot links are portable and undo restores root, selection and both layers of an impact" {
+    let d = cue_model()
+    assert !cue_attach(mut d, "/kit/edge.wav", true, 1000)
+    assert cue_attach(mut d, "/kit/body.wav", false, 24000)
+    assert !cue_attach(mut d, "/other/edge.wav", true, 1000)
+    assert cue_attach(mut d, "/kit/edge.wav", true, 12000)
+    assert d.sheet.cues[0].body == "body.wav" && d.sheet.cues[0].edge == "edge.wav"
+    d.selected = 1
+    assert !cue_attach(mut d, "/other/body.wav", false, 200)
+    cue_undo(mut d)
+    assert d.selected == 0 && d.sheet.cues[0].edge.is_empty() && d.sheet.cues[0].sound == "Sample"
+    cue_undo(mut d)
+    assert d.root.is_empty() && d.sheet.cues[0].sound == "Riser"
+}

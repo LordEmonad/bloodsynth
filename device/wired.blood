@@ -1,0 +1,157 @@
+namespace device
+
+// Explicit external line-level test only. The API used by the silent probe
+// never creates this signal. No monitor path and no persistent audio files.
+priv const WIRE_FRAMES: u64 = 96000
+priv const WIRE_BURST: u64 = 512
+priv const WIRE_MAX_LAG: u64 = 12000
+
+priv fn wired_endpoint(requested: u32, id: u32, transport: u64) -> bool {
+    // usb , thun, pci , 1394. Exclude speakers, virtual and aggregate routes.
+    requested != 0 && id == requested &&
+        (transport == 0x75736220 || transport == 0x7468756E || transport == 0x70636920 || transport == 0x31333934)
+}
+
+priv fn burst_start(i: u64) -> u64 { 12000 + 20000 * i }
+
+// Four fresh, zero-area coded impulses. Each chip has three positive and
+// three negative taps. At most six overlap, for a peak below -44 dBFS.
+priv fn wire_signal(seed: u64) -> Vec<f32> {
+    let data = Vec.filled<f32>(2 * WIRE_FRAMES, 0.0)
+    for i in 0..4 {
+        for j in 0..(WIRE_BURST - 7) {
+            let bit = std.rand.splitmix_word(seed, i * WIRE_BURST + j) & 1
+            let chip = if bit == 0 { -0.0009765625f32 } else { 0.0009765625f32 }
+            let pos = 2 * (burst_start(i) + j) + i % 2
+            for tap in 0..3 {
+                data[pos + 2 * tap] += chip
+                data[pos + 2 * tap + 10] -= chip
+            }
+        }
+    }
+    data
+}
+
+@derive(Copy)
+priv struct WireHit {
+    lag: u64 = 0
+    score: f64 = 0.0
+    response: f64 = 0.0
+}
+
+priv struct WireResult {
+    issue: str = ""
+    hits: Vec<WireHit> = []
+}
+
+priv fn wire_match(sent: [f32], received: [f32], burst: u64, noise: f64) -> WireResult {
+    let start = 2 * burst_start(burst)
+    let side = burst % 2
+    let energy = 0.0
+    let power = 0.0
+    for j in 0..WIRE_BURST {
+        let at = start + 2 * j + side
+        let x = sent[at].to_f64()
+        let y = received[at].to_f64()
+        energy += x * x
+        power += y * y
+    }
+    let threshold = std.num.max(1.0e-10, 25.0 * noise) * WIRE_BURST.to_f64()
+    let best = WireHit {}
+    let other = 0.0
+    let matches = Vec.filled<f64>(WIRE_MAX_LAG + 1, 0.0)
+    for lag in 0..=WIRE_MAX_LAG {
+        let base = start + 2 * lag
+        let dot = 0.0
+        let cross = 0.0
+        for j in 0..WIRE_BURST {
+            let x = sent[start + 2 * j + side].to_f64()
+            dot += x * received[base + 2 * j + side].to_f64()
+            cross += x * received[base + 2 * j + (1 - side)].to_f64()
+        }
+        other = std.num.max(other, cross.abs())
+        if power >= threshold {
+            let score = dot / (energy * power).sqrt()
+            matches[lag] = score.abs()
+            if score.abs() > best.score.abs() { best = WireHit { lag, score, response: dot } }
+        }
+        let old = received[base + side].to_f64()
+        let next = received[base + 2 * WIRE_BURST + side].to_f64()
+        power += next * next - old * old
+    }
+    if best.score.abs() < 0.75 { return WireResult { issue: "No clear return above the noise floor" } }
+    if best.score < 0.0 { return WireResult { issue: "Polarity reversed" } }
+    if best.lag < 8 || best.score > 0.999999999 {
+        return WireResult { issue: "Possible digital shortcut or zero-delay return" }
+    }
+    if other > best.response * 0.25 { return WireResult { issue: "Return leaks to the other channel" } }
+    for lag in 0..=WIRE_MAX_LAG {
+        if (lag + 8 < best.lag || lag > best.lag + 8) && matches[lag] > best.score - 0.18 {
+            return WireResult { issue: "Ambiguous delay, multiple strong matches" }
+        }
+    }
+    WireResult { hits: [best] }
+}
+
+priv fn wire_analysis(sent: [f32], received: [f32]) -> WireResult {
+    if sent.len() != 2 * WIRE_FRAMES || received.len() != sent.len() {
+        return WireResult { issue: "Incomplete stereo recording" }
+    }
+    let baseline: [f64; 2] = [0.0, 0.0]
+    for j in 0..received.len() {
+        let sample = received[j].to_f64()
+        if !sample.is_finite() || sample.abs() >= 0.98 { return WireResult { issue: "Invalid or clipped sample" } }
+        if j < 16384 { baseline[j % 2] += sample * sample / 8192.0 }
+    }
+    let result = WireResult {}
+    for i in 0..4 {
+        let hit = wire_match(sent, received, i, baseline[i % 2])
+        if !hit.issue.is_empty() {
+            let side = if i % 2 == 0 { "left" } else { "right" }
+            result.issue = "$side burst ${1 + i / 2}. ${hit.issue}."
+            return result
+        }
+        let found = hit.hits[0]
+        if i % 2 == 1 {
+            let left = result.hits[i - 1].lag
+            if found.lag + 2 < left || left + 2 < found.lag {
+                result.issue = "Stereo channels differ by more than two samples."
+                return result
+            }
+        }
+        if i >= 2 {
+            let first = result.hits[i - 2].lag
+            if found.lag + 2 < first || first + 2 < found.lag {
+                result.issue = "Repeated returns differ by more than two samples."
+                return result
+            }
+        }
+        result.hits.push(found)
+    }
+    result
+}
+
+priv fn wired_check(id: u32) -> u8 needs { Hardware, Output, Capture, std.sys.Stdio } fails { std.sys.IoError } {
+    let seed = (Capture.challenge().to_u64() << 32) | Capture.challenge().to_u64()
+    let sent = wire_signal(seed)
+    let capture = dx_on(true, WIRE_FRAMES.to_u32(), sent.view_of(), id)
+    if capture.status != 0 {
+        std.sys.Stdio.write_out("Wired check stopped. Duplex status ${capture.status}. No measurement.\n")?
+        return 1
+    }
+    let result = wire_analysis(sent.view_of(), capture.stereo48.view_of())
+    if !result.issue.is_empty() {
+        std.sys.Stdio.write_out("Wired check rejected. ${result.issue} No measurement.\n")?
+        return 1
+    }
+    let t = capture.timing
+    std.sys.Stdio.write_out("Wired return at ${t.rate} Hz, period ${t.period}, challenge $seed. HAL budget ${t.budget48()} session frames.\n")?
+    for i in 0..4 {
+        let hit = result.hits[i]
+        let side = if i % 2 == 0 { "left" } else { "right" }
+        std.sys.Stdio.write_out("$side ${1 + i / 2} lag ${hit.lag} frames at 48 kHz, ${hit.lag.to_f64() / 48.0} ms, correlation ${hit.score}.\n")?
+    }
+    if t.first_input_sample is .Some(a) { std.sys.Stdio.write_out("First input sample time $a.\n")? }
+    if t.first_output_sample is .Some(b) { std.sys.Stdio.write_out("First output sample time $b.\n")? }
+    0
+}

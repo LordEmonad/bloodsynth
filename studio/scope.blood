@@ -1,0 +1,109 @@
+/// Inspect one immutable 48 kHz print. Cursor moves update only the local
+/// spectrum. The full analysis and heat map never run on the audio thread.
+namespace studio
+
+priv const SCOPE_W: u64 = 1536
+priv const SCOPE_H: u64 = 640
+
+priv struct Scope {
+    model: str
+    buf: audio.Buffer
+    qa: cinema.AudioQaReport
+    loop_report: cinema.AudioLoopReport
+    beats: cinema.AudioBeats
+    f0: f64
+    partials: Vec<cinema.Partial>
+    spec: cinema.AudioSpectrum
+    mono_lane: u64
+    sections: Vec<cinema.SectionReport> = []
+    chroma: [f32; 12] = [0.0; 12]
+    bands: [f32; 64] = [0.0; 64]
+    peaks: Vec<cinema.SpectralPeak> = []
+    pixels: Vec<u32>
+    at: u64
+    first: u64 = 0
+    end: u64
+    tab: u64 = 0
+    hover: u64 = 0
+    held: u64 = 0
+    message: str = ""
+}
+
+priv fn scope_select(mut s: Scope, first: u64, end: u64) -> bool {
+    if first >= end || end > s.buf.frames() { return false }
+    s.first = first
+    s.end = end
+    let mark = cinema.SectionMark { name: "Selection", start_s: first.to_f64() / 48000.0, end_s: end.to_f64() / 48000.0 }
+    s.chroma = cinema.chroma_profile(s.buf.samples.view_of(), 48000, mark.start_s, mark.end_s)
+    let spans: [cinema.SectionMark; 1] = [move mark]
+    s.sections = cinema.analyze_sections(s.buf.samples.view_of(), 48000, spans)
+    true
+}
+
+priv fn scope_seek(mut s: Scope, frame: u64) {
+    s.at = std.num.min(s.buf.frames() - 1, frame)
+    s.spec.at(s.buf, audio.frame_to_ns(s.at, 48000))
+    s.spec.log_bands(20.0, 20000.0, mut s.bands)
+    s.peaks = cinema.spectrum_peaks(s.spec, 8)
+}
+
+priv fn scope_build(move pcm: Vec<f32>, model: str) -> Option<Scope> {
+    if pcm.is_empty() || pcm.len() % 2 != 0 { return .None }
+    let peak = 0.0
+    let at = 0u64
+    let power: [f64; 2] = [0.0; 2]
+    for i in 0..pcm.len() {
+        let v = pcm[i].to_f64()
+        if !v.is_finite() || v.abs() > 1024.0 { return .None }
+        if v.abs() > peak { peak = v.abs(); at = i / 2 }
+        power[i % 2] += v * v
+    }
+    let buf = audio.Buffer { sample_rate: 48000, samples: move pcm }
+    let end = buf.frames()
+    let qa = cinema.analyze_audio_qa(buf, cinema.AudioGateConfig {}, cinema.AudioQaConfig {})
+    let loop_report = cinema.check_audio_loop_seam(buf.samples.view_of(), 48000)
+    let beats = cinema.detect_beats(buf)
+    let mono_lane = if power[0] >= power[1] { 0u64 } else { 1u64 }
+    let lane = Vec.with_capacity<f32>(end)
+    for j in 0..end { lane.push(buf.samples[2 * j + mono_lane]) }
+    let f0 = cinema.estimate_f0_hz(lane.view_of(), 48000, 42.0, 1600.0)
+    let partials = cinema.track_partials(lane.view_of(), 48000, f0, 24, cinema.PartialSpec {})
+    let style = cinema.SpecStyle { width: SCOPE_W.to_u32(), height: SCOPE_H.to_u32(), channels: 2,
+        waveform_height: 128, fft_size: 4096, floor_db: -94.0 }
+    let image = cinema.render_spectrogram_rgba8(buf.samples.view_of(), 48000, style)
+    let pixels = Vec.with_capacity<u32>(SCOPE_W * SCOPE_H)
+    for i in 0..(SCOPE_W * SCOPE_H) {
+        let j = i * 4
+        pixels.push(0xff000000u32 | (image[j].to_u32() << 16) | (image[j + 1].to_u32() << 8) | image[j + 2].to_u32())
+    }
+    let s = Scope { model: model.clone(), buf: move buf, qa: move qa, loop_report, beats: move beats,
+        f0, partials: move partials, spec: cinema.AudioSpectrum.new(4096), mono_lane, pixels: move pixels, at, end }
+    let _ = scope_select(mut s, 0, end)
+    scope_seek(mut s, at)
+    .Some(move s)
+}
+
+priv fn scope_prepare(q: Lab) -> Option<Scope> {
+    let .Some(pcm) = shape_render(q.input.view_of(), q.p, .Draft) else { return .None }
+    scope_build(move pcm, model_name(q.p.draft.model))
+}
+
+priv fn scope_report(s: Scope) -> str {
+    let body = "{\"schema\":1,\"draft\":${std.json.encode(s.model)},\"sample_rate\":48000,\"qa\":${s.qa.to_json()}"
+    body.push(",\"seam\":${s.loop_report.to_json()},\"beats\":${std.json.encode(s.beats)}")
+    body.push(",\"cursor_frame\":${s.at},\"peaks\":${std.json.encode(s.peaks)},\"partial_channel\":${s.mono_lane}")
+    body.push(",\"f0_hz\":${s.f0},\"partials\":${std.json.encode(s.partials)}")
+    body.push(",\"first\":${s.first},\"end\":${s.end},\"section\":${s.sections[0].to_json()},\"chroma\":${std.json.encode([v for v in s.chroma])}}")
+    body
+}
+
+priv fn scope_png(s: Scope) -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(4 * SCOPE_W * SCOPE_H)
+    for x in s.pixels {
+        data.push(((x >> 16) & 255).to_u8())
+        data.push(((x >> 8) & 255).to_u8())
+        data.push((x & 255).to_u8())
+        data.push(255u8)
+    }
+    cinema.analysis_png_rgba(SCOPE_W.to_u32(), SCOPE_H.to_u32(), data.view_of())
+}

@@ -1,0 +1,98 @@
+namespace studio
+
+priv fn source_fixture(n: u64) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    bytes.push_str("RIFF")
+    bytes.push_u32_le((36 + n * 4).to_u32())
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(16)
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(2)
+    bytes.push_u32_le(48000)
+    bytes.push_u32_le(192000)
+    bytes.push_u16_le(4)
+    bytes.push_u16_le(16)
+    bytes.push_str("data")
+    bytes.push_u32_le((n * 4).to_u32())
+    for i in 0..n {
+        bytes.push_u16_le(if i == n - 1 { 16384u16 } else { 0u16 })
+        bytes.push_u16_le(if i == 0 { 32768u16 } else { 0u16 })
+    }
+    bytes
+}
+
+test "stereo overview retains isolated opposite-channel peaks across later edits" {
+    let s = session.Source.take(source_fixture(15493))?
+    s.trim(1000, 1200)?
+    s.pan(-1.0)?
+    s.reverse()?
+    let q = source_model(s)
+    assert q.bins.len() == SOURCE_BINS && q.total == 15493
+    assert q.bins[0].right.lo == -1.0 && q.bins[0].left.hi == 0.0
+    assert q.bins[SOURCE_BINS-1].left.hi == 0.5
+    assert q.edit.first == 1000 && q.edit.end == 1200 && q.edit.reversed && q.edit.pan == -1.0
+    let tiny = session.Source.take(source_fixture(1))?
+    let one = source_model(tiny)
+    for b in one.bins { assert b.right.lo == -1.0 && b.left.hi == 0.5 }
+}
+
+test "trim drag clamps as a linked pair and commits one undo regardless of event count" {
+    let s = session.Source.take(source_fixture(7600))?
+    let q = source_model(s)
+    let b = source_card(layout(MIN_W, MIN_H, false))
+    let strip = source_strip(b)
+    q.held = 1
+    q.grab = 3.0
+    for i in 0..101 { source_drag(mut q, b, strip.x + 3.0 + i.to_f64()) }
+    assert q.edit.first == 1000 && s.state().first == 0
+    source_edit(mut s, q, 1)?
+    assert s.length() == 6600 && s.undo() && !s.can_undo()
+    q.edit = s.state()
+    q.held = 3
+    q.grab = 0.0
+    q.anchor = 4700
+    source_drag(mut q, b, strip.x + 67.0)
+    source_edit(mut s, q, 3)?
+    assert s.state().first == 670 && s.state().end == 4700
+    q.held = 2
+    source_drag(mut q, b, strip.x - 200.0)
+    assert q.edit.first == 670 && q.edit.end == 671
+    source_edit(mut s, q, 2)?
+    source_edit(mut s, q, 14)?
+    assert s.length() == 2
+}
+
+test "source editor controls fit minimum size and pan bypass survives reopening" {
+    let s = session.Source.take(source_fixture(12))?
+    let q = source_model(s)
+    let card = source_card(layout(MIN_W, MIN_H, false))
+    assert card.x > 0.0 && card.y > 0.0 && card.x + card.w < MIN_W && card.y + card.h < MIN_H
+    for id in 4..=12 { assert source_hit(card, q, middle(source_control(card, id))) == id }
+    q.held = 4
+    source_drag(mut q, card, source_control(card, 4).x - 1.0)
+    source_edit(mut s, q, 4)?
+    assert s.sample(0).right == 0.0
+    source_edit(mut s, q, source_key(11, 0))?
+    assert s.sample(0).right == -1.0
+    let reopened = source_model(s)
+    assert reopened.edit.pan == -1.0 && reopened.edit.bypass
+    assert source_key(6, 0x100000) == 6 && source_key(53, 0) == 12
+    assert source_key(49, 0) == 0 && q.sound.is_none()
+}
+
+test "source panel copies actual NSData bytes without playing" {
+    provide { Kit, WindowProof } {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let fs = Kit.files(Kit.files_class())
+        let base = WindowProof.temporary(fs)
+        let uuid = WindowProof.uuid_string(WindowProof.uuid(WindowProof.uuid_class()))
+        let url = WindowProof.append(base, text_id("${native_text(uuid)}.wav"))
+        let bytes = source_fixture(700)
+        assert write_wav(url, bytes.view_of()) == 1
+        defer { let _ = WindowProof.remove(fs, url, .None) }
+        let .Some(s) = source_read(url) else { assert false; return }
+        assert s.frames() == 700 && s.print_native()? == bytes
+        assert source_model(s).sound.is_none()
+    }
+}

@@ -1,0 +1,200 @@
+namespace session
+
+priv fn demo_keep(id: str, expected: u64) -> Keep {
+    Keep { request_id: id.clone(), expected, name: "Copper 1", start: -193, log: "{\"strike\": 42}" }
+}
+
+priv fn scratch_archive() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed("bs-keep")
+    let path = "/tmp/bs-keep-$pid-$seed"
+    std.sys.Fs.create_dir_mode(path, 448u32)?
+    path
+}
+
+test "Keep publishes durable stereo bytes once and returns the original receipt on retry" {
+    provide { std.sys.Host } {
+        let root = scratch_archive()?
+        let k = demo_keep("a", 0)
+        let wav = pairs(44100)?.print_float(0)?
+        assert recover(root)?.revision == 0
+        assert save_keep(root, k, wav.view_of())? == 1
+        let old = open_keep(root, 1)?
+        assert old.wav == wav && old.keep == k && old.end == 6
+        assert verify_keep(old, wav.view_of()) == .Verified
+        assert verify_keep(old, []) == .AudioOnly
+        let next = demo_keep("b", 1)
+        assert save_keep(root, next, wav.view_of())? == 2
+        assert save_keep(root, k, wav.view_of())? == 1
+        assert recover(root)?.revision == 2
+        assert (try save_keep(root, demo_keep("c", 1), wav.view_of())) is .Err(.Stale)
+        k.start += 1
+        assert (try save_keep(root, k, wav.view_of())) is .Err(.ReusedRequest)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "Keep crash at every boundary recovers a complete prefix and accepts a lost-reply retry" {
+    provide { std.sys.Host } {
+        let wav = pairs(96000)?.print_float(19)?
+        for stop in [StopAt.Created, .Prefix, .Header, .Partial, .Complete, .Synced, .Closed, .Linked, .Cleaned, .Durable] {
+            let root = scratch_archive()?
+            let first = demo_keep("old", 0)
+            let next = demo_keep("next", 1)
+            assert save_keep(root, first, wav.view_of())? == 1
+            let original = std.sys.Fs.read(keep_path(root, 1))?
+            let result = try commit_record(root, save_record(next, wav.view_of()), wav.view_of(), stop)
+            assert result is .Err
+            if stop == .Partial { assert result is .Err(.DiskFull) }
+            let state = recover(root)?
+            if stop == .Linked || stop == .Cleaned || stop == .Durable {
+                assert state.revision == 2 && state.incomplete == 0
+            } else {
+                assert state.revision == 1 && state.incomplete == 1 && state.pending.len() == 1
+            }
+            assert save_keep(root, next, wav.view_of())? == 2
+            let after = recover(root)?
+            assert after.revision == 2 && after.incomplete == 0 && after.takes.len() == 2
+            assert open_keep(root, 2)?.wav == wav
+            assert std.sys.Fs.read(keep_path(root, 1))? == original
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "Keep trim records the whole drag and undo survives a fresh restart" {
+    provide { std.sys.Host } {
+        let root = scratch_archive()?
+        let wav = pairs(48000)?.print_float(0)?
+        assert save_keep(root, demo_keep("original", 0), wav.view_of())? == 1
+        assert trim_keep(root, "drag", 1, 1, 1, 5)? == 2
+        assert trim_keep(root, "drag", 1, 1, 1, 5)? == 2
+        assert (try trim_keep(root, "drag", 1, 1, 2, 5)) is .Err(.ReusedRequest)
+        assert (try trim_keep(root, "outside", 2, 1, 5, 7)) is .Err(.Invalid)
+        let edited = open_keep(root, 1)?
+        assert edited.first == 1 && edited.end == 5 && edited.wav == wav
+        assert trim_keep(root, "drag2", 2, 1, 3, 4)? == 3
+        assert undo_keep(root, "undo", 3)? == 4
+        assert recover(root)?.takes[0].first == 1
+        assert undo_keep(root, "undo2", 4)? == 5
+        let restored = open_keep(root, 1)?
+        assert restored.first == 0 && restored.end == 6 && restored.wav == wav
+        assert (try undo_keep(root, "undo3", 5)) is .Err(.NothingToUndo)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "Keep missing source, explicit gap and a damaged last sample cannot verify" {
+    provide { std.sys.Host } {
+        let root = scratch_archive()?
+        let k = demo_keep("media", 0)
+        let wav = pairs(48000)?.print_float(0)?
+        k.source = std.path.join(root, "clip.wav")
+        std.sys.Fs.write(k.source, wav)?
+        assert save_keep(root, k, wav.view_of())? == 1
+        let changed = wav.clone()
+        changed[changed.len() - 4] = 1
+        let prior = open_keep(root, 1)?
+        assert verify_keep(prior, changed.view_of()) == .AudioOnly
+        assert (try save_keep(root, k, changed.view_of())) is .Err(.ReusedRequest)
+        std.sys.Fs.remove(k.source)?
+        let missing_media = open_keep(root, 1)?
+        assert missing_media.missing_source && missing_media.wav == wav
+        assert recover(root)?.takes[0].missing_source
+        assert verify_keep(missing_media, wav.view_of()) == .AudioOnly
+        k.request_id = "interrupted"
+        k.expected = 1
+        k.gap = true
+        assert save_keep(root, k, wav.view_of())? == 2
+        assert verify_keep(open_keep(root, 2)?, wav.view_of()) == .Gap
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "Keep refuses corrupt metadata or audio without overwriting any revision" {
+    provide { std.sys.Host } {
+        for head in [true, false] {
+            let root = scratch_archive()?
+            let wav = pairs(48000)?.print_float(0)?
+            assert save_keep(root, demo_keep("first", 0), wav.view_of())? == 1
+            assert save_keep(root, demo_keep("second", 1), wav.view_of())? == 2
+            assert trim_keep(root, "drag", 2, 1, 1, 5)? == 3
+            let path = keep_path(root, 2)
+            let bytes = std.sys.Fs.read(path)?
+            let i = if head { PREFIX + 15 } else { bytes.len() - 4 }
+            bytes[i] = bytes[i] ^ 1
+            std.sys.Fs.write(path, bytes)?
+            let state = recover(root)?
+            assert state.revision == 1 && state.incomplete == 2
+            assert open_keep(root, 1)?.wav == wav && open_keep(root, 1)?.first == 0
+            assert (try open_keep(root, 2)) is .Err(.Corrupt)
+            assert (try save_keep(root, demo_keep("replacement", 1), wav.view_of())) is .Err(.Corrupt)
+            assert std.sys.Fs.read(path)? == bytes
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "Keep migration validates schema and frame count and preserves the original" {
+    provide { std.sys.Host } {
+        let base = scratch_archive()?
+        let root = std.path.join(base, "new-archive")
+        let project = std.path.join(base, "session.json")
+        let text = std.sys.Fs.read_text("fixtures/porter.json")?
+        std.sys.write_text(project, text)?
+        let short = pairs(48000)?.print_float(0)?
+        assert (try migrate_keep(root, "import", 0, project, short.view_of())) is .Err(.InvalidPrint)
+        let full = pairs(48000)?.print_float(47994)?
+        assert migrate_keep(root, "import", 0, project, full.view_of())? == 1
+        assert migrate_keep(root, "import", 0, project, full.view_of())? == 1
+        assert std.sys.Fs.read_text(project)? == text
+        let kept = open_keep(root, 1)?
+        assert kept.keep.name == "cart-02" && kept.keep.start == -576
+        assert kept.wav == full && kept.keep.legacy_project == text
+        assert verify_keep(kept, full.view_of()) == .AudioOnly
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "Keep can republish a complete pending envelope after process memory is gone" {
+    provide { std.sys.Host } {
+        for stage in [StopAt.Partial, .Complete] {
+            let root = scratch_archive()?
+            let wav = pairs(48000)?.print_float(0)?
+            let rec = save_record(demo_keep("pending", 0), wav.view_of())
+            assert (try commit_record(root, move rec, wav.view_of(), stage)) is .Err
+            let status = recover(root)?
+            assert status.pending.len() == 1
+            assert (try retry_pending(root, "../outside")) is .Err(.Missing)
+            if stage == .Complete {
+                assert retry_pending(root, status.pending[0])? == 1
+                assert open_keep(root, 1)?.wav == wav
+                assert recover(root)?.incomplete == 0
+            } else {
+                assert (try retry_pending(root, status.pending[0])) is .Err(.Corrupt)
+                assert recover(root)?.revision == 0
+            }
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "Keep publication never replaces a competing writer and validates bounds" {
+    provide { std.sys.Host } {
+        let root = scratch_archive()?
+        let wav = pairs(48000)?.print_float(0)?
+        let k = demo_keep("winner", 0)
+        assert (try save_keep(root, k, [])) is .Err(.InvalidPrint)
+        let pcm = pairs(48000)?.print_native()?
+        assert (try save_keep(root, k, pcm.view_of())) is .Err(.InvalidPrint)
+        let invalid = demo_keep("  ", 0)
+        assert (try save_keep(root, invalid, wav.view_of())) is .Err(.Invalid)
+        invalid.request_id = "large"
+        invalid.start = std.i64.MAX
+        assert (try save_keep(root, invalid, wav.view_of())) is .Err(.Invalid)
+        assert save_keep(root, k, wav.view_of())? == 1
+        let late = std.json.encode(save_record(demo_keep("second", 0), wav.view_of()))
+        assert (try publish(root, 1, late, keep_hash(late), wav.view_of(), .None)) is .Err(.Concurrent)
+        assert open_keep(root, 1)?.keep == k
+        std.sys.Fs.remove_tree(root)?
+    }
+}

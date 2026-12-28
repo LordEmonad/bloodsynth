@@ -1,0 +1,88 @@
+namespace studio
+
+test "the plate rejects misses and projects drags onto its rim" {
+    let g = Gesture {}
+    let l = layout(WIDTH, HEIGHT, false)
+    assert !pointer(mut g, l, 1, 0.0, 0.0, false)
+    assert !pointer(mut g, l, 6, l.cx, l.cy, false)
+    assert g.count == 0
+    assert pointer(mut g, l, 1, l.cx, l.cy, false)
+    assert g.count == 1 && caption(g) == "Contact"
+    assert pointer(mut g, l, 6, l.cx + reach(l) * 0.75, l.cy + l.r * 1.1, false)
+    assert percent(g.x) == 53 && percent(g.y) == 85
+    assert percent(distance(g)) == 100
+    assert caption(g) == "Sliding"
+    assert pointer(mut g, l, 2, l.cx - reach(l), l.cy, false)
+    assert caption(g) == "Released" && percent(g.x) == -100
+    assert !pointer(mut g, l, 2, 0.0, 0.0, false)
+}
+
+test "the keyboard moves the plate target and suppresses repeated strikes" {
+    let g = Gesture {}
+    assert keyboard(mut g, 124, true, false)
+    assert percent(g.x) == 5
+    assert keyboard(mut g, 49, true, false)
+    assert keyboard(mut g, 49, true, true)
+    assert g.count == 1
+    assert keyboard(mut g, 126, true, false)
+    assert percent(g.y) == 5 && caption(g) == "Sliding"
+    assert keyboard(mut g, 49, false, false)
+    assert caption(g) == "Released"
+    assert keyboard(mut g, 53, true, false)
+    assert g.count == 0 && distance(g) == 0.0
+}
+
+test "focus loss clears contact without clearing position or count" {
+    let g = Gesture {}
+    let l = layout(WIDTH, HEIGHT, false)
+    assert pointer(mut g, l, 1, l.cx, l.cy - l.r, false)
+    release(mut g)
+    assert percent(g.y) == -100 && g.count == 1 && !g.contact
+    assert !pointer(mut g, l, 6, l.cx, l.cy, false)
+}
+
+test "AppKit events route through the studio input boundary" {
+    provide { Kit, TestEvents } {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = layout(WIDTH, HEIGHT, false)
+        let point = Pair{x: l.cx, y: l.cy}
+        let events = TestEvents.event_class()
+        let s = initial()
+        let start = TestEvents.mouse(events, 1, point, 0, 0.0, 0, .None, 1, 1, 0.0)
+        assert route(start, mut s, l, 0.0)
+        let end = surface_point(l, 0.6, 0.8)
+        let drag = TestEvents.mouse(events, 6, end, 0, 0.1, 0, .None, 2, 1, 0.0)
+        assert route(drag, mut s, l, 0.0)
+        assert percent(s.g.x) == 60 && percent(s.g.y) == 80 && s.g.sliding
+        let lift = TestEvents.mouse(events, 2, end, 0, 0.2, 0, .None, 3, 1, 0.0)
+        assert route(lift, mut s, l, 0.0) && !s.g.contact
+        let space = text_id(" ")
+        let strike = TestEvents.key(events, 10, point, 0, 0.3, 0, .None, space, space, false, 49)
+        assert route(strike, mut s, l, 0.0) && s.g.count == 2 && s.g.space
+        let combo = TestEvents.key(events, 10, point, 0x100000, 0.4, 0, .None, space, space, false, 49)
+        assert !route(combo, mut s, l, 0.0)
+        let up = TestEvents.key(events, 11, point, 0, 0.5, 0, .None, space, space, false, 49)
+        assert route(up, mut s, l, 0.0) && !s.g.space
+    }
+}
+
+
+test "the full playing rectangle round trips to the original pointer without a diagonal kink" {
+    let l = layout(WIDTH, HEIGHT, false)
+    for i in 0..=80 {
+        for j in 0..=80 {
+            let x = i.to_f64() / 40.0 - 1.0
+            let y = j.to_f64() / 40.0 - 1.0
+            let p = to_disc(x, y)
+            assert p.x * p.x + p.y * p.y <= 1.000001
+            let m = surface_point(l, p.x, p.y)
+            assert (m.x - l.cx - reach(l) * x).abs() < 0.0001
+            assert (m.y - l.cy - l.r * y).abs() < 0.0001
+        }
+    }
+    let a = surface_point(l, 0.5, 0.4999)
+    let b = surface_point(l, 0.5, 0.50)
+    let c = surface_point(l, 0.5, 0.5001)
+    assert (a.x - 2.0 * b.x + c.x).abs() < 0.0001
+}

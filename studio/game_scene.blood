@@ -1,0 +1,61 @@
+/// A resource-only Godot 4 scene. Use generated node names and filenames,
+/// never cue IDs, to keep the scene independent of untrusted text.
+namespace studio
+
+priv fn game_position(p: GamePoint) -> str {
+    let az = p.azimuth * 0.017453292519943295
+    let el = p.elevation * 0.017453292519943295
+    let xy = p.meters * std.f64.cos(el)
+    let x = xy * std.f64.sin(az)
+    let y = p.meters * std.f64.sin(el)
+    let z = -xy * std.f64.cos(az)
+    "Vector3($x, $y, $z)"
+}
+
+priv fn game_scene(m: GameManifest) -> str {
+    let text = "[gd_scene load_steps=${m.events.len() + 3} format=3]\n\n"
+    for i in 0..m.events.len() {
+        text.push("[ext_resource type=\"AudioStream\" path=\"Emitter-${i + 1}.wav\" id=\"clip${i + 1}\"]\n")
+    }
+    text.push("\n[sub_resource type=\"Animation\" id=\"cue\"]\nresource_name = \"Cue\"\n")
+    text.push("length = ${m.frames.to_f64() / 48000.0}\n")
+    for i in 0..m.events.len() {
+        let e = m.events[i]
+        let at = e.offset.to_f64() / 48000.0
+        let track = "tracks/${2 * i}"
+        let node = "Emitter${i + 1}"
+        text.push("$track/type = \"audio\"\n$track/path = NodePath(\"$node\")\n")
+        text.push("$track/keys = {\n\"clips\": [{\n\"end_offset\": 0.0,\n\"start_offset\": 0.0,\n")
+        text.push("\"stream\": ExtResource(\"clip${i + 1}\")\n}],\n\"times\": PackedFloat32Array($at)\n}\n")
+        // Sample arcs every 15 degrees so a fly-by goes around the listener.
+        let distance = std.num.max((e.start.azimuth - e.end.azimuth).abs(), (e.start.elevation - e.end.elevation).abs())
+        let segments = std.num.min(e.frames - 1, 1 + (distance / 15.0).to_u64())
+        let path = GamePath { id: "", start: e.start, end: e.end }
+        let times = ""
+        let points = ""
+        let weights = ""
+        for j in 0..=segments {
+            if j != 0 { times.push(", "); points.push(", "); weights.push(", ") }
+            let pos = if segments == 0 { 0u64 } else { j * (e.frames - 1) / segments }
+            let xyz = if segments == 0 { e.start } else { spatial_at(path, pos, e.frames) }
+            times.push("${(e.offset + pos).to_f64() / 48000.0}")
+            points.push(game_position(xyz))
+            weights.push("1")
+        }
+        let key = "tracks/${2 * i + 1}"
+        text.push("$key/type = \"value\"\n$key/path = NodePath(\"${node}:position\")\n")
+        text.push("$key/keys = {\n\"times\": PackedFloat32Array($times),\n\"transitions\": PackedFloat32Array($weights),\n")
+        text.push("\"update\": 0,\n\"values\": [$points]\n}\n")
+    }
+    text.push("\n[sub_resource type=\"AnimationLibrary\" id=\"library\"]\n_data = {\n&\"Cue\": SubResource(\"cue\")\n}\n")
+    text.push("\n[node name=\"Bloodsynth\" type=\"Node3D\"]\n")
+    for i in 0..m.events.len() {
+        text.push("\n[node name=\"Emitter${i + 1}\" type=\"AudioStreamPlayer3D\" parent=\".\"]\n")
+        let level = 20.0 * std.f64.ln(m.spatial_trim / m.events[i].trim) / std.f64.ln(10.0)
+        text.push("volume_db = $level\n")
+        text.push("position = ${game_position(m.events[i].start)}\nunit_size = 1.0\n")
+    }
+    text.push("\n[node name=\"AnimationPlayer\" type=\"AnimationPlayer\" parent=\".\"]\n")
+    text.push("libraries = {\n&\"\": SubResource(\"library\")\n}\n")
+    text
+}

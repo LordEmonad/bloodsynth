@@ -1,0 +1,41 @@
+namespace device
+
+test "Rack exchanges prints on block boundaries, fades without allocation and protects unretired slots" {
+    provide { Output, std.Unsafe } {
+        let first = [0.125f32; 16]
+        let second = [-0.125f32; 32]
+        let .Some(c) = seed_transport(first, 2, 4, true, false, true) else { assert false }
+        defer Output.release(c)
+        let deck = Transport { context: .Some(c), frames: 8 }
+        let .Some(list) = Output.allocate(1, 24) else { assert false }
+        defer Output.release(list)
+        let .Some(out) = Output.allocate(8, 4) else { assert false }
+        defer Output.release(out)
+        let pcm = std.ffi.MutPtr.from_raw<f32>(out.raw())
+        std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+        std.ffi.MutPtr.from_raw<Plane>(list.raw() + 8).write(Plane { channels: 2, bytes: 32, data: out.raw() })
+        for _ in 0..2 { assert transport_render(.Some(c), .None, .None, 0, 4, .Some(list)) == 0 }
+        assert deck.progress().position == 4 && pcm.read() == 0.125
+        assert !deck.replace_print([0.3f32, 0.1], false)
+        assert !deck.replace_print([0.1f32], false)
+        assert deck.replace_print(second, false) && deck.pending()
+        assert !deck.replace_print(first, true)
+        let allocs = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        assert transport_render(.Some(c), .None, .None, 0, 4, .Some(list)) == 0
+        assert std.perf.heap_allocs() == allocs && std.perf.buffer_copies() == copies
+        assert !deck.pending() && deck.progress().position == 12 && deck.progress().length == 16
+        assert pcm.read() == 0.0625 && pcm.read_at(3) == 0.0 && pcm.read_at(7) == -0.125
+        assert deck.replace_print(first, true)
+        assert deck.progress().position == 0 && deck.progress().length == 8
+        assert transport_render(.Some(c), .None, .None, 0, 4, .Some(list)) == 0
+        assert !deck.pending() && deck.progress().position == 4 && deck.progress().length == 8
+        assert pcm.read() == -0.0625 && pcm.read_at(7) == 0.125
+        assert transport_render(.Some(c), .None, .None, 0, 4, .Some(list)) == 0
+        assert deck.progress().wraps == 1 && deck.progress().position == 0
+        let .Some(fixed) = seed_transport(first, 2, 4, false, true) else { assert false }
+        defer Output.release(fixed)
+        let other = Transport { context: .Some(fixed), frames: 8 }
+        assert !other.replace_print(second, false)
+    }
+}

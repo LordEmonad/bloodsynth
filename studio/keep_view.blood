@@ -1,0 +1,137 @@
+namespace studio
+
+priv fn keep_box(b: Rect, id: u64) -> Rect {
+    let x = b.x
+    let y = b.y
+    match id {
+        5 => row(x + 34.0, y + 169.0, 102.0, 34.0)
+        6 => row(x + 143.0, y + 169.0, 82.0, 34.0)
+        7 => row(x + 232.0, y + 169.0, 101.0, 34.0)
+        8 => row(x + 707.0, y + 169.0, 119.0, 34.0)
+        9 => row(x + 34.0, y + 28.0, 114.0, 44.0)
+        10 => row(x + 624.0, y + 28.0, 202.0, 44.0)
+        11 => row(x + 625.0, y + 524.0, 126.0, 36.0)
+        12 => row(x + 760.0, y + 524.0, 66.0, 36.0)
+        16 => row(x + 34.0, y + 107.0, 137.0, 32.0)
+        17 => row(x + 180.0, y + 107.0, 80.0, 32.0)
+        18 => row(x + 665.0, y + 107.0, 161.0, 32.0)
+        19 => row(x + 458.0, y + 169.0, 111.0, 34.0)
+        20 => row(x + 577.0, y + 169.0, 121.0, 34.0)
+        _ => row(x, y, 0.0, 0.0)
+    }
+}
+
+priv fn keep_button(c: Id, b: Rect, shelf: Shelf, id: u64, label: str, ink: u64, primary: bool) needs { Kit } {
+    let r = keep_box(b, id)
+    let on = shelf.hover == id
+    tile(c, r, 7.5, if primary { ink } else if on { 0x36363e } else { 0x26262d })
+    if on { outline(c, inset(r, 0.5), 7.0, if primary { PAPER } else { ink }, 1.0) }
+    words(label, middle(r).x, middle(r).y, if id == 10 { 14.0 } else { 12.5 }, 0.28, if primary { CANVAS } else { ink }, false, 1)
+}
+
+priv fn keep_hit(b: Rect, shelf: Shelf, draft: Option<Draft>, q: SourceUi, p: Pair, active: bool, armed: bool) -> u64 {
+    let mix = draft.is_some() && !shelf.library
+    if mix {
+        let h = source_hit(b, q, p)
+        if h >= 1 && h <= 3 { return h }
+    }
+    for id in [5u64, 6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20] {
+        if !inside(keep_box(b, id), p.x, p.y) { continue }
+        if id == 11 || id == 12 || (id == 16 && (mix || shelf.library || armed)) { return id }
+        if id == 17 && active && (mix || shelf.library || armed) { return id }
+        if id == 18 && !shelf.library { return id }
+        if mix && id <= 10 { return id }
+        if shelf.library && !shelf.takes.is_empty() && (id == 19 || id == 20 || id == 10 || id == 8) { return id }
+        if !mix && !shelf.library && id == 10 { return id }
+    }
+    0
+}
+
+priv fn shelf_overview(c: Id, b: Rect, shelf: Shelf, armed: bool, tint: u64) needs { Kit } {
+    let x = b.x + 34.0
+    let y = b.y
+    if shelf.library && shelf.index < shelf.takes.len() {
+        let take = shelf.takes[shelf.index]
+        let length = seconds_text((take.end - take.first).to_f64() / take.rate.to_f64())
+        let num = take.revision
+        tile(c, row(x, y + 269.0, 792.0, 199.0), 12.0, CANVAS)
+        mono("PRINT    /    #$num    /    ${take.rate} Hz    /    STEREO FLOAT", x + 26.0, y + 428.0, 12.0, tint, 0)
+        let name = if take.name.len() > 48 { "Take #$num" } else { take.name.replace("\n", " ").replace("\r", " ") }
+        title(name, x + 26.0, y + 370.0, 23.0, PAPER)
+        mono(length, x + 764.0, y + 370.0, 18.0, PAPER, 2)
+        let state = if take.gap { "Gap" } else if take.missing_source { "Missing source   ·   Print retained" } else { "Stereo print   ·   ${take.rate} Hz" }
+        type_in(state, x + 26.0, y + 312.0, 14.0, SUB)
+        mono("IN  ${take.first}    OUT  ${take.end}", x + 764.0, y + 312.0, 12.0, SUB, 2)
+        mono("TAKE   ${shelf.index + 1} / ${shelf.takes.len()}", x, y + 186.0, 12.0, SUB, 0)
+        keep_button(c, b, shelf, 19, "←  Previous", if shelf.index == 0 { DIM } else { PAPER }, false)
+        keep_button(c, b, shelf, 20, "Next  →", if shelf.index + 1 == shelf.takes.len() { DIM } else { PAPER }, false)
+        keep_button(c, b, shelf, 8, "Verify", tint, false)
+        keep_button(c, b, shelf, 10, "Open in Source", tint, true)
+        return
+    }
+    tile(c, row(x, y + 269.0, 792.0, 199.0), 12.0, CANVAS)
+    let intro = if shelf.library { "Your saved phrases will appear here." }
+        else if armed { "Play the instrument, then press K." } else { "Catch a sound after you play it." }
+    title(intro, x + 34.0, y + 411.0, 23.0, PAPER)
+    type_in("Arming keeps the last 60 seconds of the instrument in memory.", x + 34.0, y + 361.0, 15.0, SUB)
+    type_in("No microphone, guide or preview audio. Only Save Keep writes a take.", x + 34.0, y + 333.0, 15.0, SUB)
+    if !shelf.library {
+        mono(if armed { "ARMED    /    K TO RESERVE" } else { "HISTORY OFF" }, x, y + 185.0, 12.0, tint, 0)
+    }
+}
+
+priv fn keep_paint(panel: Id, l: Layout, s: Studio, shelf: Shelf, draft: Option<Draft>, q: SourceUi, h: device.History) needs { Kit } {
+    let area = row(0.0, 0.0, l.w, l.h)
+    let image = layer_at(area)
+    let c = context()
+    let b = source_card(l)
+    let x = b.x + 34.0
+    let y = b.y
+    let tint = accent(s.mode)
+    dye(c, 0x070709, 0.84)
+    Kit.rect(c, area)
+    tile(c, b, 18.0, 0x141417)
+    outline(c, inset(b, 0.5), 17.5, 0x424248, 1.0)
+    let duration = if h.armed && h.rate > 0 && h.end >= h.first { (h.end - h.first) / h.rate } else { 0u64 }
+    let badge = if h.armed { "HISTORY   /   ${duration}s OF 60s" } else { "HISTORY OFF   /   NO INPUT" }
+    let top = if shelf.library { "Saved takes" } else if draft.is_some() { "Keep this phrase" } else { "Rolling history" }
+    mono("$badge    ·    ${shelf.incomplete} INCOMPLETE", x, y + 568.0, 11.0, tint, 0)
+    editorial(top, x - 1.0, y + 529.0, 39.0)
+    keep_button(c, b, shelf, 11, if shelf.library { "←  History" } else { "Library   ${shelf.takes.len()}" }, PAPER, false)
+    keep_button(c, b, shelf, 12, "Esc", SUB, false)
+    let help = shelf.message.clone()
+    if shelf.library || draft.is_none() {
+        shelf_overview(c, b, shelf, h.armed, tint)
+        if !shelf.library {
+            let start = if s.sound { "Arm history" } else { "Enable sound + arm" }
+            keep_button(c, b, shelf, 10, if h.armed { "Back to instrument" } else { start }, tint, true)
+        }
+        if help.is_empty() { help = if shelf.library { "~/Music/Bloodsynth" } else { "Starts off. Arm only when you want to keep the last minute." } }
+    } else if draft is .Some(d) {
+        source_overview(c, b, d.clip, q, s.mode)
+        let length = seconds_text((q.edit.end - q.edit.first).to_f64() / d.clip.rate().to_f64())
+        mono("IN   ${q.edit.first}", x, y + 245.0, 12.0, if q.edge == 1 { PAPER } else { SUB }, 0)
+        mono("$length    ·    ${d.clip.rate()} Hz", l.cx, y + 245.0, 12.0, PAPER, 1)
+        mono("OUT   ${q.edit.end}", b.x + 826.0, y + 245.0, 12.0, if q.edge == 2 { PAPER } else { SUB }, 2)
+        keep_button(c, b, shelf, 5, "Suggest", PAPER, false)
+        keep_button(c, b, shelf, 6, "Undo", if d.clip.can_undo() { PAPER } else { DIM }, false)
+        keep_button(c, b, shelf, 7, "Select all", PAPER, false)
+        keep_button(c, b, shelf, 8, "⠿  WAV  ↗", PAPER, false)
+        keep_button(c, b, shelf, 9, if q.sound.is_some() { "Stop" } else { "Preview" }, PAPER, false)
+        keep_button(c, b, shelf, 10, if d.attempted { "Retry save" } else { "Save Keep   ↵" }, tint, true)
+        mono("RESERVED   ${d.start} – ${d.start + d.clip.frames()}", b.x + 516.0, y + 186.0, 10.5, SUB, 1)
+        if help.is_empty() { help = "Pending in memory   ·   Drag to trim   ·   Esc keeps pending" }
+    }
+    let arm = if h.armed { "Disarm + clear" } else if s.sound { "Arm history" } else { "Sound + arm" }
+    if h.armed || draft.is_some() || shelf.library {
+        keep_button(c, b, shelf, 16, if shelf.confirming == 16 { "Clear history?" } else { arm }, if h.armed { tint } else { SUB }, false)
+    }
+    if s.sound && (h.armed || draft.is_some() || shelf.library) { keep_button(c, b, shelf, 17, if s.dimmed { "Dim on" } else { "Dim" }, if s.dimmed { tint } else { SUB }, false) }
+    if !shelf.library && draft.is_some() {
+        keep_button(c, b, shelf, 18, if shelf.confirming == 18 { "Discard now?" } else { "Discard pending" }, SUB, false)
+    }
+    box(c, row(x, y + 90.0, 792.0, 1.0), EDGE)
+    type_in(help, if !shelf.library && draft.is_some() { b.x + 166.0 } else { x }, y + 50.0, 12.5, SUB)
+    complete(image, panel, area)
+    Kit.accessible_value(panel, text_id("$top. $badge. $help"))
+}

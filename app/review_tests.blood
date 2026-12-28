@@ -1,0 +1,125 @@
+/// Arithmetic and rejection fixtures only. Never produce human receipts.
+namespace bloodsynth
+
+priv fn fake_hash(seed: str) -> str {
+    let b = Vec.new<u8>()
+    for i in 0..seed.len() { b.push(seed.byte(i)) }
+    std.enc.hex_32(std.hash.blake3(b.view_of()))
+}
+
+priv fn scripted_vote(who: str, picked: str) -> PanelVote {
+    PanelVote { judge: who.clone(), blind: true, randomized: true, independent: true,
+        candidate_side: "B", choice: picked.clone(), reason: "unit test" }
+}
+
+priv fn scripted_trial(id: str, previous: str) -> FamilyTrial {
+    FamilyTrial { id: id.clone(), previous: previous.clone(), patch: "test patch", family: "surface",
+        source_hash: fake_hash("source"), candidate_hash: fake_hash(id), comparison_hash: fake_hash("usual"),
+        held_out: true, scene_checked: true, candidate_db: -22.0, comparison_db: -22.02,
+        lead: ListeningNote { vote: scripted_vote("a", "A"), identity: "x", range: "x", fatigue: "x" },
+        outside: ListeningNote { vote: scripted_vote("b", "B"), identity: "x", range: "x", fatigue: "x" } }
+}
+
+test "review template is unverified, balanced, roundtrips and rejects synthetic claims" {
+    let form = review_template()
+    let encoded = std.json.encode(form)
+    let study = std.json.decode<ReleaseStudy>(encoded)?
+    assert study.synthetic && !study.observed_human
+    assert balanced(study.pairs)
+    let scored = review_score(study)
+    assert scored.missing_follow_up == 12 && scored.expected_families == 21
+    assert !scored.eligible_for_human_review && !scored.release_authorized
+    study.pairs[5].candidate_brief = "A"
+    assert !balanced(study.pairs)
+}
+
+test "review panel collapses three votes to one and rejects repeats, leakage, unmatched levels" {
+    let r = ReviewRound { candidate_hash: fake_hash("new"), comparison_hash: fake_hash("other"),
+        candidate_db: -23.0, comparison_db: -23.05,
+        votes: [scripted_vote("1", "A"), scripted_vote("2", "B"), scripted_vote("3", "tie")] }
+    assert panel_verdict(r, []) == "tie"
+    r.votes[0].candidate_side = "A"
+    assert panel_verdict(r, []) == "candidate"
+    assert panel_verdict(r, ["1"]) == "incomplete"
+    r.comparison_db = -23.11
+    assert panel_verdict(r, []) == "incomplete"
+    r.comparison_db = -23.0
+    r.votes[0].judge = "3"
+    assert panel_verdict(r, []) == "incomplete"
+    assert !decisive(Majority { ties: 12 })
+    assert !decisive(Majority { wins: 7, losses: 4, incomplete: 1 })
+    assert decisive(Majority { wins: 5, losses: 5, ties: 2 })
+}
+
+test "review timing uses paired medians and never imputes missing participants or nonresponse" {
+    let values: Vec<f64> = [paired_saving(1000, 750), paired_saving(100, 65), paired_saving(100, 260), paired_saving(100, 10)]
+    let .Some(v) = median(mut values) else { assert false }
+    assert (v - 0.30).abs() < 1e-10
+    let s = review_template()
+    s.pairs = []
+    let r = ReviewReport { build_hash: "" }
+    review_pairs(s, mut r)
+    assert r.original_denominator == 12 && r.missing_follow_up == 12 && r.complete_pairs == 0
+    assert !r.blocked.is_empty() && r.first.incomplete == 12
+    let f = FollowUp { offered_day: 4, outcome_day: 30, unrestricted: true, equal_pay: true, outcome: "no_response" }
+    assert follow_outcome(f) == "no_response"
+    f.outcome = "creative"
+    assert follow_outcome(f) == "missing"
+    f.work_hash = fake_hash("work")
+    f.contribution = "unit test"
+    f.switched_back = "none"
+    assert follow_outcome(f) == "creative"
+    f.outcome_day = 31
+    assert follow_outcome(f) == "missing"
+    let a = ReviewArm { print_ms: 1200000, revision_ms: 300000, print_ok: true, revision_ok: true,
+        protected_ok: true, restored: true, no_loss: true, delivered: true }
+    assert arm_complete(a, "musician")
+    a.print_ms += 1
+    assert !arm_complete(a, "musician")
+    a.no_loss = false
+    assert !arm_complete(a, "instrument")
+}
+
+test "review objections need an actual changed output and fresh linked blind evaluation" {
+    let s = review_template()
+    s.families = [scripted_trial("root", ""), scripted_trial("fix", "root")]
+    s.families[0].outside.objection = "click"
+    let open = ReviewReport { build_hash: "" }
+    review_families(s, mut open)
+    assert open.unresolved.len() == 1
+    s.families[1].fix = "lengthen release"
+    let corrected = ReviewReport { build_hash: "" }
+    review_families(s, mut corrected)
+    assert corrected.unresolved.is_empty() && corrected.observed_families == 1
+    assert !corrected.blocked.is_empty()
+    s.families[1].candidate_hash = fake_hash("root")
+    let same = ReviewReport { build_hash: "" }
+    review_families(s, mut same)
+    assert same.unresolved.len() == 1 && same.observed_families == 0
+}
+
+test "review pairs conceal source IDs, match levels, verify hashes and never overwrite or manufacture a vote" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_pair")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/blind"
+        let x = [0.6f32, -0.6f32, 0.1f32, 0.2f32]
+        let y = [0.01f32, 0.0f32, 0.01f32, 0.0f32]
+        let ref = session.Source.take(resonance.stereo_wave(x, 48000)?)?
+        let alt = session.Source.take(resonance.stereo_wave(y, 48000)?)?
+        let wrong = session.Source.take(resonance.stereo_wave(y, 44100)?)?
+        let err0: Option<ReviewKey> = try prepare_pair(ref, ref, dir, 27)
+        assert err0.is_none()
+        let err1: Option<ReviewKey> = try prepare_pair(ref, wrong, dir, 27)
+        assert err1.is_none()
+        let key = prepare_pair(ref, alt, dir, 27)?
+        assert std.sys.Fs.list(dir)?.len() == 2
+        assert (key.level_a_dbfs - key.level_b_dbfs).abs() < 0.00001
+        assert key.a != key.b && key.frames == 2
+        let err2: Option<ReviewKey> = try prepare_pair(ref, alt, dir, 28)
+        assert err2.is_none()
+        assert pcm_read("$dir/A.wav")?.byte_version() == key.a
+        assert pcm_read("$dir/B.wav")?.byte_version() == key.b
+        assert !std.json.encode(key).contains("vote")
+    }
+}

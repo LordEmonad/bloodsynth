@@ -1,0 +1,276 @@
+/// A bounded, deterministic search over editable Foley controls. Every trial
+/// rendered here is measured as stereo PCM. No limiter or hidden gain changes
+/// the winning print after selection. Playing the winning sheet reproduces it.
+namespace studio
+
+priv fn ear_gap(g: EarGoal, bit: u32, target: f64, current: f64) -> f64 {
+    if target < 0.0 || ((g.at_least & bit) != 0 && current >= target) ||
+        ((g.at_most & bit) != 0 && current <= target) { return 0.0 }
+    target - current
+}
+
+priv fn ear_distance(r: EarReport, g: EarGoal) -> f64 {
+    6.0 * ear_gap(g, 1, g.weight, r.weight).abs() +
+        6.0 * ear_gap(g, 2, g.brightness, r.brightness).abs() +
+        5.0 * ear_gap(g, 4, g.width, r.width).abs() +
+        4.0 * ear_gap(g, 8, g.punch, r.punch).abs() +
+        4.0 * ear_gap(g, 16, g.tail, r.tail).abs()
+}
+
+/// Lower scores mean closer to the requested descriptors with fewer technical
+/// hazards. The score has meaning only for comparisons under the same goal.
+pub fn ear_score(r: EarReport, g: EarGoal) -> f64 {
+    if !g.valid() || r.frames == 0 { return 1000000.0 }
+    let over = std.num.max(0.0, r.true_peak - g.ceiling)
+    let error = if g.lufs == 0.0 { 0.0 } else { (g.lufs - r.lufs).abs() }
+    let clicks = std.num.min(8u64, r.clicks).to_f64()
+    let clips = if r.clipped == 0 { 0.0 } else { 12.0 + std.num.min(8u64, r.clipped).to_f64() }
+    let mono = std.num.max(0.0, -r.correlation - 0.1)
+    let dc = std.num.min(1.0, std.num.max(0.0, r.dc - 0.005))
+    ear_distance(r, g) + 0.25 * error + 8.0 * over + clips + 0.35 * clicks + 3.0 * mono + 6.0 * dc
+}
+
+priv fn ear_trim(r: EarReport, g: EarGoal) -> f64 {
+    let headroom = g.ceiling - r.true_peak - 0.12
+    let delta = if g.lufs == 0.0 || r.lufs <= -70.0 { 0.0 } else { g.lufs - r.lufs }
+    let gain = std.num.clamp(std.num.min(headroom, delta), -48.0, 12.0)
+    if gain.abs() < 0.05 { 0.0 } else { gain }
+}
+
+// The isolated profile is a steering hint. A louder candidate is never
+// selected from these hints alone. Phase and overlap matter on the full bus.
+@derive(Copy)
+priv struct EarLayer {
+    fixed: bool = false
+    power: f64 = 0.0
+    bass: f64 = 0.0
+    top: f64 = 0.0
+    attack: f64 = 0.0
+    late: f64 = 0.0
+    center: bool = false
+    overlap: f64 = 0.0
+}
+
+priv fn ear_layer(sheet: FoleySheet, root: str, c: SpotSound, at: u64) -> Option<EarLayer> needs { std.sys.Fs } {
+    let offset = (spot_first(c) ?? return .None) - sheet.start
+    let first = std.num.max(0i64, offset).to_u64()
+    let skip = std.num.max(0i64, -offset).to_u64()
+    let count = std.num.min(sheet.frames - first, c.length - skip)
+    let .Some(kind) = spot_type(c.sound) else { return .None }
+    let body = spot_render(root, c, kind) ?? return .None
+    if body.frames() != c.length { return .None }
+    let .Some(r) = ear_measure(body.samples[(2 * skip)..(2 * (skip + count))]) else { return .None }
+    let total = 0.0
+    let direct = 0.0
+    let tail = 0.0
+    let overlap = 0.0
+    for j in 0..count {
+        let i = 2 * (j + skip)
+        let a = body.samples[i].to_f64()
+        let b = body.samples[i + 1].to_f64()
+        let e = a * a + b * b
+        total += e
+        let pos = first + j
+        if pos >= at + 3600 { tail += e }
+        if pos + 960 >= at && pos < at + 1440 { direct += e }
+        if pos + 144 >= at && pos < at + 144 { overlap = std.num.max(overlap, std.num.max(a.abs(), b.abs())) }
+    }
+    if total < 1.0e-18 { return .Some(EarLayer { fixed: true }) }
+    .Some(EarLayer { power: total, overlap, bass: r.weight, top: r.brightness,
+        attack: 0.4 * r.punch + 0.6 * direct / total, late: tail / total })
+}
+
+priv fn ear_gain_offset(layer: EarLayer, r: EarReport, goal: EarGoal) -> f64 {
+    if layer.power == 0.0 { return 0.0 }
+    let delta = ear_gap(goal, 1, goal.weight, r.weight) * (layer.bass - r.weight)
+        + ear_gap(goal, 2, goal.brightness, r.brightness) * (layer.top - r.brightness)
+        + ear_gap(goal, 8, goal.punch, r.punch) * (layer.attack - r.punch)
+        + ear_gap(goal, 16, goal.tail, r.tail) * (layer.late - r.tail)
+        + ear_gap(goal, 4, goal.width, r.width) * (if layer.center { 0.0 } else { 0.23 })
+    std.num.clamp(22.0 * delta, -6.0, 6.0)
+}
+
+priv fn ear_control(mut c: SpotSound, r: EarReport, goal: EarGoal, index: u64, step: f64, center: bool) {
+    // Preserve pitch and contact identities. Only adjust duration if
+    // explicitly seeking a different release, never move a pickup's start.
+    let tone = ear_gap(goal, 2, goal.brightness, r.brightness)
+    let bass = ear_gap(goal, 1, goal.weight, r.weight)
+    let tail = ear_gap(goal, 16, goal.tail, r.tail)
+    let punch = ear_gap(goal, 8, goal.punch, r.punch)
+    let spread = ear_gap(goal, 4, goal.width, r.width)
+    c.color = ear_unit(c.color + step * (0.85 * tone - 0.34 * bass))
+    if spread > 0.0 && !center {
+        let sign = if c.pan < 0.0 || (c.pan == 0.0 && index % 2 == 1) { -1.0 } else { 1.0 }
+        c.pan = std.num.clamp(c.pan + sign * step * 1.35 * spread, -1.0, 1.0)
+    } else if spread < 0.0 {
+        c.pan *= ear_unit(1.0 + step * spread * 1.6)
+    }
+    if punch != 0.0 { c.force = ear_unit(c.force + step * 0.45 * punch) }
+    if tail != 0.0 && c.sound != "Riser" && c.body.is_empty() {
+        let factor = std.num.clamp(1.0 + step * tail, 0.55, 1.5)
+        c.length = std.num.clamp(std.f64.round(c.length.to_f64() * factor).to_u64(), 128u64, 1440000u64)
+    }
+}
+
+// Modes: level, full mix, isolated layer balance, tone and spatial controls.
+priv fn ear_candidate(best: FoleySheet, profile: Vec<EarLayer>, r: EarReport,
+    g: EarGoal, mode: u64, step: f64) -> Option<FoleySheet>
+{
+    let plan = best.clone()
+    let gain = ear_trim(r, g)
+    let shift = Vec.filled<f64>(profile.len(), 0.0)
+    let total = 0.0
+    let weighted = 0.0
+    if mode == 5 {
+        // A single peak can exhaust all the gain available to the bus.
+        // Lift supporting detail by at most 2 dB per trial, in proportion
+        // to how little it contributes within 3 ms of that peak.
+        let peak = std.f64.pow(10.0, r.peak / 20.0)
+        for i in 0..profile.len() {
+            if profile[i].fixed || profile[i].power == 0.0 { continue }
+            let local = profile[i].overlap * std.f64.pow(10.0, best.cues[i].gain_db / 20.0)
+            shift[i] = std.num.min(2.0, g.lufs - r.lufs) * ear_unit(1.0 - 24.0 * local / peak)
+        }
+    } else if mode == 1 || mode == 2 {
+        for i in 0..profile.len() {
+            if profile[i].fixed { continue }
+            let energy = profile[i].power * std.f64.pow(10.0, best.cues[i].gain_db * 0.1)
+            shift[i] = ear_gain_offset(profile[i], r, g) * step
+            weighted += energy * shift[i]
+            total += energy
+        }
+    }
+    let center = if total > 0.0 { weighted / total } else { 0.0 }
+    let changed = false
+    for i in 0..profile.len() {
+        if profile[i].fixed { continue }
+        let c = best.cues[i]
+        if mode == 1 || mode == 3 { ear_control(mut plan.cues[i], r, g, i, step, profile[i].center) }
+        let db = std.num.clamp(gain + shift[i] - center, -48.0, 12.0)
+        plan.cues[i].gain_db = std.num.clamp(c.gain_db + db, -96.0, 6.0)
+        let target = plan.cues[i]
+        if c.pan != target.pan || c.length != target.length || c.force != target.force ||
+            c.color != target.color || c.gain_db != target.gain_db { changed = true }
+    }
+    if !changed || !spot_valid(plan) { return .None }
+    .Some(move plan)
+}
+
+priv fn ear_better(r: EarReport, next: EarReport, g: EarGoal) -> bool {
+    if next.clipped > r.clipped || next.true_peak > std.num.max(g.ceiling, r.true_peak) { return false }
+    if next.peak <= -119.9 || next.clicks > r.clicks { return false }
+    // Do not buy width with polarity cancellation or hit a loudness
+    // target by amplifying a problematic offset.
+    if next.correlation < std.num.min(-0.1, r.correlation) - 0.00001 ||
+        next.dc > std.num.max(0.005, r.dc) + 0.00001 { return false }
+    ear_score(next, g) + 0.005 < ear_score(r, g)
+}
+
+priv fn ear_action(mode: u64) -> str {
+    match mode {
+        0 => "Level"
+        1 => "Layer mix and controls"
+        2 => "Layer balance"
+        3 => "Tone and space"
+        5 => "Lift supporting layers"
+        _ => "Peak compensation"
+    }
+}
+
+pub fn ear_refine(sheet: FoleySheet, root: str, goal: EarGoal, locked: Vec<str>, passes: u64)
+    -> Option<EarResult> needs { std.sys.Fs }
+{
+    if !goal.valid() || !spot_valid(sheet) || locked.len() > 512 { return .None }
+    let samples = spot_mix(sheet, root) ?? return .None
+    let .Some(before) = ear_measure(samples.view_of()) else { return .None }
+    let best = sheet.clone()
+    let current = before.clone()
+    let trials = Vec.new<EarTrial>()
+    let accepted = 0u64
+    let work = sheet.frames
+    let linked = 0u64
+    for c in sheet.cues {
+        work += c.length
+        if !c.body.is_empty() { linked += 1 }
+        if !c.edge.is_empty() { linked += 1 }
+    }
+    // Each linked sample can be one minute long. Budget both conversion and
+    // render time. A zero pass request and an all-locked request only measure.
+    let cap = std.num.max(1u64, 11520000u64 / (work + linked * 2880000))
+    let limit = std.num.min(std.num.min(cap, passes), 12u64)
+    let creative = ear_distance(current, goal) > 0.001
+    let support = !creative && goal.lufs != 0.0 && before.lufs > -70.0 &&
+        goal.lufs - before.lufs > goal.ceiling - before.true_peak + 0.4 &&
+        goal.weight < 0.0 && goal.brightness < 0.0 && goal.punch < 0.0 && goal.width < 0.0 && goal.tail < 0.0
+    let profile = Vec.new<EarLayer>()
+    let editable = false
+    for c in sheet.cues {
+        let fixed = for id in locked { if id == c.id { break true } } else { false }
+        if fixed { profile.push(EarLayer { fixed: true }); continue }
+        editable = true
+        if (creative || support) && limit > 0 && work + linked * 2880000 <= 5760000 && sheet.cues.len() <= 64 {
+            let .Some(layer) = ear_layer(sheet, root, c, before.peak_frame) else { return .None }
+            profile.push(layer)
+        } else { profile.push(EarLayer {}) }
+    }
+    // Preserve the position of the strongest body when widening a scene.
+    // Using the signal's power also avoids moving a quiet layer merely
+    // because its gain dial happened to be high.
+    let strongest = 0u64
+    let energy = 0.0
+    for i in 0..profile.len() {
+        let level = profile[i].power * std.f64.pow(10.0, sheet.cues[i].gain_db * 0.1)
+        if level > energy { strongest = i; energy = level }
+    }
+    if energy > 0.0 && locked.is_empty() { profile[strongest].center = true }
+    let pending = Option<FoleySheet>.None
+    let mode = if creative && before.true_peak <= goal.ceiling { 1u64 } else { 0u64 }
+    let step = 1.0
+    let misses = 0u64
+    let lifts = 0u64
+    for _ in 0..(limit * 4) {
+        if trials.len() >= limit || !editable || misses >= 4 || current.peak <= -119.9 { break }
+        let contour = ear_distance(current, goal) > 0.001
+        let lift = support && energy > 0.0 && lifts < 2 && ear_trim(current, goal) == 0.0 &&
+            goal.lufs - current.lufs > 0.5 && current.true_peak <= goal.ceiling
+        if !lift && !contour && ear_trim(current, goal) == 0.0 { break }
+        let action = if pending.is_some() { 4u64 } else if lift { 5u64 }
+            else if !contour || current.true_peak > goal.ceiling { 0u64 }
+            else { mode }
+        let maybe = if action == 4 { std.mem.replace(mut pending, Option<FoleySheet>.None) }
+            else { ear_candidate(best, profile, current, goal, action, step) }
+        if action == 5 { lifts += 1 }
+        if action != 4 {
+            mode = (mode + 1) % 4
+            if mode == 0 { step *= 0.55 }
+        }
+        let .Some(candidate) = move maybe else { misses += 1; continue }
+        let trial_pcm = spot_mix(candidate, root) ?? return .None
+        let .Some(report) = ear_measure(trial_pcm.view_of()) else { return .None }
+        let ok = ear_better(current, report, goal)
+        trials.push(EarTrial { action: ear_action(action), score: ear_score(report, goal), lufs: report.lufs,
+            true_peak: report.true_peak, accepted: ok })
+        if ok {
+            accepted += 1
+            current = move report
+            best = move candidate
+            samples = move trial_pcm
+            misses = 0
+        } else {
+            misses += 1
+            if action == 5 || (action == 0 && (!contour || current.true_peak > goal.ceiling)) { break }
+            // Retry a tonal improvement at the measured compensating gain.
+            if action >= 1 && action <= 3 && ear_distance(report, goal) < ear_distance(current, goal) {
+                pending = ear_candidate(candidate, profile, report, goal, 0, 1.0)
+            }
+        }
+    }
+    let attempts = trials.len()
+    let status = if !editable { "All layers locked" }
+        else if passes == 0 { "Measured only" }
+        else if accepted == 0 { "Kept draft" } else { "Kept $accepted of $attempts edits" }
+    let warning = if current.true_peak > goal.ceiling || current.clipped > 0 { "Over ceiling · " } else { "" }
+    let summary = "${warning}$status · ${short_number(before.lufs)} → ${short_number(current.lufs)} LUFS · ${short_number(current.true_peak)} dBTP"
+    .Some(EarResult { sheet: move best, samples: move samples, before: move before, after: move current,
+        attempts, accepted, summary, trials: move trials })
+}

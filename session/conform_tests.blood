@@ -1,0 +1,136 @@
+namespace session
+
+priv fn test_cut(id: str, start: i64) -> Cut {
+    Cut { id: id.clone(), source: "rush", scale: 24000, source_scale: 24000, pins: [
+        Pin { at: start, media: 0 }, Pin { at: start + 96000, media: 96000 }] }
+}
+
+priv fn test_spot(id: str) -> Spot {
+    Spot { id: id.clone(), kind: .Cut, cut: "A", offset: -480, length: 4000, lead: 64,
+        tail: 480, file: "clip.wav", rights: "owned" }
+}
+
+test "conform changed cut IDs orphan a cue and a relink commits once then undoes as one edit" {
+    let locked = test_spot("stay")
+    locked.protected = true
+    let b = Conform { cuts: [test_cut("A", 90090)], spots: [test_spot("move"), move locked] }
+    let req = ConformRequest { request_id: "r1", expected: 0, cuts: .Some([test_cut("B", 96096)]) }
+    let preview = b.preview(req)?
+    assert preview.blocked && preview.changes[0].status == .Orphan && preview.changes[1].status == .Protected
+    assert (try b.commit(req)) is .Err(.Blocked) && b.history.is_empty()
+    req.links.push(Relink { id: "move", cut: "B" })
+    let linked = b.preview(req)?
+    assert linked.changes[0].status == .Moved && !linked.blocked
+    assert b.commit(req)? == 1
+    let restored = std.json.decode<Conform>(std.json.encode(b))?
+    assert restored.commit(req)? == 1 && restored.history.len() == 1
+    let d = restored.delivery(0, 480000)?
+    assert d.clips[0].at == 191712 - 64 && d.clips[1].at == 179700 - 64
+    req.links[0].cut = "C"
+    assert (try restored.commit(req)) is .Err(.Reused)
+    req.request_id = "new"
+    assert (try restored.commit(req)) is .Err(.Stale)
+    assert restored.commit(ConformRequest { request_id: "r2", expected: 1, undo: true })? == 2
+    assert restored.delivery(0,480000)?.clips[0].at == 179700 - 64
+}
+
+test "conform crossing direction, held entry, ambiguity and stop-at-cut tails" {
+    let cuts = Vec.new<Cut>()
+    cuts.push(Cut { id: "A", source: "rush", scale: 1, source_scale: 1, pins: [
+        Pin { at: 0, media: 0 }, Pin { at: 2, media: 2 }, Pin { at: 3, media: 2 }, Pin { at: 5, media: 0 }] })
+    let s = test_spot("hand")
+    s.kind = .Source
+    s.source = "rush"
+    s.offset = 0
+    s.time = Time { ticks: 3, scale: 2 }
+    assert (try resolve_picture(cuts, s)) is .Err(.Ambiguous)
+    s.crossing = 1
+    assert resolve_picture(cuts, s)?.attack == 72000
+    s.crossing = 2
+    let reverse = resolve_picture(cuts, s)?
+    assert reverse.attack == 168000 && reverse.direction == -1
+    s.crossing = 0
+    s.time = Time { ticks: 2, scale: 1 }
+    let hold = resolve_picture(cuts, s)?
+    assert hold.attack == 96000 && hold.direction == 0
+    s.ring = false
+    s.length = 144000
+    assert resolve_picture(cuts, s)?.tail == 64
+    s.kind = .Sequence
+    s.time = Time { ticks: -1, scale: 96000 }
+    assert resolve_picture(cuts, s)?.attack == -1
+    s.time = Time { ticks: 1, scale: 96000 }
+    assert resolve_picture(cuts, s)?.attack == 1
+}
+
+test "conform native shutters keep simultaneous contacts distinct and approval is revision bound" {
+    let a = Evidence { id: "foot", source: "take-1", detector: "physics", kind: .Native, revision: 1,
+        time: Time { ticks: 1, scale: 1 }, shutter: 2 }
+    let b = a.clone()
+    b.shutter = 1
+    let c = a.clone()
+    c.id = "bag"
+    let events = fold_evidence([move a, b.clone(), move c])?
+    assert events.len() == 2 && events[0].shutter == 1
+    let book = Conform { cuts: [], spots: [], evidence: move events }
+    assert book.delivery(0, 96000)?.clips.is_empty()
+    let s = test_spot("step")
+    s.kind = .Sequence
+    s.offset = 0
+    let decision = ConformRequest { expected: 0, request_id: "approve", reviews: [
+        Review { id: "foot", revision: 1, verdict: .Correct, correction: .Some(Time { ticks: 1, scale: 2 }), spot: .Some(move s) },
+        Review { id: "bag", revision: 1, verdict: .Reject }] }
+    assert book.commit(decision)? == 1
+    // Reanalyzing the same source cannot rewrite a previously approved event.
+    book.evidence[0].time = Time { ticks: 3000, scale: 1 }
+    let d = book.delivery(0, 96000)?
+    assert d.clips.len() == 1 && d.clips[0].at == 24000 - 64
+    decision.expected = 1
+    decision.request_id = "duplicate"
+    assert (try book.commit(decision)) is .Err(.AlreadyReviewed)
+    assert book.commit(ConformRequest { request_id: "undo", expected: 1, undo: true })? == 2
+    b.revision = 2
+    book.evidence.push(move b)
+    decision.expected = 2
+    assert (try book.commit(decision)) is .Err(.Stale)
+}
+
+test "conform rational recut preserves the stored sample nudge instead of resnapping frames" {
+    let cut = Cut { id: "A", source: "rush", scale: 30000, source_scale: 30000, pins: [
+        Pin { at: 0, media: 0 }, Pin { at: 120120, media: 120120 }] }
+    let s = test_spot("breath")
+    s.kind = .Source
+    s.source = "rush"
+    s.time = Time { ticks: 11011, scale: 30000 }
+    s.offset = -3204
+    let b = Conform { cuts: [cut.clone()], spots: [s.clone()] }
+    assert resolve_picture(b.cuts, s)?.attack == 14414
+    cut.pins[0].at += 6006
+    cut.pins[1].at += 6006
+    let r = ConformRequest { request_id: "move", expected: 0, cuts: .Some([move cut]) }
+    let preview = b.preview(r)?
+    let .Some(position) = preview.changes[0].after else { assert false; return }
+    assert position.attack == 24023
+    assert b.commit(r)? == 1
+    assert b.delivery(0, 48000)?.clips[0].at == 24023 - 64
+    assert Time { ticks: 15015, scale: 30000 }.samples()? == 24024
+}
+
+test "conform reports a newly ambiguous crossing and cannot partially accept a blocked transaction" {
+    let s = test_spot("tap")
+    s.kind = .Source
+    s.source = "rush"
+    s.time = Time { ticks: 3, scale: 2 }
+    let b = Conform { cuts: [test_cut("A", 0)], spots: [move s] }
+    let r = ConformRequest { request_id: "reverse", expected: 0, cuts: .Some([
+        Cut { id: "A", source: "rush", scale: 1, source_scale: 1,
+            pins: [Pin { at: 0, media: 0 }, Pin { at: 2, media: 2 }, Pin { at: 4, media: 0 }] }
+    ]) }
+    let report = b.preview(r)?
+    assert report.blocked && report.changes[0].status == .Ambiguous
+    assert report.changes[0].candidates.len() == 2
+    assert (try b.commit(r)) is .Err(.Blocked) && b.history.len() == 0
+    r.links.push(Relink { id: "tap", cut: "A", crossing: 2 })
+    assert b.commit(r)? == 1
+    assert b.delivery(0, 240000)?.clips[0].at == 120000 - 480 - 64
+}

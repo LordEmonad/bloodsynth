@@ -1,0 +1,112 @@
+/// These oracles use direct Fourier coefficients or independent basis
+/// projections. They never compare an optimized oscillator with itself.
+namespace resonance
+
+test "high note saw and variable width pulse match brick-wall Fourier sums" {
+    let s = Synth.new(48000)
+    for duty in [0.18f64, 0.33, 0.50, 0.73] {
+        // These steps have no harmonics in the transition band.
+        for step in [0.106f64, 0.127, 0.172, 0.27, 0.40] {
+            let residual = 0.0
+            let raw = 0.0
+            for i in 0..1024 {
+                let phase = (i.to_f64() + 0.29) / 1024.0
+                let saw = 0.0
+                let pulse = 0.0
+                for h in 1..6 {
+                    let k = h.to_f64()
+                    if k * step >= 0.5 { break }
+                    let x = std.f64.sin(TURN * k * phase)
+                    let delayed = std.f64.sin(TURN * k * (phase - duty))
+                    saw -= 4.0 * x / (TURN * k)
+                    pulse += 4.0 * (x - delayed) / (TURN * k)
+                }
+                let a = clean_saw(phase, step, s.sine, false) - saw
+                let b = clean_pulse(phase, step, duty, s.sine, false) - pulse
+                let c = 2.0 * phase - 1.0 - saw
+                let d = 2.0 * ((if phase < duty { 1.0 } else { 0.0 }) - duty) - pulse
+                residual += a * a + b * b
+                raw += c * c + d * d
+            }
+            assert raw > 0.01 && residual < 1e-10 * raw
+        }
+    }
+}
+
+test "wavetable interpolation matches continuous trig, additive bank omits all above-band modes" {
+    let s = Synth.new(48000)
+    for i in 0..2048 {
+        let t = (i.to_f64() + 0.51) / 2048.0
+        let w = TURN * t
+        let index = 0.72
+        let low = (0.49 * std.f64.sin(w * 2.0) - 0.32 * std.f64.sin(w * 3.0)) * 4.0 * index * (1.0 - index)
+        let high = (0.34 * std.f64.sin(w * 5.0) + 0.16 * std.f64.sin(w * 7.0)) * index * index
+        let full = morph(t, 0.06, index, s.timbre, false)
+        let narrow = morph(t, 0.13, index, s.timbre, false)
+        assert (full - low - high).abs() < 0.000001
+        assert (narrow - low).abs() < 0.000001
+        assert morph(t, 0.25, index, s.timbre, false) == 0.0
+        // The fifth partial is at 20,160 Hz. The sixth would fold.
+        let oracle = 0.58 * std.f64.sin(w)
+        for j in 2..6 {
+            let amp = if j % 2 == 0 { 0.67 } else { 0.28 }
+            oracle += std.f64.sin(w * j.to_f64()) * amp / j.to_f64()
+        }
+        assert (additive(s.sine, t, 0.084, 0.28, 0.67, false) - oracle).abs() < 0.000001
+    }
+}
+
+test "all four operators contribute at low pitch and modulation fades to a clean treble carrier" {
+    let s = Synth.new(48000)
+    let bright = Operators {}
+    let dark = Operators {}
+    let high = Operators {}
+    let error = 0.0
+    let distance = 0.0
+    let step = 463.0 / 4096.0
+    for i in 0..4096 {
+        let a = modulation(mut bright, s.sine, 0.006, 0.9, 0.7, false)
+        let b = modulation(mut dark, s.sine, 0.006, 0.0, 0.7, false)
+        distance += (a - b) * (a - b)
+        let measured = modulation(mut high, s.sine, step, 1.0, 0.9, false)
+        let goal = std.f64.sin(TURN * step * i.to_f64())
+        error += (measured - goal) * (measured - goal)
+    }
+    assert error / 4096.0 < 1e-12 && distance > 100.0
+    assert bright.b != dark.b && bright.c != 0.0 && bright.d != 0.0
+}
+
+// For an odd memoryless shaper driven at bin 303, only the fundamental
+// and third fit below Nyquist. Project out those two bins including phase,
+// then measure what is left, independently of the transfer implementation.
+priv fn folded_fraction(x: [f64]) -> f64 {
+    let energy = 0.0
+    let kept = 0.0
+    for v in x { energy += v * v }
+    for bin in [303u64, 909u64] {
+        let sin = 0.0
+        let cos = 0.0
+        for i in 0..x.len {
+            let t = TURN * (i * bin).to_f64() / x.len.to_f64()
+            sin += x[i] * std.f64.sin(t)
+            cos += x[i] * std.f64.cos(t)
+        }
+        kept += 2.0 * (sin * sin + cos * cos) / x.len.to_f64()
+    }
+    (energy - kept) / energy
+}
+
+test "antiderivative saturation suppresses folded energy compared to the memoryless transfer" {
+    let state = ColorState {}
+    let naive = [0.0f64; 2048]
+    let filtered = [0.0f64; 2048]
+    for i in 0..4096 {
+        let x = 4.0 * std.f64.sin(TURN * (i * 303).to_f64() / 2048.0)
+        naive[i % 2048] = x / std.f64.sqrt(1.0 + x * x)
+        filtered[i % 2048] = antialiased_drive(mut state, x, 1.0)
+    }
+    let raw = folded_fraction(naive)
+    let reduced = folded_fraction(filtered)
+    assert raw > 0.001 && reduced >= 0.0 && reduced < raw * 0.4
+    for _ in 0..16 { assert antialiased_drive(mut state, 0.0, 1.0).is_finite() }
+}

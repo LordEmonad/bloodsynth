@@ -1,0 +1,164 @@
+/// Transient provider picker. Accounts and model IDs live with OpenCode.
+/// No lookup until Refresh. No model request until the user presses Send.
+namespace studio
+
+priv struct ProviderPicker {
+    open: bool = false
+    tab: u64 = 1
+    choice: u64 = 0
+    accounts: Accounts = Accounts {}
+    notice: str = ""
+    pending: str = ""
+    active: str = ""
+    model: str = ""
+}
+
+priv fn picker_id(tab: u64) -> str {
+    match tab { 1 => "chatgpt", 2 => "claude", 3 => "fortytwo", 4 => "audio", _ => "" }
+}
+
+priv fn picker_tab(id: str) -> u64 {
+    match id { "chatgpt" => 1, "claude" => 2, "fortytwo" => 3, "audio" => 4, _ => 0 }
+}
+
+priv fn picker_panel(l: Layout) -> Rect {
+    row((l.w - 740.0) * 0.5, (l.h - 456.0) * 0.5, 740.0, 456.0)
+}
+
+priv fn picker_box(l: Layout, id: u64) -> Rect {
+    let b = picker_panel(l)
+    let x = b.x + 252.0
+    if id >= 1 && id <= 5 { return row(b.x + 20.0, b.y + 315.0 - (id - 1).to_f64() * 58.0, 191.0, 51.0) }
+    match id {
+        6 => row(b.x + 638.0, b.y + 393.0, 78.0, 32.0)
+        7 => row(x, b.y + 23.0, 109.0, 34.0)
+        8 => row(x + 118.0, b.y + 23.0, 93.0, 34.0)
+        9 => row(b.x + 550.0, b.y + 22.0, 166.0, 36.0)
+        10 => row(b.x + 640.0, b.y + 204.0, 35.0, 32.0)
+        11 => row(b.x + 681.0, b.y + 204.0, 35.0, 32.0)
+        _ => row(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn picker_hit(l: Layout, p: Pair) -> u64 {
+    for i in 1..12 {
+        let b = picker_box(l, i)
+        if inside(b, p.x, p.y) { return i }
+    }
+    0
+}
+
+priv fn picker_select(mut p: ProviderPicker, tab: u64) {
+    p.tab = tab
+    p.choice = 0
+    p.notice = ""
+    if p.active == picker_id(tab) {
+        let row = account_find(p.accounts, p.active)
+        for i in 0..row.models.len() { if row.models[i] == p.model { p.choice = i; break } }
+    }
+}
+
+priv fn picker_begin(mut d: DirectorRoom, mode: str, now: f64) needs { Kit, std.sys.Fs } {
+    if d.busy { return }
+    let id = picker_id(d.picker.tab)
+    if mode == "connect" && !director_provider(id) { return }
+    let req = Direction { mode: mode.clone(), brief: id, sheet: spot_example() }
+    let .Some(j) = job_start(req, now) else { d.picker.notice = "Cannot start the provider helper."; return }
+    d.job = .Some(move j)
+    d.busy = true
+    d.picker.pending = mode.clone()
+    d.picker.notice = if mode == "connect" { "Opening sign-in in Terminal…" } else { "Checking connections and refreshing models…" }
+}
+
+priv fn picker_finish(mut p: ProviderPicker, j: DirectionJob, cancelled: bool) needs { Kit, std.sys.Fs } {
+    let refresh = p.pending == "providers"
+    p.pending = ""
+    if cancelled { p.notice = "Stopped."; return }
+    p.notice = "Could not check providers. Try Refresh again."
+    if Kit.director_status(j.task) != 0 { return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("${j.dir}/Accounts.json", 1048576) ?? return
+    let text = bytes.to_str() ?? return
+    let result = std.json.decode<Accounts>(text) ?? return
+    p.notice = result.note.clone()
+    if refresh {
+        p.accounts = move result
+        p.choice = 0
+        if p.notice.is_empty() {
+            let tab = p.tab
+            picker_select(mut p, tab)
+            p.notice = "Updated. Account status does not verify credits or usage limits."
+        }
+    }
+}
+
+priv fn picker_use(mut d: DirectorRoom) -> bool {
+    let id = picker_id(d.picker.tab)
+    let model = ""
+    if director_provider(id) {
+        let a = account_find(d.picker.accounts, id)
+        if d.picker.choice >= a.models.len() { d.picker.notice = a.note.clone(); return false }
+        model = a.models[d.picker.choice].clone()
+        if !account_model(id, model) { d.picker.notice = "Select an available model."; return false }
+    } else if id == "audio" && d.provider == "Off" {
+        d.picker.notice = "See Director-model.md to configure an audio API before launching."
+        return false
+    }
+    d.picker.active = move id
+    d.picker.model = move model
+    d.remote = !d.picker.active.is_empty()
+    d.picker.open = false
+    d.status = ""
+    true
+}
+
+priv fn picker_action(mut d: DirectorRoom, id: u64, now: f64) needs { Kit, std.sys.Fs } {
+    if d.busy {
+        if id == 6 { let _ = room_poll(mut d, now, true) }
+        return
+    }
+    if id >= 1 && id <= 5 { picker_select(mut d.picker, id - 1) }
+    else if id == 6 { d.picker.open = false }
+    else if id == 7 { picker_begin(mut d, "connect", now) }
+    else if id == 8 { picker_begin(mut d, "providers", now) }
+    else if id == 9 { let _ = picker_use(mut d) }
+    else if id == 10 || id == 11 {
+        let a = account_find(d.picker.accounts, picker_id(d.picker.tab))
+        let n = a.models.len()
+        if n > 0 { d.picker.choice = (d.picker.choice + (if id == 10 { n - 1 } else { 1 })) % n }
+    }
+}
+
+priv fn picker_key(p: ProviderPicker, code: u16) -> u64 {
+    match code {
+        53 => 6
+        126 => 1 + (p.tab + 4) % 5
+        125 => 1 + (p.tab + 1) % 5
+        123 => 10
+        124 => 11
+        8 => 7
+        15 => 8
+        36 | 76 => 9
+        _ => 0
+    }
+}
+
+priv fn picker_event(mut d: DirectorRoom, l: Layout, typ: u64, e: Id, now: f64) needs { Kit, std.sys.Fs } {
+    let action = 0u64
+    if typ == 10 {
+        if Kit.repeat_key(e) { return }
+        action = picker_key(d.picker, Kit.key(e))
+    } else {
+        let p = Kit.location(e)
+        let hit = picker_hit(l, p)
+        d.hover = hit
+        let k = Kit.cursor_class()
+        Kit.use_cursor(if hit == 0 { Kit.arrow(k) } else { Kit.hand(k) })
+        if typ == 1 { d.held = hit }
+        if typ == 2 {
+            if hit == d.held && hit != 0 { action = hit }
+            d.held = 0
+        }
+    }
+    if action != 0 { picker_action(mut d, action, now) }
+    if !d.picker.open { d.hover = 0; d.held = 0 }
+}

@@ -1,0 +1,178 @@
+/// Work on the persisted control state. A failed edit never replaces the
+/// current Rack. Restore through the same checks used when opening a session.
+namespace studio
+
+priv fn play_instrument(name: str) -> Option<u64> {
+    let list = cinema.score_instruments()
+    for i in 0..list.len() { if list[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn play_sketch(mut r: ProjectRack, step: PilotStep) -> bool {
+    let v = step.values
+    let x = step.value
+    if step.op == "rack.use" {
+        if step.name != "sketch" && step.name != "score" { return false }
+        r.loaded = step.name == "score"
+        return true
+    }
+    r.loaded = false
+    if step.op == "rack.set" {
+        if v.len() != 7 || !play_uint(v[0], 96) || !play_uint(v[2], 3000) ||
+            !play_uint(v[3], 240) || !play_toggle(v[6]) { return false }
+        r.voice = play_instrument(step.name) ?? return false
+        r.pitch = v[0].to_u64()
+        r.intensity = v[1]
+        r.length_ms = v[2].to_u64()
+        r.tempo = v[3].to_u64()
+        r.pan = v[4]
+        r.room = v[5]
+        r.looped = v[6] == 1.0
+    } else if step.op == "rack.voice" {
+        r.voice = play_instrument(step.name) ?? return false
+    } else if step.op == "rack.steps" {
+        if step.text.len() != 16 { return false }
+        for i in 0..16 {
+            let c = step.text.byte(i)
+            if c != 46 && c != 111 && c != 120 { return false }
+            r.steps[i] = if c == 46 { 0 } else if c == 111 { 1 } else { 2 }
+        }
+    } else if step.op == "rack.step" {
+        if step.index >= 16 || !play_uint(x, 2) { return false }
+        r.steps[step.index] = x.to_u64()
+    } else if step.op == "rack.control" {
+        if step.name == "pitch" && play_uint(x, 96) { r.pitch = x.to_u64() }
+        else if step.name == "intensity" { r.intensity = x }
+        else if step.name == "length" && play_uint(x, 3000) { r.length_ms = x.to_u64() }
+        else if step.name == "tempo" && play_uint(x, 240) { r.tempo = x.to_u64() }
+        else if step.name == "pan" { r.pan = x }
+        else if step.name == "room" { r.room = x }
+        else if step.name == "loop" && play_toggle(x) { r.looped = x == 1.0 }
+        else { return false }
+    } else { return false }
+    true
+}
+
+priv fn play_rack(mut desks: Desks, step: PilotStep) -> bool {
+    let r = if desks.rack_state is .Some(d) { project_rack(d) } else { project_rack(rackdesk_model()) }
+    if step.op.starts_with("rack.") {
+        if !play_sketch(mut r, step) { return false }
+    } else if !play_score(mut r, step) { return false }
+    let d = project_unrack(r) ?? return false
+    if (d.loaded || d.cues != 0) && d.wav.is_empty() { return false }
+    desks.rack_state = .Some(move d)
+    true
+}
+
+priv fn play_track(mut f: cinema.ScoreFile, step: PilotStep) -> Option<u64> {
+    let _ = play_instrument(step.name) ?? return .None
+    let label = if step.input.is_empty() { step.name.clone() } else { step.input.clone() }
+    if !valid_title(label) || label.len() > 64 { return .None }
+    let index = f.tracks.len()
+    for i in 0..f.tracks.len() { if f.tracks[i].name == label { index = i } }
+    if index == f.tracks.len() {
+        if index == 24 { return .None }
+        f.tracks.push(cinema.ScoreTrack { name: label, instrument: step.name.clone() })
+    }
+    let v = step.values
+    let t = f.tracks.slice_mut(index, index+1)
+    t[0].instrument = step.name.clone()
+    t[0].grid = ""
+    t[0].notes = []
+    t[0].first_step = 0
+    t[0].repeats = 1
+    let frames = f.frames
+    if step.op == "score.grid" {
+        if step.text.is_empty() || step.text.len() > 1024 { return .None }
+        t[0].grid = step.text.clone()
+        if !v.is_empty() {
+            if v.len() != 2 || !play_uint(v[0], 128) || v[0] < 1.0 || !play_uint(v[1], 16384) { return .None }
+            t[0].repeats = v[0].to_u64()
+            t[0].first_step = v[1].to_u64()
+        }
+        let steps = t[0].first_step + step.text.len() * t[0].repeats
+        frames = std.num.max(frames, (720000.0 * steps.to_f64() / f.bpm + 0.5).to_u64())
+    } else {
+        if v.is_empty() || v.len() % 4 != 0 { return .None }
+        for i in 0..(v.len() / 4) {
+            let j = 4 * i
+            if v[j] < 0.0 || v[j+1] <= 0.0 || v[j] + v[j+1] > 120000.0 ||
+                v[j+2] < 16.0 || v[j+2] > 114.0 || !unit_dial(v[j+3]) { return .None }
+            let at = (v[j] * 48.0 + 0.5).to_u64()
+            let length = (v[j+1] * 48.0 + 0.5).to_u64()
+            t[0].notes.push(cinema.ScoreNote { at, frames: length, midi: v[j+2].to_f32(), velocity: v[j+3].to_f32() })
+            frames = std.num.max(frames, at + length)
+        }
+    }
+    f.frames = frames
+    .Some(index)
+}
+
+priv fn play_track_edit(mut t: cinema.ScoreTrack, step: PilotStep) -> bool {
+    let v = step.values
+    if step.op == "score.mix" {
+        if v.len() != 5 || !play_toggle(v[3]) || !play_toggle(v[4]) || v[0] < -96.0 || v[0] > 12.0 ||
+            v[1].abs() > 1.0 || !unit_dial(v[2]) { return false }
+        t.level_db = v[0].to_f32()
+        t.pan = v[1].to_f32()
+        t.send = v[2].to_f32()
+        t.mute = v[3] == 1.0
+        t.solo = v[4] == 1.0
+    } else if step.op == "score.tone" {
+        if v.len() != 5 { return false }
+        for x in v { if !unit_dial(x) { return false } }
+        t.tight = v[0].to_f32()
+        t.bright = v[1].to_f32()
+        t.warm = v[2].to_f32()
+        t.grit = v[3].to_f32()
+        t.punch = v[4].to_f32()
+    } else if step.op == "score.automation" {
+        if v.len() % 4 != 0 { return false }
+        t.automation = []
+        for i in 0..(v.len() / 4) {
+            let j = i * 4
+            if v[j] < 0.0 || v[j] > 132000.0 || v[j+1] < 0.0 || v[j+1] > 4.0 ||
+                v[j+2].abs() > 1.0 || !unit_dial(v[j+3]) { return false }
+            t.automation.push(cinema.ScorePoint { at: (v[j] * 48.0 + 0.5).to_u64(), gain: v[j+1].to_f32(),
+                pan: v[j+2].to_f32(), send: v[j+3].to_f32() })
+        }
+    } else { return false }
+    true
+}
+
+priv fn play_score(mut r: ProjectRack, step: PilotStep) -> bool {
+    if step.op == "score.clear" {
+        r.score = ""
+        r.loaded = false
+        r.track = 0
+        return true
+    }
+    let f = if r.score.is_empty() {
+        cinema.ScoreFile { schema: 1, frames: 0, bpm: r.tempo.to_f64(), tail: 36000, tracks: [] }
+    } else { std.json.decode<cinema.ScoreFile>(r.score) ?? return false }
+    if step.op == "score.grid" || step.op == "score.notes" {
+        r.track = play_track(mut f, step) ?? return false
+    } else if step.op == "score.settings" {
+        let v = step.values
+        if v.len() != 5 || v[0] < 24.0 || v[0] > 360.0 || v[1] < 2.0 || v[1] > 120000.0 ||
+            v[2] < 0.0 || v[2] > 12000.0 || v[3] < 50.0 || v[3] > 75.0 ||
+            v[4] < 0.0 || v[4] > 8.0 { return false }
+        f.bpm = v[0]
+        f.frames = (v[1] * 48.0 + 0.5).to_u64()
+        f.tail = (v[2] * 48.0 + 0.5).to_u64()
+        f.swing = v[3].to_f32()
+        f.humanize_ms = v[4].to_f32()
+    } else {
+        if step.index >= f.tracks.len() { return false }
+        r.track = step.index
+        if step.op == "score.remove" {
+            let _ = f.tracks.remove(step.index) ?? return false
+            if f.tracks.is_empty() { r.score = ""; r.loaded = false; r.track = 0; return true }
+            r.track = std.num.min(step.index, f.tracks.len() - 1)
+        } else if !play_track_edit(mut f.tracks[step.index], step) { return false }
+    }
+    let _ = f.validate() ?? return false
+    r.loaded = true
+    r.score = std.json.encode(f)
+    true
+}

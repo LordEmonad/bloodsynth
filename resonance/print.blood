@@ -1,0 +1,178 @@
+/// Offline rendering of one gesture. No file access or device state.
+namespace resonance
+
+@derive(Copy)
+pub struct Motion {
+    pub at: f64
+    pub x: f64
+    pub y: f64
+    pub down: bool
+    pub pressure: f64 = 0.0
+}
+
+priv const PRINT_HZ: u64 = 48000
+priv const PRINT_TAIL: u64 = 288000
+
+priv fn legal_control(value: f64) -> bool {
+    value.is_finite() && value >= 0.0 && value <= 1.0
+}
+
+priv fn printable(points: [Motion], duration: f64) -> bool {
+    if !duration.is_finite() || duration < 0.0 || duration > 30.0 || points.len > 8192 { return false }
+    let previous = 0.0
+    let attack = false
+    for p in points {
+        if !p.at.is_finite() || p.at < previous || p.at > duration { return false }
+        if !p.x.is_finite() || !p.y.is_finite() || p.x.abs() > 1.0 || p.y.abs() > 1.0 { return false }
+        if !legal_control(p.pressure) || (!p.down && p.pressure != 0.0) { return false }
+        if p.down { attack = true }
+        previous = p.at
+    }
+    attack
+}
+
+priv fn frame_index(seconds: f64) -> u64 {
+    (seconds * PRINT_HZ.to_f64() + 0.5).floor().to_u64()
+}
+
+priv fn riff_header(frames: u64, floating: bool) -> Vec<u8> {
+    let bytes = if floating { 58 + (frames + PRINT_TAIL) * 8 } else { 44 + (frames + PRINT_TAIL) * 6 }
+    let out = Vec.with_capacity<u8>(bytes)
+    out.push_u32_le(0x46464952) // RIFF
+    out.push_u32_le(0)
+    out.push_u32_le(0x45564157) // WAVE
+    out.push_u32_le(0x20746d66) // fmt
+    out.push_u32_le(if floating { 18u32 } else { 16u32 })
+    out.push_u16_le(if floating { 3u16 } else { 1u16 })
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(if floating { 384000u32 } else { 288000u32 })
+    out.push_u16_le(if floating { 8u16 } else { 6u16 })
+    out.push_u16_le(if floating { 32u16 } else { 24u16 })
+    if floating {
+        out.push_u16_le(0) // WAVEFORMATEX extension size, matching native source prints
+        out.push_u32_le(0x74636166) // fact
+        out.push_u32_le(4)
+        out.push_u32_le(0)
+    }
+    out.push_u32_le(0x61746164) // data
+    out.push_u32_le(0)
+    out
+}
+
+priv fn patch_size(mut out: Vec<u8>, offset: u64, size: u64) {
+    for i in 0..4 { out[offset + i] = ((size >> (8 * i)) & 255).to_u8() }
+}
+
+// The 0.25 live safety gain is folded into the signed PCM24 conversion.
+// A Body limits either channel to ±0.78 before this gain.
+priv fn pcm24(mut out: Vec<u8>, sample: f32, fade: f64) {
+    let signed = std.f64.round(sample.to_f64() * fade * 2097152.0)
+    let word = if signed < 0.0 { (signed + 16777216.0).to_u64() } else { signed.to_u64() }
+    out.push_u16_le((word & 65535).to_u16())
+    out.push((word >> 16).to_u8())
+}
+
+priv fn emit_frame(mut out: Vec<u8>, mut body: Body, fade: f64, floating: bool) {
+    let s = body.frame()
+    if floating {
+        if fade == 0.0 {
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+            return
+        }
+        let gain = (fade * 0.25).to_f32()
+        out.push_u32_le((s.left * gain).to_bits())
+        out.push_u32_le((s.right * gain).to_bits())
+        return
+    }
+    pcm24(mut out, s.left, fade)
+    pcm24(mut out, s.right, fade)
+}
+
+// Predict time until every free mode has fallen below 0.00001 amplitude.
+// Releasing the finger stops further drive and adds a little residual loss.
+priv fn tail_frames(body: Body) -> u64 {
+    let seconds = 0.06
+    for i in 0..PARTIALS {
+        let p = body.bank[i]
+        let amplitude = std.f64.sqrt(p.velocity * p.velocity + p.displacement * p.displacement)
+        if amplitude > 0.00001 {
+            let radius_sq = p.goal_a * p.goal_a + p.goal_b * p.goal_b
+            let tau = -2.0 / (body.rate * std.f64.ln(radius_sq))
+            seconds = std.num.max(seconds, tau * std.f64.ln(amplitude / 0.00001))
+        }
+    }
+    std.num.min(frame_index(seconds), PRINT_TAIL)
+}
+
+/// Render one 48 kHz stereo PCM24 RIFF/WAVE. Events round to the nearest frame,
+/// with ties toward the later frame. Equal-frame transitions retain input order.
+/// Requires up to 10,368,044 bytes for the result. Keep off the render callback.
+pub fn print_wav(points: [Motion], duration: f64, mode: u64,
+    tension: f64, decay: f64, impact: f64) -> Option<Vec<u8>> {
+    print_pcm24(points, duration, mode, tension, decay, impact, Rig {})
+}
+
+/// PCM24 with the same rig as the float writer.
+pub fn print_pcm24(points: [Motion], duration: f64, mode: u64,
+    tension: f64, decay: f64, impact: f64, rig: Rig) -> Option<Vec<u8>> {
+    render_wave(points, duration, mode, tension, decay, impact, rig, false)
+}
+
+/// Stereo IEEE float WAVE with a frame-count fact chunk and the same tail.
+/// The largest output occupies 13,824,058 bytes. For offline use only.
+pub fn print_float(points: [Motion], duration: f64, mode: u64,
+    tension: f64, decay: f64, impact: f64, rig: Rig) -> Option<Vec<u8>> {
+    render_wave(points, duration, mode, tension, decay, impact, rig, true)
+}
+
+priv fn render_wave(points: [Motion], duration: f64, mode: u64,
+    tension: f64, decay: f64, impact: f64, rig: Rig, floating: bool) -> Option<Vec<u8>> {
+    if !rig.pickup_x.is_finite() || rig.pickup_x.abs() > 1.0 ||
+        !rig.pickup_y.is_finite() || rig.pickup_y.abs() > 1.0 ||
+        !legal_control(rig.grip) || !legal_control(rig.support) || !legal_control(rig.roughness) { return .None }
+    if mode > 2 || !legal_control(tension) || !legal_control(decay) || !legal_control(impact)
+        || !printable(points, duration) { return .None }
+    let frames = frame_index(duration)
+    let out = riff_header(frames, floating)
+    let body = Body.new(PRINT_HZ.to_f64())
+    body.control(mode, tension, decay)
+    body.setup(rig)
+    let last = Motion { at: 0.0, x: 0.0, y: 0.0, down: false }
+    let at: u64 = 0
+    for p in points {
+        let end = frame_index(p.at)
+        let count = end - at
+        let slide = last.down && p.down && (last.x != p.x || last.y != p.y || last.pressure != p.pressure)
+        for i in 0..count {
+            if slide && i != 0 {
+                let u = i.to_f64() / count.to_f64()
+                body.press(last.x + (p.x - last.x) * u, last.y + (p.y - last.y) * u, true,
+                    last.pressure + (p.pressure - last.pressure) * u)
+            }
+            emit_frame(mut out, mut body, 1.0, floating)
+        }
+        if p.down && !last.down { body.strike(p.x, p.y, attack(impact, p.pressure)) }
+        body.press(p.x, p.y, p.down, p.pressure)
+        last = p
+        at = end
+    }
+    for _ in at..frames { emit_frame(mut out, mut body, 1.0, floating) }
+    body.touch(last.x, last.y, false)
+    let tail = tail_frames(body)
+    let fade_frames = std.num.min(tail / 2, 12000u64)
+    for i in 0..tail {
+        let remaining = tail - i - 1
+        let t = std.num.min(1.0, remaining.to_f64() / fade_frames.to_f64())
+        emit_frame(mut out, mut body, t * t * (3.0 - 2.0 * t), floating)
+    }
+    patch_size(mut out, 4, out.len() - 8)
+    if floating {
+        patch_size(mut out, 46, frames + tail)
+        patch_size(mut out, 54, (frames + tail) * 8)
+    } else {
+        patch_size(mut out, 40, (frames + tail) * 6)
+    }
+    .Some(move out)
+}

@@ -1,0 +1,107 @@
+namespace vst
+
+priv const STATE_TAG: u64 = 0x4253594E56535401
+priv const PUBLIC: u64 = 9
+priv const PARAMS: u64 = 153
+priv const CONTROLLERS: [i16; 9] = [1, 11, 64, 74, 128, 129, 120, 121, 123]
+
+priv fn unit(x: f64) -> f64 { if x.is_finite() { std.num.clamp(x, 0.0, 1.0) } else { 0.0 } }
+priv fn initial_value(i: u64) -> f64 {
+    if i < PUBLIC {
+        let defaults = [0.0f64, 0.61, 0.64, 0.48, 0.37, 0.24, 0.85, 0.0, 0.0]
+        return defaults[i]
+    }
+    match CONTROLLERS[(i - PUBLIC) % CONTROLLERS.len] {
+        11 => 1.0
+        74 => 0.5
+        129 => 0.5
+        _ => 0.0
+    }
+}
+
+priv fn value(p: u64, id: u64) -> f64 needs { Native } {
+    std.f64.from_bits(Native.read(p + PARAM + 8 * id, 2))
+}
+
+priv fn set_value(p: u64, id: u64, x: f64) needs { Native } {
+    Native.write(p + PARAM + 8 * id, x.to_bits(), 3)
+}
+
+priv fn scale(i: u64) -> f64 {
+    if i == 0 { 3.0 } else if i == 8 { 1.0 } else { 100.0 }
+}
+
+priv fn param_text(i: u64, x: f64) -> str {
+    if i == 0 {
+        return match (3.0 * x + 0.5).to_u64() {
+            0 => "Subtractive"
+            1 => "Wavetable"
+            2 => "Additive"
+            _ => "FM / PM"
+        }
+    }
+    if i == 8 { return if x >= 0.5 { "Bypassed" } else { "Active" } }
+    let n = (1000.0 * x + 0.5).to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+priv fn parse_param(i: u64, src: u64, dest: u64) -> i32 needs { std.Unsafe } {
+    if i >= PARAMS || src == 0 || dest == 0 { return 2 }
+    let b = std.bytes.Bytes.new()
+    for j in 0..128 {
+        let u = std.ffi.Ptr.from_raw<u16>(src).read_at(j)
+        if u == 0 { break }
+        if u > 127 { return 1 }
+        b.push_byte(u.to_u8())
+    }
+    let text = b.to_str() ?? return 1
+    if i == 0 || i == 8 {
+        for j in 0..=scale(i).to_u64() {
+            let x = j.to_f64() / scale(i)
+            if text == param_text(i, x) { put(dest, x.to_bits()); return 0 }
+        }
+    }
+    let x = std.num.parse_f64(text) ?? return 1
+    if !x.is_finite() || x < 0.0 || x > scale(i) { return 1 }
+    put(dest, (x / scale(i)).to_bits())
+    0
+}
+
+priv fn describe_parameter(i: u64, dest: u64) needs { Native, std.Unsafe } {
+    let _ = Native.zero(dest, 0, 792)
+    let name = if i < PUBLIC {
+        name_of(i)
+    } else {
+        let n = i - PUBLIC
+        "MIDI ${n / CONTROLLERS.len + 1} / ${CONTROLLERS[n % CONTROLLERS.len]}"
+    }
+    put32(dest, i.to_i32())
+    ascii(dest + 4, name, true)
+    ascii(dest + 260, name, true)
+    if scale(i) == 100.0 { ascii(dest + 516, "%", true) }
+    put32(dest + 772, if i == 0 { 3 } else if i == 8 { 1 } else { 0 })
+    put(dest + 776, initial_value(i).to_bits())
+    put32(dest + 788, if i == 8 { 65537 } else if i == 0 { 9 } else if i < PUBLIC { 1 } else { 16 })
+}
+
+// State is a versioned, fixed-width snapshot of the authored controls.
+// No voices, MIDI holds, raw pointers or host timing survive a project reload.
+priv fn stream_state(p: u64, stream: u64, reading: bool) -> i32 needs { Host, Native, std.Unsafe } {
+    if stream == 0 { return 2 }
+    let blob = [0u64; 10]
+    if !reading {
+        blob[0] = STATE_TAG
+        for i in 0..PUBLIC { blob[i + 1] = value(p, i).to_bits() }
+    }
+    let n = 0i32
+    let f = method(stream, if reading { 3 } else { 4 })
+    if Host.transfer(f, stream, mut blob, 80, mut n) != 0 || n != 80 || blob[0] != STATE_TAG { return 1 }
+    if reading {
+        for i in 0..PUBLIC {
+            let x = std.f64.from_bits(blob[i + 1])
+            if !x.is_finite() || x < 0.0 || x > 1.0 { return 1 }
+        }
+        for i in 0..PUBLIC { set_value(p, i, std.f64.from_bits(blob[i + 1])) }
+    }
+    0
+}

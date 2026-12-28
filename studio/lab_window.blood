@@ -1,0 +1,344 @@
+namespace studio
+
+priv fn lab_devices(mut q: Lab, mut keys: device.Keyboard, mut midi: device.MidiInput, id: u64) needs { device.Output } {
+    keys.panic()
+    if id == 27 {
+        if keys.active() { keys.close() }
+        else {
+            if q.p.draft.model == 0 || q.p.draft.model > 4 { q.bank = 0; lab_change(mut q, 101) }
+            keys.patch(voice_patch(q.p.draft))
+            if !keys.open() { q.message = "Output unavailable (${keys.error()})" }
+        }
+        q.playing = keys.active()
+    } else {
+        midi.close()
+        q.port = if q.midi { q.port + 1 } else { 0 }
+        q.midi = false
+        q.learn = false
+        midi.clock(q.desks.performance.sync)
+        if q.port < device.midi_sources() { q.midi = midi.open(q.port) }
+        q.message = if q.midi { "Listening to MIDI source ${q.port + 1}" }
+            else if device.midi_sources() == 0 { "No MIDI sources found" } else { "MIDI disconnected" }
+    }
+}
+
+priv fn lab_message(mut q: Lab, mut keys: device.Keyboard, e: device.MidiEvent, active: bool) -> bool
+    needs { device.Output }
+{
+    let monitor = active && !q.editing && e.stamp_ns >= q.monitor_after
+    if !monitor && !clock_capture(q) { return false }
+    let dirty = perform_input(mut q.desks.performance, e)
+    if dirty && !q.desks.performance.armed { q.message = "MIDI stopped. Drag MIDI or click to save." }
+    if !monitor { return dirty }
+    if e.status == 255 || e.status == 252 { keys.panic(); return dirty }
+    if e.status >= 240 { return dirty }
+    if e.status >> 4 == 11 {
+        if q.learn && e.a < 120 && e.a != 64 && e.a != 74 { lab_remember(mut q) }
+        if map_cc(mut q.p, if q.learn { q.select } else { 128 }, e.a, e.b) {
+            q.learn = false
+            q.frozen = .None
+            keys.patch(voice_patch(q.p.draft))
+            return true
+        }
+    }
+    if q.playing && !keys.midi(e.status, e.a, e.b) {
+        q.message = "MIDI overload. Voices silenced."
+        return true
+    }
+    dirty
+}
+
+priv fn lab_receive(mut q: Lab, mut keys: device.Keyboard, mut midi: device.MidiInput, active: bool) -> bool
+    needs { device.Output }
+{
+    let dirty = false
+    for _ in 0..512 {
+        let .Some(e) = midi.poll() else { break }
+        if lab_message(mut q, mut keys, e, active) { dirty = true }
+    }
+    dirty
+}
+
+priv fn lab_name(win: Id, field: Id, mut q: Lab, cancel: bool) needs { Kit } {
+    if cancel { let _ = Kit.abort_edit(field) }
+    let _ = Kit.responder(win, .None)
+    let name = native_text(Kit.get_text(field)).trim()
+    if !cancel && name != q.p.controls[q.select].name {
+        if valid_title(name) && name.len() <= 14 {
+            lab_remember(mut q)
+            q.p.controls[q.select].name = name
+        } else { q.message = "Use a short name, up to 14 UTF-8 bytes" }
+    }
+    Kit.hidden(field, true)
+    q.editing = false
+}
+
+priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut last: ShapeMemory, mut desks: Desks, entry: u64 = 0) -> bool
+    needs { Kit, std.sys.Fs, std.sys.Env, device.Output, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
+{
+    let p = patch(9)
+    if load_patch(last.patch_json) is .Some(prior) { p = move prior } else { p.draft.residual = residual }
+    let .Some(q) = lab_model(s, move p) else {
+        if Kit.object_init(Kit.alloc(Kit.alert_class())) is .Some(alert) {
+            defer Kit.release(alert)
+            Kit.alert_message(alert, text_id("Trim the source to 60 seconds or less to open Shape."))
+            let _ = Kit.save_modal(alert)
+        }
+        return true
+    }
+    restore_lab(mut q, mut last, "${s.byte_version()} ${std.json.encode(s.state())}")
+    q.desks = std.mem.replace(mut desks, Desks {})
+    defer {
+        if q.desks.performance.armed { perform_end(mut q.desks.performance, device.midi_stamp()) }
+        park_lab(mut last, mut q)
+        desks = std.mem.replace(mut q.desks, Desks {})
+    }
+    defer q.deck.close()
+    // A tool opened from the instrument returns directly to the instrument.
+    // Only a Shape entry owns the panel and the nested desk loop below.
+    if entry != 0 { return open_desk(app, win, mut q, entry) }
+    let panel = export_plane(Kit.content(win), "Shape. Space auditions B. 1 plays A, 3 plays the difference. Tab selects a control. Arrows adjust. Brackets choose a model. 4 to 6 select presets. 7 to 9 browse Core, Foley and Studio. Command 1 through 6 open Cues, Rack, Mix, Inspect, Director and Arrange. Slash opens shortcuts.")
+    defer Kit.detach(panel)
+    let field = name_field(Kit.content(win))
+    defer Kit.detach(field)
+    Kit.accessible_label(field, text_id("Macro name"))
+    Kit.accessible_help(field, text_id("Return accepts. Escape cancels."))
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let keys = device.Keyboard.new()
+    defer keys.close()
+    let midi = device.MidiInput.new()
+    defer midi.close()
+    let watch = DeckWatch {}
+    let dirty = true
+    let width = -1.0
+    let height = -1.0
+    let refresh = 0.0
+    let repaint = 0.0
+    let focus = false
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let now = Kit.uptime(clock)
+        let l = geometry(win, false)
+        let active = Kit.key_window(win)
+        if active && !focus { q.monitor_after = device.midi_stamp() }
+        if !active && focus {
+            perform_blur(mut q, device.midi_stamp())
+            if !clock_capture(q) { midi.discard() }
+            keys.panic()
+            if q.editing { lab_name(win, field, mut q, true) }
+            dirty = true
+        }
+        focus = active
+        if q.midi {
+            if now >= refresh {
+                if !midi.refresh() { keys.panic(); q.message = "Waiting for the same MIDI device"; dirty = true }
+                refresh = now + 1.0
+            }
+            if (!active && !clock_capture(q)) || q.editing { midi.discard() }
+            else if lab_receive(mut q, mut keys, mut midi, active) { dirty = true }
+        }
+        if q.deck.active() {
+            let t = q.deck.progress()
+            q.listen.progress = t.position.to_f64() / std.num.max(1u64, t.length).to_f64()
+            if !active || deck_done(mut watch, t, now) {
+                q.deck.close()
+                if active && (t.position < t.length || t.error != 0) { q.message = "Audio device stopped" }
+            }
+            if now >= repaint || !q.deck.active() { dirty = true; repaint = now + 0.033 }
+        }
+        if dirty || width != l.w || height != l.h {
+            if width != l.w || height != l.h { q.held = 0 }
+            shape_paint(panel, l, q)
+            Kit.frame(field, lab_box(l, 29))
+            Kit.update(app)
+            width = l.w
+            height = l.h
+            dirty = false
+        }
+        let wait = if q.midi { 0.002 } else if q.deck.active() { 0.033 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), wait), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if (typ == 10 || typ == 11) && !Kit.key_window(win) { Kit.dispatch(app, e); continue }
+        if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if q.shortcuts {
+            if typ == 1 || (typ == 10 && !Kit.repeat_key(e)) { q.shortcuts = false; dirty = true }
+            continue
+        }
+        if q.editing {
+            if typ == 10 && (Kit.key(e) == 36 || Kit.key(e) == 53 || Kit.key(e) == 76) {
+                if Kit.editor(field) is .Some(editor) {
+                    if Kit.marked(editor) { Kit.dispatch(app, e); continue }
+                }
+                lab_name(win, field, mut q, Kit.key(e) == 53)
+                dirty = true
+                continue
+            }
+            if typ != 1 || inside(lab_box(l, 29), Kit.location(e).x, Kit.location(e).y) { Kit.dispatch(app, e); continue }
+            lab_name(win, field, mut q, false)
+            dirty = true
+        }
+        let id = 0u64
+        if typ == 10 || typ == 11 {
+            let code = Kit.key(e)
+            let offset = key_offset(code)
+            if (typ == 11 || q.playing || q.desks.performance.armed) && offset < 128 && (typ == 11 || (Kit.modifiers(e) & 0x100000) == 0) {
+                if typ == 11 || !Kit.repeat_key(e) {
+                    if typed_event(mut q, offset, typ == 10, active, device.midi_stamp()) is .Some(event) {
+                        if q.desks.performance.armed { dirty = true }
+                        if q.playing { let _ = keys.midi(event.status, event.a, event.b) }
+                    }
+                }
+                continue
+            }
+            if typ == 11 || q.held != 0 { continue }
+            id = shape_key(q, code, Kit.modifiers(e))
+            if Kit.repeat_key(e) && id != 31 && id != 32 && (id < 73 || id > 80) { continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let pt = Kit.location(e)
+            if !pt.x.is_finite() || !pt.y.is_finite() { continue }
+            let hit = shape_hit(l, pt)
+            let button = if hit == 91 && typ == 1 || q.held == 91 && typ == 6 { 91u64 } else { 2u64 }
+            if export_event(panel, e, typ, hit, q.held, button) is .Some(first) {
+                if button == 91 {
+                    q.held = 0
+                    q.hover = 0
+                    dirty = true
+                    keys.panic()
+                    if (Kit.modifiers(first) & 0x80000) != 0 { perform_audio(panel, .Some(first), mut q, false) }
+                    else { perform_save(panel, .Some(first), mut q) }
+                    continue
+                }
+                q.held = 0
+                q.hover = 0
+                dirty = true
+                keys.panic()
+                q.message = drag_print(panel, first, "Shape", lab_output(q))
+                continue
+            }
+            if hit != q.hover {
+                q.hover = hit
+                dirty = true
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hit == 0 { Kit.arrow(k) } else if hit == 17 || hit == 18 { Kit.cross(k) }
+                    else if hit >= 40 && hit < 52 { Kit.horizontal(k) } else { Kit.hand(k) })
+            }
+            if typ == 1 {
+                q.held = hit
+                if hit == 0 { Kit.dispatch(app, e); continue }
+                if Kit.clicks(e) >= 2 && (hit == 18 || (hit >= 40 && hit < 52)) {
+                    lab_remember(mut q)
+                    if hit == 18 { q.p.draft.fx.mask = 0.0; q.p.draft.fx.frequency = 2400.0 }
+                    else {
+                        let index = macro_index(q.p, hit - 40)
+                        set_dial(mut q.p.draft, index, dial(Tone {}, index))
+                    }
+                    keys.patch(voice_patch(q.p.draft))
+                    q.held = 0
+                    dirty = true
+                    continue
+                }
+            }
+            if typ == 5 { continue }
+            let drag = q.held == 17 || q.held == 18 || q.held == 25 || q.held == 26 || (q.held >= 40 && q.held < 52)
+            if drag {
+                if typ == 1 { lab_remember(mut q) }
+                lab_drag(mut q, l, pt, typ == 1)
+                keys.patch(voice_patch(q.p.draft))
+                dirty = true
+            }
+            if typ == 2 {
+                if !drag && hit == q.held { id = hit }
+                q.held = 0
+            }
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        if id == 1 { return true }
+        dirty = true
+        q.message = ""
+        if id == 89 {
+            perform_toggle(mut q)
+            if !q.desks.performance.armed { keys.panic() }
+            continue
+        }
+        if id == 90 {
+            if q.desks.performance.armed { q.message = "Stop recording before changing clock"; continue }
+            q.desks.performance.sync = !q.desks.performance.sync
+            midi.clock(q.desks.performance.sync)
+            q.message = if q.desks.performance.sync { "Clock follows the selected MIDI source. Press Rec to arm." } else { "Free recording" }
+            continue
+        }
+        if id == 92 || id == 93 || (id == 91 && typ == 2 && (Kit.modifiers(e) & 0x80000) != 0) {
+            keys.panic()
+            watch = DeckWatch {}
+            perform_audio(panel, .None, mut q, id == 92)
+            continue
+        }
+        if id == 91 { keys.panic(); perform_save(panel, .None, mut q); continue }
+        if q.desks.performance.armed && (id < 7 || id == 15 || id == 16 || id == 22 || id == 28 || id == 29 || (id >= 84 && id <= 88)) {
+            perform_end(mut q.desks.performance, device.midi_stamp())
+        }
+        if id >= 7 && id <= 9 { watch = DeckWatch {}; lab_listen(mut q, id); continue }
+        if id >= 81 && id < 84 {
+            q.bank = id - 81
+            continue
+        }
+        if id == 39 {
+            release_typing(mut q, device.midi_stamp())
+            q.shortcuts = true
+            keys.panic()
+            q.held = 0
+            continue
+        }
+        if id < 7 || (id >= 84 && id <= 88) || id == 15 || id == 16 || id == 22 || id == 27 || id == 33 || id == 34 || (id >= 70 && id <= 72) || id >= 100 {
+            q.deck.close()
+            keys.panic()
+        }
+        if id == 2 || id == 16 { lab_export(mut q, id == 16) }
+        else if id == 3 { lab_save(mut q, s) }
+        else if id == 4 { lab_revert(mut q) }
+        else if id == 5 { lab_open(mut q) }
+        else if id == 6 {
+            if q.frozen.is_some() { q.frozen = .None }
+            else {
+                q.frozen = shape_wav(q.input.view_of(), q.p, .Draft)
+                q.message = if q.frozen.is_some() { "Frozen. Export and unmatched B now use cached audio." } else { "Render unavailable" }
+            }
+        } else if id == 10 { q.matched = !q.matched }
+        else if id == 15 || (id >= 84 && id <= 88) {
+            midi.close()
+            q.midi = false
+            q.learn = false
+            keys.close()
+            q.playing = false
+            if !open_desk(app, win, mut q, id) { return false }
+            if q.desks.project_ai { return true }
+            q.hover = 0
+            q.held = 0
+        }
+        else if id == 20 { q.paint = !q.paint }
+        else if id == 22 || id == 29 {
+            q.editing = true
+            Kit.hidden(field, false)
+            Kit.set_text(field, text_id(q.p.controls[q.select].name))
+            Kit.select_text(field, win)
+        } else if id == 23 {
+            if !q.midi { lab_devices(mut q, mut keys, mut midi, 28) }
+            q.learn = !q.learn && q.midi
+        } else if id == 27 || id == 28 { lab_devices(mut q, mut keys, mut midi, id) }
+        else if id == 35 || id == 36 {
+            q.fx_focus = false
+            q.select = (q.select + (if id == 35 { 1u64 } else { 5u64 })) % 6
+        } else if id == 37 || id == 38 {
+            q.fx_slot = if !q.fx_focus { if id == 37 { 0u64 } else { 5u64 } }
+                else { (q.fx_slot + (if id == 37 { 1u64 } else { 5u64 })) % 6 }
+            q.fx_focus = true
+        }
+        else { lab_change(mut q, id) }
+        if q.playing && (q.p.draft.model == 0 || q.p.draft.model > 4) { keys.close(); q.playing = false }
+        keys.patch(voice_patch(q.p.draft))
+    }
+    false
+}

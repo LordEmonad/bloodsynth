@@ -1,0 +1,215 @@
+/// Named text providers use an external OpenCode v2 installation. The app
+/// never opens a credential file. OpenCode is also the only key-entry UI.
+namespace studio
+
+priv const ACCOUNT_BASE: str = r#"{"update":"disable","share":"disabled","snapshots":false,"automations":false,"agents":{"bloodsynth-director":{"mode":"primary","steps":2,"description":"Design sounds from supplied data only.","system":"Return exactly one JSON proposal. No tools. Do not access files or run commands.","permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}"#
+priv const ACCOUNT_FORTYTWO: str = r#"{"npm":"@ai-sdk/openai-compatible","name":"Fortytwo","options":{"baseURL":"https://api.fortytwo.network/v1"},"models":{"fortytwo/laser-blue":{"name":"Laser Blue","reasoning":true,"limit":{"context":1048576,"output":393216}},"qwen/qwen4-35b-a3b":{"name":"Qwen4 35B A3B","reasoning":true,"limit":{"context":1048576,"output":131072}},"deepseek/deepseek-v4.1-flash-1214":{"name":"DeepSeek V4.1 Flash","reasoning":true,"limit":{"context":1048576,"output":393216}}}}"#
+
+pub fn director_provider(id: str) -> bool {
+    id == "chatgpt" || id == "claude" || id == "fortytwo"
+}
+
+priv fn account_label(id: str) -> str {
+    match id {
+        "chatgpt" => "ChatGPT"
+        "claude" => "Claude"
+        "fortytwo" => "Fortytwo"
+        "audio" => "Audio model"
+        _ => "Local"
+    }
+}
+
+priv fn account_id(id: str) -> str {
+    match id {
+        "chatgpt" => "openai"
+        "claude" => "claude-agent"
+        "fortytwo" => "fortytwo"
+        _ => ""
+    }
+}
+
+priv fn account_login(id: str) -> Vec<str> {
+    if !director_provider(id) { return [] }
+    let method = if id == "chatgpt" { "chatgpt-token-sharing" } else if id == "claude" { "claude-login" } else { "key" }
+    ["auth", "login", account_id(id), "--method", method, "--standalone"]
+}
+
+priv fn account_model(id: str, name: str) -> bool {
+    if !director_provider(id) || name.len() > 152 || !name.starts_with("${account_id(id)}/") { return false }
+    if id == "chatgpt" && (!name.starts_with("openai/gpt-") || name.contains("healthcare") || name.ends_with("-pro")) { return false }
+    let parts = name.split("/")
+    if parts.len() > 5 { return false }
+    for p in parts {
+        if p.is_empty() || p.contains("..") || !std.text.is_ascii_alnum(p.byte(0)) { return false }
+        for c in p.chars() {
+            if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { continue }
+            if c != '-' && c != '_' && c != '.' && c != ':' { return false }
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct AccountProblem { status: str = "" }
+
+@derive(std.Json)
+priv struct AccountLogin {
+    @std.Json(rename: "type") kind: str
+    method: str = ""
+    status: Option<AccountProblem> = .None
+}
+
+@derive(std.Json)
+priv struct AccountMeta { id: str, connections: Vec<AccountLogin> }
+
+@derive(std.Json)
+priv struct AccountRow {
+    id: str
+    models: Vec<str> = []
+    note: str = ""
+}
+
+@derive(std.Json)
+priv struct Accounts {
+    rows: Vec<AccountRow> = []
+    note: str = ""
+}
+
+priv fn account_row(id: str, meta: Vec<AccountMeta>, catalog: str) -> AccountRow {
+    let row = AccountRow { id: id.clone() }
+    let found = false
+    for item in meta {
+        if item.id != account_id(id) { continue }
+        for link in item.connections {
+            if link.status.is_some() { row.note = "Reconnect this account."; return row }
+            if id == "chatgpt" && (link.kind != "credential" || link.method != "oauth") {
+                row.note = "ChatGPT requires OAuth only. Check OpenCode for a mixed or key-based login."
+                return row
+            }
+            if id == "fortytwo" && (link.kind != "credential" || link.method != "key") {
+                row.note = "Use Connect to save a Fortytwo key in OpenCode."
+                return row
+            }
+            found = true
+        }
+    }
+    if !found { row.note = "Connect to see available models."; return row }
+    for line in catalog.lines() {
+        let name = line.trim()
+        if !account_model(id, name) || row.models.contains(name) { continue }
+        row.models.push(name.clone())
+        if row.models.len() == 128 { break }
+    }
+    if row.models.is_empty() { row.note = "No compatible model. Refresh or reconnect."; return row }
+    let preferred: Vec<str> = if id == "chatgpt" { ["openai/gpt-6.3-astra", "openai/gpt-6.2-sol", "openai/gpt-6.1-sol", "openai/gpt-6-sol"] }
+        else if id == "claude" { ["claude-agent/sonnet", "claude-agent/opus"] }
+        else { ["fortytwo/fortytwo/laser-blue", "fortytwo/qwen/qwen4-35b-a3b"] }
+    for pick in preferred {
+        for i in 0..row.models.len() {
+            if row.models[i] == pick {
+                let first = row.models[0].clone()
+                row.models[0] = pick.clone()
+                row.models[i] = move first
+                return row
+            }
+        }
+    }
+    row
+}
+
+priv fn account_rows(auth: str, catalog: str) -> Accounts {
+    let bad = Accounts { note: "Cannot read OpenCode accounts. Check the OpenCode v2 installation." }
+    if auth.len() > 1048576 || catalog.len() > 1048576 { return bad }
+    let meta = std.json.decode<Vec<AccountMeta>>(auth) ?? return bad
+    let rows = Vec.new<AccountRow>()
+    for id in ["chatgpt", "claude", "fortytwo"] { rows.push(account_row(id, meta, catalog)) }
+    Accounts { rows: move rows }
+}
+
+priv fn account_find(accounts: Accounts, id: str) -> AccountRow {
+    for row in accounts.rows { if row.id == id { return row.clone() } }
+    AccountRow { id: id.clone(), note: if accounts.note.is_empty() { "Refresh to check this connection." } else { accounts.note.clone() } }
+}
+
+priv fn account_policy(model: str) -> str {
+    let policy = ACCOUNT_BASE[0..ACCOUNT_BASE.len() - 1].clone()
+    if model.is_empty() || model.starts_with("fortytwo/") {
+        policy.push(",\"provider\":{\"fortytwo\":$ACCOUNT_FORTYTWO}")
+    }
+    if !model.is_empty() { policy.push(",\"model\":${std.json.encode(model)}") }
+    policy.push("}")
+    policy
+}
+
+priv fn account_bin(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") {
+        for dir in ["$home/Library/Application Support/Bloodsynth/bin", "$home/.opencode/bin", "$home/.local/bin"] {
+            let file = "$dir/$name"
+            if std.sys.Fs.exists(file) ?? false { return file }
+        }
+    }
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let file = "$dir/$name"
+        if std.sys.Fs.exists(file) ?? false { return file }
+    }
+    ""
+}
+
+// Do not pass the audio API secret, provider overrides or inherited API
+// billing credentials to a subscription. Keep ordinary account locations.
+priv fn account_env(model: str) -> Vec<str> needs { std.sys.Env } {
+    let env = Vec.new<str>()
+    for key in ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    env.push("PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$home/.local/bin:$home/.opencode/bin")
+    env.push("OPENCODE_CONFIG_CONTENT=${account_policy(model)}")
+    env
+}
+
+priv fn account_dir() -> Option<str> needs { std.sys.Fs } {
+    let (pid, tag) = std.sys.Fs.temp_seed("accounts")
+    let dir = "/private/tmp/bloodsynth-ai-$pid-$tag"
+    std.sys.Fs.create_dir_mode(dir, 448u32) ?? return .None
+    .Some(move dir)
+}
+
+priv fn account_command(exe: str, dir: str, model: str, move args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(exe)
+    std.sys.in_dir(mut cmd, dir)
+    cmd.env = .Some(account_env(model))
+    cmd.args = move args
+    std.sys.timeout(mut cmd, 25000000000)
+    cmd
+}
+
+priv fn account_metadata(exe: str, dir: str, move args: Vec<str>) -> Option<str>
+    needs { std.sys.Env, std.sys.Process }
+{
+    let cmd = account_command(exe, dir, "", move args)
+    cmd.stderr = .Null
+    let output = std.sys.Process.run(cmd) ?? return .None
+    if output.stdout.len() > 1048576 { return .None }
+    .Some(move output.stdout)
+}
+
+priv fn account_catalog() -> Accounts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bin = account_bin("opencode")
+    if bin.is_empty() { return Accounts { note: "OpenCode v2 is missing. See the Director providers guide." } }
+    let .Some(dir) = account_dir() else { return Accounts { note: "Unable to start a private provider session." } }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let .Some(auth) = account_metadata(bin, dir, ["auth", "list", "--standalone", "--format", "json"]) else {
+        return Accounts { note: "Cannot check accounts. Check OpenCode v2 and your connection." }
+    }
+    let .Some(names) = account_metadata(bin, dir, ["models", "--standalone"]) else {
+        return Accounts { note: "Cannot load models. Refresh to retry." }
+    }
+    account_rows(auth, names)
+}
+
+pub fn director_accounts() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    std.json.encode_pretty(account_catalog())
+}

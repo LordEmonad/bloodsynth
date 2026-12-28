@@ -1,0 +1,154 @@
+namespace device
+
+@derive(Copy)
+@repr(transparent)
+priv struct CaptureRef { priv raw: u64 }
+
+/// This service can query existing consent. It has no API for prompting.
+pub extern service Capture {
+    priv fn challenge() -> u32 = "arc4random"
+    priv fn pool() -> CaptureRef = "objc_autoreleasePoolPush"
+    priv fn drain(pool: CaptureRef) = "objc_autoreleasePoolPop"
+    @objc_class("AVCaptureDevice") priv fn media() -> CaptureRef
+    @objc_class("NSString") priv fn strings() -> CaptureRef
+    @objc("stringWithUTF8String:") priv fn string(k: CaptureRef, name: std.ffi.CStr) -> CaptureRef
+    @objc("authorizationStatusForMediaType:") priv fn consent(k: CaptureRef, kind: CaptureRef) -> i64
+    priv fn pull(unit: u64, flags: std.ffi.MutPtr<u32>, timestamp: std.ffi.Ptr<u8>, bus: u32, frames: u32, list: std.ffi.MutPtr<u8>) -> i32 = "AudioUnitRender"
+    @c_symbol("bloodsynth_duplex_input")
+    priv fn input_address() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u8>>, Option<std.ffi.MutPtr<u32>>, Option<std.ffi.Ptr<u8>>, u32, u32, Option<std.ffi.MutPtr<u8>>) -> i32>
+    @c_symbol("bloodsynth_duplex_render")
+    priv fn render_address() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u8>>, Option<std.ffi.MutPtr<u32>>, Option<std.ffi.Ptr<u8>>, u32, u32, Option<std.ffi.MutPtr<u8>>) -> i32>
+}
+
+// One prefaulted slab. The two real-time callbacks have separate cursors.
+// The controller reads samples only after stop, uninitialize and disposal.
+priv const DX_UNIT: u64 = 0
+priv const DX_CAP: u64 = 8
+priv const DX_LENGTH: u64 = 16
+priv const DX_ARMED: u64 = 24
+priv const DX_ERROR: u64 = 32
+priv const DX_INPUT: u64 = 40
+priv const DX_OUTPUT: u64 = 48
+priv const DX_IN_STAMP: u64 = 56
+priv const DX_OUT_STAMP: u64 = 64
+priv const DX_LIST: u64 = 80
+priv const DX_SCRATCH: u64 = 128
+priv const DX_TAKE: u64 = DX_SCRATCH + 8192 * 8
+priv const DX_MAX: u64 = 384000
+
+priv fn dx_fault(base: u64) -> i32 needs { Output } {
+    put_word(base, DX_ERROR, 1)
+    put_word(base, DX_ARMED, 0)
+    BAD_LAYOUT
+}
+
+priv fn dx_open(base: u64) -> bool needs { Output } {
+    take_word(base, DX_ARMED) == 1 && take_word(base, DX_ERROR) == 0
+}
+
+priv fn dx_valid(base: u64, frames: u32) -> bool needs { Output } {
+    let n = take_word(base, DX_LENGTH)
+    frames > 0 && frames <= LIMIT && frames.to_u64() <= take_word(base, DX_CAP) && n > 0 && n <= DX_MAX
+}
+
+priv fn dx_list(base: u64, frames: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(base + DX_LIST).write(1)
+    std.ffi.MutPtr.from_raw<Plane>(base + DX_LIST + 8).write(Plane {
+        channels: 2, bytes: 8 * frames, data: base + DX_SCRATCH
+    })
+}
+
+// One interleaved pair is one retention decision. Never publish a partial
+// block on malformed input. A silent source must not reuse an earlier span.
+priv fn dx_retain(base: u64, frames: u32, silent: bool) -> i32 needs { std.Unsafe, Output } {
+    if !dx_open(base) { return 0 }
+    if !dx_valid(base, frames) { return dx_fault(base) }
+    let plane = std.ffi.Ptr.from_raw<Plane>(base + DX_LIST + 8).read()
+    if std.ffi.Ptr.from_raw<u32>(base + DX_LIST).read() != 1 || plane.channels != 2 ||
+       plane.data != base + DX_SCRATCH || plane.bytes != frames * 8 { return dx_fault(base) }
+    let pos = take_word(base, DX_INPUT)
+    let end = take_word(base, DX_LENGTH)
+    if pos >= end { return 0 }
+    let take = std.num.min(frames.to_u64(), end - pos)
+    let src = std.ffi.Ptr.from_raw<f32>(plane.data)
+    let dst = std.ffi.MutPtr.from_raw<f32>(base + DX_TAKE + 8 * pos)
+    for i in 0..(2 * take) {
+        let v = if silent { 0.0f32 } else { src.read_at(i) }
+        if !v.is_finite() { return dx_fault(base) }
+        dst.write_at(i, v)
+    }
+    if dx_open(base) { put_word(base, DX_INPUT, pos + take) }
+    0
+}
+
+@c_fn("bloodsynth_duplex_input", signal_safe)
+pub fn duplex_input(ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    stamp: Option<std.ffi.Ptr<u8>>, bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    duplex_input_checked(ctx, flags, stamp, bus, frames, data)
+}
+
+@c_fn("bloodsynth_duplex_input_checked")
+pub fn duplex_input_checked(ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    stamp: Option<std.ffi.Ptr<u8>>, bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    provide { std.Unsafe, Output, Capture } {
+        let .Some(c) = ctx else { return BAD_LAYOUT }
+        let base = c.raw()
+        if base == 0 || base % 8 != 0 { return BAD_LAYOUT }
+        if !dx_open(base) || take_word(base, DX_INPUT) >= take_word(base, DX_LENGTH) { return 0 }
+        if !dx_valid(base, frames) || bus != 1 || data is .Some(_) { return dx_fault(base) }
+        let .Some(f) = flags else { return dx_fault(base) }
+        let .Some(t) = stamp else { return dx_fault(base) }
+        if f.raw() == 0 || t.raw() == 0 || f.raw() % 4 != 0 || t.raw() % 8 != 0 { return dx_fault(base) }
+        dx_list(base, frames)
+        let list = std.ffi.MutPtr.from_raw<u8>(base + DX_LIST)
+        if Capture.pull(take_word(base, DX_UNIT), f, t, bus, frames, list) != 0 { return dx_fault(base) }
+        if take_word(base, DX_INPUT) == 0 { dx_timestamp(base, DX_IN_STAMP, t.raw()) }
+        dx_retain(base, frames, (f.read() & 16) != 0)
+    }
+}
+
+priv fn dx_timestamp(base: u64, field: u64, stamp: u64) needs { std.Unsafe, Output } {
+    // AudioTimeStamp on arm64. mFlags bit 0 indicates valid mSampleTime.
+    if stamp != 0 && stamp <= std.u64.MAX - 64 && stamp % 8 == 0 && (std.ffi.Ptr.from_raw<u32>(stamp + 56).read() & 1) != 0 {
+        let sample = std.ffi.Ptr.from_raw<f64>(stamp).read()
+        if sample.is_finite() { put_word(base, field, sample.to_bits()) }
+    }
+}
+
+priv fn dx_play(base: u64, list: u64, frames: u32) -> i32 needs { std.Unsafe, Output } {
+    if !clear_output(list, frames) { return dx_fault(base) }
+    if !dx_open(base) { return 0 }
+    let plane = std.ffi.Ptr.from_raw<Plane>(list + 8).read()
+    if !dx_valid(base, frames) || std.ffi.Ptr.from_raw<u32>(list).read() != 1 || plane.channels != 2 { return dx_fault(base) }
+    let end = take_word(base, DX_LENGTH)
+    let pos = take_word(base, DX_OUTPUT)
+    if pos >= end { return 0 }
+    let take = std.num.min(frames.to_u64(), end - pos)
+    let src = std.ffi.Ptr.from_raw<f32>(base + DX_TAKE + 8 * (end + pos))
+    let dst = std.ffi.MutPtr.from_raw<f32>(plane.data)
+    for i in 0..(2 * take) { dst.write_at(i, src.read_at(i)) }
+    put_word(base, DX_OUTPUT, pos + take)
+    0
+}
+
+@c_fn("bloodsynth_duplex_render", signal_safe)
+pub fn duplex_render(ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    stamp: Option<std.ffi.Ptr<u8>>, bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    duplex_render_checked(ctx, flags, stamp, bus, frames, data)
+}
+
+@c_fn("bloodsynth_duplex_render_checked")
+pub fn duplex_render_checked(ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.MutPtr<u32>>,
+    stamp: Option<std.ffi.Ptr<u8>>, bus: u32, frames: u32, data: Option<std.ffi.MutPtr<u8>>) -> i32 {
+    provide { std.Unsafe, Output } {
+        let .Some(c) = ctx else { return BAD_LAYOUT }
+        let base = c.raw()
+        if base == 0 || base % 8 != 0 { return BAD_LAYOUT }
+        let .Some(list) = data else { return dx_fault(base) }
+        if bus != 0 { let _ = clear_output(list.raw(), frames); return dx_fault(base) }
+        if take_word(base, DX_OUTPUT) == 0 {
+            if stamp is .Some(t) { dx_timestamp(base, DX_OUT_STAMP, t.raw()) }
+        }
+        dx_play(base, list.raw(), frames)
+    }
+}

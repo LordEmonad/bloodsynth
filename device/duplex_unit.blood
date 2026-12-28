@@ -1,0 +1,176 @@
+namespace device
+
+// Require the user to have selected the same endpoint in both directions.
+// No device, rate, clock, period, stream format or volume is set on the HAL.
+priv fn dx_identity(id: u32, input: u32, output: u32, present: bool, hz: u32, current: f64) -> bool {
+    id != 0 && id == input && id == output && present && dx_rate(hz) && current == hz.to_f64()
+}
+
+priv fn dx_route(id: u32, hz: u32) -> bool needs { Output } {
+    let input = hal_value(1, 0x64496E20, GLOBAL, 4) ?? 0u64 // dIn
+    dx_identity(id, input.to_u32(), current_output(), alive(id), hz, nominal_rate(id))
+}
+
+priv fn dx_stream(id: u32, scope: u32) -> u32 needs { Hardware, Output } {
+    let address: [u32; 3] = [0x73746D23u32, scope, 0]
+    let size = 0u32
+    if Hardware.size(id, address, 0, .None, mut size) != 0 || size != 4 { return 0 }
+    (hal_value(id, address[0], scope, 4) ?? 0u64).to_u32()
+}
+
+priv fn dx_delay(id: u32, mut t: DuplexTiming) -> bool needs { Hardware, Output } {
+    let in_id = dx_stream(id, INPUT)
+    let out_id = dx_stream(id, OUTPUT)
+    if in_id == 0 || out_id == 0 { return false }
+    let .Some(period) = hal_value(id, 0x6673697A, GLOBAL, 4) else { return false }
+    let .Some(a) = hal_value(id, 0x6C746E63, INPUT, 4) else { return false }
+    let .Some(b) = hal_value(id, 0x6C746E63, OUTPUT, 4) else { return false }
+    let .Some(c) = hal_value(in_id, 0x6C746E63, GLOBAL, 4) else { return false }
+    let .Some(d) = hal_value(out_id, 0x6C746E63, GLOBAL, 4) else { return false }
+    let .Some(e) = hal_value(id, 0x73616674, INPUT, 4) else { return false }
+    let .Some(f) = hal_value(id, 0x73616674, OUTPUT, 4) else { return false }
+    t.period = period.to_u32()
+    t.input_device = a.to_u32()
+    t.output_device = b.to_u32()
+    t.input_stream = c.to_u32()
+    t.output_stream = d.to_u32()
+    t.input_safety = e.to_u32()
+    t.output_safety = f.to_u32()
+    t.period > 0 && t.period <= LIMIT
+}
+
+priv fn dx_format(hz: u32) -> [u64; 5] {
+    // Native, packed, interleaved float32 LPCM. One 8-byte stereo frame per packet.
+    [hz.to_f64().to_bits(), PCM.to_u64() | (9u64 << 32), 8u64 | (1u64 << 32), 8u64 | (2u64 << 32), 32u64]
+}
+
+priv fn dx_bus(unit: u64, bus: u32, hz: u32, client: bool) -> bool needs { Output } {
+    let scope = if (bus == 0) == client { 1u32 } else { 2u32 }
+    let f: [u64; 5] = [0u64; 5]
+    let bytes = 40u32
+    if Output.read(unit, 8, scope, bus, mut f, mut bytes) != 0 || bytes != 40 ||
+       std.f64.from_bits(f[0]) != hz.to_f64() || word(f, 7) != 2 { return false }
+    !client || (float_output(f) && (word(f, 3) & 32) == 0)
+}
+
+priv fn dx_set(unit: u64, code: u32, scope: u32, bus: u32, value: u32) -> bool needs { Output } {
+    let payload: [u64; 1] = [value.to_u64()]
+    Output.register(unit, code, scope, bus, payload, 4) == 0
+}
+
+priv fn dx_configure(unit: u64, id: u32, mut t: DuplexTiming) -> bool needs { Output } {
+    // Enable IO on the private AUHAL before binding CurrentDevice. Only the
+    // client faces of the buses accept a format change. Reject implicit SRC.
+    if !dx_set(unit, 2003, 1, 1, 1) || !dx_set(unit, 2003, 2, 0, 1) ||
+       !dx_set(unit, 2000, 0, 0, id) || (unit_value(unit, 2000, 0, 0, 4) ?? 0u64) != id.to_u64() ||
+       !dx_bus(unit, 0, t.rate, false) || !dx_bus(unit, 1, t.rate, false) { return false }
+    let spec = dx_format(t.rate)
+    if Output.register(unit, 8, 2, 1, spec, 40) != 0 || Output.register(unit, 8, 1, 0, spec, 40) != 0 ||
+       !dx_set(unit, 51, 2, 1, 0) { return false }
+    t.max_slice = (unit_value(unit, 14, 0, 0, 4) ?? 0u64).to_u32()
+    t.max_slice > 0 && t.max_slice <= LIMIT && dx_bus(unit, 0, t.rate, true) && dx_bus(unit, 1, t.rate, true)
+}
+
+priv fn dx_current(unit: u64, id: u32, t: DuplexTiming) -> bool needs { Output, Capture } {
+    dx_route(id, t.rate) && (unit_value(unit, 2000, 0, 0, 4) ?? 0u64) == id.to_u64() &&
+        (hal_value(id, 0x6673697A, GLOBAL, 4) ?? 0u64) == t.period.to_u64() && dx_authorized()
+}
+
+priv fn dx_watch(unit: u64, id: u32, base: u64, t: DuplexTiming, frames48: u32) -> i32 needs { Output, Capture } {
+    let start = std.perf.now_ns()
+    let deadline = 1_500_000_000u64 + frames48.to_u64() * 1_000_000_000 / 48000
+    let next = start
+    let goal = take_word(base, DX_LENGTH)
+    // The host may stop calling either side. Never wait forever for a final span.
+    for _ in 0..6000 {
+        let now = std.perf.now_ns()
+        if now < start || now - start > deadline { return DX_STALL }
+        if !dx_open(base) { return DX_HOST }
+        let done = take_word(base, DX_INPUT) == goal && take_word(base, DX_OUTPUT) == goal
+        if now >= next || done {
+            if !dx_current(unit, id, t) { return DX_LOST }
+            next = now + 50_000_000
+        }
+        if done { return 0 }
+        if Output.pause(1000) != 0 { return DX_STALL }
+    }
+    DX_STALL
+}
+
+priv fn dx_run(unit: u64, id: u32, base: u64, mut t: DuplexTiming, mut life: Run, frames48: u32) -> i32 needs { Output, Capture } {
+    let input: [u64; 2] = [Capture.input_address().raw(), base]
+    let output: [u64; 2] = [Capture.render_address().raw(), base]
+    if input[0] == 0 || output[0] == 0 || Output.register(unit, 2005, 0, 0, input, 16) != 0 ||
+       Output.register(unit, 23, 1, 0, output, 16) != 0 || Output.initialize(unit) != 0 { return DX_HOST }
+    life.prepared = true
+    if !dx_current(unit, id, t) || !dx_bus(unit, 0, t.rate, true) || !dx_bus(unit, 1, t.rate, true) ||
+        (unit_value(unit, 14, 0, 0, 4) ?? 0u64) != t.max_slice.to_u64() { return DX_LOST }
+    if unit_value(unit, 12, 0, 0, 8) is .Some(bits) {
+        let sec = std.f64.from_bits(bits)
+        if sec.is_finite() && sec >= 0.0 { t.unit_seconds = .Some(sec) }
+    }
+    put_word(base, DX_ARMED, 1)
+    if Output.start(unit) != 0 { return DX_HOST }
+    life.started = true
+    dx_watch(unit, id, base, t, frames48)
+}
+
+/// Blocking, finite, explicitly armed capture. Supply either an empty playback
+/// slice for silence or exactly frames48 linked stereo frames at 48 kHz.
+/// No implicit monitor or permission request. Use a dedicated control thread.
+pub fn duplex(armed: bool, frames48: u32, playback: [f32]) -> DuplexTake needs { Hardware, Output, Capture } {
+    return dx_on(armed, frames48, playback, 0)
+}
+
+priv fn dx_on(armed: bool, frames48: u32, playback: [f32], expected: u32) -> DuplexTake needs { Hardware, Output, Capture } {
+    if !armed { return DuplexTake { status: DX_DISARMED } }
+    if !dx_request(frames48, playback) { return DuplexTake { status: DX_INVALID } }
+    if !dx_authorized() { return DuplexTake { status: DX_DENIED } }
+    let id = current_output()
+    if id == 0 { return DuplexTake { status: DX_UNSUPPORTED } }
+    let .Some(transport) = hal_value(id, 0x7472616E, GLOBAL, 4) else { return DuplexTake { status: DX_UNSUPPORTED } }
+    if expected != 0 && !wired_endpoint(expected, id, transport) { return DuplexTake { status: DX_UNSUPPORTED } }
+    if transport == 0x67727570 { return DuplexTake { status: DX_UNSUPPORTED } } // aggregate
+    let hz = nominal_rate(id)
+    if hz != 48000.0 && hz != 44100.0 && hz != 96000.0 { return DuplexTake { status: DX_UNSUPPORTED } }
+    let timing = DuplexTiming { rate: hz.to_u32() }
+    if !dx_route(id, timing.rate) || !dx_delay(id, mut timing) { return DuplexTake { status: DX_UNSUPPORTED } }
+    let count = host_frames(frames48, timing.rate)
+    let converted = dx_convert(playback, 48000, timing.rate, count)
+    if !playback.is_empty() && converted.len() != count * 2 { return DuplexTake { status: DX_INVALID } }
+    let desc: [u32; 5] = [0x61756F75u32, 0x6168616Cu32, 0x6170706Cu32, 0, 0] // auou/ahal/appl
+    let .Some(component) = Output.find(.None, desc) else { return DuplexTake { status: DX_UNSUPPORTED } }
+    let unit = 0u64
+    if Output.create(component, mut unit) != 0 || unit == 0 { return DuplexTake { status: DX_HOST } }
+    if !dx_configure(unit, id, mut timing) {
+        let code = Output.dispose(unit)
+        return DuplexTake { status: if code == 0 { DX_UNSUPPORTED } else { DX_TEARDOWN } }
+    }
+    let .Some(ctx) = dx_storage(unit, timing.max_slice, count, converted.view_of()) else {
+        let code = Output.dispose(unit)
+        return DuplexTake { status: if code == 0 { DX_STORAGE } else { DX_TEARDOWN } }
+    }
+    let life = Run {}
+    let status = dx_run(unit, id, ctx.raw(), mut timing, mut life, frames48)
+    put_word(ctx.raw(), DX_ARMED, 0)
+    // Failed shutdown leaves the disarmed slab intact. Never read, recycle
+    // or free storage while the host could still hold a callback reference.
+    if teardown(unit, .None, life.started, life.prepared) != 0 { return DuplexTake { status: DX_TEARDOWN } }
+    defer dx_release(ctx, count)
+    if status != 0 { return DuplexTake { status } }
+    dx_result(ctx.raw(), move timing, frames48)
+}
+
+priv fn armed_check() -> u8 needs { Hardware, Output, Capture, std.sys.Stdio } fails { std.sys.IoError } {
+    let silence: [f32; 0] = []
+    let result = duplex(true, 12000, silence)
+    if result.status != 0 {
+        std.sys.Stdio.write_out("Duplex check refused or stopped, status ${result.status}. No capture returned.\n")?
+        return 1
+    }
+    let t = result.timing
+    std.sys.Stdio.write_out("Armed stereo input, zero playback. ${result.original.len() / 2} frames at ${t.rate} Hz, ${result.stereo48.len() / 2} at 48 kHz. Period ${t.period}, maximum slice ${t.max_slice}.\n")?
+    std.sys.Stdio.write_out("Device delay in/out ${t.input_device}/${t.output_device}, stream ${t.input_stream}/${t.output_stream}, safety ${t.input_safety}/${t.output_safety} frames. HAL budget ${t.budget48()} session frames.\n")?
+    if t.unit_seconds is .Some(sec) { std.sys.Stdio.write_out("Audio unit reports $sec seconds of latency.\n")? }
+    0
+}

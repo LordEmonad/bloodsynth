@@ -1,0 +1,120 @@
+namespace bloodsynth
+
+@derive(std.Json, Copy)
+priv struct LessonKnot {
+    at: f64
+    x: f64
+    y: f64
+    pressure: f64 = 0.0
+    down: bool = false
+}
+
+@derive(std.Json)
+priv struct LessonTake {
+    format: str = "Bloodsynth/1"
+    name: str = "A fingerprint on metal"
+    points: Vec<LessonKnot>
+}
+
+@derive(std.Json)
+priv struct LessonMarker { frame: u64, label: str }
+
+@derive(std.Json)
+priv struct LessonSheet {
+    title: str
+    rate: u64 = 48000
+    source_frames: u64
+    reference_frames: u64
+    source_hash: str
+    reference_hash: str
+    provenance: str = "Original Blood synthesis. No recordings or third party samples."
+    focus_low: u64
+    focus_high: u64
+    surface: str = ""
+    rig: Vec<f64> = []
+    markers: Vec<LessonMarker>
+}
+
+priv fn lesson_markers(i: u64) -> Vec<LessonMarker> {
+    let m = Vec.new<LessonMarker>()
+    if i == 1 {
+        m.push(LessonMarker { frame: 3600, label: "wood contact" })
+        m.push(LessonMarker { frame: 60000, label: "answer editable from here" })
+    } else if i == 2 {
+        m.push(LessonMarker { frame: 4800, label: "first contact" })
+    } else if i == 3 {
+        m.push(LessonMarker { frame: 0, label: "room" })
+        m.push(LessonMarker { frame: 4800, label: "slate" })
+        m.push(LessonMarker { frame: 17000, label: "motor starts" })
+        m.push(LessonMarker { frame: 53320, label: "bearing under call" })
+        m.push(LessonMarker { frame: 107000, label: "motor stops" })
+    } else if i == 4 {
+        m.push(LessonMarker { frame: 8160, label: "heel one" })
+        m.push(LessonMarker { frame: 34080, label: "heel two" })
+        m.push(LessonMarker { frame: 57600, label: "cloth" })
+    } else if i == 5 {
+        m.push(LessonMarker { frame: 7200, label: "first detent" })
+        m.push(LessonMarker { frame: 77880, label: "ninth detent" })
+    } else if i == 6 {
+        m.push(LessonMarker { frame: 4500, label: "key switch" })
+        m.push(LessonMarker { frame: 53100, label: "inhalation" })
+    } else if i == 7 {
+        m.push(LessonMarker { frame: 9600, label: "hand" })
+        m.push(LessonMarker { frame: 18400, label: "swing begins" })
+    } else {
+        m.push(LessonMarker { frame: 44800, label: "last bearing" })
+        m.push(LessonMarker { frame: 60000, label: "zero begins in reference" })
+        m.push(LessonMarker { frame: 79200, label: "zero ends" })
+    }
+    m
+}
+
+priv fn focus_markers(i: u64, cue: u64, name: str) -> Vec<LessonMarker> {
+    let out = Vec.new<LessonMarker>()
+    let inserted = false
+    for m in lesson_markers(i) {
+        if !inserted && cue < m.frame {
+            out.push(LessonMarker { frame: cue, label: name.clone() })
+            inserted = true
+        }
+        out.push(LessonMarker { frame: m.frame, label: m.label.clone() })
+    }
+    if !inserted { out.push(LessonMarker { frame: cue, label: name.clone() }) }
+    out
+}
+
+priv fn plate_take(r: LessonRecipe) -> str {
+    let hit = r.cue.to_f64() / 48000.0
+    std.json.encode_pretty(LessonTake { points: [
+        LessonKnot { at: 0.0, x: -0.58, y: -0.36 },
+        LessonKnot { at: 0.1, x: -0.58, y: -0.36, down: true, pressure: 0.83 },
+        LessonKnot { at: 0.145, x: -0.55, y: -0.35 },
+        LessonKnot { at: hit, x: 0.73, y: 0.19, down: true, pressure: r.force },
+        LessonKnot { at: hit + 0.184, x: 0.31, y: 0.52, down: true, pressure: 0.46 },
+        LessonKnot { at: hit + 0.24, x: 0.22, y: 0.42 }
+    ] })
+}
+
+priv fn lesson_brief(l: Lesson) -> str {
+    let r = l.recipe
+    let prompt = "# ${l.title}\n\n${l.listen}\n\n## Revision\n\n${l.revision}\n\n"
+    let focus = "The focus marker is **${l.focus}** at frame ${r.cue} on the 48 kHz source. The cue range runs from ${l.first} through ${l.last}.\n\n"
+    let files = "Use source.wav with start.json for the dry starting point. The finished Shape controls are in design.json. The expected output is reference.wav. cues.json contains source markers and BLAKE3 hashes. All paths are relative to this directory.\n\n"
+    let controls = "Edit a copy of recipe.json to move the cue. Use `bloodsynth lessons render recipe.json NEW_FOLDER` to rebuild that exercise. This regenerates the standard patch, so keep custom Shape edits in a separate copy.\n\n"
+    let method = "Use `bloodsynth shape render design.json source.wav NEW.wav` to render a patch edit. Append `delta`, `match-a` or `match-b` for comparison.\n\n"
+    let rights = "## Source\n\nOriginal procedural effects written in Blood. No location recordings, speech, music or third party samples were used. See the repository for current licensing terms.\n"
+    "$prompt$focus$files$controls$method$rights"
+}
+
+priv fn lesson_samples(wav: Vec<u8>) -> Option<Vec<f32>> {
+    let s = session.Source.take(wav.clone()) ?? return .None
+    if s.rate() != 48000 || s.frames() == 0 || s.frames() > 480000 { return .None }
+    let .Some(pcm) = studio.lab_input(s) else { return .None }
+    let peak = 0.0
+    for x in pcm {
+        if !x.is_finite() { return .None }
+        peak = std.num.max(peak, x.to_f64().abs())
+    }
+    if peak <= 0.0001 || peak >= 1.0 { return .None }
+    .Some(move pcm)
+}

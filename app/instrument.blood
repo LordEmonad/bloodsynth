@@ -1,0 +1,95 @@
+namespace bloodsynth
+
+priv fn instrument_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  instrument bench [SECONDS [64|128 [fast|freeze]]]   Compare scalar and optimized Instrument offline\n")?
+    std.sys.Stdio.write_out("  instrument midi [INDEX SECONDS]       Count MIDI sources or explicitly subscribe to one\n")?
+}
+
+priv fn instrument_bench(seconds: u64, period: u64, mode: str) -> u8 needs { std.sys.Stdio, device.Output } fails { std.sys.IoError } {
+    if seconds < 1 || seconds > 1800 || (period != 64 && period != 128) { return 2u8 }
+    if mode != "fast" && mode != "freeze" && mode != "both" { return 2u8 }
+    let compare = mode != "fast"
+    let qos = device.instrument_qos()
+    let ref = plan_new(true)
+    let opt = plan_new(false)
+    if mode == "freeze" { freeze_cloud(mut opt, true) }
+    let a = InstrumentStats { seconds, period, scalar: true }
+    let b = InstrumentStats { seconds, period, scalar: false }
+    let left = [0.0f32; 256]
+    let right = [0.0f32; 256]
+    let diff = 0.0
+    let peak = 0.0
+    let energy = 0.0
+    let end = seconds * 48000
+    let queue = engine.Schedule.new(period)
+    let origin = std.perf.now_ns()
+    while opt.cursor < end {
+        let n = 2 * std.num.min(period, end - opt.cursor)
+        if compare { plan_block(mut ref, mut left[0..n], mut a) }
+        plan_block(mut opt, mut right[0..n], mut b)
+        let done = std.perf.now_ns()
+        if !queue.offer(right[0..n], done - origin) { return 1u8 }
+        origin = done
+        for i in 0..n {
+            let x = left[i].to_f64()
+            let y = right[i].to_f64()
+            if !x.is_finite() || !y.is_finite() { return 1u8 }
+            peak = std.num.max(peak, std.f64.abs(y))
+            if compare { diff = std.num.max(diff, std.f64.abs(x - y)) }
+            energy += y * y
+        }
+    }
+    let served = queue.finish()
+    b.reserve_frames = engine.RESERVE
+    b.low_frames = queue.low
+    b.missing_frames = queue.missing
+    b.drained_frames = queue.drained
+    b.drained_energy = queue.energy
+    let rms = std.f64.sqrt(energy / (2 * end).to_f64())
+    std.sys.Stdio.write_out("offline synthetic Instrument $mode 48000 Hz, QoS result $qos, peak $peak, rms $rms\n")?
+    if compare { std.sys.Stdio.write_out("max_abs_delta $diff\n${std.json.encode(a)}\n")? }
+    std.sys.Stdio.write_out("${std.json.encode(b)}\n")?
+    if served && energy == queue.energy && diff <= 0.0002 && peak < 1.0 && rms > 0.00001 && b.peak_thread_ns > 0 { 0u8 } else { 1u8 }
+}
+
+priv fn instrument_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, device.Output } fails { std.sys.IoError } {
+    if args.len() >= 2 && args.len() <= 5 && args[1] == "bench" {
+        let seconds = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0u64 } else { 1u64 }
+        let period = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 0u64 } else { 128u64 }
+        let mode = if args.len() == 5 { args[4] } else { "both" }
+        return instrument_bench(seconds, period, mode)?
+    }
+    if args.len() == 2 && args[1] == "midi" {
+        std.sys.Stdio.write_out("MIDI sources ${device.midi_sources()} (zero based)\n")?
+        return 0u8
+    }
+    if args.len() == 4 && args[1] == "midi" {
+        let index = std.num.parse_u64(args[2]) ?? std.u64.MAX
+        let seconds = std.num.parse_u64(args[3]) ?? 0u64
+        if seconds < 1 || seconds > 30 || index == std.u64.MAX { return 2u8 }
+        let m = device.MidiInput.new()
+        if !m.open(index) { return 1u8 }
+        let begin = std.perf.now_ns()
+        let check = begin
+        let count = 0u64
+        let first = 0u64
+        let last = 0u64
+        let generation = 0u64
+        while std.perf.now_ns() - begin < seconds * 1000000000 {
+            if std.perf.now_ns() - check > 250000000 { let _ = m.refresh(); check = std.perf.now_ns() }
+            for _ in 0..512 {
+                let .Some(e) = m.poll() else { break }
+                if count == 0 { first = e.stamp_ns }
+                last = e.stamp_ns
+                generation = e.generation
+                count += 1
+            }
+            device.midi_pause()
+        }
+        m.close()
+        std.sys.Stdio.write_out("source $index messages $count first_ns $first last_ns $last generation $generation lost ${m.dropped()}\n")?
+        return if m.dropped() == 0 { 0u8 } else { 1u8 }
+    }
+    instrument_help()?
+    2u8
+}

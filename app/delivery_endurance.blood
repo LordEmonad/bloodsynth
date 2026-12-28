@@ -1,0 +1,89 @@
+/// Opt-in offline qualification. Each batch uses the production collector,
+/// including verification of the source, both float stems and all PCM words.
+namespace bloodsynth
+
+@derive(std.Json)
+priv struct Endurance {
+    rate: u64 = 48000
+    first: i64 = -1001
+    end: i64 = -1001
+    frames: u64 = 0
+    batches: u64 = 0
+    parts: u64 = 0
+    wavs: u64 = 0
+    bytes: u64 = 0
+    max_batch_audio_bytes: u64 = 0
+    elapsed_ns: u64 = 0
+}
+
+priv fn boundary_clip(file: str, at: i64, room: bool) -> session.DeliveryClip {
+    session.DeliveryClip { file: file.clone(), at, length: 1, rights: "owned",
+        bus: if room { "room" } else { "dry" }, gain: if room { -0.5 } else { 1.0 } }
+}
+
+priv fn exercise_span(wave: str, batch: str, frames: u64, mut evidence: Endurance)
+    needs { std.sys.Fs } fails { session.DeliveryError }
+{
+    let edit = session.Delivery { start: evidence.end, length: frames, bwf: true, clips: [] }
+    let cuts = edit.spans()?
+    for span in cuts {
+        for edge in [span.start, span.start + span.length.to_i64() - 1] {
+            edit.clips.push(boundary_clip(wave, edge, false))
+            edit.clips.push(boundary_clip(wave, edge, true))
+        }
+    }
+    let output = session.deliver_with_budget(edit, batch, true, 90000000)?
+    if output.frames != frames || output.files.len() != output.spans.len() * 6 ||
+        output.spans.len() != (if evidence.batches == 0 { 2u64 } else { 1u64 }) { fail .Corrupt }
+    let written = 0u64
+    for i in 0..output.spans.len() {
+        let s = output.spans[i]
+        if s.start != evidence.end || s.length == 0 { fail .Corrupt }
+        if s.start < 0 {
+            if s.day != -1 || s.reference != 4147198999 || s.length != 1001 { fail .Corrupt }
+        } else if s.day != 0 || s.reference != s.start.to_u64() { fail .Corrupt }
+        for j in 0..6 {
+            let f = output.files[6*i + j]
+            let peak = if j % 3 == 1 { 0.25 } else { 0.125 }
+            if f.peak != peak { fail .Corrupt }
+            written += f.bytes
+        }
+        evidence.parts += 1
+        evidence.frames += s.length
+        evidence.end += s.length.to_i64()
+    }
+    evidence.bytes += written
+    evidence.max_batch_audio_bytes = std.num.max(evidence.max_batch_audio_bytes, written)
+    evidence.wavs += output.files.len()
+    evidence.batches += 1
+    std.sys.Fs.remove_tree(batch) ?? fail .Io
+}
+
+priv fn delivery_endurance(parent: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio } fails { session.DeliveryError }
+{
+    let info = std.sys.Fs.stat(parent) ?? fail .Invalid
+    if info.kind != .Dir || parent.len() > 3400 || parent.contains("\u{0}") { fail .Invalid }
+    let (pid, nonce) = std.sys.Fs.temp_seed(parent)
+    let temp = std.path.join(parent, ".bloodsynth-endurance-$pid-$nonce")
+    std.sys.Fs.create_dir_mode(temp, 448u32) ?? fail .Io
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let wave = std.path.join(temp, "edge.wav")
+    let bytes = resonance.stereo_wave([0.25f32, -0.125f32], 48000) ?? fail .SourceFormat
+    std.sys.Fs.write(wave, bytes) ?? fail .Io
+    let evidence = Endurance {}
+    let duration = 4 * session.DELIVERY_HOUR
+    let started = std.perf.now_ns()
+    while evidence.frames < duration {
+        let next = std.num.min(2000000u64, duration - evidence.frames)
+        let dir = std.path.join(temp, "batch-${evidence.batches}")
+        exercise_span(wave, dir, next, mut evidence)?
+        evidence.elapsed_ns = std.perf.now_ns() - started
+        if evidence.batches == 1 || evidence.batches % 20 == 0 {
+            std.sys.Stdio.eprintln("Verified ${evidence.frames}/$duration frames in ${evidence.elapsed_ns / 1000000} ms")
+        }
+    }
+    if evidence.frames != 691200000 || evidence.end != 691198999 || evidence.parts != 347 ||
+        evidence.batches != 346 || evidence.wavs != 2082 { fail .Corrupt }
+    std.json.encode_pretty(evidence)
+}

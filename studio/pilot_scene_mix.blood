@@ -1,0 +1,83 @@
+namespace studio
+
+// The FX lane is a route. Voice, music and impulse are independent PCM
+// snapshots. Rebuild FX from the current state on every preview or bounce.
+priv fn pilot_scene_fx(doc: LoadedStudio, which: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if which == 1 {
+        let .Some(c) = doc.work.desks.session_cues else { return .None }
+        return (try spot_mix(c.sheet,c.root)).ok()
+    }
+    if which == 2 {
+        let .Some(r) = doc.work.desks.rack_state else { return .None }
+        if r.frames == 0 || r.frames > 5856000 { return .None }
+        let out = if r.loaded { rackdesk_print(r.score) } else { rackdesk_print(rackdesk_sketch(r)) }
+        let .Some(b) = out else { return .None }
+        return .Some(move b.samples)
+    }
+    if which != 0 { return .None }
+    let wave = render_take(doc.s) ?? return .None
+    let src = session.Source.take(move wave) ?? return .None
+    let raw = lab_input(src) ?? return .None
+    let p = load_patch(doc.work.field.patch_json) ?? patch(9)
+    shape_render(raw.view_of(),p,.Draft)
+}
+
+priv fn pilot_mix_render(doc: LoadedStudio) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let .Some(saved) = doc.work.desks.session_mix else { return .None }
+    let fx = pilot_scene_fx(doc,saved.source) ?? return .None
+    let d = saved.clone()
+    mixdesk_set(mut d,0,move fx)
+    if !mixdesk_render(mut d) { return .None }
+    .Some(move d.print)
+}
+
+priv fn pilot_scene_mix(mut doc: LoadedStudio, p: PilotStep) -> bool needs { std.sys.Fs } {
+    let i = p.index
+    let x = p.value
+    if !p.text.is_empty() || i >= 3 { return false }
+    let d = if doc.work.desks.session_mix is .Some(old) { old.clone() } else { MixDesk {} }
+    if p.op == "mix.route" {
+        if !p.name.is_empty() || x != 0.0 { return false }
+        if i == 0 {
+            if !p.values.is_empty() { return false }
+            d.source = match p.input { "shape" => 0, "cues" => 1, "rack" => 2, _ => { return false } }
+            let pcm = pilot_scene_fx(doc,d.source) ?? return false
+            mixdesk_set(mut d,0,move pcm)
+        } else if p.input == "clear" && p.values.is_empty() {
+            mixdesk_set(mut d,i,[])
+        } else {
+            let pcm = pilot_scene_clip(doc,p,2880000) ?? return false
+            mixdesk_set(mut d,i,move pcm)
+        }
+        d.selected = i
+    } else if p.op == "mix.impulse" {
+        if i != 0 || !p.name.is_empty() || x != 0.0 { return false }
+        if p.input == "clear" && p.values.is_empty() { d.impulse = [] }
+        else {
+            d.impulse = pilot_scene_clip(doc,p,144000) ?? return false
+            if d.lanes[0].send + d.lanes[1].send + d.lanes[2].send == 0.0 { d.lanes[0].send = 0.18 }
+        }
+    } else if !p.values.is_empty() || !p.input.is_empty() { return false }
+    else if p.op == "mix.lane" {
+        d.selected = i
+        match p.name {
+            "gain" => { if x < -48.0 || x > 12.0 { return false }; d.lanes[i].gain = x; d.focus = 10+i }
+            "pan" => { if x.abs() > 1.0 { return false }; d.lanes[i].pan = x; d.focus = 13+i }
+            "send" => { if !unit_dial(x) { return false }; d.lanes[i].send = x; d.focus = 16+i }
+            "mute" => { if x != 0.0 && x != 1.0 { return false }; d.lanes[i].mute = x == 1.0 }
+            "solo" => { if x != 0.0 && x != 1.0 { return false }; d.lanes[i].solo = x == 1.0 }
+            _ => { return false }
+        }
+    } else if p.op == "mix.master" && i == 0 {
+        match p.name {
+            "duck" => { if x < 0.0 || x > 24.0 { return false }; d.duck = x; d.focus = 19 }
+            "decay" => { if x < 0.2 || x > 2.8 { return false }; d.decay = x; d.focus = 20 }
+            "target" => { if x < -30.0 || x > -10.0 { return false }; d.target = x; d.focus = 21 }
+            "ceiling" => { if x < -6.0 || x > -0.5 { return false }; d.ceiling = x; d.focus = 22 }
+            _ => { return false }
+        }
+    } else { return false }
+    desk_invalidate(mut d)
+    doc.work.desks.session_mix = .Some(move d)
+    true
+}

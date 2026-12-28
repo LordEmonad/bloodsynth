@@ -1,0 +1,169 @@
+namespace bloodsynth
+
+priv fn review_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  review pair REF.wav ALT.wav NEW_FOLDER SEED    Anonymous A/B files and a private key on stdout\n  review template         Blank, unverified G5 form as JSON\n  review FILE             Audit blind trials, crossover and voluntary return\n")?
+}
+
+priv fn follow_outcome(f: FollowUp) -> str {
+    if !f.equal_pay || !f.unrestricted || f.offered_day == 0 || f.offered_day > 30 ||
+        f.outcome_day < f.offered_day || f.outcome_day > 30 { return "missing" }
+    if f.outcome == "no_response" && f.outcome_day == 30 && f.work_hash.is_empty() { return f.outcome.clone() }
+    if !review_note(f.switched_back) { return "missing" }
+    if f.outcome == "creative" && review_digest(f.work_hash) && review_note(f.contribution) { return f.outcome.clone() }
+    if f.outcome == "departed" || f.outcome == "other" { return f.outcome.clone() }
+    "missing"
+}
+
+priv fn assess_pair(p: PairedBrief, roster: Vec<str>, mut report: ReviewReport) -> PairResult {
+    let name = p.participant
+    let row = PairResult { participant: name.clone(), role: p.role.clone(),
+        candidate_failure: p.candidate.failure.clone(), usual_failure: p.usual.failure.clone(),
+        switched_back: p.follow_up.switched_back.clone(),
+        candidate_complete: arm_complete(p.candidate, p.role), usual_complete: arm_complete(p.usual, p.role) }
+    if !p.professional || !p.non_contributor || !p.same_resources || !p.unseen_briefs || !p.unaided ||
+        !review_note(p.usual_stack) || !review_note(p.trips) { report.blocked.push("$name eligibility or protocol incomplete") }
+    if !row.candidate_complete { report.blocked.push("$name candidate task failed or incomplete") }
+    if !row.usual_complete { report.blocked.push("$name usual baseline unavailable or incomplete") }
+    if row.candidate_complete && row.usual_complete {
+        report.complete_pairs += 1
+        row.print_saving = .Some(paired_saving(p.usual.print_ms, p.candidate.print_ms))
+        row.revision_saving = .Some(paired_saving(p.usual.revision_ms, p.candidate.revision_ms))
+        row.first_vote = panel_verdict(p.first, roster)
+        row.revised_vote = panel_verdict(p.revised, roster)
+        if p.first.candidate_hash == p.revised.candidate_hash || p.first.comparison_hash == p.revised.comparison_hash {
+            report.blocked.push("$name repeated first print in revision")
+        }
+    }
+    row.outcome = follow_outcome(p.follow_up)
+    if row.outcome == "creative" { report.creative_returns += 1 }
+    if row.outcome == "no_response" { report.nonresponses += 1 }
+    if row.outcome == "missing" { report.missing_follow_up += 1 }
+    count_verdict(mut report.first, row.first_vote)
+    count_verdict(mut report.revised, row.revised_vote)
+    row
+}
+
+priv fn balanced(pairs: Vec<PairedBrief>) -> bool {
+    for name in ["instrument", "post", "musician"] {
+        let slots = [0u64; 4]
+        let film = [0u64; 2]
+        let film_a = 0u64
+        let game = [0u64; 2]
+        for p in pairs {
+            if !side(p.candidate_brief) || !listed(["instrument", "film", "game", "musician"], p.role) { return false }
+            if review_group(p.role) != name { continue }
+            let tool = if p.candidate_first { 1u64 } else { 0u64 }
+            let brief = if p.candidate_brief == "A" { 0u64 } else { 2u64 }
+            slots[tool + brief] += 1
+            if p.role == "film" { film[tool] += 1; if brief == 0 { film_a += 1 } }
+            if p.role == "game" { game[tool] += 1 }
+        }
+        for count in slots { if count != 1 { return false } }
+        if name == "post" && (film_a != 1 || film[0] != 1 || film[1] != 1 || game[0] != 1 || game[1] != 1) { return false }
+    }
+    true
+}
+
+priv fn review_pairs(s: ReleaseStudy, mut report: ReviewReport) {
+    if s.original_roster.len() != 12 || s.pairs.len() != 12 { report.blocked.push("keep all twelve original participants") }
+    if !balanced(s.pairs) { report.blocked.push("brief or tool order is not counterbalanced") }
+    let seen = Vec.new<str>()
+    let outputs = Vec.new<str>()
+    for id in s.original_roster {
+        if !code_valid(id) || id == s.observer || listed(seen, id) { report.blocked.push("invalid or duplicate roster id") }
+        seen.push(id.clone())
+    }
+    seen.push(s.observer.clone())
+    let completed = Vec.new<str>()
+    for p in s.pairs {
+        if !listed(s.original_roster, p.participant) || listed(completed, p.participant) {
+            report.blocked.push("unknown or repeated participant")
+            continue
+        }
+        completed.push(p.participant.clone())
+        let row = assess_pair(p, seen, mut report)
+        for h in [p.first.candidate_hash.clone(), p.first.comparison_hash.clone(), p.revised.candidate_hash.clone(),
+            p.revised.comparison_hash.clone(), p.follow_up.work_hash.clone()] {
+            if h.is_empty() { continue }
+            if listed(outputs, h) { report.blocked.push("reused crossover or follow-up evidence") }
+            outputs.push(h.clone())
+        }
+        report.pairs.push(move row)
+    }
+    let missing = 12 - report.pairs.len()
+    report.first.incomplete += missing
+    report.revised.incomplete += missing
+    report.missing_follow_up += missing
+    for group in ["all", "instrument", "post", "musician"] {
+        let summary = summarize(report.pairs, group)
+        if group == "all" {
+            if summary.complete != 12 { report.blocked.push("incomplete crossover prevents a timing decision") }
+            else {
+                if (summary.first_median ?? -1.0) < 0.0 { report.blocked.push("first print median slower") }
+                if (summary.revision_median ?? -1.0) < 0.30 { report.blocked.push("revision median under 30 percent") }
+            }
+        }
+        if group != "all" && ((summary.first_median ?? 0.0) < 0.0 || (summary.revision_median ?? 0.0) < 0.0) {
+            report.attention.push("$group median slowdown needs investigation")
+        }
+        report.groups.push(move summary)
+    }
+    if !decisive(report.first) { report.blocked.push("first blind round incomplete, all tied or losing") }
+    if !decisive(report.revised) { report.blocked.push("revision blind round incomplete, all tied or losing") }
+    if report.missing_follow_up != 0 { report.blocked.push("missing or invalid follow-up") }
+    if report.creative_returns < 8 { report.blocked.push("fewer than eight voluntary creative returns") }
+}
+
+priv fn review_score(s: ReleaseStudy) -> ReviewReport {
+    let r = ReviewReport { build_hash: s.build_hash.clone() }
+    if s.synthetic || !s.observed_human {
+        r.expected_families = sound_families().len()
+        r.missing_follow_up = 12
+        r.first.incomplete = 12
+        r.revised.incomplete = 12
+        r.blocked.push("human observation required")
+        return r
+    }
+    if s.protocol != "bloodsynth/review/v1" || !code_valid(s.observer) || !s.frozen ||
+        !review_digest(s.build_hash) || !review_digest(s.frozen_rules_hash) || s.build_hash == s.frozen_rules_hash {
+        r.blocked.push("missing frozen build, protocol or observer")
+    }
+    if s.families.len() > 256 || s.original_roster.len() > 12 || s.pairs.len() > 12 {
+        r.blocked.push("ledger exceeds protocol limits")
+        return r
+    }
+    review_families(s, mut r)
+    review_pairs(s, mut r)
+    r.eligible_for_human_review = r.blocked.is_empty()
+    r
+}
+
+priv fn review_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 6 && args[1] == "pair" {
+        let key = pair_cmd(args) catch { _ => {
+            std.sys.Stdio.eprintln("Pair rejected. Use a new folder and distinct aligned stereo WAVs at 48 kHz up to 60 seconds. Discard incomplete output.")
+            return 2u8
+        } }
+        std.sys.Stdio.write_out("${std.json.encode_pretty(key)}\n")?
+        return 0u8
+    }
+    if args.len() != 2 || args[1] == "--help" {
+        review_help()?
+        return if args.len() == 2 { 0u8 } else { 2u8 }
+    }
+    if args[1] == "template" {
+        std.sys.Stdio.write_out("${std.json.encode_pretty(review_template())}\n")?
+        return 0u8
+    }
+    let text = evidence_text(args[1]) catch { _ => {
+        std.sys.Stdio.eprintln("Cannot read review ledger. Use a regular UTF-8 file up to 1 MiB.")
+        return 1u8
+    } }
+    let study = std.json.decode<ReleaseStudy>(text) catch { _ => {
+        std.sys.Stdio.eprintln("Invalid review ledger. See docs/Review.md and review template.")
+        return 1u8
+    } }
+    let report = review_score(study)
+    std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n")?
+    if report.eligible_for_human_review { 0u8 } else { 3u8 }
+}

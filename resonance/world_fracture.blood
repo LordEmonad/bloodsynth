@@ -1,0 +1,127 @@
+namespace resonance
+
+// A tear front eats through stored strain. Secondary fronts spend what is
+// left in irregular packets. The common crackle excites very short fibres,
+// with a slower flexural response from the piece that has just split.
+priv fn split_front(mut v: WorldVoice, p: Shape, source: f64, first: bool) -> WorldPair {
+    let rate = v.rate
+    let seed = p.seed ^ 0x4601
+    let noise = bipolar(seed, v.at)
+    let side = bipolar(seed ^ 315, v.at)
+    let scale = 0.54 + p.pitch
+    let pressure = 0.85 + 0.80 * v.level
+    if first {
+        v.event = 0
+        v.field.stress = 1.0
+        v.field.next = v.at
+    }
+    let kick = 0.0
+    if v.at == v.field.next && v.field.stress > 0.06 {
+        let size = v.field.stress
+        let dice = scatter(seed ^ 75, v.at)
+        let bend = scale * (0.67 + 0.63 * scatter(seed ^ 55, v.at))
+        tune_bell(mut v.poles[0], rate, 146.0 * bend, 0.0079)
+        tune_bell(mut v.poles[1], rate, 408.0 * bend + 47.0, 0.0037)
+        tune_bell(mut v.poles[2], rate, (1260.0 + 540.0 * dice) * bend, 0.0013)
+        tune_bell(mut v.poles[3], rate, (2800.0 + 2700.0 * p.color) * bend, 0.00053)
+        let level = if first { 1.36 } else { (0.76 + dice) * size }
+        kick = level * pressure
+        v.field.cluster = std.num.max(v.field.cluster, level)
+        v.field.burst = kick
+        v.field.pan = if first { 0.0 } else { side * 0.44 }
+        v.field.stress *= 0.66 + 0.22 * p.grain
+        let gap = 0.0035 + 0.068 * dice * dice * (1.15 - size * 0.59)
+        v.field.next = v.at + (rate * gap * (1.64 - 1.09 * p.motion)).to_u64()
+        v.event += 1
+    }
+    // Microcracks live inside each front, with a much shorter time constant.
+    let fibre = scatter(seed ^ 303, v.at)
+    if fibre * rate < v.field.cluster * (590.0 + 3050.0 * p.grain) {
+        let snap = side * v.field.cluster * (0.38 + 0.74 * noise.abs())
+        kick += snap
+        v.field.burst = std.num.max(v.field.burst, snap.abs())
+    }
+    v.field.cluster = drain(v.field.cluster, 78.0 + 61.0 * p.motion, rate)
+    v.field.burst = drain(v.field.burst, 790.0 + 650.0 * p.color, rate)
+    v.hiss += (noise - v.hiss) * std.num.min(0.94, (12300.0 + p.color * 25000.0) / rate)
+    let grit = (v.hiss + 0.74 * p.voice * source) * (0.48 * v.field.cluster + 1.12 * v.field.burst)
+    let chest = ring(mut v.poles[0], grit, kick * 0.44)
+    let wood = ring(mut v.poles[1], grit, kick * -0.55)
+    let crack = ring(mut v.poles[2], grit, kick * 0.51)
+    let chip = ring(mut v.poles[3], grit, kick * (-0.21 - 0.38 * p.color))
+    let mono = chest + wood + crack + chip + grit
+    let width = v.field.pan * (crack + chip + grit) + (0.13 * side + 0.62 * v.field.side * p.voice) * v.field.cluster + 0.08 * chip
+    combine(mono - width, mono + width)
+}
+
+// Falling chips land after the crack. The first landing seeds a short
+// diminishing train of rebounds with shortening ballistic flight times.
+priv fn collision(mut v: WorldVoice, p: Shape, amp: f64, size: f64, pan: f64) {
+    let hard = p.color
+    let hz = (1320.0 + 5890.0 * size) * (0.52 + hard)
+    let decay = (0.00065 + 0.0076 * hard * hard) * (1.34 - size * 0.66)
+    fragment(mut v.field, v.rate, hz, decay, amp * 0.77, pan, -0.002)
+    fragment(mut v.field, v.rate, hz * 1.716, decay * 0.57, -0.58 * amp, pan, 0.002)
+    v.field.scatter = std.num.max(v.field.scatter, amp.abs())
+}
+
+priv fn fracture(mut v: WorldVoice, p: Shape, source: f64) -> Layers {
+    if v.at < v.field.onset { return Layers {} }
+    let rate = v.rate
+    let retrigger = (v.at - v.field.last).to_f64() > 0.32 * rate &&
+        v.level > 0.14 && v.level > v.field.pressure * 3.3
+    let first = v.at == v.field.onset || retrigger
+    if first {
+        v.field.last = v.at
+        v.field.velocity = 0.0
+        v.phase = 0.0
+    }
+    let detail = if p.protect { split_front(mut v, Shape {}, source, first) }
+        else { split_front(mut v, p, source, first) }
+    let t = (v.at - v.field.last).to_f64() / rate
+    let noise = bipolar(p.seed ^ 77, v.at)
+    let hard = p.color
+    let room = if first { 0.98 } else { 0.0 }
+    if first || v.at % 32 == 0 {
+        tune_bell(mut v.poles[4], rate, 68.0 + 78.0 * hard, 0.019 + 0.012 * hard)
+        tune_bell(mut v.poles[5], rate, 171.0 + 182.0 * hard, 0.0064)
+        tune_bell(mut v.poles[6], rate, 510.0 + 890.0 * hard, 0.0027)
+        tune_bell(mut v.poles[7], rate, 1180.0 + 2930.0 * hard, 0.0014)
+        let fall = t * (0.67 + 0.86 * p.motion)
+        v.field.tail = soften((fall - 0.017) * 13.0) * std.f64.exp(-fall * (4.0 - 1.45 * hard))
+    }
+    let mass = v.field.tail
+    if scatter(p.seed ^ 99, v.at) * rate < mass * (63.0 + 722.0 * p.grain) {
+        let size = scatter(p.seed ^ 31, v.at)
+        let energy = (0.05 + 0.64 * noise * noise) * mass
+        let pan = bipolar(p.seed ^ 761, v.at) * 0.79
+        collision(mut v, p, energy, size, pan)
+        room += energy * (0.63 - size * 0.5)
+        if energy > v.field.velocity {
+            v.field.velocity = energy
+            v.field.gust = size
+            v.field.color = pan
+            v.field.rumble = 0.061 + 0.085 * size
+            v.phase = v.field.rumble
+        }
+    }
+    if v.field.velocity > 0.003 {
+        v.phase -= 1.0 / rate
+        if v.phase < 0.0 {
+            v.field.velocity *= 0.39 + 0.42 * hard
+            v.field.rumble *= 0.44 + 0.31 * hard
+            v.phase += v.field.rumble
+            collision(mut v, p, v.field.velocity, v.field.gust, v.field.color)
+            room += v.field.velocity * 0.28
+        }
+    }
+    let chips = impacts(mut v.field)
+    v.field.scatter = drain(v.field.scatter, 875.0, rate)
+    let hiss = noise * (v.field.scatter * 0.81 + mass * p.breath * 0.18)
+    let low = ring(mut v.poles[4], hiss, room * (if first { 0.66 } else { 0.08 }))
+    let thud = ring(mut v.poles[5], hiss, -room * (if first { 0.41 } else { 0.18 }))
+    let grit = ring(mut v.poles[6], hiss, room * 0.43)
+    let sand = ring(mut v.poles[7], hiss, room * (0.13 + 0.29 * hard))
+    let floor = low + thud + grit + sand + hiss
+    Layers { detail, bed: combine(floor + chips.left, floor - 0.21 * sand + chips.right) }
+}

@@ -1,0 +1,139 @@
+namespace studio
+
+priv const WIDTH: f64 = 1320.0
+priv const HEIGHT: f64 = 824.0
+priv const MIN_W: f64 = 960.0
+priv const MIN_H: f64 = 640.0
+priv const BAR: f64 = 66.0
+priv const FOOT: f64 = 36.0
+
+// Logical AppKit points, shared between rendering and hit testing. Only the
+// motion strip is partitioned. The playing surface spans the full window.
+@derive(Copy)
+priv struct Layout {
+    w: f64
+    h: f64
+    left: f64
+    right: f64
+    bottom: f64
+    cx: f64
+    cy: f64
+    r: f64
+}
+
+priv fn layout(w: f64, h: f64, focus: bool) -> Layout {
+    let left = if focus { 0.0 } else { std.num.clamp((w * 0.215).floor(), 219.0, 296.0) }
+    let right = if focus { w } else { w - std.num.clamp((w * 0.19).floor(), 192.0, 270.0) }
+    let bottom = if focus { FOOT } else { std.num.clamp((h * 0.207).floor(), 147.0, 198.0) }
+    let cx = (w * 0.5).floor()
+    let cy = ((bottom + h - BAR) * 0.5).floor() - (if focus { 0.0 } else { 26.0 })
+    let r = cy - bottom - (if focus { 26.0 } else { 62.0 })
+    Layout { w, h, left, right, bottom, cx, cy, r }
+}
+
+@derive(Copy, Eq)
+priv enum Hit {
+    None, Tools, Home, Play, Record, Loop, Help, Focus, Guides,
+    Bloom, Orbit, Fold, Spiral, Eight, Ripple, Own,
+    Surface, Reset, AxisX, AxisY, Radius, Size, Trail, Snap, Trace,
+    Seek, Undo, Tension, Decay, Sound, Damp, Export, Compare,
+    Motion, Material, Source, Lab, Direct, Keep, Pickup, Grip, Support, Grain
+}
+
+priv fn inside(b: Rect, x: f64, y: f64) -> bool {
+    x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
+}
+
+priv fn surface_hit(i: u64) -> Hit { if i == 0 { .Bloom } else if i == 1 { .Orbit } else { .Fold } }
+priv fn pattern_hit(i: u64) -> Hit { if i == 0 { .Spiral } else if i == 1 { .Eight } else if i == 2 { .Ripple } else { .Own } }
+priv fn axis_hit(i: u64) -> Hit { if i == 0 { .AxisX } else if i == 1 { .AxisY } else { .Radius } }
+priv fn body_height(l: Layout) -> f64 { l.h - BAR - l.bottom }
+priv fn space(l: Layout) -> f64 { std.num.clamp(body_height(l) / 565.0, 0.82, std.num.min(1.15, (l.w - 2.0 * margin(l) - 254.0) / 672.0)) }
+priv fn margin(l: Layout) -> f64 { std.num.clamp((l.w / 31.0).floor(), 28.0, 52.0) }
+priv fn reach(l: Layout) -> f64 { l.cx - margin(l) }
+priv fn body_box(l: Layout) -> Rect { row(0.0, l.bottom, l.w, body_height(l)) }
+priv fn cloth(l: Layout) -> Rect { row(0.0, l.cy - l.r, l.w, 2.0 * l.r) }
+priv fn catalog_item(l: Layout, i: u64) -> Rect {
+    let s = space(l)
+    let x = margin(l) + (205.0 + i.to_f64() * 64.0) * s
+    row(x.floor(), (l.h - BAR - 100.0 * s).floor(), (57.0 * s).floor(), (54.0 * s).floor())
+}
+priv fn pattern_item(l: Layout, i: u64) -> Rect {
+    let d = ((l.left - 44.0) / 4.0).floor()
+    let height = std.num.clamp(l.bottom * 0.31, 42.0, 51.0).floor()
+    row(25.0 + i.to_f64() * d, FOOT + 21.0, d - 6.0, height)
+}
+priv fn axis_track(l: Layout, i: u64) -> Rect {
+    let width: f64 = if l.w < 1120.0 { 66.0 } else { 78.0 }
+    row(margin(l) + (width + 12.0) * i.to_f64(), l.bottom + 14.0, width, 34.0)
+}
+// Two continuous contact combs on the motion strip.
+priv fn comb_box(l: Layout, i: u64) -> Rect {
+    let h = (l.bottom - FOOT - 18.0) * 0.5
+    row(l.right + 23.0, l.bottom - 9.0 - h * (i.to_f64() + 1.0), l.w - l.right - 53.0, h)
+}
+priv fn dial_center(l: Layout, i: u64) -> Pair {
+    let s = space(l)
+    let x = l.w - margin(l) - (if i == 0 { 239.0 } else { 84.0 }) * s
+    Pair { x: x.floor(), y: (l.h - BAR - 69.0 * s).floor() }
+}
+priv fn dial_hit(i: u64) -> Hit { if i == 0 { .Tension } else { .Decay } }
+priv fn dial_box(l: Layout, i: u64) -> Rect {
+    let p = dial_center(l, i)
+    let s = space(l)
+    row(p.x - 43.0 * s, p.y - 42.0 * s, 140.0 * s, 84.0 * s)
+}
+priv fn switch_box(l: Layout, i: u64) -> Rect {
+    row(l.w - margin(l) - (if i == 0 { 138.0 } else { 94.0 }), l.bottom + 14.0, 36.0, 34.0)
+}
+priv fn track(l: Layout) -> Rect {
+    row(l.left + 35.0, FOOT + 18.0, l.right - l.left - 67.0, l.bottom - FOOT - 55.0)
+}
+priv fn key_box(l: Layout, h: Hit) -> Rect {
+    let x = l.cx
+    let y = l.h - BAR * 0.5
+    match h {
+        .Tools => row(244.0, y - 16.0, if l.w >= 1050.0 { 94.0 } else { 49.0 }, 32.0)
+        .Home => row(x - 179.0, y - 17.0, 34.0, 34.0)
+        .Play => row(x - 136.0, y - 19.0, 38.0, 38.0)
+        .Record => row(x - 86.0, y - 17.0, 95.0, 34.0)
+        .Loop => row(x + 17.0, y - 17.0, 34.0, 34.0)
+        .Motion | .Material | .Source | .Lab | .Direct => section_box(l, h)
+        .Keep => row(l.w - 554.0, 4.0, 98.0, 27.0)
+        .Compare => row(l.w - 449.0, 4.0, 105.0, 27.0)
+        .Export => row(l.w - 335.0, 4.0, 110.0, 27.0)
+        .Sound => row(l.w - 250.0, y - 17.0, 128.0, 34.0)
+        .Help => row(l.w - 104.0, y - 17.0, 35.0, 34.0)
+        .Focus => row(l.w - 58.0, y - 17.0, 35.0, 34.0)
+        .Guides => row(l.w - margin(l) - 182.0, l.bottom + 14.0, 36.0, 34.0)
+        .Damp => row(l.w - margin(l) - 282.0, l.bottom + 14.0, 83.0, 34.0)
+        .Reset => row(l.w - margin(l) - 40.0, l.bottom + 14.0, 36.0, 34.0)
+        .Undo => row(l.left - 52.0, l.bottom - 47.0, 32.0, 32.0)
+        _ => row(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn hit_test(l: Layout, x: f64, y: f64) -> Hit {
+    for h in [Hit.Tools, Hit.Home, Hit.Play, Hit.Record, Hit.Loop, Hit.Sound, Hit.Help, Hit.Focus, Hit.Export, Hit.Compare, Hit.Keep] {
+        if inside(key_box(l, h), x, y) { return h }
+    }
+    if l.left > 0.0 {
+        for h in [Hit.Motion, Hit.Material, Hit.Source, Hit.Lab, Hit.Direct, Hit.Guides, Hit.Reset, Hit.Damp, Hit.Undo] {
+            if inside(key_box(l, h), x, y) { return h }
+        }
+        if inside(inset(track(l), -10.0), x, y) { return .Seek }
+        for i in 0..3 {
+            if inside(catalog_item(l, i), x, y) { return surface_hit(i) }
+            if inside(pattern_item(l, i), x, y) { return pattern_hit(i) }
+            if inside(axis_track(l, i), x, y) { return axis_hit(i) }
+        }
+        if inside(pattern_item(l, 3), x, y) { return .Own }
+        for i in 0..2 {
+            if inside(dial_box(l, i), x, y) { return dial_hit(i) }
+            if inside(comb_box(l, i), x, y) { return if i == 0 { .Size } else { .Trail } }
+            if inside(switch_box(l, i), x, y) { return if i == 0 { .Snap } else { .Trace } }
+        }
+    }
+    if (x - l.cx).abs() <= reach(l) && (y - l.cy).abs() <= l.r { return .Surface }
+    .None
+}

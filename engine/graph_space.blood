@@ -1,0 +1,111 @@
+namespace engine
+
+// Third-order Lagrange interpolation for moving sources. Integer arrivals
+// take an exact path. Less than one sample of delay has no lookahead.
+priv fn arriving(bank: [Stereo], area: Span, t: u64, distance: f64) -> Stereo {
+    let integer = std.f64.round(distance)
+    if (distance - integer).abs() < 1.0e-9 { return lookback(bank, area, t, integer.to_u64()) }
+    let k = distance.to_u64()
+    let a = lookback(bank, area, t, k)
+    let b = lookback(bank, area, t, k + 1)
+    let u = distance - k.to_f64()
+    if k == 0 { return blend_pair(a, b, u) }
+    let z = lookback(bank, area, t, k - 1)
+    let c = lookback(bank, area, t, k + 2)
+    let p = sum_pair(scale_pair(z, -u*(1.0-u)*(2.0-u)/6.0), scale_pair(a, (1.0+u)*(1.0-u)*(2.0-u)/2.0))
+    let q = sum_pair(scale_pair(b, (1.0+u)*u*(2.0-u)/2.0), scale_pair(c, -(1.0+u)*u*(1.0-u)/6.0))
+    sum_pair(p, q)
+}
+
+// The motion ramp is defined at emission, so invert the piecewise-linear
+// arrival map before reading the source. A far ear trails by up to 30 frames.
+priv fn travel(n: Node, mut s: FilterCell, mut bank: [Stereo], area: Span, t: u64, x: Stereo) -> Stereo {
+    let initial = n.value * 48000.0 / 343.0
+    let span = n.samples.to_f64() + (n.to_metres - n.value) * 48000.0 / 343.0
+    let u = if n.samples == 0 { 0.0 } else { std.num.clamp((t.to_f64() - initial) / span, 0.0, 1.0) }
+    let d = n.value * (1.0 - u) + n.to_metres * u
+    let pan = n.pan * (1.0 - u) + n.to_pan * u
+    let delay = d * 48000.0 / 343.0
+    bank[area.base + t % area.count] = x
+    let near = arriving(bank, area, t, delay)
+    let shadow = pan.abs() * std.num.min(d, 1.0)
+    if shadow > 0.0 {
+        let far = arriving(bank, area, t, delay + 30.0 * shadow)
+        if pan > 0.0 { near.l = far.l } else { near.r = far.r }
+    }
+    s.u = blend_pair(s.u, near, s.c)
+    s.v = blend_pair(s.v, s.u, s.c)
+    let y = blend_pair(near, s.v, n.occlusion)
+    if pan > 0.0 { y.l += (s.v.l - y.l) * shadow * 0.7 }
+    if pan < 0.0 { y.r += (s.v.r - y.r) * shadow * 0.7 }
+    let gain = (1.0 - n.occlusion * 0.60) / (1.0 + d)
+    Stereo { l: y.l * gain * (1.0 - pan).sqrt(), r: y.r * gain * (1.0 + pan).sqrt() }
+}
+
+priv const ROOM_DELAYS: [u64; 8] = [751, 887, 1031, 1193, 1367, 1543, 1733, 1933]
+
+priv fn scatter(mut v: [f64]) {
+    let stride = 1u64
+    while stride < 8 {
+        let j = 0u64
+        while j < 8 {
+            for k in j..(j+stride) {
+                let a = v[k]
+                let b = v[k + stride]
+                v[k] = a + b
+                v[k + stride] = a - b
+            }
+            j += 2*stride
+        }
+        stride *= 2
+    }
+}
+
+priv fn allpass(mut bank: [Stereo], area: Span, t: u64, x: Stereo, h: f64) -> Stereo {
+    let at = area.base + t % area.count
+    let y = sum_pair(bank[at], scale_pair(x, -h))
+    bank[at] = sum_pair(x, scale_pair(y, h))
+    y
+}
+
+// Independent injection and pickup matrices excite an orthogonal eight-line
+// network. Per-line loss gives a 1.25 s low-band RT60 and shorter bright tails.
+priv fn stereo_room(n: Node, s: FilterCell, mut bank: [Stereo], area: Span, t: u64, x: Stereo) -> Stereo {
+    if n.value == 0.0 { return x }
+    let early = Span { base: area.base, count: 1024 }
+    bank[area.base + t % 1024] = x
+    let a = lookback(bank, early, t, 193)
+    let b = lookback(bank, early, t, 307)
+    let c = lookback(bank, early, t, 421)
+    let d = lookback(bank, early, t, 557)
+    let e = lookback(bank, early, t, 683)
+    let f = lookback(bank, early, t, 911)
+    let images = Stereo {
+        l: 0.34*a.l + 0.13*b.r - 0.11*c.r + 0.085*d.l + 0.048*e.r - 0.038*f.l,
+        r: 0.12*a.l + 0.37*b.r + 0.103*c.l - 0.081*d.r - 0.046*e.l + 0.041*f.r
+    }
+    let feed = sum_pair(x, scale_pair(images, 0.65))
+    let first = allpass(mut bank, Span { base: area.base + 1024, count: 113 }, t, feed, 0.62)
+    let z = allpass(mut bank, Span { base: area.base + 1137, count: 149 }, t, first, -0.55)
+    let start = area.base + 1286
+    let slot = [0u64; 8]
+    let v = [0.0f64; 8]
+    for j in 0..8 {
+        slot[j] = start + t % ROOM_DELAYS[j]
+        start += ROOM_DELAYS[j]
+        let last = bank[slot[j]].l
+        let index = area.base + area.count - 8 + j
+        let low = bank[index].l
+        v[j] = low + 0.66 * (last - low)
+        bank[index].l = v[j]
+    }
+    let late = Stereo { l: v[0] - v[1] + v[2] + v[3] - v[4] + v[5] - v[6] - v[7],
+        r: v[0] + v[1] - v[2] + v[3] - v[4] - v[5] + v[6] - v[7] }
+    scatter(mut v)
+    for j in 0..8 {
+        let source = if j % 2 == 0 { z.l } else { z.r }
+        let injection = if (j == 2 || j == 5 || j == 7) { -0.26 } else { 0.26 }
+        bank[slot[j]].l = source * injection + 0.3535533905932738 * s.taps[j] * v[j]
+    }
+    sum_pair(x, scale_pair(sum_pair(images, scale_pair(late, 0.41)), n.value))
+}

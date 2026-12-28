@@ -1,0 +1,247 @@
+namespace studio
+
+priv fn rackdesk_key(k: u16) -> u64 {
+    match k {
+        53 => 1
+        31 => 2
+        1 => 3
+        14 => 4
+        46 => 11
+        36 | 49 | 76 => 5
+        37 => 6
+        123 => 80
+        124 => 81
+        126 => 82
+        125 => 83
+        _ => 0
+    }
+}
+
+priv fn rackdesk_shortcut(k: u16, mods: u64, held: u64, repeated: bool) -> u64 {
+    if k == 53 && !repeated { return 1 }
+    if held != 0 { return 0 }
+    let chord = mods & 0x1c0000
+    if chord != 0 && !(chord == 0x100000 && (k == 31 || k == 1 || k == 14)) { return 0 }
+    let id = rackdesk_key(k)
+    if repeated && id < 80 { 0 } else { id }
+}
+
+priv fn rackdesk_open(mut d: RackDesk) needs { Kit, std.sys.Fs } {
+    let .Some(panel) = Kit.open_panel(Kit.open_class()) else { return }
+    Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("json")))
+    if Kit.save_modal(panel) != 1 { return }
+    let .Some(url) = Kit.save_url(panel) else { return }
+    if !Kit.is_file(url) { return }
+    let .Some(path) = Kit.path_of(url) else { return }
+    let .Some(f) = rackdesk_decode(native_text(path)) else {
+        d.message = "Invalid score. Previous sound preserved."
+        return
+    }
+    d.score = move f
+    d.loaded = true
+    d.track = 0
+    rackdesk_render(mut d)
+}
+
+priv fn rackdesk_save(mut d: RackDesk, json: bool) needs { Kit } {
+    if d.wav.is_empty() { d.message = "Add a step before saving"; return }
+    let result = 0u64
+    if json {
+        let raw = rackdesk_data(d)
+        if raw.len() > 1048576 { d.message = "JSON exceeds 1 MiB. Export audio instead."; return }
+        let bytes = Vec.with_capacity<u8>(raw.len())
+        for i in 0..raw.len() { bytes.push(raw.byte(i)) }
+        result = save_wav("Bloodsynth score.json", bytes.view_of())
+    } else { result = save_wav("Bloodsynth rack.wav", d.wav.view_of()) }
+    d.message = match result {
+        1 => if json { "Saved editable score" } else { "Saved float WAV" }
+        2 => "Write failed"
+        _ => "Cancelled"
+    }
+}
+
+priv fn rackdesk_arrow(mut d: RackDesk, id: u64) {
+    if id >= 82 {
+        let count = if d.loaded { d.score.tracks.len() } else { 23u64 }
+        let current = if d.loaded { d.track } else { d.voice }
+        rackdesk_action(mut d, 20 + (current + (if id == 82 { count - 1 } else { 1u64 })) % count)
+        return
+    }
+    if d.loaded { return }
+    if id == 80 && d.pitch > 24 { d.pitch -= 1 }
+    else if id == 81 && d.pitch < 96 { d.pitch += 1 }
+    else { return }
+    rackdesk_render(mut d)
+}
+
+priv fn rackdesk_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
+    q.deck.close()
+    let last = std.mem.replace(mut q.desks.rack_state, Option<RackDesk>.None)
+    let d = move last ?? rackdesk_model()
+    let back = rackdesk_loop(app, win, mut q.deck, mut d)
+    d.playing = false
+    d.replace_pending = false
+    d.hover = 0
+    d.cursor = 0
+    if d.held >= 50 && d.held < 56 { rackdesk_render(mut d) }
+    d.held = 0
+    q.desks.rack_state = .Some(move d)
+    back
+}
+
+priv fn rackdesk_monitor(d: RackDesk) -> Option<Vec<f32>> {
+    if d.wav.is_empty() || d.frames > device.PROGRAM_LIMIT { return .None }
+    let .Ok(b) = try audio.decode_wav(d.wav.view_of()) else { return .None }
+    if b.frames() != d.frames || b.sample_rate != 48000 { return .None }
+    let gain = 0.25f32 / std.num.max(1.0f32, d.peak.to_f32())
+    for v in mut b.samples { v *= gain }
+    .Some(move b.samples)
+}
+
+priv fn rackdesk_submit(d: RackDesk, mut deck: device.Transport) -> bool needs { device.Output } {
+    let pcm = rackdesk_monitor(d) ?? return false
+    if d.playing { return deck.replace_print(pcm.view_of(), rackdesk_retrigger(d)) }
+    deck.play_editable(pcm.view_of(), d.looped)
+}
+
+priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackDesk) -> bool
+    needs { Kit, std.sys.Fs, device.Output }
+{
+    let panel = export_plane(Kit.content(win), "Rack. Up and down select instrument. Left and right change pitch. O opens a score. S saves JSON. E exports WAV. M exports MIDI. Space or Return plays or stops. L loops. Escape goes back.")
+    defer Kit.detach(panel)
+    defer deck.close()
+    let watch = DeckWatch {}
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let width = -1.0
+    let height = -1.0
+    let dirty = true
+    let focused = Kit.key_window(win)
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        let active = Kit.key_window(win)
+        let lost = focused && !active
+        focused = active
+        if lost || l.w != width || l.h != height {
+            if d.held >= 50 && d.held < 56 { rackdesk_render(mut d); dirty = true }
+            d.held = 0
+        }
+        if active && d.playing && d.replace_pending && !deck.pending() {
+            d.replace_pending = false
+            watch = DeckWatch {}
+            if !rackdesk_submit(d, mut deck) {
+                deck.close()
+                d.playing = false
+                if d.message.is_empty() { d.message = "Unable to update preview" }
+            }
+        }
+        if d.playing {
+            let waiting = d.replace_pending || deck.pending()
+            let t = deck.progress()
+            // Ignore the previous print's end marker while the next is queued.
+            // The watchdog still enforces the callback timeout and device faults.
+            if waiting { t.position = 0 }
+            d.cursor = std.num.min(t.position, d.frames)
+            if !active || deck_done(mut watch, t, Kit.uptime(clock)) {
+                deck.close()
+                d.playing = false
+                d.replace_pending = false
+                if active && (t.position < t.length || t.error != 0) { d.message = "Audio device stopped" }
+            }
+            dirty = true
+        }
+        if dirty || width != l.w || height != l.h {
+            rackdesk_paint(panel, l, d)
+            Kit.update(app)
+            width = l.w
+            height = l.h
+            dirty = false
+        }
+        let wait = if d.playing { 0.025 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), wait), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        let id = 0u64
+        if typ == 10 {
+            if !active { continue }
+            id = rackdesk_shortcut(Kit.key(e), Kit.modifiers(e), d.held, Kit.repeat_key(e))
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let pt = Kit.location(e)
+            if !pt.x.is_finite() || !pt.y.is_finite() { continue }
+            let hit = rackdesk_hit(l, d, pt)
+            let button = if hit == 11 && typ == 1 || d.held == 11 && typ == 6 { 11u64 } else { 4u64 }
+            if export_event(panel, e, typ, hit, d.held, button) is .Some(first) {
+                d.hover = 0
+                if button == 11 {
+                    d.held = 0
+                    dirty = true
+                    if rack_midi(d) is .Some(file) { d.message = drag_file(panel, first, "Rack", file.view_of(), "mid") }
+                    else { d.message = "Add a step or unmute a track to export MIDI" }
+                    continue
+                }
+                d.held = 0
+                dirty = true
+                d.message = drag_file(panel, first, "Rack", d.wav.view_of())
+                continue
+            }
+            if hit != d.hover { d.hover = hit; dirty = true }
+            if typ == 5 { continue }
+            if typ == 1 {
+                d.held = hit
+                if hit == 0 { Kit.dispatch(app, e); continue }
+            }
+            if d.held >= 50 && d.held < 56 {
+                let b = rackdesk_box(l, d, d.held)
+                let k = d.held - 50
+                rackdesk_change(mut d, k, (pt.x - b.x) / b.w)
+                if typ == 2 { d.held = 0; rackdesk_render(mut d) }
+                dirty = true
+                continue
+            }
+            if typ == 2 {
+                if d.held == hit && (active || hit == 1) { id = hit }
+                d.held = 0
+            }
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        if id == 1 { return true }
+        dirty = true
+        if id == 6 {
+            d.looped = !d.looped
+            if d.playing { deck.repeat(d.looped) }
+            continue
+        }
+        if id == 5 {
+            if d.playing {
+                deck.close()
+                d.playing = false
+                d.replace_pending = false
+                continue
+            }
+            if d.frames > device.PROGRAM_LIMIT { d.message = "Over 129 s. Export WAV or shorten the score."; continue }
+            if d.wav.is_empty() {
+                if d.message.is_empty() { d.message = "Add a step before playing" }
+                continue
+            }
+            watch = DeckWatch {}
+            d.cursor = 0
+            d.playing = rackdesk_submit(d, mut deck)
+            d.message = if d.playing { "" } else { "Unable to start preview" }
+        } else if id == 2 { rackdesk_open(mut d) }
+        else if id == 3 || id == 4 { rackdesk_save(mut d, id == 3) }
+        else if id == 11 {
+            let .Some(file) = rack_midi(d) else { d.message = "Add a step or unmute a track to export MIDI"; continue }
+            d.message = match save_wav("Bloodsynth Rack.mid", file.view_of()) {
+                1 => "Saved editable MIDI notes and tempo"
+                2 => "Could not save MIDI"
+                _ => "Cancelled"
+            }
+        }
+        else if id >= 80 { rackdesk_arrow(mut d, id) }
+        else { rackdesk_action(mut d, id) }
+    }
+    false
+}

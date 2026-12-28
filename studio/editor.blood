@@ -1,0 +1,110 @@
+namespace studio
+
+priv fn name_box(l: Layout) -> Rect {
+    let y = l.bottom - (l.bottom - FOOT) * 0.26
+    row(84.0, (y - 9.0).floor(), l.left - 138.0, 19.0)
+}
+
+priv fn name_field(root: Id) -> Id needs { Kit } {
+    let field = Kit.init_frame(Kit.alloc(Kit.field_class()), row(0.0, 0.0, 1.0, 1.0))
+    // Keep AppKit from selecting the empty field as initial responder.
+    // The first paint reveals it after the window has been ordered.
+    Kit.hidden(field, true)
+    Kit.bezel(field, false)
+    Kit.border(field, false)
+    Kit.draws_bg(field, false)
+    Kit.single(field, true)
+    Kit.editable(field, true)
+    Kit.text_color(field, color(0.95, 0.95, 0.96))
+    Kit.set_font(field, Kit.font(Kit.font_class(), 14.0, 0.29))
+    Kit.accessible_label(field, text_id("Gesture name"))
+    Kit.accessible_help(field, text_id("Return accepts the name. Escape cancels. Command S saves a gesture."))
+    Kit.add(root, field)
+    Kit.release(field)
+    field
+}
+
+priv fn sync_name(field: Id, l: Layout, s: Studio) needs { Kit } {
+    Kit.hidden(field, s.focus || s.help || s.launcher)
+    if s.focus || s.help || s.launcher { return }
+    Kit.frame(field, name_box(l))
+    if Kit.editor(field) is .None { Kit.set_text(field, text_id(s.take.name)) }
+}
+
+priv fn finish_name(win: Id, field: Id, mut s: Studio, cancel: bool) needs { Kit } {
+    if cancel { let _ = Kit.abort_edit(field) }
+    let _ = Kit.responder(win, .None)
+    let name = native_text(Kit.get_text(field)).trim()
+    if !cancel && name != s.take.name {
+        if valid_title(name) {
+            s.take.name = name
+            s.take.unsaved = true
+            s.saved = 0
+        } else { s.notice = "Use a short name without / or :" }
+    }
+    Kit.set_text(field, text_id(s.take.name))
+    s.revision += 1
+}
+
+// Keep text system traffic with the field editor, including marked text,
+// dead keys and candidate selection. A captured drag wins over the field.
+priv fn route_window(e: Id, win: Id, field: Id, mut s: Studio, l: Layout, now: f64) -> bool needs { Kit } {
+    let kind = Kit.event_type(e)
+    if s.help || s.launcher { return route(e, mut s, l, now) }
+    let down = kind == 10
+    let code = if down { Kit.key(e) } else { 0u16 }
+    let command = down && (Kit.modifiers(e) & 0x100000) != 0
+    let on_name = !s.focus && kind == 1 && inside(name_box(l), Kit.location(e).x, Kit.location(e).y)
+    if Kit.editor(field) is .Some(editor) {
+        if on_name { return false }
+        if kind == 1 { finish_name(win, field, mut s, false) }
+        else if down && !Kit.marked(editor) && (code == 36 || code == 76 || code == 48 || code == 53) {
+            finish_name(win, field, mut s, code == 53)
+            return true
+        } else if command && !Kit.marked(editor) && (code == 1 || code == 31 || code == 14) {
+            finish_name(win, field, mut s, false)
+        } else if command && !Kit.marked(editor) {
+            let sel = match code {
+                0 => Kit.selector(c"selectAll:")
+                7 => Kit.selector(c"cut:")
+                8 => Kit.selector(c"copy:")
+                9 => Kit.selector(c"paste:")
+                _ => { return false }
+            }
+            return Kit.action(editor, sel, field)
+        } else { return false }
+    }
+    if !s.focus && (on_name || (command && code == 37) || (down && code == 48)) {
+        lost_focus(mut s, now)
+        s.notice = ""
+        Kit.select_text(field, win)
+        return true
+    }
+    if command && (code == 1 || code == 31) {
+        if !Kit.repeat_key(e) {
+            lost_focus(mut s, now)
+            s.notice = ""
+            s.revision += 1
+            let project = (Kit.modifiers(e) & 0x20000) != 0
+            s.document = (if code == 1 { 1u64 } else { 2u64 }) + (if project { 10u64 } else { 0u64 })
+        }
+        return true
+    }
+    if down && !command && code == 38 && (s.lesson.step == .Done || s.lesson.step == .Timeout) {
+        if !Kit.repeat_key(e) { lesson_export(mut s) }
+        return true
+    }
+    let start = (down && code == 15 && (Kit.modifiers(e) & 0x1c0000) == 0 && !Kit.repeat_key(e)) ||
+        (kind == 2 && s.captured == .Record && inside(key_box(l, .Record), Kit.location(e).x, Kit.location(e).y))
+    if start && !s.take.recording && !allow_replacement(s) {
+        s.captured = .None
+        return true
+    }
+    let handled = route(e, mut s, l, now)
+    if handled && s.lesson.step == .Strike && s.attempt_id.is_empty() {
+        let id = Vec.with_capacity<u8>(16)
+        for _ in 0..4 { id.push_u32_le(Kit.draw_seed()) }
+        s.attempt_id = std.enc.hex_str(id.view_of())
+    }
+    handled
+}

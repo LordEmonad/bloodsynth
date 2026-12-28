@@ -1,0 +1,70 @@
+namespace picture
+
+test "signed sample conversion rounds absolute boundaries only" {
+    assert sample(11011, 30000)? == 17618
+    assert sample(17017, 30000)? == 27227
+    assert sample(6006, 30000)? == 9610
+    assert sample(84084, 24000)? == 168168
+    assert sample(-1, 96000)? == -1 && sample(1, 96000)? == 1
+    assert sample(-3, 96000)? == -2 && sample(3, 96000)? == 2
+    assert sample(-2, 240000)? == 0
+    assert sample(std.i64.MIN, 48000)? == std.i64.MIN
+    assert sample(std.i64.MAX, 48000)? == std.i64.MAX
+    assert (try sample(0, 0)) is .Err(.Scale)
+    assert (try sample(0, -1)) is .Err(.Scale)
+    assert (try sample(std.i64.MAX, 1)) is .Err(.Overflow)
+}
+
+test "B frame order, signed origin and half-open gaps" {
+    let frames = [
+        Frame { at: -3, duration: 3 }, Frame { at: 5, duration: 2 },
+        Frame { at: 0, duration: 1 }, Frame { at: 1, duration: 2 }
+    ]
+    let cancel = Atomic.new(false)
+    let index = Index.build(30000, frames, cancel)?
+    assert index.gaps() == 1 && index.scale() == 30000 && index.len() == 4
+    assert index.frame(1) == .Some(Exposure { start: 0, end: 1, decode: 2 })
+    assert index.frame(4).is_none()
+    assert index.at(-4).is_none() && index.at(7).is_none()
+    assert index.at(-1) == index.frame(0) && index.at(0) == index.frame(1)
+    assert index.at(1) == index.frame(2) && index.at(2) == index.frame(2)
+    assert index.at(3).is_none() && index.at(4).is_none() && index.at(5) == index.frame(3)
+    cancel.store(true, .Release)
+    assert (try Index.build(30, frames, cancel)) is .Err(.Cancelled)
+}
+
+test "zero duration, ambiguous presentation, overflow and invalid scale never manufacture frames" {
+    let running = Atomic.new(false)
+    let first = Frame { at: 10, duration: 30 }
+    let bad = [Frame { at: 20, duration: 0 }]
+    let overflow = [Frame { at: std.i64.MAX, duration: 1 }]
+    let dup = [first, first]
+    let overlap = [first, Frame { at: 39, duration: 1 }]
+    let no_frames = Vec.new<Frame>()
+    assert (try Index.build(1, no_frames.view_of(), running)) is .Err(.Empty)
+    assert (try Index.build(0, bad, running)) is .Err(.Scale)
+    assert (try Index.build(1, bad, running)) is .Err(.Duration)
+    assert (try Index.build(1, overflow, running)) is .Err(.Overflow)
+    assert (try Index.build(1, dup, running)) is .Err(.Duplicate)
+    assert (try Index.build(1, overlap, running)) is .Err(.Overlap)
+}
+
+test "reverse decode order variable cadence agrees with linear scan at every tick" {
+    let frames = Vec.new<Frame>()
+    for i in 0..127 {
+        let id = 126 - i
+        frames.push(Frame { at: id.to_i64() * 7 - 101, duration: 1 + (id % 7).to_i64() })
+    }
+    let index = Index.build(90000, frames.view_of(), Atomic.new(false))?
+    for j in 0..900 {
+        let tick = j.to_i64() - 104
+        let want: Option<Exposure> = .None
+        for k in 0..frames.len() {
+            let f = frames[k]
+            if tick >= f.at && tick < f.at + f.duration {
+                want = .Some(Exposure { start: f.at, end: f.at + f.duration, decode: k })
+            }
+        }
+        assert index.at(tick) == want
+    }
+}

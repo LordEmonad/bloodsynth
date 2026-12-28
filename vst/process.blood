@@ -1,0 +1,230 @@
+/// The host owns the queues and channel planes. We keep no pointers past
+/// process(). The linked lists and event scratch live in the instance.
+namespace vst
+
+priv fn reset_voices(p: u64) needs { std.Unsafe } {
+    put(p + PLAYING, 0)
+    if word(p + RATE) == 0 { return }
+    let bank = std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK)
+    let s = bank.read()
+    s.panic()
+    bank.write(move s)
+}
+
+priv fn patch_of(x: [f64]) -> resonance.VoicePatch {
+    resonance.VoicePatch { mode: (x[0] * 3.0 + 0.5).to_u64(), color: x[1],
+        motion: x[2], drive: x[3], release: x[4], spread: x[5] }
+}
+
+priv fn controller_change(mut s: resonance.Synth, id: u64, x: f64) {
+    let n = id - PUBLIC
+    let ch = (n / CONTROLLERS.len).to_u8()
+    let byte = (127.0 * x + 0.5).to_u8()
+    let cc = CONTROLLERS[n % CONTROLLERS.len]
+    if cc == 128 { s.midi(0xd0 | ch, byte, 0) }
+    else if cc == 129 {
+        let v = (16383.0 * x + 0.5).to_u64()
+        s.midi(0xe0 | ch, (v & 127).to_u8(), (v >> 7).to_u8())
+    } else { s.midi(0xb0 | ch, cc.to_u8(), byte) }
+}
+
+priv fn play_event(mut s: resonance.Synth, e: u64) needs { std.Unsafe } {
+    if get32(e) != 0 { return }
+    let fields = std.ffi.Ptr.from_raw<u16>(e)
+    let kind = fields.read_at(9)
+    let ch = fields.read_at(12)
+    let key = fields.read_at(13)
+    if ch >= 16 || key >= 128 || (kind != 0 && kind != 1 && kind != 3) { return }
+    let amount = std.ffi.Ptr.from_raw<f32>(e + (if kind == 0 { 32 } else { 28 })).read()
+    let byte = (unit(amount.to_f64()) * 127.0 + 0.5).to_u8()
+    let status = if kind == 0 { 0x90u8 } else if kind == 1 { 0x80u8 } else { 0xa0u8 }
+    s.midi(status | ch.to_u8(), key.to_u8(), byte)
+}
+
+// Queue pointer identity is host-owned. Copy only bounded scalar points.
+// Visit queues in reverse when linking so simultaneous changes retain
+// host order. Continuous controls use the previous block end as time -1.
+priv fn schedule(p: u64, list: u64, span: u64) -> bool needs { Host, Native, std.Unsafe } {
+    let _ = Native.zero(heads(p), 0, 4 * span)
+    if list == 0 { return true }
+    let count = Host.count(method(list, 3), list)
+    if count < 0 || count > PARAMS.to_i32() { return false }
+    let n = 0u64
+    let scanned = 0u64
+    for i in 0..count.to_u64() {
+        let q = Host.queue(method(list, 4), list, count - 1 - i.to_i32())
+        if q == 0 { continue }
+        let id = Host.count(method(q, 3), q)
+        if id < 0 || id >= PARAMS.to_i32() { continue }
+        let steps = Host.count(method(q, 4), q)
+        if steps < 0 || scanned + steps.to_u64() > MAX_POINTS { return false }
+        scanned += steps.to_u64()
+        let last = -1i32
+        for k in 0..steps.to_u64() {
+            let x = 0.0
+            let at = 0i32
+            if Host.point(method(q, 5), q, k.to_i32(), mut at, mut x) != 0 { return false }
+            if at < 0 || at.to_u64() >= span || !x.is_finite() { return false }
+            if at < last { return false }
+            if at == last {
+                put(points(p) + (n - 1) * 24 + 8, unit(x).to_bits())
+                continue
+            }
+            let start = if id >= 1 && id <= 7 { last + 1 } else { at }
+            let slot = points(p) + n * 24
+            let head = heads(p) + start.to_u64() * 4
+            put(slot + 16, (at + 1 - start).to_u64())
+            last = at
+            put32(slot, get32(head))
+            put32(slot + 4, id)
+            put(slot + 8, unit(x).to_bits())
+            put32(head, (n + 1).to_i32())
+            n += 1
+        }
+    }
+    true
+}
+
+// Host time is in quarter notes. The tremolo follows its absolute phase
+// including negative preroll, loop wraps and seeks. Stopped playback and
+// missing flags leave live MIDI at full level.
+@derive(Copy)
+priv struct Beat { phase: f64 = 0.0, step: f64 = 0.0 }
+
+priv fn beat_at(context: u64, hz: u64) -> Beat needs { std.Unsafe } {
+    if hz == 0 || context == 0 || get32(context) & 1538 != 1538 { return Beat {} }
+    let bpm = std.f64.from_bits(word(context + 72))
+    let phase = std.f64.from_bits(word(context + 40))
+    if !phase.is_finite() || !bpm.is_finite() || bpm <= 0.0 || bpm > 2000.0 { return Beat {} }
+    Beat { phase: phase - std.f64.floor(phase), step: bpm / (60.0 * hz.to_f64()) }
+}
+
+priv fn pulse(beat: Beat, depth: f64, at: u64) -> f64 {
+    if depth == 0.0 || beat.step == 0.0 { return 1.0 }
+    let phase = beat.phase + beat.step * at.to_f64()
+    1.0 - depth * 0.5 * (1.0 - std.f64.cos(6.283185307179586 * phase))
+}
+
+@derive(Copy)
+priv struct Planes { bus: u64 = 0, left: u64 = 0, right: u64 = 0, wide: bool = false }
+
+priv fn output(data: u64) -> Option<Planes> needs { std.Unsafe } {
+    let count = get32(data + 16)
+    if count == 0 { return .Some(Planes {}) }
+    if count != 1 { return .None }
+    let bus = word(data + 32)
+    if bus == 0 || get32(bus) == 0 { return .Some(Planes {}) }
+    let pair = word(bus + 16)
+    if get32(bus) != 2 || pair == 0 { return .None }
+    let left = word(pair)
+    let right = word(pair + 8)
+    // A parameter flush may have no audio. For a render, require both
+    // planes before consuming any events or changing the voice state.
+    if get32(data + 8) != 0 && (left == 0 || right == 0) { return .None }
+    .Some(Planes { bus, left, right, wide: get32(data + 4) == 1 })
+}
+
+priv fn write_sample(out: Planes, i: u64, a: f64, b: f64) needs { std.Unsafe } {
+    if out.left == 0 || out.right == 0 { return }
+    if out.wide {
+        std.ffi.MutPtr.from_raw<f64>(out.left).write_at(i, a)
+        std.ffi.MutPtr.from_raw<f64>(out.right).write_at(i, b)
+    } else {
+        std.ffi.MutPtr.from_raw<f32>(out.left).write_at(i, a.to_f32())
+        std.ffi.MutPtr.from_raw<f32>(out.right).write_at(i, b.to_f32())
+    }
+}
+
+priv fn render(p: u64, data: u64) -> i32 needs { Native, Host, std.Unsafe } {
+    if data == 0 { return 2 }
+    let n = get32(data + 8)
+    if n < 0 || get32(data + 4) < 0 || get32(data + 4) > 1 { return 2 }
+    let frames = n.to_u64()
+    if frames > word(p + BLOCK) { return 2 }
+    let span = std.num.max(1u64, frames)
+    let .Some(out) = output(data) else { return 2 }
+    let ok = schedule(p, word(data + 40), span)
+    let events = if word(p + SILENT + 16) == 0 { word(data + 56) } else { 0u64 }
+    let total = if events == 0 { 0i32 } else { Host.count(method(events, 3), events) }
+    let scratch = p + SCRATCH
+    let cursor = 0i32
+    let loaded = false
+    let bank = std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK)
+    let s = bank.read()
+    let controls = [0.0f64; 9]
+    let slope = [0.0f64; 9]
+    let target = [0.0f64; 9]
+    let remaining = [0u64; 9]
+    let ramps = 0u64
+    for i in 0..PUBLIC { controls[i] = value(p, i) }
+    s.patch(patch_of(controls))
+    let timeline = word(data + 72)
+    if timeline != 0 {
+        let playing = get32(timeline) & 2 != 0
+        if !playing && word(p + PLAYING) != 0 { s.panic() }
+        put(p + PLAYING, if playing { 1 } else { 0 })
+    }
+    let beat = beat_at(timeline, word(p + RATE))
+    let muted = word(p + SILENT) != 0
+    let quiet = true
+    if total < 0 || total > 4096 { ok = false }
+    if word(p + SILENT + 16) != 0 { s.panic() }
+    for t in 0..span {
+        let next = get32(heads(p) + 4 * t)
+        let changed = false
+        while ok && next > 0 {
+            let slot = points(p) + (next.to_u64() - 1) * 24
+            let id = get32(slot + 4).to_u64()
+            let x = std.f64.from_bits(word(slot + 8))
+            if id < PUBLIC {
+                if word(slot + 16) > 1 {
+                    remaining[id] = word(slot + 16)
+                    target[id] = x
+                    slope[id] = (x - controls[id]) / remaining[id].to_f64()
+                    ramps += 1
+                } else {
+                    controls[id] = x
+                    set_value(p, id, x)
+                    if id < 6 { changed = true }
+                }
+            } else { controller_change(mut s, id, x) }
+            next = get32(slot)
+        }
+        if ramps > 0 {
+            for i in 1..8 {
+                if remaining[i] == 0 { continue }
+                remaining[i] -= 1
+                if remaining[i] == 0 {
+                    controls[i] = target[i]
+                    set_value(p, i, target[i])
+                    ramps -= 1
+                } else { controls[i] += slope[i] }
+                if i < 6 { changed = true }
+            }
+        }
+        if changed { s.patch(patch_of(controls)) }
+        while ok && cursor < total {
+            if !loaded {
+                if Host.event(method(events, 4), events, cursor, scratch) != 0 { ok = false; break }
+                loaded = true
+            }
+            let at = get32(scratch + 4)
+            if at < 0 || at.to_u64() >= span || at.to_u64() < t { ok = false; break }
+            if at.to_u64() > t { break }
+            play_event(mut s, scratch)
+            cursor += 1
+            loaded = false
+        }
+        if !ok && cursor != -1 { s.panic(); cursor = -1 }
+        if frames == 0 { break }
+        let pair = s.frame()
+        let gain = if muted || controls[8] >= 0.5 { 0.0 } else { controls[6] * pulse(beat, controls[7], t) }
+        let a = pair.left.to_f64() * gain
+        let b = pair.right.to_f64() * gain
+        if a != 0.0 || b != 0.0 { quiet = false }
+        write_sample(out, t, a, b)
+    }
+    bank.write(move s)
+    if out.bus != 0 { put(out.bus + 8, if quiet { 3 } else { 0 }) }
+    0
+}

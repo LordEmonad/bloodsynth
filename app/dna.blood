@@ -1,0 +1,89 @@
+namespace bloodsynth
+
+priv fn dna_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  dna analyze A.wav NEW.json [B.wav]          Learn one or two sound profiles\n")?
+    std.sys.Stdio.write_out("  dna demo NEW.json | check PATCH.json       Create a demo or inspect a patch\n")?
+    std.sys.Stdio.write_out("  dna edit PATCH.json NEW.json [options]     Save revised synthesis controls\n")?
+    std.sys.Stdio.write_out("  dna render PATCH.json NEW.wav [options]    Synthesize 48 kHz stereo float\n")?
+    std.sys.Stdio.write_out("    --morph 0..1 --tone 0..2 --noise 0..2 --transient 0..2 --decay 0.25..3\n")?
+    std.sys.Stdio.write_out("    --pitch -24..24 --brightness -1..1 --width 0..1 --seed N\n")?
+}
+
+priv fn dna_args(args: Vec<str>, mut c: studio.DnaControls) fails { UsageFault } {
+    let i = 4u64
+    let seen = Set.new<str>()
+    while i < args.len() {
+        if i + 1 >= args.len() || !seen.insert(args[i].clone()) { fail .Option }
+        if args[i] == "--seed" {
+            c.seed = std.num.parse_u64(args[i + 1]) ?? fail .Number
+        } else {
+            let x = std.num.parse_f64(args[i + 1]) ?? fail .Number
+            if !x.is_finite() { fail .Number }
+            match args[i] {
+                "--morph" => { c.morph = x }
+                "--tone" => { c.tone = x }
+                "--noise" => { c.noise = x }
+                "--transient" => { c.transient = x }
+                "--decay" => { c.decay = x }
+                "--pitch" => { c.pitch = x }
+                "--brightness" => { c.brightness = x }
+                "--width" => { c.width = x }
+                _ => fail .Option
+            }
+        }
+        i += 2
+    }
+}
+
+priv fn dna_command(args: Vec<str>) -> str needs { std.sys.Fs } fails { UsageFault, std.sys.IoError } {
+    if args.len() < 3 { fail UsageFault.Option }
+    let mode = args[1]
+    let p = if mode == "demo" && args.len() == 3 {
+        studio.dna_example() ?? fail UsageFault.Option
+    } else if mode == "analyze" && (args.len() == 4 || args.len() == 5) {
+        let profile = studio.dna_from_wav(args[2]) ?? fail UsageFault.NotRegular
+        let patch = studio.DnaPatch { a: move profile }
+        if args.len() == 5 {
+            let b = studio.dna_from_wav(args[4]) ?? fail UsageFault.NotRegular
+            patch.b = .Some(move b)
+            patch.controls.morph = 0.5
+        }
+        move patch
+    } else if (mode == "check" && args.len() == 3) || ((mode == "render" || mode == "edit") && args.len() >= 4) {
+        let patch = studio.dna_read(args[2]) ?? fail UsageFault.Option
+        dna_args(args, mut patch.controls)?
+        move patch
+    } else { fail UsageFault.Option }
+    if !studio.dna_valid(p) { fail UsageFault.Number }
+    if mode == "render" {
+        let pcm = studio.dna_render(p) ?? fail UsageFault.Option
+        let wav = resonance.stereo_wave(pcm.view_of(), 48000) ?? fail UsageFault.Option
+        pcm_save(args[3], wav.view_of())?
+        return "Synthesized ${pcm.len() / 2} frames   48000 Hz   stereo float32"
+    }
+    let result = std.json.encode(p)
+    if result.len() > studio.DNA_LIMIT { fail UsageFault.Option }
+    if mode != "check" {
+        let path = if mode == "demo" { args[2] } else { args[3] }
+        pcm_save(path, result)?
+    }
+    let right = if p.b is .Some(b) { "   B ${b.frames} frames" } else { "" }
+    "Sound DNA   A ${p.a.frames} frames$right   ${result.len()} bytes\n${std.json.encode(p.controls)}"
+}
+
+priv fn dna_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 || args[1] == "--help" { dna_help()?; return 0 }
+    let text = dna_command(args) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Choose a new writable filename."); return 1u8 }
+        UsageFault.NotRegular => {
+            std.sys.Stdio.eprintln("Use a non-silent mono or stereo WAV, 8 to 192 kHz, 10 ms to 30 seconds.")
+            return 2u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("Invalid DNA patch or settings. Morph requires both sources. See dna --help.")
+            return 2u8
+        }
+    }
+    std.sys.Stdio.write_out("$text\n")?
+    0u8
+}

@@ -1,0 +1,118 @@
+namespace session
+
+priv fn delivery_create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { DeliveryError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) catch { e => fail deliver_io(e) }
+}
+
+priv fn delivery_write(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { DeliveryError } {
+    std.sys.Fs.write_all(fd, bytes) catch { e => fail deliver_io(e) }
+}
+
+priv fn delivery_sync(fd: std.os.Fd) needs { std.sys.Fs } fails { DeliveryError } {
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail deliver_io(e) }
+}
+
+priv fn write_asset(path: str, bytes: [u8]) needs { std.sys.Fs } fails { DeliveryError } {
+    let fd = delivery_create(path)?
+    let written = try delivery_write(fd, bytes)
+    let synced = try delivery_sync(fd)
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(e) { fail e }
+    if synced is .Err(e) { fail e }
+    if closed is .Err(e) { fail deliver_io(e) }
+}
+
+priv struct Track {
+    bus: u64
+    leaf: str
+    digest: std.hash.Blake3
+    block: Vec<u8>
+    peak: f64 = 0.0
+    size: u64 = 0
+}
+
+priv fn push_track(mut tr: Track, fd: std.os.Fd) needs { std.sys.Fs } fails { DeliveryError } {
+    delivery_write(fd, tr.block.view_of())?
+    tr.digest.update(tr.block.view_of())
+    tr.size += tr.block.len()
+    tr.block.clear()
+}
+
+priv fn begin_track(fd: std.os.Fd, r: DeliveryReceipt, index: u64, bus: u64, bwf: bool)
+    -> Track needs { std.sys.Fs } fails { DeliveryError }
+{
+    let leaf = delivery_name(index, bus, bwf)
+    let header = delivery_header(r.spans[index], bwf, leaf, r.created, r.request)
+    let tr = Track { bus, leaf: move leaf, digest: std.hash.Blake3.new(), block: move header }
+    push_track(mut tr, fd)?
+    tr
+}
+
+priv fn append_value(mut tr: Track, sample: f32, bwf: bool, scalar: u64) fails { DeliveryError } {
+    if !sample.is_finite() { fail .Clipping }
+    tr.peak = std.num.max(tr.peak, sample.to_f64().abs())
+    if bwf { tr.block.push_u24_le(pcm_word(sample, scalar, tr.bus)?) }
+    else { tr.block.push_u32_le(sample.to_bits()) }
+}
+
+priv fn end_track(mut r: DeliveryReceipt, tr: Track) {
+    r.files.push(DeliveryFile {
+        file: tr.leaf.clone(), bytes: tr.size, peak: tr.peak, blake3: std.enc.hex_32(tr.digest.finish())
+    })
+}
+
+priv fn stream_three(f: FrozenMix, mut r: DeliveryReceipt, index: u64, bwf: bool,
+    main: std.os.Fd, dry: std.os.Fd, room: std.os.Fd) needs { std.sys.Fs } fails { DeliveryError }
+{
+    let span = r.spans[index]
+    let a = begin_track(main, r, index, 0, bwf)?
+    let b = begin_track(dry, r, index, 1, bwf)?
+    let c = begin_track(room, r, index, 2, bwf)?
+    let t = tile()
+    let at: u64 = 0
+    while at < span.length {
+        let n = std.num.min(DELIVERY_BLOCK, span.length - at)
+        fill_tile(f, span.start + at.to_i64(), n, mut t)
+        let offset = ((span.start - r.spans[0].start).to_u64() + at) * 2
+        for j in 0..(n * 2) {
+            let x = t.dry[j].to_f32()
+            let y = t.room[j].to_f32()
+            append_value(mut a, x + y, bwf, offset + j)?
+            append_value(mut b, x, bwf, offset + j)?
+            append_value(mut c, y, bwf, offset + j)?
+        }
+        push_track(mut a, main)?
+        push_track(mut b, dry)?
+        push_track(mut c, room)?
+        at += n
+    }
+    delivery_sync(main)?
+    delivery_sync(dry)?
+    delivery_sync(room)?
+    end_track(mut r, a)
+    end_track(mut r, b)
+    end_track(mut r, c)
+}
+
+priv fn output_three(dir: str, f: FrozenMix, mut r: DeliveryReceipt, index: u64, bwf: bool)
+    needs { std.sys.Fs } fails { DeliveryError }
+{
+    let main = delivery_create(std.path.join(dir, delivery_name(index, 0, bwf)))?
+    let dry = delivery_create(std.path.join(dir, delivery_name(index, 1, bwf))) catch { e => {
+        std.sys.close_quiet(move main)
+        fail e
+    } }
+    let room = delivery_create(std.path.join(dir, delivery_name(index, 2, bwf))) catch { e => {
+        std.sys.close_quiet(move dry)
+        std.sys.close_quiet(move main)
+        fail e
+    } }
+    let wrote = try stream_three(f, mut r, index, bwf, main, dry, room)
+    let first = try std.sys.Fs.close(move main)
+    let second = try std.sys.Fs.close(move dry)
+    let third = try std.sys.Fs.close(move room)
+    if wrote is .Err(e) { fail e }
+    if first is .Err(e) { fail deliver_io(e) }
+    if second is .Err(e) { fail deliver_io(e) }
+    if third is .Err(e) { fail deliver_io(e) }
+}

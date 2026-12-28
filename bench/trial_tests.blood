@@ -1,0 +1,145 @@
+namespace bench
+
+priv fn settings(mode: Mode, ordinal: u64) -> Settings {
+    Settings {
+        reference_id: "tap \"R\""
+        candidate_id: "tap C"
+        reference_start: 1
+        candidate_start: 2
+        frames: 2
+        mode
+        seed: std.u64.MAX
+        ordinal
+    }
+}
+
+priv fn pair(mode: Mode, ordinal: u64) -> Trial fails { Error } {
+    let r: [f32; 6] = [99.0, 99.0, 0.5, -0.25, 0.5, -0.25]
+    let c: [f32; 8] = [77.0, 77.0, 66.0, 66.0, -0.25, 0.125, -0.25, 0.125]
+    prepare(move settings(mode, ordinal), r, c)?
+}
+
+test "aligned frame offsets ignore loud handles and preserve relative stereo levels" {
+    let t = pair(.Abx, 1)?
+    let a = [0.0f32; 4]
+    let b = [0.0f32; 4]
+    let x = [0.0f32; 4]
+    assert t.audition(.A, mut a)
+    assert t.audition(.X, mut x)
+    assert t.audition(.B, mut b)
+    let power = 0.0f64
+    for i in 0..4 {
+        assert a[i] == -b[i]
+        assert x[i] == (if x[0] == a[0] { a[i] } else { b[i] })
+        power += a[i].to_f64() * a[i].to_f64()
+    }
+    assert a[0] == -2.0 * a[1]
+    assert (std.f64.sqrt(power / 4.0) - 0.1).abs() < 1.0e-7
+    let vote = if a[0] == x[0] { Choice.A } else { Choice.B }
+    let .Some(r) = t.decide(vote) else { assert false }
+    assert r.correct == .Some(true)
+    assert r.reference_is_a == (a[0] > 0.0)
+    assert r.reference_gain * 2.0 == r.candidate_gain
+    assert r.order == "AXB" && r.preferred_id is .None
+    let saved = std.json.decode<Record>(r.to_json())?
+    assert saved.seed == "18446744073709551615"
+    assert saved.reference_id == "tap \"R\""
+    assert saved.reference_start == 1 && saved.candidate_start == 2
+    assert saved.reference_gain == r.reference_gain && saved.order == r.order
+}
+
+test "both assignment bits vary across trials and each assignment replays exactly" {
+    let seen = [false; 4]
+    for n in 0..32 {
+        let first = pair(.Abx, n)?
+        let again = pair(.Abx, n)?
+        let a = [0.0f32; 4]
+        let x = [0.0f32; 4]
+        let scratch = [0.0f32; 4]
+        assert first.audition(.A, mut a) && first.audition(.B, mut scratch) && first.audition(.X, mut x)
+        assert again.audition(.A, mut scratch) && scratch[0] == a[0]
+        assert again.audition(.B, mut scratch)
+        assert again.audition(.X, mut scratch) && scratch[0] == x[0]
+        let wrong = if a[0] == x[0] { Choice.B } else { Choice.A }
+        let .Some(r) = first.decide(wrong) else { assert false }
+        let .Some(copy) = again.decide(wrong) else { assert false }
+        assert r.correct == .Some(false) && r.to_json() == copy.to_json()
+        let i = if r.reference_is_a { 2u64 } else { 0u64 }
+        seen[i + (if r.x_is_a == .Some(true) { 1u64 } else { 0u64 })] = true
+    }
+    for v in seen { assert v }
+}
+
+test "ABX refuses incomplete, tied and repeated decisions without corrupting the log" {
+    let t = pair(.Abx, 3)?
+    let out = [0.0f32; 4]
+    let short = [1.0f32; 3]
+    assert !t.audition(.A, mut short) && short[0] == 1.0
+    assert t.audition(.B, mut out) && t.audition(.A, mut out)
+    assert t.decide(.A) is .None
+    assert t.audition(.X, mut out) && t.audition(.X, mut out)
+    assert t.decide(.Tie) is .None
+    let .Some(r) = t.decide(.A) else { assert false }
+    assert r.order == "BAXX"
+    assert t.decide(.B) is .None && !t.audition(.A, mut out)
+}
+
+test "preference supports ties and decodes an anonymous selection without scoring correctness" {
+    let out = [0.0f32; 4]
+    for n in 0..8 {
+        let t = pair(.Preference, n)?
+        assert !t.audition(.X, mut out)
+        assert t.audition(.B, mut out) && t.audition(.A, mut out)
+        let .Some(r) = t.decide(if n == 0 { Choice.Tie } else { Choice.A }) else { assert false }
+        assert r.correct is .None && r.x_is_a is .None && r.order == "BA"
+        if n == 0 {
+            assert r.preferred_id is .None
+        } else {
+            let expect = if out[0] > 0.0 { "tap \"R\"" } else { "tap C" }
+            assert r.preferred_id == .Some(expect)
+        }
+    }
+}
+
+test "a concentrated peak lowers both gains without clipping or limiting" {
+    let s = settings(.Preference, 2)
+    s.reference_start = 0
+    s.candidate_start = 0
+    s.max_rms = 1.0
+    s.peak_ceiling = 0.5
+    let t = prepare(move s, [2.0f32, 0.0, 0.0, 0.0], [1.0f32; 4])?
+    let out = [0.0f32; 4]
+    assert t.audition(.A, mut out) && t.audition(.B, mut out)
+    let .Some(r) = t.decide(.Tie) else { assert false }
+    assert r.matched_rms == 0.25 && r.reference_gain == 0.25 && r.candidate_gain == 0.25
+}
+
+test "invalid metadata, unaligned channels, overflow, silence and nonfinite PCM are refused" {
+    let v = [0.5f32; 8]
+    let s = settings(.Abx, 1)
+    s.reference_start = std.u64.MAX
+    assert (try prepare(move s, v, v)) is .Err(.BadInterval)
+    let z = settings(.Abx, 2)
+    z.channels = 0
+    assert (try prepare(move z, v, v)) is .Err(.BadSettings)
+    assert (try prepare(move settings(.Abx, 0), v, v[0..7])) is .Err(.BadInterval)
+    assert (try prepare(move settings(.Abx, 0), v, [0.0f32; 8])) is .Err(.TooQuiet)
+    let nan = [std.f32.from_bits(0x7FC00000u32); 8]
+    assert (try prepare(move settings(.Abx, 0), nan, v)) is .Err(.NonFinite)
+}
+
+test "matching never boosts a quiet reference or analyzes the surrounding handles" {
+    let s = settings(.Preference, 1)
+    s.reference_start = 0
+    s.candidate_start = 0
+    s.channels = 1
+    let ref = [0.03125f32, -0.03125, std.f32.from_bits(0x7FC00000u32)]
+    let t = prepare(move s, ref, [0.5f32, -0.5])?
+    let out = [0.0f32; 2]
+    assert t.audition(.A, mut out) && out[0] == ref[0] && out[1] == ref[1]
+    assert t.audition(.B, mut out) && out[0] == ref[0] && out[1] == ref[1]
+    let .Some(r) = t.decide(.Tie) else { assert false }
+    assert r.reference_gain == 1.0 && r.candidate_gain == 0.0625
+    let saved = std.json.decode<Record>(r.to_json())?
+    assert saved.correct is .None && saved.preferred_id is .None
+}

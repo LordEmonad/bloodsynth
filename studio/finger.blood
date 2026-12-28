@@ -1,0 +1,88 @@
+namespace studio
+
+@derive(Copy)
+priv struct Finger {
+    enabled: bool = false
+    active: bool = false
+    blocked: bool = false
+    click: bool = false
+    refresh: bool = false
+    lifted: f64 = -1.0
+}
+
+priv fn finger_lift(mut s: Studio, now: f64) -> bool {
+    if !s.finger.active { return false }
+    s.finger.active = false
+    s.finger.lifted = now
+    if s.captured == .Surface { cancel_capture(mut s, now) }
+    true
+}
+
+priv fn finger_toggle(mut s: Studio, now: f64) {
+    let enable = !s.finger.enabled
+    let _ = finger_lift(mut s, now)
+    s.finger = Finger { enabled: enable }
+    s.notice = if enable { "" } else { "Trackpad off" }
+    s.revision += 1
+}
+
+// Begin only on a fresh, single indirect touch. Losing its identity, a
+// second finger or a scroll ends the stroke until all touches have lifted.
+// Normalized AppKit positions have the same Y direction as the plate.
+priv fn finger_input(mut s: Studio, l: Layout, n: u64, began: bool, same: bool, p: Pair, now: f64) -> bool {
+    if !s.finger.enabled { return false }
+    if n == 0 {
+        s.finger.blocked = false
+        return finger_lift(mut s, now)
+    }
+    if n != 1 || !p.x.is_finite() || !p.y.is_finite() || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 ||
+        (s.finger.active && !same) || s.help || s.g.space {
+        s.finger.blocked = true
+        return finger_lift(mut s, now)
+    }
+    if s.finger.blocked { return false }
+    let x = l.cx + reach(l) * (2.0 * p.x - 1.0)
+    let y = l.cy + l.r * (2.0 * p.y - 1.0)
+    if !s.finger.active {
+        if !began || s.g.contact || s.captured != .None || s.finger.click { return false }
+        s.g.pressure = 0.0
+        if !pointer(mut s.g, l, 1, x, y, s.v.snap) { return false }
+        s.captured = .Surface
+        s.v.hover = .Surface
+        s.finger.active = true
+        s.notice = ""
+    } else {
+        if s.captured != .Surface || !s.g.contact { return finger_lift(mut s, now) }
+        if !pointer(mut s.g, l, 6, x, y, s.v.snap) { return false }
+    }
+    changed(mut s, now)
+    true
+}
+
+// An indirect touch and its synthesized click are one strike. Physical
+// pressure still updates that contact through the normal pressure model.
+priv fn finger_mouse(event: Id, mut s: Studio, l: Layout, at: f64) -> bool needs { Kit } {
+    if !s.finger.enabled { return false }
+    let kind = Kit.event_type(event)
+    if kind == 22 && s.finger.active {
+        s.finger.blocked = true
+        s.finger.refresh = finger_lift(mut s, at)
+        return false
+    }
+    if kind == 1 {
+        if playing_hit(s, l, Kit.location(event)) != .Surface {
+            let _ = finger_lift(mut s, at)
+            return false
+        }
+        let since = at - s.finger.lifted
+        if !s.finger.active && (since < 0.0 || since > 0.09) { return false }
+        s.finger.click = true
+    }
+    if !s.finger.click || (kind != 1 && kind != 6 && kind != 2) { return false }
+    if kind == 2 { s.finger.click = false }
+    if s.finger.active && s.g.contact {
+        s.g.pressure = if kind == 2 { 0.0 } else { force_of(event) }
+        changed(mut s, at)
+    }
+    true
+}

@@ -1,0 +1,119 @@
+namespace studio
+
+test "Studio project restores the instrument, rack, pitch, pattern, source edit, mix, picture, layout and MIDI silently" {
+    provide { std.sys.Host } {
+        let s = initial()
+        s.mode = 2
+        s.rig.grip = 0.61
+        s.looped = true
+        s.sound = true
+        s.take.head = 0.19
+        let w = Workspace {}
+        let d = rackdesk_model()
+        rackdesk_action(mut d, 25)
+        rackdesk_action(mut d, 63)
+        rackdesk_arrow(mut d, 81)
+        d.looped = true
+        d.playing = true
+        let wav = d.wav.clone()
+        d.score = rackdesk_sketch(d)
+        w.desks.rack_state = .Some(move d)
+        let c = cue_model()
+        c.layout = game_layout(c.sheet,c.layout)?
+        c.selected = 1
+        w.desks.session_cues = .Some(move c)
+        let m = MixDesk {}
+        mixdesk_set(mut m,2,[0.25f32, -0.125])
+        m.lanes[2].solo = true
+        m.impulse = [0.3f32, 0.4]
+        w.desks.session_mix = .Some(move m)
+        let a = Cut { total: 48000, end: 12000, cue: 7, dry: [], room: [], extra: [0.125f32,0.2] }
+        a.guide.frames.push(picture.GuideFrame { pts: session.Time { ticks: 0, scale: 24 }, at: 0, end: 2000, pixels: Vec.filled(14400, 7u8) })
+        w.field.cut = .Some(move a)
+        w.field.patch_json = std.json.encode(patch(9))
+        let src = session.Source.take(recipe_input())?
+        src.trim(2,src.frames()-1)?
+        src.pan(0.25)?
+        src.reverse()?
+        let midi = perform_begin(false,0)
+        let _ = perform_input(mut midi,device.MidiEvent { status: 144, a: 63, b: 107, stamp_ns: 40, generation: 0 })
+        perform_end(mut midi,100)
+        w.desks.performance = move midi
+        let .Some(b) = project_bytes(s,w,.Some(move src)) else { assert false; return }
+        let .Some(doc) = project_decode(b.view_of(),"") else { assert false; return }
+        assert !doc.s.sound && !doc.s.armed && doc.s.mode == 2 && doc.s.rig.grip == 0.61 && doc.s.take.head == 0.19
+        let .Some(rack) = doc.work.desks.rack_state else { assert false; return }
+        assert !rack.playing && rack.looped && rack.pitch == 43 && rack.voice == 5 && rack.wav == wav
+        let .Some(track) = doc.audio else { assert false; return }
+        assert track.state().first == 2 && track.state().reversed && track.state().pan == 0.25
+        let .Some(mix) = doc.work.desks.session_mix else { assert false; return }
+        assert mix.lanes[2].solo && mix.lanes[2].audio[1] == -0.125 && mix.impulse.len() == 2
+        let .Some(cut) = doc.work.field.cut else { assert false; return }
+        assert cut.guide.frames[0].pixels[14399] == 7 && cut.cue == 7 && cut.extra.len() == 2 && !cut.rights
+        assert doc.work.desks.performance.events[0].a == 63 && !doc.work.desks.performance.armed
+        let .Some(replayed) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        assert b == replayed
+    }
+}
+
+test "Project checkpoints reject damage, preserve working data, undo, redo, branch and recover from disk" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","bsproject")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let book = StudioBook { recovery: temp.path().clone() }
+        let s = initial()
+        let w = Workspace {}
+        let a = Option<session.Source>.None
+        assert project_checkpoint(mut book,mut s,w,a)
+        assert project_changed(book).is_empty()
+        s.mode = 1
+        assert project_checkpoint(mut book,mut s,w,a)
+        assert !project_changed(book).is_empty()
+        let file = std.path.join(book.recovery,"Studio ${book.pages[0].tag} v1.bloodstudio")
+        let saved = std.sys.Fs.read_regular_bounded_nofollow(file,PROJECT_MAX)?
+        assert project_decode(saved.view_of(),"").is_some()
+        assert project_move(mut book,0,0,mut s,mut w,mut a) && s.mode == 0
+        assert project_move(mut book,0,1,mut s,mut w,mut a) && s.mode == 1
+        assert project_move(mut book,0,0,mut s,mut w,mut a)
+        s.mode = 2
+        assert project_checkpoint(mut book,mut s,w,a)
+        assert book.pages[0].history.len() == 2
+        book.pages[0].history[0][4] = 1
+        assert !project_move(mut book,0,0,mut s,mut w,mut a) && s.mode == 2
+        let raw = saved.view_of()
+        assert project_decode(raw[0..raw.len-1],"").is_none()
+        assert project_decode(raw[0..72],"").is_none()
+        assert project_basename("/Users/test/Kick.bloodstudio") == "Kick"
+    }
+}
+
+test "Project guard rejects malicious paths and out of range controls before rendering" {
+    provide { std.sys.Host } {
+        let names = Vec.new<str>()
+        let sheet = spot_example()
+        sheet.cues[0].body = "../bad.wav"
+        assert !project_leaves(sheet, mut names)
+        let r = project_rack(rackdesk_model())
+        r.pitch = 999
+        assert project_unrack(r).is_none()
+        let d = MixDesk {}
+        let bytes = Vec.new<u8>()
+        let .Some(m) = project_mix(d,mut bytes) else { assert false; return }
+        m.gain[1] = 200.0
+        let offset = 0u64
+        assert project_unmix(m,bytes.view_of(),mut offset).is_none()
+    }
+}
+
+test "All Studio targets fit and are clickable at minimum size and project shortcuts leave recorded gestures alone" {
+    let l = layout(960.0,640.0,false)
+    for i in 1..=22 {
+        let box = tool_box(l,i)
+        assert box.x >= 0.0 && box.x+box.w < l.w && box.y > FOOT && tool_at(l,middle(box)) == i
+    }
+    let s = initial()
+    assert key_input(mut s,28,true,false,0x100000,1.0) && s.document == 10
+    s.document = 0
+    record(mut s,2.0)
+    assert key_input(mut s,26,true,false,0x100000,3.0) && !s.shaping && s.take.recording
+}

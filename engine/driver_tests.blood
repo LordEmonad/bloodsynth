@@ -1,0 +1,145 @@
+namespace engine
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn render_block(mut d: Driver, first: i64, mut pcm: [f32]) {
+    assert d.render(first, mut pcm)
+}
+
+test "headless sample 129 smoke" { assert proof() }
+
+priv fn check_split(block: u64, seed: u64) {
+    let d = Driver.new(-17)
+    let times: [i64; 14] = [-17, -1, 0, 1, 31, 63, 64, 127, 128, 129, 255, 256, 511, 1023]
+    for t in times {
+        assert d.push(Event { at: t, action: .Hit, value: 0.75 }) == .Accepted
+    }
+    let pcm = Vec.filled<f32>(2048, -1.0)
+    let start: i64 = -17
+    let state = seed
+    let heard: u64 = 0
+    while start < 1024 {
+        state = (state * 48271) % 2147483647
+        let step = if seed == 0 { block } else { 1 + state % block }
+        let n = std.num.min(step, (1024 - start).to_u64())
+        let span = pcm.items.slice_mut(0, n * 2)
+        render_block(mut d, start, mut span)
+        for i in 0..n {
+            let at = start + i.to_i64()
+            let hit = heard < 14 && times[heard] == at
+            let expected: f32 = if hit { 0.75 } else { 0.0 }
+            if hit { heard += 1 }
+            assert pcm[i * 2].to_bits() == expected.to_bits()
+            assert pcm[i * 2 + 1].to_bits() == expected.to_bits()
+        }
+        start += n.to_i64()
+    }
+    assert heard == 14 && d.stats().applied == 14
+    assert d.position() == 1024 && d.pending() == 0
+}
+
+test "absolute impulse oracle at all lab sizes and 128 reproducible irregular partitions" {
+    let sizes: [u64; 11] = [1, 31, 63, 64, 65, 127, 128, 129, 257, 512, 1024]
+    for n in sizes { check_split(n, 0) }
+    for seed in 1..=128 { check_split(257, seed) }
+}
+
+test "each split immediately before or after sample 129 owns it exactly once" {
+    for split in 0..=260 {
+        let d = Driver.new(0)
+        assert d.push(Event { at: 129, action: .Hit, value: 1.0 }) == .Accepted
+        let pcm = Vec.filled<f32>(520, 0.5)
+        let first = pcm.items.slice_mut(0, split * 2)
+        render_block(mut d, 0, mut first)
+        let second = pcm.items.slice_mut(split * 2, 520)
+        render_block(mut d, split.to_i64(), mut second)
+        for i in 0..520 {
+            let expected: f32 = if i / 2 == 129 { 1.0 } else { 0.0 }
+            assert pcm[i] == expected
+        }
+        assert d.stats().applied == 1
+    }
+}
+
+test "equal times apply release then gain then attack with stable source and submission order" {
+    let d = Driver.new(0)
+    assert d.push(Event { at: 2, action: .Hold, value: 0.25 }) == .Accepted
+    assert d.push(Event { at: 2, action: .Hold, value: 0.5 }) == .Accepted
+    assert d.push(Event { at: 2, action: .Gain, value: 0.5 }) == .Accepted
+    assert d.push(Event { at: 2, action: .Release }) == .Accepted
+    assert d.push(Event { at: 1, action: .Hold, value: 1.0 }) == .Accepted
+    assert d.push(Event { at: 4, action: .Release }) == .Accepted
+    let pcm: [f32; 10] = [0.0; 10]
+    render_block(mut d, 0, mut pcm)
+    assert pcm[0] == 0.0 && pcm[2] == 1.0 && pcm[4] == 0.25 && pcm[6] == 0.25 && pcm[8] == 0.0
+    // Source order puts +1 and -1 first. Summing in submission order loses the tiny hit.
+    let tiny: f32 = 0.00000001
+    assert d.push(Event { at: 5, action: .Hit, value: 1.0 }) == .Accepted
+    assert d.push(Event { at: 5, action: .Hit, source: 2, value: tiny }) == .Accepted
+    assert d.push(Event { at: 5, action: .Hit, source: 1, value: -1.0 }) == .Accepted
+    assert d.push(Event { at: 5, action: .Gain, value: 1.0 }) == .Accepted
+    render_block(mut d, 5, mut pcm)
+    assert pcm[0] == tiny && pcm[1] == tiny
+}
+
+test "fail silent on invalid output, discontinuity or overflowing endpoint without consuming a hit" {
+    let d = Driver.new(-2)
+    assert d.push(Event { at: -2, action: .Hit, value: 1.0 }) == .Accepted
+    let odd: [f32; 3] = [1.0; 3]
+    let pcm: [f32; 4] = [1.0; 4]
+    assert !d.render(-2, mut odd)
+    assert !d.render(0, mut pcm)
+    for x in odd { assert x == 0.0 }
+    for x in pcm { assert x == 0.0 }
+    assert d.pending() == 1 && d.position() == -2
+    assert d.stats().invalid_blocks == 1 && d.stats().discontinuities == 1
+    render_block(mut d, -2, mut pcm)
+    assert pcm[0] == 1.0
+    let edge = Driver.new(std.i64.MAX - 1)
+    assert !edge.render(std.i64.MAX - 1, mut pcm)
+    assert edge.stats().invalid_blocks == 1 && pcm[0] == 0.0
+    let minimum = Driver.new(std.i64.MIN)
+    render_block(mut minimum, std.i64.MIN, mut pcm)
+    assert minimum.position() == std.i64.MIN + 2
+}
+
+test "malformed and late attacks are counted, a late release cuts the held source now" {
+    let d = Driver.new(0)
+    let hit = Event { at: 0, action: .Hold, value: 0.75 }
+    assert d.push(Event { source: SOURCES, ..hit }) == .Invalid
+    assert d.push(Event { value: std.f32.from_bits(0x7FC00000), ..hit }) == .Invalid
+    assert d.push(Event { value: std.f32.from_bits(0x7F800000), ..hit }) == .Invalid
+    assert d.push(Event { value: -1.001, ..hit }) == .Invalid
+    assert d.push(hit) == .Accepted
+    let pcm: [f32; 256] = [0.0; 256]
+    render_block(mut d, 0, mut pcm)
+    for x in pcm { assert x == 0.75 }
+    assert d.push(hit) == .Late
+    assert d.push(Event { at: -100, action: .Release }) == .LateRelease
+    render_block(mut d, 128, mut pcm)
+    for x in pcm { assert x == 0.0 }
+    assert d.stats().invalid == 4 && d.stats().late == 1 && d.stats().late_releases == 1
+    assert d.stats().applied == 2
+}
+
+test "release reserve exhaustion stops old generation even at a full future queue" {
+    let d = Driver.new(0)
+    for i in 0..NORMAL_CAPACITY {
+        assert d.push(Event { at: i.to_i64(), action: .Hold, value: 0.5 }) == .Accepted
+    }
+    assert d.push(Event { at: 0, action: .Hit }) == .Full
+    for _ in 0..RELEASE_CAPACITY {
+        assert d.push(Event { at: 0, action: .Release }) == .Accepted
+    }
+    assert d.stats().high_water == 80 && d.stats().full == 1
+    assert d.push(Event { at: 0, action: .Release }) == .EmergencyStop
+    assert d.muted() && d.generation() == 1 && d.pending() == 0
+    assert d.stats().emergencies == 1 && d.stats().cancelled == 80
+    assert !d.restart(0, 0)
+    assert d.push(Event { at: 0, action: .Hit, generation: 1 }) == .Muted
+    assert d.restart(1, 0)
+    assert d.push(Event { at: 0, action: .Hit }) == .Stale
+    assert d.stats().stale == 1 && d.stats().muted == 1
+    let pcm: [f32; 256] = [1.0; 256]
+    render_block(mut d, 0, mut pcm)
+    for x in pcm { assert x == 0.0 }
+}

@@ -1,0 +1,98 @@
+namespace studio
+
+priv fn pilot_scene_arrange(mut doc: LoadedStudio, p: PilotStep) -> bool needs { std.sys.Fs } {
+    if !p.text.is_empty() || p.index != 0 { return false }
+    let load = p.op == "arrange.load"
+    let side = if load { p.name } else { p.input }
+    if side != "source" && side != "shape" && !side.is_empty() { return false }
+    let external = side == "source"
+    if external && doc.audio.is_none() { return false }
+    let clip = Vec.new<f32>()
+    if load {
+        if p.input == "clear" {
+            if !p.values.is_empty() || p.value != 0.0 { return false }
+        } else { clip = pilot_scene_clip(doc,p,SHOT_MAX) ?? return false }
+    }
+    if external { return pilot_scene_cut(mut doc.work.source,p,move clip) }
+    pilot_scene_cut(mut doc.work.field,p,move clip)
+}
+
+priv fn pilot_scene_cut(mut m: ShapeMemory, p: PilotStep, move samples: Vec<f32>) -> bool {
+    // Stage edits independently of the guide thumbnails. A rejected request
+    // cannot discard a picture, invalidate an existing delivery or grant rights.
+    let total = 192000u64
+    let start = 0u64
+    let end = total
+    let at = 0u64
+    let cue = 0u64
+    let extra = 0u64
+    let looped = false
+    let motion = Vec.new<Stroke>()
+    if m.cut is .Some(c) {
+        total = c.total
+        start = c.start
+        end = c.end
+        at = c.at
+        cue = c.cue
+        extra = c.extra_cue
+        looped = c.looping
+        motion = c.motion.clone()
+        if p.name == "duration" && !c.guide.frames.is_empty() { return false }
+    }
+    let v = p.values
+    let x = p.value
+    if p.op == "arrange.motion" {
+        if v.len()%2 != 0 || x != 0.0 || !p.name.is_empty() { return false }
+        motion = []
+        for i in 0..(v.len()/2) { motion.push(Stroke { at: v[2*i], gain: v[2*i+1] }) }
+        if !stroke_ok(motion) { return false }
+    } else if p.op == "arrange.range" {
+        if v.len() != 2 || x != 0.0 || !p.name.is_empty() ||
+            !pilot_scene_integer(v[0],0.0,total.to_f64()) || !pilot_scene_integer(v[1],0.0,total.to_f64()) || v[0] >= v[1] { return false }
+        start = v[0].to_u64()
+        end = v[1].to_u64()
+    } else if p.op == "arrange.load" {
+        if !pilot_scene_integer(x,0.0,(total-1).to_f64()) { return false }
+        extra = x.to_u64()
+    } else if p.op == "arrange.set" {
+        if p.name == "duration" {
+            if !v.is_empty() || !pilot_scene_integer(x,1.0,SHOT_MAX.to_f64()) { return false }
+            let full = end == total
+            total = x.to_u64()
+            if full { end = total }
+            if cue >= total || extra >= total || start >= total || end > total { return false }
+            at = std.num.min(at,total-1)
+        } else if p.name == "loop" {
+            if !v.is_empty() || (x != 0.0 && x != 1.0) { return false }
+            looped = x == 1.0
+        } else {
+            if !v.is_empty() && x != 0.0 { return false }
+            let position = if v.is_empty() { x } else { (pilot_scene_frame(p,m) ?? return false).to_f64() }
+            if !pilot_scene_integer(position,0.0,(total-1).to_f64()) { return false }
+            match p.name {
+                "contact" => { cue = position.to_u64() }
+                "extra" => { extra = position.to_u64() }
+                "head" => { at = position.to_u64() }
+                _ => { return false }
+            }
+        }
+    } else { return false }
+    let a = std.mem.replace(mut m.cut,Option<Cut>.None) ?? Cut { total, end, dry: [], room: [] }
+    a.total = total
+    a.start = start
+    a.end = end
+    a.cue = cue
+    a.extra_cue = extra
+    a.at = at
+    a.looping = looped
+    a.motion = move motion
+    if p.op == "arrange.load" { a.extra = move samples }
+    a.saved = ""
+    a.rights = false
+    a.playing = false
+    a.clock.seek()
+    a.pixels = []
+    if m.patch_json.is_empty() { m.patch_json = std.json.encode(patch(9)) }
+    m.cut = .Some(move a)
+    true
+}

@@ -1,0 +1,80 @@
+namespace bloodsynth
+
+test "mix CLI trims source samples, automates signed stereo placements, captures IR and protects the export" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_mix")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let edit = "$base/edit.json"
+        let out = "$base/Mix"
+        let data = audio.Buffer.silent(48000, 900)
+        for i in 0..900 {
+            data.samples[2*i] = if i == 0 { 1.0 } else { 0.25 }
+            data.samples[2*i+1] = -0.125
+        }
+        let response = audio.Buffer.silent(48000, 300)
+        response.samples[2*37] = 1.0
+        response.samples[2*71+1] = 0.5
+        mix_float(base, "direct.wav", data)?
+        mix_float(base, "room.wav", response)?
+        let d = MixEdit { length: 48000, start: -120, clips: [
+            MixRegion { file: "direct.wav", bus: "foley", at: 9, first: 1, length: 500 }
+        ], foley_send: 0.5, impulse: "room.wav", foley_gain: [
+            cinema.Fader { at: 129, db: 0.0 }, cinema.Fader { at: 229, db: -12.0 }
+        ] }
+        std.sys.write_text(edit, std.json.encode(d))?
+        let checked = std.json.decode<MixReceipt>(mix_command(["mix", "check", edit.clone()])?)?
+        assert !std.sys.Fs.exists(out)?
+        let cmd: Vec<str> = ["mix", "print", edit.clone(), out.clone(), "--stems"]
+        let result = mix_command(cmd)?
+        assert result == std.sys.Fs.read_text("$out/report.json")?
+        let r = std.json.decode<MixReceipt>(result)?
+        assert r.start == -120 && r.tail == 299 && r.stems && r.report.audio == checked.report.audio
+        assert r.report.audio.clipped_samples == 0 && r.report.audio.true_peak_dbtp <= -1.6
+        let f = pcm_read("$out/foley.wav")?
+        assert f.frames() == 48299 && f.sample(128).left == 0.0 && f.sample(129).left == 0.25
+        assert (f.sample(179).left - 0.1252968f32).abs() < 0.000001f32
+        assert f.sample(628).right != 0.0 && f.sample(629).right == 0.0
+        let room = pcm_read("$out/room.wav")?
+        assert (room.sample(166).left - 0.125f32).abs() < 0.00001f32
+        assert (room.sample(200).right + 0.03125f32).abs() < 0.00001f32
+        let pass = std.json.decode<cinema.AudioReport>(mix_command(["mix", "meter", "$out/master.wav"])?)?
+        assert pass == r.report.audio
+        assert pcm_read("$out/master-24.wav")?.bits() == 24
+        assert (try mix_command(cmd)) is .Err(.Existing)
+        assert std.sys.Fs.read_text("$out/report.json")? == result
+        assert (try mix_command(["mix", "example"])) is .Ok
+    }
+}
+
+test "mix CLI rejects out-of-range input, invalid curves, unbounded IR and destination aliases" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "bloodsynth_mix_bad")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let edit = "$base/edit.json"
+        let out = "$base/out"
+        let d = MixEdit { start: -100, length: 32, clips: [MixRegion { file: "tick.wav", bus: "foley", at: -99 }] }
+        std.sys.Fs.write("$base/tick.wav", input_wave())?
+        let cmd: Vec<str> = ["mix", "print", edit.clone(), out.clone()]
+        d.clips[0].length = 4
+        std.sys.write_text(edit, std.json.encode(d))?
+        assert (try mix_command(cmd)) is .Err(.Range)
+        d.clips[0].length = 3
+        d.voice_gain = [cinema.Fader { at: 1, db: 0.0 }, cinema.Fader { at: 1, db: 3.0 }]
+        std.sys.write_text(edit, std.json.encode(d))?
+        assert (try mix_command(cmd)) is .Err(.Fader)
+        d.voice_gain = []
+        d.impulse = "long.wav"
+        d.foley_send = 0.5
+        mix_float(base, "long.wav", audio.Buffer.silent(48000, 192001))?
+        std.sys.write_text(edit, std.json.encode(d))?
+        assert (try mix_command(cmd)) is .Err(.Reverb)
+        assert !std.sys.Fs.exists(out)?
+        d.impulse = ""
+        d.foley_send = 0.0
+        std.sys.write_text(edit, std.json.encode(d))?
+        assert (try mix_command(["mix", "print", edit.clone(), "$base/tick.wav"])) is .Err(.Existing)
+        assert std.sys.Fs.read("$base/tick.wav")? == input_wave()
+    }
+}

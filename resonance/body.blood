@@ -1,0 +1,189 @@
+/// Sample-rate resonator bank. One audio owner per Body.
+namespace resonance
+
+@repr(C)
+@derive(Copy)
+priv struct Pole {
+    velocity: f64 = 0.0
+    displacement: f64 = 0.0
+    a: f64 = 0.0
+    b: f64 = 0.0
+    goal_a: f64 = 0.0
+    goal_b: f64 = 0.0
+    weight: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Stereo {
+    pub left: f32
+    pub right: f32
+}
+
+/// Inline storage is intentionally Copy for one std.ffi.MutPtr read and write
+/// per callback. Pass by mutable borrow throughout the render path.
+@repr(C)
+@derive(Copy)
+pub struct Body {
+    priv bank: [Pole; 16]
+    priv receivers: [Receiver; 16]
+    priv rig: Rig = Rig {}
+    priv contact: [f64; 16]
+    priv drag: [f64; 16]
+    priv rate: f64
+    priv slew: f64
+    priv scan_slew: f64
+    priv max_step: f64
+    priv scan_x: f64 = 0.0
+    priv scan_y: f64 = 0.0
+    priv height: f64 = 0.0
+    priv load: f64 = 0.0
+    priv mode: u64 = 3
+    priv tension: f64 = 0.5
+    priv decay: f64 = 0.5
+    priv x: f64 = 0.0
+    priv y: f64 = 0.0
+    priv held: bool = false
+    priv active: bool = false
+    priv pressure: f64 = 0.0
+    priv motion: f64 = 0.0
+}
+
+pub fn Body.new(rate: f64) -> Body {
+    let hz = supported_rate(rate)
+    let body = Body {
+        bank: [Pole {}; 16], receivers: [Receiver {}; 16], rate: hz,
+        contact: [0.0; 16], drag: [0.0; 16],
+        slew: 1.0 - std.f64.exp(-160.0 / hz),
+        scan_slew: 1.0 - std.f64.exp(-540.0 / hz),
+        max_step: 72.0 / hz
+    }
+    body.control(0, 0.5, 0.5)
+    body
+}
+
+priv fn locate(mut body: Body) {
+    for i in 0..PARTIALS {
+        let shape = coupling(body.mode, i, body.x, body.y)
+        body.contact[i] = shape
+        body.drag[i] = (2.7 + 17.0 * shape * shape) / body.rate
+    }
+}
+
+/// Move poles through the open unit disk, preserving displacement and velocity.
+pub fn Body.control(mut body: Body, mode: u64, tension: f64, decay: f64) {
+    let surface = if mode <= 2 { mode } else { 0u64 }
+    let t = normalized(tension, 0.5)
+    let d = normalized(decay, 0.5)
+    if surface == body.mode && t == body.tension && d == body.decay { return }
+    let changed = body.mode != surface
+    if body.held && changed { body.height = relief(surface, body.scan_x, body.scan_y) }
+    body.mode = surface
+    body.tension = t
+    body.decay = d
+    tune(mut body)
+    if changed {
+        aim_pair(mut body)
+        locate(mut body)
+    }
+}
+
+/// Instantaneous velocity impulse. Displacement stays continuous at contact.
+pub fn Body.strike(mut body: Body, x: f64, y: f64, force: f64) {
+    let strength = normalized(force, 0.0)
+    if strength == 0.0 { return }
+    body.active = true
+    for i in 0..PARTIALS {
+        let p = body.bank[i]
+        let shape = coupling(body.mode, i, x, y)
+        let hardness = 1.0 - (1.0 - strength) * (i.to_f64() / 18.0)
+        let kick = 0.37 * strength * hardness * shape * p.weight
+        body.bank[i].velocity = std.num.clamp(p.velocity + kick, -2.0, 2.0)
+    }
+}
+
+pub fn Body.clear(mut body: Body) {
+    body.active = false
+    body.held = false
+    body.pressure = 0.0
+    body.motion = 0.0
+    body.load = 0.0
+    body.scan_x = 0.0
+    body.scan_y = 0.0
+    body.x = 0.0
+    body.y = 0.0
+    body.height = 0.0
+    locate(mut body)
+    for i in 0..PARTIALS {
+        body.receivers[i].mid = body.receivers[i].goal_mid
+        body.receivers[i].side = body.receivers[i].goal_side
+        body.bank[i].a = body.bank[i].goal_a
+        body.bank[i].b = body.bank[i].goal_b
+        body.bank[i].velocity = 0.0
+        body.bank[i].displacement = 0.0
+    }
+}
+
+priv fn output(value: f64) -> f32 {
+    (0.78 * value / std.f64.sqrt(1.0 + value * value)).to_f32()
+}
+
+pub fn Body.frame(mut body: Body) -> Stereo { body.drive(0.0) }
+
+/// Signed sample-rate force applied at the most recent contact point.
+pub fn Body.drive(mut body: Body, input: f64) -> Stereo {
+    let source = coordinate(input)
+    if source != 0.0 { body.active = true }
+    if !body.active { return Stereo { left: 0.0, right: 0.0 } }
+    let target = if body.held { 1.0 + 1.8 * body.load } else { 0.0 }
+    body.pressure += body.slew * (target - body.pressure)
+    if body.pressure < 0.00000001 { body.pressure = 0.0 }
+    let force = friction(mut body) + source * (360.0 / body.rate)
+    let mid = 0.0
+    let side = 0.0
+    let energy = 0.0
+    for i in 0..PARTIALS {
+        let p = body.bank[i]
+        p.a += body.slew * (p.goal_a - p.a)
+        p.b += body.slew * (p.goal_b - p.b)
+        let loss = 1.0 - body.pressure * body.drag[i]
+        let v = p.velocity + body.contact[i] * p.weight * force
+        let d = p.displacement
+        p.velocity = (p.a * v - p.b * d) * loss
+        p.displacement = (p.b * v + p.a * d) * loss
+        let power = p.velocity * p.velocity + p.displacement * p.displacement
+        if power < 1e-32 {
+            p.velocity = 0.0
+            p.displacement = 0.0
+        }
+        energy += power
+        let r = body.receivers[i]
+        r.mid += body.slew * (r.goal_mid - r.mid)
+        r.side += body.slew * (r.goal_side - r.side)
+        mid += p.displacement * r.mid
+        side += p.displacement * r.side
+        body.receivers[i] = r
+        body.bank[i] = p
+    }
+    if energy < 1e-24 && body.motion == 0.0 {
+        body.active = false
+        for i in 0..PARTIALS {
+            body.bank[i].velocity = 0.0
+            body.bank[i].displacement = 0.0
+            body.receivers[i].mid = body.receivers[i].goal_mid
+            body.receivers[i].side = body.receivers[i].goal_side
+            body.bank[i].a = body.bank[i].goal_a
+            body.bank[i].b = body.bank[i].goal_b
+        }
+    }
+    Stereo { left: output(mid - side), right: output(mid + side) }
+}
+
+/// Fill complete interleaved frames. Silence an unpaired trailing scalar.
+pub fn Body.render(mut body: Body, mut pcm: [f32]) {
+    for i in 0..(pcm.len / 2) {
+        let s = body.frame()
+        pcm[2 * i] = s.left
+        pcm[2 * i + 1] = s.right
+    }
+    if pcm.len % 2 != 0 { pcm[pcm.len - 1] = 0.0 }
+}

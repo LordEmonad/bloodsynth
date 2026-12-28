@@ -1,0 +1,83 @@
+namespace studio
+
+priv fn pilot_options(args: Vec<str>, mut r: PilotRequest, mut bounce: bool) -> bool needs { std.sys.Fs } {
+    let i = 5u64
+    while i < args.len() {
+        let opt = args[i]
+        i += 1
+        if opt == "--variants" { r.variants = true; continue }
+        if opt == "--history" { r.share_history = true; continue }
+        if opt == "--bounce" { bounce = true; continue }
+        if i >= args.len() || args[i].trim().is_empty() { return false }
+        let v = args[i]
+        i += 1
+        if opt == "--focus" { r.focus = v.clone() }
+        else if opt == "--lock" { r.locks.push(v.clone()) }
+        else if opt == "--model-id" && r.model.is_empty() { r.model = v.clone() }
+        else if opt == "--provider" && r.provider.is_empty() && (v == "audio" || director_provider(v)) { r.provider = v.clone() }
+        else if opt == "--brief" && r.brief.is_empty() { r.brief = v.clone() }
+        else if opt == "--plan" && r.brief.is_empty() {
+            let file = std.sys.Fs.read_regular_bounded_nofollow(v,MODEL_REPLY_LIMIT) ?? return false
+            r.recipe = file.to_str() ?? return false
+            if r.recipe.is_empty() { return false }
+            r.brief = "Local plan"
+        } else { return false }
+    }
+    !r.brief.is_empty() && (r.provider.is_empty() || r.recipe.is_empty())
+}
+
+priv fn pilot_cleanup_cache(path: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? return false { std.sys.Fs.remove_tree(path) ?? return false }
+    true
+}
+
+priv fn pilot_output(path: str, dest: str, r: PilotRequest, bounce: bool, mut report: PilotReport) -> str
+    needs { std.sys.Fs,std.sys.Env,std.sys.Process,Kit }
+{
+    if dest.is_empty() || dest.ends_with("/") || dest.contains("\0") || (std.sys.Fs.exists(dest) ?? return "Cannot check destination.") { return "Choose a new output directory." }
+    let file = std.sys.Fs.read_regular_bounded_nofollow(path,PROJECT_MAX) ?? return "Cannot read project."
+    let (pid,key) = std.sys.Fs.temp_seed("director")
+    let tmp = std.path.join(std.path.parent(dest) ?? ".",".director-$pid-$key")
+    let error = "Cannot publish proposals to the selected destination."
+    std.sys.Fs.create_dir_mode(tmp,448u32) ?? return error
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let out = "$tmp/Out"
+    std.sys.Fs.create_dir_mode(out,448u32) ?? return error
+    let issue = pilot_make(file.view_of(),out,r,mut report)
+    if !issue.is_empty() { return issue }
+    if !dir_write(out,"Result.json",std.json.encode_pretty(report)) { return error }
+    if !pilot_cleanup_cache("$out/Read") { return error }
+    for i in 0..report.choices.len() {
+        let folder = "$out/${i+1}"
+        if !pilot_cleanup_cache("$folder/Assets") || !pilot_cleanup_cache("$folder/Media") { return error }
+        if bounce && !studio_bounce("$folder/Project.bloodstudio","$folder/Prints") { return "Project bounce failed. No output published." }
+    }
+    std.sys.Fs.create_dir_mode(dest,448u32) ?? return error
+    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(out),std.path.OsPath.from_str(dest))).is_err() {
+        std.sys.Fs.remove(dest) ?? return error
+        return error
+    }
+    ""
+}
+
+pub fn project_director_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio,Kit } fails { std.sys.IoError }
+{
+    if args.len() == 3 && args[2] == "guide" { std.sys.Stdio.write_out("${project_director_guide()}\n")?; return 0 }
+    if args.len() == 4 && args[2] == "inspect" {
+        let .Some(doc) = project_read(args[3],"") else { std.sys.Stdio.eprintln("Cannot read project."); return 1 }
+        std.sys.Stdio.write_out("${pilot_context(doc,false)}\n")?
+        return 0
+    }
+    let request = PilotRequest { brief: "" }
+    let bounce = false
+    if args.len() < 7 || args[2] != "run" || !pilot_options(args,mut request,mut bounce) {
+        std.sys.Stdio.eprintln("Use director project run PROJECT NEW_FOLDER --brief TEXT or --plan FILE. See director --help.")
+        return 2
+    }
+    let report = PilotReport {}
+    let problem = pilot_output(args[3],args[4],request,bounce,mut report)
+    if !problem.is_empty() { std.sys.Stdio.eprintln(problem); return 1 }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    0u8
+}

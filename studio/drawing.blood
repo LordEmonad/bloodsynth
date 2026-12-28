@@ -1,0 +1,123 @@
+namespace studio
+
+// Coordinates are logical AppKit points. Each cached plane paints in window
+// space even when its backing image covers only one small region.
+priv const PAPER: u64 = 0xf6f3e9
+priv const SUB: u64 = 0xafb1ba
+priv const DIM: u64 = 0x8a8d99
+priv const EDGE: u64 = 0x292a2f
+priv const SIDE: u64 = 0x121215
+priv const CANVAS: u64 = 0x0b0b0e
+priv const HOT: u64 = 0xff6445
+priv const WARM: u64 = 0xff916e
+priv const MINT: u64 = 0x8ad7ce
+priv const TAU: f64 = 6.283185307179586
+
+priv fn red(hex: u64) -> f64 { ((hex >> 16) & 255).to_f64() / 255.0 }
+priv fn green(hex: u64) -> f64 { ((hex >> 8) & 255).to_f64() / 255.0 }
+priv fn blue(hex: u64) -> f64 { (hex & 255).to_f64() / 255.0 }
+priv fn dye(c: Id, hex: u64, a: f64) needs { Kit } {
+    Kit.fill(c, red(hex), green(hex), blue(hex), a)
+}
+
+priv fn pen(c: Id, hex: u64, w: f64, a: f64) needs { Kit } {
+    Kit.stroke(c, red(hex), green(hex), blue(hex), a)
+    Kit.line_width(c, w)
+}
+
+priv fn box(c: Id, b: Rect, hex: u64) needs { Kit } {
+    dye(c, hex, 1.0)
+    Kit.rect(c, b)
+}
+
+priv fn dot(c: Id, x: f64, y: f64, r: f64, hex: u64) needs { Kit } {
+    dye(c, hex, 1.0)
+    Kit.disc(c, bounds(x, y, r))
+}
+
+priv fn round_path(c: Id, b: Rect, corner: f64) needs { Kit } {
+    let path = Kit.rounded(b, corner, corner, .None)
+    Kit.add_path(c, path)
+    Kit.free_path(path)
+}
+
+priv fn tile(c: Id, b: Rect, corner: f64, hex: u64) needs { Kit } {
+    dye(c, hex, 1.0)
+    round_path(c, b, corner)
+    Kit.paint(c)
+}
+
+priv fn outline(c: Id, b: Rect, corner: f64, hex: u64, thickness: f64) needs { Kit } {
+    pen(c, hex, thickness, 1.0)
+    round_path(c, b, corner)
+    Kit.draw(c)
+}
+
+priv fn words(value: str, x: f64, y: f64, size: f64, weight: f64, hex: u64, mono: bool, align: u64) needs { Kit } {
+    let attrs = Kit.dictionary(Kit.dictionary_class())
+    let font = if mono { Kit.mono(Kit.font_class(), size, weight) } else { Kit.font(Kit.font_class(), size, weight) }
+    Kit.put(attrs, font, text_id("NSFont"))
+    Kit.put(attrs, color(red(hex), green(hex), blue(hex)), text_id("NSColor"))
+    let s = text_id(value)
+    let span = Kit.measure(s, attrs)
+    let origin = Pair { x: (x - span.x * align.to_f64() * 0.5 + 0.5).floor(), y: (y - span.y * 0.5 + 0.5).floor() }
+    Kit.draw_text(s, origin, attrs)
+}
+
+priv fn title(s: str, x: f64, y: f64, size: f64, hex: u64) needs { Kit } {
+    words(s, x, y, size, 0.34, hex, false, 0)
+}
+
+priv fn type_in(s: str, x: f64, y: f64, size: f64, hex: u64) needs { Kit } {
+    words(s, x, y, size, 0.07, hex, false, 0)
+}
+
+priv fn mono(s: str, x: f64, y: f64, size: f64, hex: u64, align: u64) needs { Kit } {
+    words(s, x, y, size, 0.18, hex, true, align)
+}
+
+priv fn layer_at(b: Rect) -> Id needs { Kit } {
+    let panel = Kit.init_size(Kit.alloc(Kit.image_class()), Pair { x: b.w, y: b.h })
+    Kit.focus(panel)
+    let c = context()
+    Kit.translate(c, -b.x, -b.y)
+    Kit.cap(c, 1)
+    Kit.join(c, 1)
+    panel
+}
+
+priv fn context() -> Id needs { Kit } { Kit.context(Kit.current(Kit.graphics_class())) }
+
+priv fn complete(panel: Id, target: Id, b: Rect) needs { Kit } {
+    Kit.unfocus(panel)
+    Kit.frame(target, b)
+    Kit.set_image(target, panel)
+    Kit.release(panel)
+}
+
+priv fn inset(b: Rect, v: f64) -> Rect {
+    row(b.x + v, b.y + v, b.w - v * 2.0, b.h - v * 2.0)
+}
+
+priv fn middle(b: Rect) -> Pair {
+    Pair { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 }
+}
+
+priv fn accent(mode: u64) -> u64 {
+    if mode == 1 { 0x6ce6da } else if mode == 2 { 0xffb45a } else { HOT }
+}
+
+priv fn shade(mode: u64) -> u64 {
+    if mode == 1 { 0x152726 } else if mode == 2 { 0x302618 } else { 0x301b18 }
+}
+
+priv fn editorial(value: str, x: f64, y: f64, size: f64) needs { Kit } {
+    let attrs = Kit.dictionary(Kit.dictionary_class())
+    let k = Kit.font_class()
+    let font = Kit.named(k, text_id("Baskerville-Italic"), size) ?? Kit.font(k, size, 0.17)
+    Kit.put(attrs, font, text_id("NSFont"))
+    Kit.put(attrs, color(0.99, 0.966, 0.915), text_id("NSColor"))
+    let s = text_id(value)
+    let span = Kit.measure(s, attrs)
+    Kit.draw_text(s, Pair { x, y: (y - span.y * 0.5).floor() }, attrs)
+}

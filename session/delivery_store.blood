@@ -1,0 +1,113 @@
+namespace session
+
+priv fn sync_delivery_dir(root: str) needs { std.sys.Fs } fails { DeliveryError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) catch { e => fail deliver_io(e) }
+}
+
+priv fn stage_delivery(move f: FrozenMix, dir: str, collect: bool, timeline: str, request: str)
+    needs { std.sys.Fs } fails { DeliveryError }
+{
+    let stat = std.sys.Fs.stat(dir) catch { e => fail deliver_io(e) }
+    let r = DeliveryReceipt { version: 1, rate: 48000, frames: f.plan.frames, collected: collect,
+        created: std.time.format_rfc3339(stat.modified), request: request.clone(), timeline: keep_hash(timeline),
+        spans: f.plan.spans.clone(), files: [] }
+    write_asset(std.path.join(dir, "timeline.json"), timeline)?
+    if collect {
+        for i in 0..f.sources.len() {
+            write_asset(std.path.join(dir, f.source_files[i]), f.sources[i].original.view_of())?
+        }
+        for i in 0..f.extras.len() {
+            write_asset(std.path.join(dir, f.edit.extras[i].label), f.extras[i].view_of())?
+        }
+    }
+    for i in 0..r.spans.len() {
+        output_three(dir, f, mut r, i, false)?
+        if f.edit.bwf { output_three(dir, f, mut r, i, true)? }
+    }
+    let report = std.json.encode_pretty(r)
+    if report.len() > DELIVERY_META { fail .Limit }
+    write_asset(std.path.join(dir, "manifest.json"), report)?
+    sync_delivery_dir(dir)?
+}
+
+priv fn latest_delivery(root: str, request: str) -> DeliveryReceipt needs { std.sys.Fs } fails { DeliveryError } {
+    let text = delivery_text(std.path.join(root, "manifest.json")) ?? fail .Exists
+    let receipt = std.json.decode<DeliveryReceipt>(text) ?? fail .Exists
+    if receipt.request != request { fail .Exists }
+    let checked = verify_delivery(root)?
+    sync_delivery_dir(std.path.parent(root) ?? ".") catch { _ => fail .Pending }
+    checked
+}
+
+/// Publish a verified sibling through an exclusively reserved empty directory.
+/// The placeholder never contains a partial Print. A preexisting path, even an
+/// empty directory, is left alone. A matching retry re-verifies the whole result.
+pub fn deliver(d: Delivery, root: str, collect: bool) -> DeliveryReceipt needs { std.sys.Fs } fails { DeliveryError } {
+    deliver_with_budget(d, root, collect, std.u64.MAX)?
+}
+
+pub fn deliver_with_budget(d: Delivery, root: str, collect: bool, media_budget: u64)
+    -> DeliveryReceipt needs { std.sys.Fs } fails { DeliveryError }
+{
+    if root.is_empty() || root.contains("\u{0}") || root.ends_with("/") || root.len() > 3900 { fail .Invalid }
+    let f = delivery_plan(d, collect)?
+    let timeline = std.json.encode_pretty(f.edit)
+    if timeline.len() > DELIVERY_META { fail .Limit }
+    let request = project_key(keep_hash(timeline), collect)
+    if std.sys.Fs.exists(root) catch { e => fail deliver_io(e) } { let _ = move f; return latest_delivery(root, request)? }
+    if f.plan.audio_bytes + (if collect { f.plan.source_bytes } else { 0u64 }) > media_budget { fail .DiskFull }
+    let parent = std.path.parent(root) ?? "."
+    let (pid, nonce) = std.sys.Fs.temp_seed(root)
+    let dir = std.path.join(parent, ".bloodsynth-delivery-$pid-$nonce")
+    std.sys.Fs.create_dir_mode(dir, 448u32) catch { e => fail deliver_io(e) }
+    let pending = true
+    defer { if pending { let _ = try std.sys.Fs.remove_tree(dir) } }
+    stage_delivery(move f, dir, collect, timeline, request)?
+    let verified = verify_delivery(dir)?
+    if verified.request != request { fail .Corrupt }
+    promote_delivery(dir, root)?
+    pending = false
+    sync_delivery_dir(parent) catch { _ => fail .Pending }
+    verified
+}
+
+priv fn promote_delivery(dir: str, root: str) needs { std.sys.Fs } fails { DeliveryError } {
+    std.sys.Fs.create_dir_mode(root, 448u32) catch { e => fail deliver_io(e) }
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(dir), std.path.OsPath.from_str(root)) catch { e => {
+        std.sys.Fs.remove(root) catch { _ => fail .Pending }
+        fail deliver_io(e)
+    } }
+}
+
+/// Produce a bounded audition file from the actual delivered audio. Offset 0
+/// means the first handle sample. A selection may cross any number of parts.
+pub fn delivery_excerpt(root: str, bus: str, first: u64, length: u64)
+    -> Vec<u8> needs { std.sys.Fs } fails { DeliveryError }
+{
+    let stream: u64 = match bus { "master" => 0, "dry" => 1, "room" => 2, _ => fail .Invalid }
+    if length == 0 || length > (PCM_MAX_BYTES - 58) / 8 { fail .Limit }
+    let r = verify_delivery(root)?
+    if first >= r.frames || length > r.frames - first { fail .Range }
+    let out = float_header(48000, length) ?? fail .Limit
+    let cursor: u64 = 0
+    for i in 0..r.spans.len() {
+        let next = cursor + r.spans[i].length
+        let a = std.num.max(first, cursor)
+        let b = std.num.min(first + length, next)
+        if a < b {
+            let slot = i * (r.files.len() / r.spans.len())
+            let fd = reopen_track(root, r, i, slot, stream, false)?
+            defer std.sys.close_quiet(move fd)
+            let at = a
+            while at < b {
+                let count = std.num.min(DELIVERY_BLOCK, b - at)
+                let data = std.sys.Fs.read_exact_at(fd, 58 + (at - cursor) * 8, count * 8) ?? fail .Corrupt
+                out.push_bytes(data.view_of())
+                at += count
+            }
+        }
+        cursor = next
+    }
+    if out.len() != 58 + 8 * length { fail .Corrupt }
+    out
+}

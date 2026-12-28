@@ -1,0 +1,65 @@
+namespace cinema
+
+test "score: each instrument prints a finite isolated excitation with an exact silent lead" {
+    for k in score_instruments() {
+        let f = ScoreFile { schema: 1, frames: 8191, tracks: [ScoreTrack { name: "isolated",
+            instrument: k.clone(), notes: [ScoreNote { at: 127, frames: 4096 }] }] }
+        let result = f.render()?
+        assert result.master.frames() == 8191
+        let peak = 0.0f32
+        for j in 0..result.master.samples.len() {
+            if j < 254 { assert result.master.samples[j] == 0.0 }
+            peak = std.num.max(peak, result.master.samples[j].abs())
+        }
+        assert peak > 0.000001
+    }
+}
+
+test "score: one step exact gain and balance, stem sum, wet tail and no writes before cue" {
+    let f = ScoreFile { schema: 1, frames: 9000, tail: 6001,
+        tracks: [ScoreTrack { name: "Latch", instrument: "rim", grid: ".x", send: 0.9,
+            automation: [ScorePoint { at: 0, pan: -1.0 }, ScorePoint { at: 7000, pan: -1.0 },
+                ScorePoint { at: 7001, gain: 0.0 }] }] }
+    let p = f.validate()?
+    assert p.cues == 1 && p.output_frames == 15001
+    let result = f.render()?
+    let peak = 0.0f32
+    let tail = 0.0f32
+    for j in 0..result.master.samples.len() {
+        let dry = result.stems[0].samples[j]
+        if j < 12000 || j % 2 == 1 || j >= 14002 { assert dry == 0.0 }
+        peak = std.num.max(peak, dry.abs())
+        if j > 18000 { tail = std.num.max(tail, result.room.samples[j].abs()) }
+        assert dry + result.room.samples[j] == result.master.samples[j]
+    }
+    assert peak > 0.000001 && tail > 0.000001
+}
+
+test "score: reject oversized, unknown, off-grid and conflicting cues" {
+    let f = ScoreFile { schema: 1, frames: 8192, tracks: [ScoreTrack { name: "F", instrument: "rim", grid: "x" }] }
+    assert (try f.validate()) is .Ok(_)
+    f.tracks[0].grid = "..x"
+    assert (try f.validate()) is .Err(.Grid)
+    f.tracks[0].grid = "x"
+    f.tracks[0].automation.push(ScorePoint { at: 20 })
+    f.tracks[0].automation.push(ScorePoint { at: 20 })
+    assert (try f.validate()) is .Err(.Automation)
+    f.tracks[0].instrument = "unknown"
+    assert (try f.validate()) is .Err(.Instrument)
+    f.frames = std.u64.MAX
+    assert (try f.validate()) is .Err(.Limit)
+}
+
+test "score: audition has exact frame count, bounded amplitude, deterministic release" {
+    for i in 0..5 {
+        let b = ensemble_one(i, 180.0, 8191, 0.74)
+        assert b is .Some(_)
+        if b is .Some(audio_out) {
+            assert audio_out.frames() == 8191 && audio_out.samples[16381] == 0.0
+            let peak = 0.0f32
+            for v in audio_out.samples { peak = std.num.max(peak, v.abs()) }
+            assert peak > 0.000001 && peak <= 0.79
+        }
+    }
+    assert ensemble_one(5, 180.0, 64, 0.4) is .None
+}

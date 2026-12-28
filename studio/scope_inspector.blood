@@ -1,0 +1,102 @@
+namespace studio
+
+priv fn scope_read(x: f32) -> str { short_number(x.to_f64()) }
+
+priv fn scope_pair(l: Layout, y: f64, label: str, value: str, ink: u64) needs { Kit } {
+    type_in(label, scope_split(l) + 21.0, y, 13.0, SUB)
+    mono(value, l.w - 21.0, y, 12.5, ink, 2)
+}
+
+priv fn scope_inspector(c: Id, l: Layout, s: Scope) needs { Kit } {
+    let x = scope_split(l) + 21.0
+    let edge = l.w - 21.0
+    let w = edge - x
+    let y = l.h - 106.0
+    let dy = std.num.min(36.0, (y - 354.0) / 6.0)
+    let top = y - 93.0
+    let a = s.qa.qa
+    let sec = s.sections[0]
+    if s.tab == 0 {
+        mono("INTEGRATED", x, y, 10.5, SUB, 0)
+        mono("TRUE PEAK", x + 0.55 * w, y, 10.5, SUB, 0)
+        let levels = a.integrated_lufs >= -24.0 && a.integrated_lufs <= -12.0
+        words(scope_read(a.integrated_lufs), x - 1.0, y - 31.0, 28.0, 0.31, if levels { PAPER } else { WARM }, false, 0)
+        words(scope_read(a.true_peak_dbtp), x + w * 0.55, y - 31.0, 28.0, 0.31, if a.true_peak_dbtp > -1.0 { WARM } else { PAPER }, false, 0)
+        mono("LUFS", x, y - 56.0, 11.0, DIM, 0)
+        mono("dBTP", x + 0.55 * w, y - 56.0, 11.0, DIM, 0)
+        box(c, row(x, y - 72.0, w, 1.0), EDGE)
+        scope_pair(l, top, "Loudness range", "${scope_read(a.lra_lu)} LU", PAPER)
+        scope_pair(l, top - dy, "Crest factor", "${scope_read(a.crest_factor_db)} dB", PAPER)
+        scope_pair(l, top - 2.0 * dy, "L / R correlation", "${pct(a.stereo_correlation.to_f64())}", if s.qa.corr_ok { MINT } else { WARM })
+        scope_pair(l, top - 3.0 * dy, "Clipped samples", "${a.clipped_samples}", if a.clipped_samples == 0 { PAPER } else { WARM })
+        scope_pair(l, top - 4.0 * dy, "Click candidates", "${a.click_count}", if s.qa.clicks_ok { PAPER } else { WARM })
+        scope_pair(l, top - 5.0 * dy, "DC  /  Noise floor", if !s.qa.dc_ok { "DC offset" } else if !s.qa.hf_floor_ok { "Step" } else { "Clear" },
+            if s.qa.dc_ok && s.qa.hf_floor_ok { MINT } else { WARM })
+        let edge_text = if s.qa.sof_chop && s.qa.eof_chop { "Both hot" } else if s.qa.sof_chop { "Start hot" } else if s.qa.eof_chop { "End hot" } else { "Clear" }
+        scope_pair(l, top - 6.0 * dy, "File edges", edge_text, if s.qa.edge_ok { MINT } else { WARM })
+    } else if s.tab == 1 {
+        mono("FUNDAMENTAL", x, y, 11.0, WARM, 0)
+        mono(if s.mono_lane == 0 { "LEFT" } else { "RIGHT" }, edge, y, 10.5, DIM, 2)
+        title(if s.f0 > 0.0 { "${short_number(s.f0)} Hz" } else { "No steady pitch" }, x, y - 34.0, 22.0, PAPER)
+        let harmonic = !s.partials.is_empty()
+        mono(if harmonic { "N" } else { "BIN" }, x, y - 65.0, 10.5, SUB, 0)
+        mono("Hz", x + w * 0.43, y - 65.0, 10.5, SUB, 2)
+        mono(if harmonic { "τ  SEC" } else { "dBFS" }, x + w * 0.74, y - 65.0, 10.5, SUB, 2)
+        mono(if harmonic { "R²" } else { "CUR" }, edge, y - 65.0, 10.5, SUB, 2)
+        for i in 0..7 {
+            let pos = top - dy * i.to_f64()
+            if harmonic {
+                if i >= s.partials.len() { break }
+                let p = s.partials[i]
+                mono("${p.harmonic}", x, pos, 12.0, WARM, 0)
+                mono(short_number(p.freq_hz), x + w * 0.43, pos, 12.0, PAPER, 2)
+                mono(scope_time((p.decay_s * 48000.0).to_u64()), x + w * 0.74, pos, 12.0, PAPER, 2)
+                mono(pct(p.r2), edge, pos, 11.5, MINT, 2)
+            } else {
+                if i >= s.peaks.len() { break }
+                let p = s.peaks[i]
+                mono("${p.bin}", x, pos, 12.0, WARM, 0)
+                mono(short_number(p.hz), x + w * 0.43, pos, 12.0, PAPER, 2)
+                mono(scope_read(p.rms_dbfs), x + w * 0.74, pos, 12.0, PAPER, 2)
+            }
+        }
+        if !harmonic && s.peaks.is_empty() { type_in("No peak at this cursor", x, top, 12.0, SUB) }
+    } else {
+        mono("ONSET GRID", x, y, 11.0, WARM, 0)
+        let timing = if s.beats.grid is .Some(grid) { "${short_number(grid.bpm)} BPM" } else { "No steady tempo" }
+        title(timing, x, y - 34.0, 22.0, PAPER)
+        let last = s.beats.onsets_ns.len()
+        scope_pair(l, top + 22.0, "Onsets", "$last", PAPER)
+        let before = "—"
+        let after = "—"
+        for ns in s.beats.onsets_ns {
+            let frame = audio.ns_to_frame(ns, 48000)
+            if frame <= s.at { before = "${scope_time(frame)} s" }
+            else { after = "${scope_time(frame)} s"; break }
+        }
+        scope_pair(l, top - dy, "At or before", before, MINT)
+        scope_pair(l, top - dy * 2.0, "Next onset", after, MINT)
+        box(c, row(x, top - 2.6 * dy, w, 1.0), EDGE)
+        scope_pair(l, top - dy * 3.4, "Loop seam", if s.loop_report.ok { "Clear" } else { "Review" }, if s.loop_report.ok { MINT } else { WARM })
+        scope_pair(l, top - dy * 4.5, "Wrap step", pct(a.seam_delta.to_f64()), PAPER)
+        scope_pair(l, top - dy * 5.6, "Suggested fade", "${s.loop_report.best_xfade_samples} fr", PAPER)
+    }
+    let py = 232.0
+    box(c, row(x, py, w, 1.0), EDGE)
+    mono("SECTION", x, py - 22.0, 10.5, WARM, 0)
+    mono("${scope_time(s.first)} – ${scope_time(s.end)} s", edge, py - 22.0, 10.5, PAPER, 2)
+    scope_pair(l, py - 50.0, "RMS", "${scope_read(sec.rms_dbfs)} dBFS", PAPER)
+    scope_pair(l, py - 74.0, "Peak", "${scope_read(sec.peak_dbfs)} dBFS", PAPER)
+    mono("CHROMA", x, py - 105.0, 10.5, SUB, 0)
+    let names = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"]
+    let best = 0.00001
+    for value in s.chroma { best = std.num.max(best, value.to_f64()) }
+    for i in 0..12 {
+        let power = s.chroma[i].to_f64()
+        let px = x + i.to_f64() * w / 12.0
+        let h = 1.0 + 33.0 * power / best
+        let shade = if power >= best { WARM } else { 0x87534c }
+        tile(c, row(px + 1.0, 76.0, w / 12.0 - 3.0, h), 1.0, shade)
+        mono(names[i], px + w / 24.0, 61.0, 10.0, if power >= best { PAPER } else { SUB }, 1)
+    }
+}

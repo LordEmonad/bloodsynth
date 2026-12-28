@@ -1,0 +1,73 @@
+/// A new pthread owns the same preallocated synthetic output for one block
+/// at a time. Release/acquire passes ownership back to the control thread.
+/// Keep every pthread alive for stack logging, including the framed controls.
+namespace device
+
+priv const PROBE_LIST: u64 = 448
+priv const PROBE_OK: u64 = 480
+priv const PROBE_FRAMED: u64 = 488
+priv const PROBE_DONE: u64 = 496
+
+@c_fn("bloodsynth_replacement_worker", signal_safe)
+pub fn replacement_worker(ctx: Option<std.ffi.MutPtr<u8>>) -> Option<std.ffi.MutPtr<u8>> {
+    worker_checked(ctx)
+}
+
+@c_fn("bloodsynth_worker_checked")
+pub fn worker_checked(ctx: Option<std.ffi.MutPtr<u8>>) -> Option<std.ffi.MutPtr<u8>> {
+    provide { std.Unsafe, Output } {
+        let .Some(c) = ctx else { return .None }
+        let list = c.add(PROBE_LIST)
+        let status = if take_word(c.raw(), PROBE_FRAMED) == 1 {
+            Output.invoke_control(ctx, .None, .None, 0, 128, .Some(list))
+        } else { Output.invoke(ctx, .None, .None, 0, 128, .Some(list)) }
+        put_word(c.raw(), PROBE_OK, if status == 0 && all_silent(list.raw()) { 1 } else { 2 })
+        // The measured call is over. Park the test harness until the snapshot.
+        while take_word(c.raw(), PROBE_DONE) == 0 { let _ = Output.pause(10000u32) }
+        .None
+    }
+}
+
+priv fn cold_threads() -> u8 needs { std.Unsafe, Output, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(ctx) = init_context(48000.0, 128, 2, true) else { return 1 }
+    let .Some(data) = Output.allocate(256, 4) else { Output.release(ctx); return 2 }
+    let threads = Vec.with_capacity<u64>(32)
+    let result = handoff(ctx, data, mut threads)
+    put_word(ctx.raw(), PROBE_DONE, 1)
+    let joined = true
+    for tid in threads { if Output.join(tid, .None) != 0 { joined = false } }
+    // A failed join leaves ownership uncertain. Never free a live slab.
+    if !joined { return 7 }
+    Output.release(data)
+    Output.release(ctx)
+    if result != 0 { return result }
+    std.sys.Stdio.write_out("32 new pthreads (16 production then 16 framed controls), 32 retired strikes, 4096 silent stereo frames at 48000 Hz.\n")?
+    0u8
+}
+
+priv fn handoff(ctx: std.ffi.MutPtr<u8>, data: std.ffi.MutPtr<u8>, mut threads: Vec<u64>) -> u8 needs { std.Unsafe, Output } {
+    let list = ctx.raw() + PROBE_LIST
+    std.ffi.MutPtr.from_raw<u32>(list).write(1)
+    std.ffi.MutPtr.from_raw<Plane>(list + 8).write(Plane { channels: 2, bytes: 1024, data: data.raw() })
+    let h = Live { context: .Some(ctx) }
+    let pixels = std.ffi.MutPtr.from_raw<u32>(data.raw())
+    for i in 0..32 {
+        if i == 16 { put_word(ctx.raw(), PROBE_FRAMED, 1) }
+        for j in 0..256 { pixels.write_at(j, 99) }
+        put_word(ctx.raw(), PROBE_OK, 0)
+        if !h.pulse(0.3, -0.2, 0.66) { return 3 }
+        let tid = 0u64
+        if Output.spawn(mut tid, .None, Output.worker_address().raw(), ctx) != 0 { return 4 }
+        threads.push(tid)
+        for _ in 0..800 {
+            if take_word(ctx.raw(), PROBE_OK) != 0 { break }
+            let _ = Output.pause(500u32)
+        }
+        if take_word(ctx.raw(), PROBE_OK) != 1 { return 5 }
+        if take_word(ctx.raw(), CALLS) != i + 1 || take_word(ctx.raw(), RETIRED) != i + 1 ||
+            take_word(ctx.raw(), ENERGIZED) != 1 || take_word(ctx.raw(), PROBE_OK) != 1 ||
+            take_word(ctx.raw(), FAULT) != 0 { return 6 }
+    }
+    for _ in 0..2 { let _ = Output.pause(750000u32) }
+    0u8
+}

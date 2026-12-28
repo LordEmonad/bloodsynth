@@ -1,0 +1,111 @@
+/// Portable project edits only. The parent stages mutations on a working
+/// document. No operation here accepts a filename or touches an audio port.
+namespace studio
+
+priv fn play_uint(x: f64, limit: u64) -> bool {
+    x.is_finite() && x >= 0.0 && x <= limit.to_f64() && x == std.f64.floor(x)
+}
+
+priv fn play_toggle(x: f64) -> bool { x == 0.0 || x == 1.0 }
+
+priv fn pilot_play(mut doc: LoadedStudio, step: PilotStep) -> bool {
+    if !step.value.is_finite() || step.values.len() > 512 { return false }
+    let args = match step.op {
+        "score.clear" | "midi.clear" | "source.undo" => ""
+        "rack.set" | "gesture.path" => "na"
+        "rack.use" | "rack.voice" => "n"
+        "rack.steps" => "t"
+        "rack.step" => "kv"
+        "rack.control" => "nv"
+        "score.grid" => "niat"
+        "score.notes" => "nia"
+        "score.remove" => "k"
+        "score.settings" | "source.trim" | "gesture.controls" | "rig.set" => "a"
+        "gesture.surface" | "gesture.loop" | "source.effect" | "source.pan" | "source.bypass" | "source.reverse" => "v"
+        _ => "ka"
+    }
+    if !timbre_args(step,args) { return false }
+    for x in step.values { if !x.is_finite() { return false } }
+    if step.op.starts_with("rack.") || step.op.starts_with("score.") {
+        return play_rack(mut doc.work.desks, step)
+    }
+    if step.op.starts_with("midi.") { return play_midi(mut doc.work.desks.performance, step) }
+    if step.op.starts_with("source.") { return play_source(mut doc, step) }
+    play_gesture(mut doc.s, step)
+}
+
+priv fn play_gesture(mut s: Studio, step: PilotStep) -> bool {
+    let v = step.values
+    if step.op == "gesture.path" {
+        if v.len() < 8 || v.len() % 4 != 0 { return false }
+        let t = Take { name: if step.name.is_empty() { "Director gesture" } else { step.name.clone() } }
+        for i in 0..(v.len() / 4) {
+            let j = i * 4
+            let k = Knot { at: v[j] / 1000.0, x: v[j+1], y: v[j+2], pressure: v[j+3], down: v[j+3] > 0.0 }
+            t.points.push(k)
+        }
+        // The ordinary gesture reader validates the disc, pressure,
+        // chronology, final lift and maximum duration together.
+        let take = decoded_take(encoded_take(t)) ?? return false
+        adopt_take(mut s, move take, 0.0)
+    } else if step.op == "gesture.surface" {
+        if !play_uint(step.value, 2) { return false }
+        s.mode = step.value.to_u64()
+    } else if step.op == "gesture.controls" {
+        if v.len() != 4 { return false }
+        for x in v { if !unit_dial(x) { return false } }
+        s.v.size = v[0]
+        s.v.tension = v[1]
+        s.v.decay = v[2]
+        s.v.trail = v[3]
+    } else if step.op == "gesture.loop" && play_toggle(step.value) { s.looped = step.value == 1.0 }
+    else if step.op == "rig.set" {
+        if v.len() != 5 || v[0].abs() > 1.0 || v[1].abs() > 1.0 ||
+            !unit_dial(v[2]) || !unit_dial(v[3]) || !unit_dial(v[4]) { return false }
+        s.rig = resonance.Rig { pickup_x: v[0], pickup_y: v[1], grip: v[2], support: v[3], roughness: v[4] }
+        s.material = true
+    } else { return false }
+    true
+}
+
+priv fn play_edit(mut src: session.Source, step: PilotStep) -> bool {
+    let x = step.value
+    if step.op == "source.trim" {
+        let v = step.values
+        if v.len() != 2 || v[0] < 0.0 || v[1] <= v[0] { return false }
+        let scale = src.rate().to_f64() / 1000.0
+        if v[1] * scale > src.frames().to_f64() + 0.5 { return false }
+        return (try src.trim((v[0] * scale + 0.5).to_u64(), (v[1] * scale + 0.5).to_u64())).is_ok()
+    }
+    if step.op == "source.pan" { return (try src.pan(x)).is_ok() }
+    if step.op == "source.bypass" && play_toggle(x) { return (try src.bypass(x == 1.0)).is_ok() }
+    if step.op == "source.reverse" && play_toggle(x) {
+        return src.state().reversed == (x == 1.0) || (try src.reverse()).is_ok()
+    }
+    if step.op == "source.undo" { return src.undo() }
+    false
+}
+
+priv fn play_source(mut doc: LoadedStudio, step: PilotStep) -> bool {
+    if doc.audio.is_none() { return false }
+    if step.op == "source.effect" {
+        if !play_uint(step.value, 6) { return false }
+        doc.work.effect = step.value.to_u64()
+        return true
+    }
+    let saved = std.mem.replace(mut doc.audio, Option<session.Source>.None)
+    let .Some(src) = move saved else { return false }
+    let edited = play_edit(mut src, step)
+    doc.audio = .Some(move src)
+    edited
+}
+
+priv fn pilot_play_guide() -> str {
+    std.text.join([
+    "Play uses ms. Arrays below are values, + means repeat the tuple. Voice name = bowed brass choir bronze drum kick hat open_hat rim clap bass reese glass pluck wood metal bell membrane glass_hit pulse triangle noise metallic_noise.",
+    "rack.set name=voice [pitch24..96,intensity.01..1,length50..3000,bpm45..240,pan,room,loop01]. rack.steps text=16 chars . off o soft x accent, rack.step index0..15 value0..2. rack.control name=pitch/intensity/length/tempo/pan/room/loop value. rack.voice name. rack.use name=sketch/score.",
+    "score.clear resets tracks. score.grid name=kick/hat/open_hat/rim/clap input=trackLabel text=x...x...x...x... optional [repeats,firstStep]. score.notes name=voice input=trackLabel [at,length,midi16..114,velocity0..1]+. New label adds track, existing replaces notes or grid. score.settings [bpm,duration,tail,swing50..75,humanize0..8]. Track index zero-based for score.mix [dB,pan,send,mute01,solo01], score.tone [tight,bright,warm,grit,punch], score.automation [at,gain,pan,send]+, score.remove.",
+    "midi.clear starts over. Append by MIDI channel index1..16, max 120000ms. midi.notes [at,length,key,velocity1..127]+, midi.cc [at,cc,value]+, midi.pressure [at,amount]+, midi.poly [at,key,amount]+, midi.bend [at,0..16383 center8192]+. Use input midi elsewhere to revoice with Shape 1..4 or default subtractive.",
+    "gesture.path optional name [at,x,y,pressure]+ on unit disc, start 0ms, end lifted pressure0 by 30000ms. gesture.surface value0..2. gesture.controls [size,tension,decay,trail]. gesture.loop value01. rig.set [pickupX,pickupY,grip,support,roughness]. source.trim [start,end] absolute ms on embedded audio. source.pan value -1..1, source.reverse or source.bypass value01, source.effect value0..6 original/loop/grains/transient/partials/residual/rebuild, source.undo."
+    ], " ")
+}

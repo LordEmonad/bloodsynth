@@ -1,0 +1,74 @@
+namespace audit
+
+test "reject native build inputs even on another target" {
+    assert manifest_ok("Package { name: \"local\", deps: [Dep { name: \"engine\" }] }")
+    assert !manifest_ok("linux: Link { c_sources: [\"silent.c\"] }")
+    assert !manifest_ok("Dep { name: \"helper\", source: .Path { path: \"../elsewhere\" } }")
+    assert !manifest_ok("ld_flags: [\"-lhidden\"]")
+    assert !manifest_ok("symbols: [\"dl*\"]")
+    assert !manifest_ok("symbols: [\"dl\\x6fpen\"]")
+    assert !allowed_file("Forge.png")
+    assert screenshot_digest("./docs/screens/Forge.png").len() == 64
+    assert screenshot_digest("./docs/screens/Director.png").len() == 64
+    assert screenshot_digest("./fixtures/Forge.png").is_empty()
+    assert screenshot_digest("./docs/screens/extra.png").is_empty()
+    assert !allowed_file("bridge.m")
+    assert !allowed_file("hidden.a")
+    assert !allowed_file("setup.py")
+    assert !allowed_file("libshim.dylib")
+}
+
+test "only listed platform images match direct dependencies" {
+    assert system_link("/usr/lib/libSystem.B.dylib")
+    assert system_link("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit")
+    assert !system_link("/tmp/Local.framework/Versions/A/Local")
+    assert !system_link("@rpath/libother.dylib")
+    assert !system_link("/usr/lib/libSystem.B.dylib.bak")
+}
+
+
+test "static object provenance is restricted to the release cache and SDK" {
+    assert standard_input(2, "")
+    assert standard_input(0, "0x100002980  0x00000540  [  7] _blood$$std.Json_for_Vec")
+    assert !standard_input(0, "[  7] _foreign_std.other")
+    assert release_path("# Path: target/.b2-link-1/out/.blood-link-a/.blood-link-b.tmp.d/studio", "studio")
+    assert !release_path("# Path: /tmp/studio", "studio")
+    assert !release_path("# Path: target/.b2-link-1/out/.blood-link-a/.blood-link-b.tmp.d/audit", "studio")
+    assert standard_member("glue_15.o)") && standard_member("blame.o)")
+    assert !standard_member("fn_64.o)") && !standard_member("const_16.o)")
+    let id = "0123456789abcdef0123456789abcdef"
+    let obj = "/cache/v1/ws/$id/f36/k2-objects/o$id$id.o"
+    assert input_kind(obj, "/cache", "/sdk") == 2
+    assert input_kind("/cache/toolchain/std-archive/libblood_std-$id$id.a(fn_12.o)", "/cache", "/sdk") == 3
+    assert input_kind("/cache/toolchain/std-archive/libblood_std-$id$id.a(hidden.o)", "/cache", "/sdk") == 0
+    assert input_kind("/sdk/usr/lib/libSystem.tbd", "/cache", "/sdk") == 4
+    assert input_kind("/tmp/private.a(alpha.o)", "/cache", "/sdk") == 0
+    assert input_kind("/cache/v1/ws/$id/f36/k2-objects/extra.o", "/cache", "/sdk") == 0
+    assert input_kind("/cache/toolchain/std-archive/libextra.a(fn_12.o)", "/cache", "/sdk") == 0
+    assert input_kind("/sdk/usr/lib/../../tmp/shim.tbd", "/cache", "/sdk") == 0
+    assert input_kind("/sdk/usr/lib/other.a(native.o)", "/cache", "/sdk") == 0
+}
+
+test "resolved dependencies cannot substitute external sources or native objects" {
+    let item = Info { ok: true, name: "device", source: Location { kind: "workspace", path: "device" },
+        deps: ["engine"], test_only: false, ffi_summary: .Some("ffi (0 c_sources, 0 libs)") }
+    assert valid_source(item, "device")
+    item.ffi_summary = .Some("ffi (1 c_sources, 0 libs)")
+    assert !valid_source(item, "device")
+    item.ffi_summary = .None
+    assert !valid_source(item, "device")
+    item.ffi_summary = .Some("ffi (0 c_sources, 0 libs)")
+    item.source.path = "../device"
+    assert !valid_source(item, "device")
+    item.source.path = "device"
+    item.deps.push("unexpected")
+    assert !valid_source(item, "device")
+}
+
+test "only pinned audio directories may select predefined Blood batches" {
+    let ok = "include: [\"pkg/audio/core/*.blood\"]"
+    assert manifest_ok(approved_batches("./pkg/audio", ok))
+    assert !manifest_ok(approved_batches("./studio", ok))
+    assert !manifest_ok(approved_batches("./pkg/audio", "include: [\"pkg/audio/core/*.m\"]"))
+    assert !manifest_ok(approved_batches("./pkg/audio/sfx", "include: [\"pkg/audio/sfx/*.blood\"] c_sources: []"))
+}

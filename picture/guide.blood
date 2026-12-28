@@ -1,0 +1,305 @@
+/// Bounded review proxies. Keep native PTS alongside signed session samples.
+/// The caller can discard a retired guide after a seek or generation change.
+namespace picture
+
+priv const GUIDE_LIMIT: u64 = 7200
+priv const GW: u64 = 160
+priv const GH: u64 = 90
+
+pub struct GuideFrame {
+    pub pts: session.Time
+    pub at: i64
+    pub end: i64
+    pub pixels: Vec<u8>
+}
+
+pub struct Guide {
+    pub width: u64 = GW
+    pub height: u64 = GH
+    pub frames: Vec<GuideFrame> = []
+}
+
+priv fn upper(g: Guide, sample_at: i64) -> u64 {
+    let lo = 0u64
+    let hi = g.frames.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if g.frames[mid].at <= sample_at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Guide.at(g: Guide, position: i64) -> Option<u64> {
+    let n = upper(g, position)
+    if n == 0 || g.frames[n - 1].end <= position { return .None }
+    .Some(n - 1)
+}
+
+// First exposure whose start is at least position. Avoid subtracting from a
+// signed timestamp when stepping backward across the first visible frame.
+priv fn lower(g: Guide, position: i64) -> u64 {
+    let i = upper(g, position)
+    if i > 0 && g.frames[i-1].at == position { i - 1 } else { i }
+}
+
+pub fn Guide.step(g: Guide, position: i64, forward: bool) -> Option<i64> {
+    if forward {
+        let next = upper(g, position)
+        if next < g.frames.len() { return .Some(g.frames[next].at) }
+    } else {
+        let next = lower(g, position)
+        if next > 0 { return .Some(g.frames[next-1].at) }
+    }
+    .None
+}
+
+
+@derive(Copy, std.Json)
+pub struct Display {
+    pub frame: Option<u64>
+    pub offset: i64
+    pub dropped: u64
+}
+
+@derive(Copy)
+pub struct GuideClock {
+    pub dropped: u64 = 0
+    priv last: Option<i64> = .None
+    priv first: Option<u64> = .None
+}
+
+pub fn GuideClock.new() -> GuideClock { GuideClock {} }
+
+pub fn GuideClock.seek(mut c: GuideClock) { c.last = .None; c.first = .None }
+
+priv fn missed(mut c: GuideClock, count: u64) {
+    c.dropped = c.dropped.checked_add(count) ?? std.u64.MAX
+}
+
+// Mark the first exposure owed when playback begins before the first UI tick.
+// A partial exposure already in progress is owed once too.
+pub fn GuideClock.begin(mut c: GuideClock, g: Guide, at: i64) {
+    c.last = .None
+    c.first = .Some(g.at(at) ?? upper(g, at))
+}
+
+/// Account for the unpresented tail, complete intervening loops, then the
+/// next pass's prefix on the next offer. A gap contributes no phantom frame.
+pub fn GuideClock.wrap(mut c: GuideClock, g: Guide, at: i64, end: i64, count: u64) {
+    if count == 0 { return }
+    if end <= at { c.seek(); return }
+    let start = g.at(at) ?? upper(g, at)
+    let stop = lower(g, end)
+    let left = c.first ?? start
+    if c.last is .Some(last) && last >= at { left = upper(g, last) }
+    if left < stop { missed(mut c, stop - left) }
+    if stop > start { missed(mut c, (stop - start).checked_mul(count - 1) ?? std.u64.MAX) }
+    c.begin(g, at)
+}
+
+/// A late display tick may skip presentations, never audio. Backward
+/// movement resets the counting interval. Explicit forward seeks call seek.
+pub fn GuideClock.present(mut c: GuideClock, g: Guide, position: i64) -> Display {
+    let frame = g.at(position)
+    let offset = if frame is .Some(i) { position - g.frames[i].at } else { 0i64 }
+    let limit = upper(g, position)
+    let left = c.first ?? limit
+    if c.last is .Some(prior) && position > prior { left = upper(g, prior) }
+    if left < limit { missed(mut c, limit - left - (if frame.is_some() { 1u64 } else { 0u64 })) }
+    c.last = .Some(position)
+    c.first = .None
+    Display { frame, offset, dropped: c.dropped }
+}
+
+
+@repr(C)
+@derive(Copy)
+priv struct RasterRect { x: f64, y: f64, w: f64, h: f64 }
+
+pub extern service GuideMedia {
+    priv fn add_stamp(move a: Stamp, move b: Stamp) -> Stamp = "CMTimeAdd"
+    priv fn gray() -> u64 = "CGColorSpaceCreateDeviceGray"
+    priv fn raster(data: u64, w: u64, h: u64, depth: u64, stride: u64, color: u64, bits: u32) -> u64 = "CGBitmapContextCreate"
+    priv fn draw(context: u64, move rect: RasterRect, image: u64) = "CGContextDrawImage"
+    priv fn data(context: u64) -> Option<std.ffi.Ptr<u8>> = "CGBitmapContextGetData"
+}
+
+priv fn stamp_time(t: Stamp) -> session.Time fails { Error } {
+    if (t.flags != 1 && t.flags != 3) || t.epoch != 0 || t.scale <= 0 { fail .Time }
+    session.Time { ticks: t.value, scale: t.scale.to_u32() }
+}
+
+priv fn stamp_sample(t: Stamp) -> i64 fails { Error } {
+    let time = stamp_time(t)?
+    time.samples() ?? fail .Overflow
+}
+
+priv fn letterbox(w: u64, h: u64) -> RasterRect {
+    let scale = std.num.min(GW.to_f64() / w.to_f64(), GH.to_f64() / h.to_f64())
+    let width = std.num.max(1.0, std.f64.round(scale * w.to_f64()))
+    let height = std.num.max(1.0, std.f64.round(scale * h.to_f64()))
+    RasterRect { x: std.f64.floor((GW.to_f64() - width) / 2.0), y: std.f64.floor((GH.to_f64() - height) / 2.0),
+        w: width, h: height }
+}
+
+priv fn proxy_plane(image: Ref) -> Vec<u8> needs { Reader, std.Unsafe } fails { Error } {
+    let w = Reader.width(image)
+    let h = Reader.height(image)
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > 16777216 || Reader.kind(image) != YUV420 { fail .Raster }
+    if Reader.lock(image, 1) != 0 { fail .System }
+    defer { let _ = Reader.unlock(image, 1) }
+    let stride = Reader.stride(image, 0)
+    let .Some(src) = Reader.base(image, 0) else { fail .Raster }
+    if stride < w || stride > 65536 { fail .Raster }
+    let box = letterbox(w, h)
+    let width = box.w.to_u64()
+    let height = box.h.to_u64()
+    let pixels = Vec.filled<u8>(GW * GH, 0)
+    for y in 0..height {
+        let row = ((2 * y + 1) * h / (2 * height)) * stride
+        let base = (box.y.to_u64() + y) * GW + box.x.to_u64()
+        for x in 0..width {
+            let gray = src.read_at(row + (2 * x + 1) * w / (2 * width)).to_u64()
+            pixels[base + x] = ((std.num.clamp(gray, 16u64, 235u64) - 16) * 255 / 219).to_u8()
+        }
+    }
+    pixels
+}
+
+priv fn video_frame(packet: Ref) -> GuideFrame needs { Reader, GuideMedia, Media, std.Unsafe } fails { Error } {
+    defer Media.release(packet.raw)
+    let when = Reader.pts(packet)
+    let pts = stamp_time(when)?
+    let at = stamp_sample(when)?
+    let duration = Reader.duration(packet)
+    let end = if duration.flags == 0 || ((duration.flags == 1 || duration.flags == 3) && duration.value == 0) { std.i64.MIN } else { stamp_sample(GuideMedia.add_stamp(when, duration))? }
+    if end != std.i64.MIN && end <= at { fail .Duration }
+    let .Some(image) = Reader.pixels(packet) else { fail .Raster }
+    GuideFrame { pts, at, end, pixels: proxy_plane(image)? }
+}
+
+priv fn finish_guide(mut g: Guide, stop: i64, cancel: Atomic<bool>) fails { Error } {
+    if g.frames.is_empty() { fail .Empty }
+    g.frames.sort_by { a, b => a.at.cmp(b.at) }
+    for i in 0..g.frames.len() {
+        if cancel.load(.Acquire) { fail .Cancelled }
+        let limit = if i + 1 < g.frames.len() { g.frames[i + 1].at } else { stop }
+        if g.frames[i].end == std.i64.MIN { g.frames[i].end = limit }
+        if g.frames[i].at == limit { fail .Duplicate }
+        if g.frames[i].end > limit { fail .Overlap }
+        if g.frames[i].end <= g.frames[i].at { fail .Duration }
+        let _ = g.frames[i].end.checked_sub(g.frames[i].at) ?? fail .Overflow
+    }
+}
+
+priv fn movie_guide(path: str, cancel: Atomic<bool>, stop_after: u64) -> Guide
+    needs { Reader, GuideMedia, Media, std.Unsafe } fails { Error }
+{
+    if cancel.load(.Acquire) { fail .Cancelled }
+    let pool = Reader.pool()
+    defer Reader.drain(pool)
+    let url = file_url(path)?
+    let .Some(asset) = Reader.asset(Reader.assets(), url, 0) else { fail .Asset }
+    let .Some(track) = Reader.first(Reader.tracks(asset, Reader.string(Reader.strings(), c"vide"))) else { fail .Track }
+    let range = Reader.bounds(track)
+    let stop = stamp_sample(GuideMedia.add_stamp(range.start, range.duration))?
+    let .Some(desc) = Reader.first(Reader.formats(track)) else { fail .Description }
+    let size = Media.dimensions(desc.raw)
+    if size.width <= 0 || size.height <= 0 || size.width > 8192 || size.height > 8192 ||
+        size.width * size.height > 16777216 || Media.subtype(desc.raw) != 0x61766331 { fail .Metadata }
+    let .Some(reader) = Reader.reader(Reader.readers(), asset, 0) else { fail .System }
+    let key = Reader.string(Reader.strings(), c"PixelFormatType")
+    let settings = Reader.settings(Reader.dictionaries(), Reader.number(Reader.numbers(), YUV420), key)
+    let .Some(output) = Reader.output(Reader.outputs(), track, settings) else { fail .Output }
+    if !Reader.accepts(reader, output) { fail .Output }
+    Reader.add(reader, output)
+    if !Reader.start(reader) { fail .StartRead }
+    defer { if Reader.status(reader) == 1 { Reader.cancel(reader) } }
+    let guide = Guide {}
+    while !cancel.load(.Acquire) {
+        let .Some(packet) = Reader.next(output) else { break }
+        let frame = video_frame(packet)?
+        if guide.frames.len() >= GUIDE_LIMIT { fail .Limit }
+        guide.frames.push(move frame)
+        if guide.frames.len() == stop_after { cancel.store(true, .Release) }
+    }
+    if cancel.load(.Acquire) { fail .Cancelled }
+    if Reader.status(reader) != 2 { fail .EndRead }
+    finish_guide(mut guide, stop, cancel)?
+    move guide
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PngExposure { file: str, at: i64, duration: i64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PngGuide { scale: u32, frames: Vec<PngExposure> }
+
+priv fn frame_bytes(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let info = std.sys.Fs.stat(path) ?? fail .Asset
+    if info.kind != .File || info.len > max { fail .Limit }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail .Asset
+    defer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .Asset
+    if stat.kind != .File || stat.file_id() != info.file_id() { fail .Asset }
+    std.sys.Fs.read_exact_at(fd, 0, info.len) ?? fail .Asset
+}
+
+priv fn still_plane(bytes: [u8]) -> Vec<u8> needs { Media, GuideMedia, std.Unsafe } fails { Error } {
+    let size = png_bounds(bytes)?
+    let data = Media.data(0, bytes, bytes.len.to_i64())
+    if data == 0 { fail .System }
+    defer Media.release(data)
+    let source = Media.source(data, 0)
+    if source == 0 { fail .InvalidImage }
+    defer Media.release(source)
+    if Media.count(source) != 1 { fail .InvalidImage }
+    let image = Media.image(source, 0, 0)
+    if image == 0 { fail .InvalidImage }
+    defer Media.release(image)
+    let color = GuideMedia.gray()
+    if color == 0 { fail .System }
+    defer Media.release(color)
+    let ctx = GuideMedia.raster(0, GW, GH, 8, GW, color, 0)
+    if ctx == 0 { fail .System }
+    defer Media.release(ctx)
+    GuideMedia.draw(ctx, letterbox(size.width.to_u64(), size.height.to_u64()), image)
+    if Media.status(source, 0) != 0 { fail .InvalidImage }
+    let .Some(src) = GuideMedia.data(ctx) else { fail .InvalidImage }
+    let pixels = Vec.with_capacity<u8>(GW * GH)
+    for i in 0..(GW * GH) { pixels.push(src.read_at(i)) }
+    pixels
+}
+
+priv fn png_guide(path: str, cancel: Atomic<bool>) -> Guide
+    needs { std.sys.Fs, GuideMedia, Media, std.Unsafe } fails { Error }
+{
+    let text = frame_bytes(path, 1048576)?.to_str() ?? fail .Metadata
+    let list = std.json.decode<PngGuide>(text) ?? fail .Metadata
+    if list.frames.len() > GUIDE_LIMIT { fail .Limit }
+    let dir = std.path.parent(path) ?? "."
+    let g = Guide {}
+    for f in list.frames {
+        if cancel.load(.Acquire) { fail .Cancelled }
+        if f.file.is_empty() || f.file.contains("\u{0}") || f.file.contains("/") || f.file.contains("\\") || f.duration <= 0 { fail .Metadata }
+        let bytes = frame_bytes(std.path.join(dir, f.file), 67108864)?
+        let pts = session.Time { ticks: f.at, scale: list.scale }
+        let at = pts.samples() ?? fail .Time
+        let end = sample(f.at.checked_add(f.duration) ?? fail .Overflow, list.scale.to_i64())?
+        g.frames.push(GuideFrame { pts, at, end, pixels: still_plane(bytes.view_of())? })
+    }
+    finish_guide(mut g, std.i64.MAX, cancel)?
+    move g
+}
+
+pub fn read_guide(path: str, cancel: Atomic<bool>) -> Guide
+    needs { std.sys.Fs, Reader, Media, GuideMedia, std.Unsafe } fails { Error }
+{
+    if cancel.load(.Acquire) { fail .Cancelled }
+    let stat = std.sys.Fs.stat(path) ?? fail .Asset
+    if stat.kind != .File { fail .Asset }
+    if path.ends_with(".json") { return png_guide(path, cancel)? }
+    movie_guide(path, cancel, 0)?
+}

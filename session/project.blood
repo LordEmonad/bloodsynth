@@ -1,0 +1,156 @@
+/// Schema 1. Immutable source identity, printed fallback and an append-only
+/// placement log. A cue holds both its command and the result returned at commit.
+namespace session
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct Layer {
+    pub id: str
+    pub source: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct Instrument {
+    pub id: str
+    pub layers: Vec<Layer>
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Print {
+    pub id: str
+    pub start_sample: i64
+    pub frames: i64
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Take {
+    pub id: str
+    pub instrument_id: str
+    pub lead_samples: i64
+    pub print: Print
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Anchor {
+    pub kind: str
+    pub occurrence_id: str
+    pub time: Time
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Place {
+    pub schema: u32
+    pub operation: str
+    pub request_id: str
+    pub project_id: str
+    pub base_revision: str
+    pub cue_id: str
+    pub take_id: str
+    pub anchor: Anchor
+    pub offset_samples: i64
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Receipt {
+    pub request_id: str
+    pub revision: str
+    pub attack_sample: i64
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Cue {
+    pub request: Place
+    pub receipt: Receipt
+    pub start_sample: i64
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Project {
+    pub schema: u32
+    pub id: str
+    pub base: u64
+    pub occurrence_id: str
+    pub instrument: Instrument
+    pub take: Take
+    pub cues: Vec<Cue>
+}
+
+priv fn valid_id(id: str) -> bool {
+    !id.trim().is_empty() && id.len() <= 128
+}
+
+priv fn header(p: Project) fails { Error } {
+    if p.schema != 1u32 { fail .Unsupported }
+    if !valid_id(p.id) || !valid_id(p.occurrence_id) || !valid_id(p.instrument.id) ||
+        !valid_id(p.take.id) || !valid_id(p.take.print.id) { fail .InvalidId }
+    if p.take.instrument_id != p.instrument.id || p.instrument.layers.is_empty() ||
+        p.take.lead_samples < 0 || p.take.lead_samples >= p.take.print.frames {
+        fail .InvalidProject
+    }
+    let _ = p.take.print.start_sample.checked_add(p.take.print.frames) catch { std.Overflow {} => fail .Range }
+    for i in 0..p.instrument.layers.len() {
+        let layer = p.instrument.layers[i]
+        if !valid_id(layer.id) || !valid_id(layer.source) { fail .InvalidId }
+        for j in 0..i {
+            if p.instrument.layers[j].id == layer.id { fail .InvalidProject }
+        }
+    }
+}
+
+/// G0 accepts identity source maps and absolute sequence anchors. Do not
+/// pretend a trimmed or retimed shot can be resolved without its mapping.
+priv fn resolve(p: Project, cmd: Place, index: u64) -> Cue fails { Error } {
+    if cmd.schema != p.schema || cmd.operation != "placeCue" { fail .Unsupported }
+    if !valid_id(cmd.request_id) || !valid_id(cmd.cue_id) { fail .InvalidId }
+    let current = p.base.checked_add(index) catch { std.Overflow {} => fail .Range }
+    if cmd.project_id != p.id || cmd.base_revision != "r$current" { fail .Conflict }
+    if cmd.take_id != p.take.id { fail .UnknownTake }
+    if cmd.anchor.kind == "source" {
+        if cmd.anchor.occurrence_id != p.occurrence_id { fail .UnknownSource }
+    } else if cmd.anchor.kind != "sequence" || !cmd.anchor.occurrence_id.is_empty() {
+        fail .Unsupported
+    }
+    for i in 0..index {
+        if p.cues[i].request.request_id == cmd.request_id { fail .ReusedRequest }
+        if p.cues[i].request.cue_id == cmd.cue_id { fail .DuplicateCue }
+    }
+    let next = current.checked_add(1) catch { std.Overflow {} => fail .Range }
+    let pos = cmd.anchor.time.samples()?
+    let attack = pos.checked_add(cmd.offset_samples) catch { std.Overflow {} => fail .Range }
+    let start = attack.checked_sub(p.take.lead_samples) catch { std.Overflow {} => fail .Range }
+    let _ = start.checked_add(p.take.print.frames) catch { std.Overflow {} => fail .Range }
+    let receipt = Receipt { request_id: cmd.request_id.clone(), revision: "r$next", attack_sample: attack }
+    Cue { request: cmd.clone(), receipt, start_sample: start }
+}
+
+pub fn Project.validate(p: Project) fails { Error } {
+    header(p)?
+    for i in 0..p.cues.len() {
+        let expected = resolve(p, p.cues[i].request, i)?
+        if expected != p.cues[i] { fail .InvalidProject }
+    }
+}
+
+/// Check the retry ledger before the current revision. A lost acknowledgement
+/// can arrive after newer edits. No mutation takes place until all checks pass.
+pub fn Project.place(mut p: Project, cmd: Place) -> Receipt fails { Error } {
+    p.validate()?
+    for cue in p.cues {
+        if cue.request.request_id == cmd.request_id {
+            if cue.request != cmd { fail .ReusedRequest }
+            return cue.receipt.clone()
+        }
+    }
+    let cue = resolve(p, cmd, p.cues.len())?
+    let receipt = cue.receipt.clone()
+    p.cues.push(move cue)
+    receipt
+}

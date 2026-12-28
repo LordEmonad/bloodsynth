@@ -1,0 +1,81 @@
+namespace resonance
+
+// Half-second synthetic squeal with opposite microphone polarity, a second
+// crossing glide, diffuse friction and a mechanical latch halfway through.
+priv fn squeak(crossing: bool) -> Vec<f32> {
+    let samples = Vec.with_capacity<f32>(48000)
+    for i in 0..24000 {
+        let t = i.to_f64() / 48000.0
+        let tone = 0.14 * std.f64.sin(TURN * (550.0 * t + 800.0 * t * t))
+        if crossing { tone += 0.08 * std.f64.sin(TURN * (1350.0 * t - 800.0 * t * t)) }
+        let latch = if i == 12000 { 0.64 } else { 0.0 }
+        let x = tone + latch + 0.045 * (scatter(233, i) - 0.5)
+        samples.push(x.to_f32())
+        samples.push((-0.5 * x).to_f32())
+    }
+    samples
+}
+
+test "crossing squeals, isolated click and friction yield audible components, tracked pitch and sub -100 dB nulls" {
+    for j in 0..2 {
+        let input = squeak(j == 1)
+        let fit = separate(input, 48000)?
+        let a = fit.solo(.Transient, false)?
+        let b = fit.solo(.Partials, false)?
+        let c = fit.solo(.Residual, false)?
+        let inv = fit.solo(.Partials, true)?
+        let sum = fit.solo(.Rebuild, false)?
+        assert fit.report.left_relative_rms < 1e-5 && fit.report.right_relative_rms < 1e-5
+        assert fit.report.attacks >= 1 && fit.report.attacks < 8
+        assert a[24000] == input[24000] && a[24000] > 0.49
+        let signal = 0.0
+        let partial = 0.0
+        let noise = 0.0
+        let error = 0.0
+        for i in 0..input.len() {
+            assert b[i] == -inv[i]
+            let x = input[i].to_f64()
+            let d = x - (a[i].to_f64() + b[i].to_f64() + c[i].to_f64())
+            assert (x - sum[i].to_f64()).abs() < 1e-6
+            signal += x * x
+            partial += b[i].to_f64() * b[i].to_f64()
+            noise += c[i].to_f64() * c[i].to_f64()
+            error += d * d
+        }
+        assert error < 1e-10 * signal
+        assert partial > 0.66 * signal && noise > 0.002 * signal && noise < 0.20 * signal
+        let matches: u64 = 0
+        let run: u64 = 0
+        let longest: u64 = 0
+        let last = std.u64.MAX
+        for i in 0..fit.points() {
+            let .Some(p) = fit.point(i) else { assert false; return }
+            let expected = 550.0 + 1600.0 * p.frame.to_f64() / 48000.0
+            if (expected - p.hz).abs() < 12.0 && p.amplitude > 0.08 {
+                matches += 1
+                run = if last == p.id { run + 1 } else { 1u64 }
+                longest = std.num.max(longest, run)
+                last = p.id
+            }
+        }
+        assert matches > 64 && longest > 18
+        assert fit.point(fit.points()).is_none()
+    }
+}
+
+test "an inactive microphone is exactly silent in every stem at the file boundaries too" {
+    let input = sample_fixture(1997)
+    for i in 0..1997 { input[2 * i + 1] = 0.0 }
+    let fit = separate(input, 44100)?
+    assert fit.report.right_relative_rms == 0.0
+    let modes: [Treatment; 4] = [.Transient, .Partials, .Residual, .Rebuild]
+    for mode in modes {
+        let output = fit.solo(mode, false)?
+        for i in 0..1997 { assert output[2 * i + 1] == 0.0 }
+    }
+    let empty: [f32; 2] = [0.0; 2]
+    let silent = separate(empty, 8000)?
+    assert silent.points() == 0 && silent.report.attacks == 0
+    assert silent.report.left_relative_rms == 0.0 && silent.report.right_relative_rms == 0.0
+    assert (try silent.solo(.Grains, false)).is_err()
+}

@@ -1,0 +1,67 @@
+namespace session
+
+// Bind replay settings (including the original WAV version) and every retained
+// Print byte to the immutable parent without rereading a source on archive open.
+priv fn link_key(k: Keep, audio: str) -> str {
+    if k.gap || k.source.is_empty() || !k.legacy_project.is_empty() ||
+        (!k.log.starts_with("sample/v1 ") && !k.log.starts_with("shape/v1 ")) { return "" }
+    keep_hash("$audio/${keep_hash(k.log)}")
+}
+
+priv fn require_version(log: str, path: str, length: u64) needs { std.sys.Fs } fails { KeepError } {
+    if log.len() > 131072 { fail .Unsupported }
+    let shape = log.starts_with("shape/v1 ")
+    let skip = if shape { "shape/v1 ".len() } else { "sample/v1 ".len() }
+    let raw = std.bytes.of_str(log)
+    let data = std.json.Cursor.new(raw.view_of()[skip..raw.len()])
+    let src = if shape { data.field("source") ?? fail .Invalid } else { data }
+    let version = src.field("blake3") ?? fail .Invalid
+    let hash = version.as_str() ?? fail .Invalid
+    let file = std.sys.Fs.read_regular_bounded_nofollow(path, length) ?? fail .Missing
+    if file.len() != length || keep_hash(file.view_of()) != hash { fail .InvalidPrint }
+}
+
+/// Reconstruct against the replacement before taking any archive action. The
+/// supplied verifier must validate the recipe version, source hash and full
+/// replay as the studio does. A relink never changes a previous revision.
+pub fn relink_keep(root: str, request_id: str, expected: u64, revision: u64, path: str,
+    verify: Opened -> Verification) -> u64 needs { std.sys.Fs } fails { KeepError }
+{
+    if revision == 0 || revision > expected || !valid_id(request_id) { fail .Invalid }
+    let o = open_keep(root, revision)?
+    if link_key(o.keep, "").is_empty() { fail .Unsupported }
+    let stat = std.sys.Fs.stat(path) ?? fail .Missing
+    if stat.kind != .File || stat.len < 44 || stat.len > PCM_MAX_BYTES { fail .Invalid }
+    o.keep.source = std.sys.Fs.resolve(path) ?? fail .Missing
+    require_version(o.keep.log, o.keep.source, stat.len)?
+    o.missing_source = false
+    if verify(o) != .Verified { fail .InvalidPrint }
+    let after = std.sys.Fs.stat(o.keep.source) ?? fail .Missing
+    if after.file_id() != stat.file_id() || after.len != stat.len || after.modified != stat.modified ||
+        after.changed != stat.changed { fail .Stale }
+    o.keep.request_id = request_id.clone()
+    o.keep.expected = expected
+    let rec = save_record(o.keep, o.wav.view_of())
+    rec.target = revision
+    commit_record(root, move rec, o.wav.view_of(), .None)?
+}
+
+/// A stale stage cannot be committed as the next edit. Recover its complete
+/// audio under a new request without applying stale edits or trusting links.
+pub fn salvage_keep(root: str, request_id: str, expected: u64, leaf: str)
+    -> u64 needs { std.sys.Fs } fails { KeepError }
+{
+    let a = scan_archive(root, 0)?
+    if a.blocked { fail .Corrupt }
+    if !a.report.pending.contains(leaf) { fail .Missing }
+    let (rec, wav, digest) = read_envelope(std.path.join(root, leaf))?
+    if rec.schema != 2 || rec.operation != .Save || rec.target != 0 || rec.first != 0 ||
+        rec.end != 0 || !valid_id(rec.keep.request_id) || !valid_id(request_id) { fail .Unsupported }
+    if rec.keep.expected >= a.report.revision || rec.keep.expected >= expected { fail .Stale }
+    if !leaf.starts_with(".pending-$digest-") || rec.parent != parent_hash(a, rec.keep.expected) { fail .Corrupt }
+    let _ = check_save(rec.keep, wav.view_of())?
+    let name = if rec.keep.name.len() <= 420 { rec.keep.name.clone() } else { "Print" }
+    let k = Keep { request_id: request_id.clone(), expected, name: "Recovered / $name / $digest",
+        start: rec.keep.start, log: "", gap: rec.keep.gap }
+    save_keep(root, k, wav.view_of())?
+}

@@ -1,0 +1,254 @@
+namespace studio
+
+priv fn short_number(x: f64) -> str { "${std.f64.round(x * 10.0).to_i64().to_f64() / 10.0}" }
+
+priv fn pct(x: f64) -> str { "${std.f64.round(x * 100.0).to_i64()}%" }
+
+priv fn lab_button(c: Id, l: Layout, q: Lab, id: u64, text: str, on: bool) needs { Kit } {
+    let b = lab_box(l, id)
+    let m = middle(b)
+    let bright = id == 8 || id == 2
+    let bg = if bright { if q.hover == id { 0xffad8d } else { 0xff7754 } }
+        else if on { 0x462920 } else if q.hover == id { 0x39393f } else { 0x242429 }
+    tile(c, b, 7.0, bg)
+    if on && !bright { outline(c, inset(b, 0.5), 6.5, 0xa25843, 1.0) }
+    let ink = if bright { 0x1a0f0a } else if on { 0xffad89 } else if q.hover == id { PAPER } else { 0xd3d3d8 }
+    words(text, m.x, m.y, if b.h < 32.0 { 11.5 } else { 12.5 }, if bright { 0.41 } else { 0.23 }, ink, false, 1)
+}
+
+priv fn lab_map(c: Id, l: Layout, q: Lab) needs { Kit } {
+    let wave = lab_box(l, 17)
+    let map = lab_box(l, 18)
+    let v = q.p.draft.fx
+    tile(c, wave, 6.0, 0x19191e)
+    let a = wave.x + wave.w * q.p.first
+    let b = wave.x + wave.w * q.p.end
+    if q.p.punch {
+        dye(c, HOT, 0.12)
+        Kit.rect(c, row(a, wave.y, b - a, wave.h))
+    }
+    let y = middle(wave).y
+    for i in 0..760 {
+        let x = wave.x + wave.w * i.to_f64() / 760.0
+        let h = std.num.max(0.48, wave.h * q.trace[i] * 0.455)
+        let hit = !q.p.punch || (x >= a && x < b)
+        pen(c, if hit { 0xff926e } else { 0x646573 }, std.num.max(0.8, wave.w / 760.0), 0.95)
+        segment(c, x, y - h, x, y + h)
+    }
+    if q.p.punch {
+        for x in [a, b] { box(c, row(x - 0.5, wave.y, 1.0, wave.h), WARM) }
+    }
+    if !q.p.stroke.is_empty() {
+        pen(c, MINT, 2.0, 1.0)
+        Kit.start(c, wave.x, wave.y + q.p.stroke[0].gain * wave.h)
+        for p in q.p.stroke { Kit.line(c, wave.x + wave.w * p.at, wave.y + wave.h * p.gain) }
+        Kit.line(c, wave.x + wave.w, wave.y + wave.h * q.p.stroke[q.p.stroke.len() - 1].gain)
+        Kit.draw(c)
+    }
+    box(c, map, 0x0d0c12)
+    let w = map.w / resonance.COLUMNS.to_f64()
+    let h = map.h / resonance.BANDS.to_f64()
+    for j in 0..resonance.COLUMNS {
+        for i in 0..resonance.BANDS {
+            let v0 = q.bands[j * resonance.BANDS + i]
+            if v0 <= 0.0 { continue }
+            let r = std.num.min(1.0, 0.05 + 1.38 * v0 * v0)
+            let g = 0.048 + 0.12 * v0 + 0.75 * v0 * v0 * v0
+            let blue0 = 0.075 + 0.27 * std.f64.sin(4.0 * v0) + 0.54 * v0 * v0 * v0
+            Kit.fill(c, r, g, blue0, 1.0)
+            Kit.rect(c, row(map.x + w * j.to_f64(), map.y + h * i.to_f64(), w + 0.4, h + 0.4))
+        }
+    }
+    for hz in [100u64, 500, 2000, 8000] {
+        let y0 = map.y + map.h * std.f64.ln(hz.to_f64() / 80.0) / std.f64.ln(200.0)
+        pen(c, PAPER, 0.5, 0.22)
+        segment(c, map.x, y0, map.x + map.w, y0)
+        mono("$hz", map.x + 7.0, y0 + 6.0, 9.0, SUB, 0)
+    }
+    let center = map.y + map.h * std.f64.ln(v.frequency / 80.0) / std.f64.ln(200.0)
+    let handle = map.x + map.w * (v.mask + 1.0) * 0.5
+    let tint = if (q.p.draft.bypass & 1) == 0 { MINT } else { SUB }
+    dye(c, tint, 0.08 + 0.12 * v.mask.abs())
+    Kit.rect(c, row(map.x, center - 4.0, map.w, 8.0))
+    pen(c, tint, 1.2, 0.9)
+    segment(c, map.x, center, map.x + map.w, center)
+    dot(c, handle, center, 6.0, tint)
+    dot(c, handle, center, 3.0, 0x13171c)
+    let tag = row(map.x + map.w - 151.0, map.y + map.h - 31.0, 144.0, 24.0)
+    tile(c, tag, 6.0, 0x172426)
+    mono("${std.f64.round(v.frequency).to_u64()} Hz   /   ${pct(v.mask)}", middle(tag).x, middle(tag).y, 10.5, tint, 1)
+    if q.deck.active() {
+        let head = wave.x + q.listen.progress * wave.w
+        box(c, row(head, map.y, 1.2, wave.y + wave.h - map.y), PAPER)
+    }
+}
+
+priv fn lab_macros(c: Id, l: Layout, q: Lab) needs { Kit } {
+    let x = l.w - 233.0
+    let t = q.p.draft
+    mono("PERFORMANCE", x, l.h - 105.0, 10.5, WARM, 0)
+    mono("01 — 06", l.w - 22.0, l.h - 105.0, 10.0, DIM, 2)
+    for i in 0..12 {
+        let r = lab_box(l, 40 + i)
+        let v = dial(t, macro_index(q.p, i))
+        let on = (if q.fx_focus { i == 6 + q.fx_slot } else { i == q.select }) || q.hover == 40 + i
+        let ink = if on { WARM } else if i >= 6 { MINT } else { 0xd7d5da }
+        if i < 6 {
+            let m = q.p.controls[i]
+            let y = r.y + 8.0
+            let txt = r.y + r.h * 0.66
+            words(m.name, r.x, txt, 13.5, 0.24, if on { WARM } else { PAPER }, false, 0)
+            if m.cc < 128 { mono("CC ${m.cc}", r.x + 152.0, txt, 10.0, DIM, 2) }
+            let readout = if t.model == 50 && i < 2 {
+                if i == 0 { "${short_number(v * 18.0 - 30.0)} LUFS" } else { "${short_number(2.0 * v - 3.0)} dBTP" }
+            } else if (t.model == 48 || t.model == 44 || t.model == 43) && i == 3 { "${short_number(v * 24.0 - 12.0)} st" }
+            else { pct(v) }
+            mono(readout, r.x + r.w, txt, 11.0, ink, 2)
+            tile(c, row(r.x, y - 1.5, r.w, 3.0), 1.5, 0x39393e)
+            box(c, row(r.x + r.w * std.num.min(m.low, m.high), y - 1.5, r.w * (m.high - m.low).abs(), 3.0), 0x805045)
+            box(c, row(r.x, y - 1.0, r.w * v, 2.0), ink)
+            dot(c, r.x + r.w * v, y, if on { 4.8 } else { 3.4 }, ink)
+        } else {
+            let labels = ["Dyn EQ", "Drive", "Wall", "Room", "Pitch", "Time"]
+            let text = if i == 10 { "${std.f64.round(t.fx.pitch * 10.0).to_i64().to_f64() / 10.0} st" }
+                else if i == 11 { pct(t.fx.stretch) } else { pct(v) }
+            tile(c, r, 6.0, if on { 0x2c292b } else { 0x19191e })
+            mono(labels[i - 6], middle(r).x, r.y + 48.0, 10.5, SUB, 1)
+            words(text, middle(r).x, r.y + 27.0, 13.0, 0.32, PAPER, false, 1)
+            box(c, row(r.x + 9.0, r.y + 9.0, r.w - 18.0, 2.0), EDGE)
+            box(c, row(r.x + 9.0, r.y + 9.0, (r.w - 18.0) * v, 2.0), ink)
+        }
+    }
+    box(c, row(x, 294.0, 211.0, 1.0), EDGE)
+    let m = q.p.controls[q.select]
+    let cc = if m.cc == 128 { "No CC" } else { "CC ${m.cc}" }
+    if !q.editing { title(m.name, x, 275.0, 14.0, PAPER); mono(cc, x + 211.0, 275.0, 11.0, SUB, 2) }
+    lab_button(c, l, q, 22, "Rename", q.editing)
+    lab_button(c, l, q, 23, if q.learn { "Ready" } else { "Learn" }, q.learn)
+    lab_button(c, l, q, 24, "Clear", false)
+    for i in 0..2 {
+        let r = lab_box(l, 25 + i)
+        let v = if i == 0 { m.low } else { m.high }
+        let tag = if i == 0 { "MIN" } else { "MAX" }
+        mono("$tag   ${pct(v)}", middle(r).x, middle(r).y + 3.0, 11.0, SUB, 1)
+        box(c, row(r.x, r.y, r.w, 2.0), EDGE)
+        box(c, row(r.x, r.y, r.w * v, 2.0), MINT)
+    }
+    lab_button(c, l, q, 27, if q.playing { "Keys on" } else { "Enable keys" }, q.playing)
+    lab_button(c, l, q, 28, if q.midi { "MIDI ${q.port + 1}" } else { "MIDI off" }, q.midi)
+    let p = q.desks.performance
+    lab_button(c, l, q, 89, if p.armed { "■ Stop" } else { "● Rec" }, p.armed)
+    lab_button(c, l, q, 90, if p.sync { "Clock" } else { "Free" }, p.sync)
+    lab_button(c, l, q, 91, "⠿ MIDI", p.unsaved)
+}
+
+priv fn shape_hint(q: Lab) -> str {
+    if q.shortcuts { return "Shape shortcuts    ·    Press any key to return" }
+    if q.hover == 89 { return "⌘ R    Record MIDI including pressure, bend and slide    ·    A S D F G H J K play notes" }
+    if q.hover == 90 { return "Free records immediately    ·    Clock follows Start, Continue, tempo and Stop from your MIDI source" }
+    if q.hover == 91 { return "Click or drag MIDI    ·    Hold ⌥ for a WAV of the performance    ·    ⌥ M to audition" }
+    let take = q.desks.performance
+    if take.waiting { return "Armed    ·    Waiting for MIDI Start or Continue" }
+    if take.armed { return "Recording MIDI    /    ${take.channels} events    ·    ⌘ R stops    ·    A S D F G H J K play notes" }
+    if q.hover == 2 { return "Drag the B print into a DAW or Finder    ·    Click to save its WAV" }
+    if q.hover == 84 { return "Cues    ·    Build a layered Foley timeline or spot native contacts    ·    ⌘ 1" }
+    if q.hover == 85 { return "Rack    ·    Play and sequence instruments    ·    ⌘ 2" }
+    if q.hover == 86 { return "Mix    ·    Combine B with dialogue and a bed, then print    ·    ⌘ 3" }
+    if q.hover == 88 { return "Director    ·    Describe a sound, hear the result and refine it    ·    ⌘ 5" }
+    if q.hover == 87 { return "Inspect    ·    Measure B and check peaks, spectrum and timing    ·    ⌘ 4" }
+    if q.hover >= 81 && q.hover <= 83 { return "Browse banks with 7 / 8 / 9    ·    Choose a sound with [ ]    ·    Space previews B" }
+    if q.p.draft.model / 17 != q.bank { return "Select a model from this bank to change B    ·    7 Core    /    8 Foley    /    9 Studio" }
+    if q.hover >= 70 && q.hover < 73 {
+        return "${factory_name(q.p.draft.model, q.hover - 70)}    ·    Load into B    ·    4 / 5 / 6 choose presets"
+    }
+    if q.deck.active() { return "Playing at up to 25% gain    ·    Space stops preview" }
+    if q.learn { return "Move a MIDI control to assign it to ${q.p.controls[q.select].name}. Sustain and slide are reserved." }
+    if q.editing { return "Enter accepts the name    ·    Esc cancels" }
+    if !q.message.is_empty() { return q.message.clone() }
+    if q.hover == 17 { return if q.paint { "Draw gain from left to right    ·    Clear removes the stroke" } else { "Drag across the waveform to punch just that interval. Pin a starting sound first." } }
+    if q.hover == 18 { return "Drag vertically to choose frequency, left to cut or right to boost    ·    Double-click to reset" }
+    if q.hover >= 60 && q.hover <= 64 { return "Click to bypass or re-enable this processor. Adjust its amount below." }
+    if q.hover >= 40 && q.hover < 52 { return "Drag horizontally    ·    Tab selects a macro    ·    Arrow keys adjust    ·    Double-click resets" }
+    if q.hover == 27 { return "Enable live voices    ·    A S D F G H J K play notes    ·    Z X changes octave" }
+    if q.hover == 16 { return "Save a reusable patch, including both versions, mappings and gestures" }
+    if q.hover == 28 { return "Click to cycle through MIDI inputs or disconnect" }
+    if q.hover == 6 { return "Freeze the current print in memory. Editing thaws it automatically." }
+    if q.hover == 9 { return "Audition the difference after both versions pass through their effects" }
+    "Space  Play    ·    7 8 9  Bank    ·    [ ]  Model    ·    4 5 6  Preset    ·    /  Shortcuts    ·    Esc  Back"
+}
+
+priv fn shape_paint(panel: Id, l: Layout, q: Lab) needs { Kit } {
+    let area = row(0.0, 0.0, l.w, l.h)
+    let image = layer_at(area)
+    let c = context()
+    let p = q.p
+    let t = p.draft
+    box(c, area, 0x101013)
+    box(c, row(0.0, 86.0, 172.0, l.h - 165.0), 0x161619)
+    box(c, row(l.w - 252.0, 86.0, 252.0, l.h - 165.0), 0x161619)
+    for y in [86.0f64, l.h - 79.0] { box(c, row(0.0, y, l.w, 1.0), EDGE) }
+    editorial("Shape", 85.0, l.h - 23.0, 27.0)
+    let bank_labels = ["Core", "Foley", "Studio"]
+    for i in 0..3 { lab_button(c, l, q, i + 81, bank_labels[i], q.bank == i) }
+    type_in("A   ${model_name(p.pin.model)}     /     B   ${model_name(t.model)}", 193.0, l.h - 24.0, 13.5, PAPER)
+    let tools = ["Cues", "Rack", "Mix", "Inspect", "Director"]
+    for i in 0..5 { lab_button(c, l, q, i + 84, tools[i], i == 4) }
+    if l.w > 1220.0 { mono(q.label, 539.0, l.h - 25.0, 10.5, WARM, 0) }
+    lab_button(c, l, q, 1, "Back", false)
+    lab_button(c, l, q, 2, "⠿ WAV", false)
+    lab_button(c, l, q, 3, "Keep", false)
+    lab_button(c, l, q, 4, "Undo", false)
+    lab_button(c, l, q, 5, "Load", false)
+    lab_button(c, l, q, 6, if q.frozen.is_some() { "Thaw" } else { "Freeze" }, q.frozen.is_some())
+    for i in 0..17 {
+        let b = lab_box(l, 100 + i)
+        let y = middle(b).y
+        let model = 17 * q.bank + i
+        let selected = model == t.model
+        if i == 1 || i == 5 || i == 10 { box(c, row(b.x + 6.0, b.y + b.h * 1.27, b.w - 12.0, 1.0), EDGE) }
+        if selected || q.hover == i + 100 { tile(c, b, 6.0, if selected { 0x472922 } else { EDGE }) }
+        mono(if model < 10 { "0$model" } else { "$model" }, b.x + 10.0, y, 10.0, if selected { WARM } else { DIM }, 0)
+        words(model_name(model), b.x + 37.0, y, if l.h < 700.0 { 12.3 } else { 13.5 }, 0.25, if selected { WARM } else { PAPER }, false, 0)
+    }
+    lab_map(c, l, q)
+    lab_button(c, l, q, 30, if t.residual { "Residual" } else { "Original" }, t.residual)
+    for i in 0..3 {
+        let b = lab_box(l, 70 + i)
+        let name = factory_name(t.model, i)
+        let caption = if p.schema == 1 { "v1" } else if b.w >= 107.0 { name.clone() }
+            else { "P${i + 1}" }
+        lab_button(c, l, q, 70 + i, caption, false)
+    }
+    lab_button(c, l, q, 19, "Clear", false)
+    lab_button(c, l, q, 20, "Draw", q.paint)
+    lab_button(c, l, q, 21, "Punch", p.punch)
+    let graph = shape_plan(t)
+    let names = ["Mask", "Dyn EQ", "Drive", "Wall", "Room"]
+    for i in 0..5 {
+        lab_button(c, l, q, 60 + i, names[i], !graph.nodes[i + 1].bypass)
+        if i != 4 {
+            let b = lab_box(l, 60 + i)
+            box(c, row(b.x + b.w, middle(b).y, 8.0, 1.0), 0x695a50)
+        }
+    }
+    lab_macros(c, l, q)
+    lab_button(c, l, q, 7, "A   Pin", q.mode == 7 && q.deck.active())
+    lab_button(c, l, q, 8, if q.deck.active() { "Stop" } else { "▶    B" }, false)
+    lab_button(c, l, q, 9, "Δ   Diff", q.mode == 9 && q.deck.active())
+    lab_button(c, l, q, 10, "Match", q.matched)
+    lab_button(c, l, q, 11, "Pin B", false)
+    lab_button(c, l, q, 12, "Vary", false)
+    lab_button(c, l, q, 13, "Protect", t.protect)
+    lab_button(c, l, q, 14, "Reset", false)
+    lab_button(c, l, q, 15, "Arrange", false)
+    lab_button(c, l, q, 16, "Save patch", false)
+    let hint = shape_hint(q)
+    type_in(hint, 21.0, 17.0, 12.0, SUB)
+    mono("MIDI   ${t.note}", l.w - 23.0, 17.0, 10.5, MINT, 2)
+    if q.shortcuts { shortcut_card(c, l) }
+    complete(image, panel, area)
+    let labels = ["Dynamics", "Drive", "Wall", "Room", "Pitch", "Time"]
+    let focus = if q.fx_focus { labels[q.fx_slot].clone() } else { p.controls[q.select].name.clone() }
+    let info = if q.shortcuts { shortcut_text() } else { hint.clone() }
+    Kit.accessible_value(panel, text_id("Shape. Browsing ${bank_labels[q.bank]}. A ${model_name(p.pin.model)}. B ${model_name(t.model)}. $focus ${pct(dial(t, parameter(q)))}. $info"))
+}

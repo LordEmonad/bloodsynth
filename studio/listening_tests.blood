@@ -1,0 +1,64 @@
+namespace studio
+
+test "blind panel requires completed labels, records one vote and hides the assignment" {
+    let q = comparison(2, .Abx, 9857, 4)?
+    assert !lab_enabled(q, 4) && q.reveal.is_empty() && q.result.is_empty()
+    let .Some(a) = audition_wave(mut q, 1) else { assert false; return }
+    assert a.len() == 44 + 8 * WINDOW_FRAMES
+    heard(mut q, 1)
+    let .Some(b) = audition_wave(mut q, 2) else { assert false; return }
+    heard(mut q, 2)
+    let .Some(x) = audition_wave(mut q, 3) else { assert false; return }
+    assert !vote(mut q, .A, true)
+    heard(mut q, 3)
+    assert lab_enabled(q, 4) && !lab_enabled(q, 6)
+    assert !vote(mut q, .Tie, true)
+    let first = x == a
+    assert a != b && (first || x == b)
+    assert vote(mut q, if first { .A } else { .B }, true)
+    assert !vote(mut q, .B, true)
+    let record = std.json.decode<Decision>(q.result)?
+    assert record.synthetic && record.completed == "ABX" && record.result.correct == .Some(true)
+    assert record.result.reference_start == 127 && record.result.candidate_start == 421
+    assert record.result.order == "ABX" && record.result.ordinal == "4"
+    assert record.result.reference_id == "Fold" && record.result.candidate_id == "Bloom"
+}
+
+test "preference permits a tie, forbids X and rejects interrupted sessions" {
+    let q = comparison(1, .Preference, 441, 0)?
+    let l = layout(MIN_W, MIN_H, false)
+    for id in [1u64, 2u64, 7u64, 8u64, 9u64, 10u64] {
+        assert lab_hit(l, q, middle(lab_control(lab_card(l), false, id))) == id
+    }
+    assert !lab_enabled(q, 3) && audition_wave(mut q, 3) is .None
+    for id in 1..=2 {
+        let .Some(_) = audition_wave(mut q, id) else { assert false; return }
+        heard(mut q, id)
+    }
+    q.failed = true
+    assert !ready_to_vote(q) && !vote(mut q, .Tie, true)
+    q.failed = false
+    q.busy = 2
+    assert !ready_to_vote(q) && !lab_enabled(q, 1)
+    q.busy = 0
+    assert lab_enabled(q, 6) && vote(mut q, .Tie, true)
+    assert lab_enabled(q, 11) && !lab_enabled(q, 4)
+}
+
+test "G0 trace rejects nonzero samples, nonempty mailbox, allocation or a stale cutoff" {
+    let t = device.Trace { rate: 44100, cap: 512, min_frames: 470, max_frames: 471,
+        callbacks: 2, frames: 941, coherent: 1, foreign: 1, energized: 1, muted: 1,
+        submitted: 64, retired: 64, dropped: 2, cutoff: 42, ack: 42 }
+    assert valid_trace(t, true)
+    t.nonzero = 1
+    assert !valid_trace(t, false)
+    t.nonzero = 0
+    t.allocs = 1
+    assert !valid_trace(t, true)
+    t.allocs = 0
+    t.ack = 41
+    assert !valid_trace(t, true)
+    t.ack = 42
+    t.retired = 63
+    assert !valid_trace(t, true)
+}

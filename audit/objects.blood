@@ -1,0 +1,102 @@
+/// Inspect every linked object and selected archive member in Apple ld's map.
+/// The cache and SDK must be the absolute roots used by this clean build.
+namespace audit
+
+priv fn digest_text(s: str, n: u64) -> bool {
+    if s.len() != n { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+/// The pinned toolchain shards fn into at most 64 buckets and glue and
+/// const into 16 each. The member token includes the closing parenthesis.
+priv fn standard_member(member: str) -> bool {
+    if member == "blame.o)" { return true }
+    let parts = member.split("_")
+    if parts.len() != 2 || parts[1].len() != 5 || !parts[1].ends_with(".o)") { return false }
+    let a = parts[1].byte(0)
+    let b = parts[1].byte(1)
+    if a < '0' || a > '9' || b < '0' || b > '9' { return false }
+    let index = (a - '0') * 10 + (b - '0')
+    if parts[0] == "fn" { return index < 64 }
+    (parts[0] == "glue" || parts[0] == "const") && index < 16
+}
+
+priv fn release_path(header: str, target: str) -> bool {
+    if header.contains("..") || !header.ends_with(".tmp.d/$target") { return false }
+    let fields = header.split("/")
+    fields.len() == 6 && fields[0] == "# Path: target" && fields[1].starts_with(".b2-link-") &&
+        fields[2] == "out" && fields[3].starts_with(".blood-link-") && fields[4].starts_with(".blood-link-")
+}
+
+priv fn input_kind(path: str, cache: str, sdk: str) -> u64 {
+    if path == "linker synthesized" { return 1 }
+    if path.contains("..") || path.contains("//") { return 0 }
+    let ws = "$cache/v1/ws/"
+    if path.starts_with(ws) {
+        let fields = path[ws.len()..].clone().split("/")
+        if fields.len() != 4 || !digest_text(fields[0], 32) || fields[1] != "f36" ||
+            fields[2] != "k2-objects" { return 0 }
+        let file = fields[3]
+        if file.len() == 67 && file.starts_with("o") && file.ends_with(".o") && digest_text(file[1..65], 64) { return 2 }
+    }
+    let archive = "$cache/toolchain/std-archive/libblood_std-"
+    if path.starts_with(archive) && path.ends_with(".o)") {
+        let fields = path[archive.len()..].clone().split(".a(")
+        if fields.len() == 2 && digest_text(fields[0], 64) && standard_member(fields[1]) { return 3 }
+    }
+    if path.ends_with(".tbd") && (path.starts_with("$sdk/usr/lib/") ||
+        path.starts_with("$sdk/System/Library/Frameworks/") ||
+        path.starts_with("$sdk/System/Library/PrivateFrameworks/")) { return 4 }
+    0
+}
+
+priv struct Roots {
+    cache: str
+    sdk: str
+}
+
+// Some release entries compile std into the Blood objects. All object paths
+// still pass through input_kind, including every selected archive member.
+priv fn standard_input(archive_members: u64, contents: str) -> bool {
+    archive_members > 0 || contents.contains("] _blood$$std.")
+}
+
+priv fn inspect_map(contents: str, target: str, roots: Roots) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !roots.cache.starts_with("/") || !roots.sdk.starts_with("/") || target.is_empty() { return false }
+    let named = false
+    let objects = false
+    let descriptor = false
+    let totals: [u64; 5] = [0; 5]
+    let index: u64 = 0
+    for line in contents.lines() {
+        if !objects {
+            if line.starts_with("# Path: ") { named = release_path(line, target) }
+            if line == "# Object files:" { objects = true }
+            continue
+        }
+        if line == "# Sections:" {
+            if descriptor != (target == "clap.dylib") { return false }
+            if !named || totals[1] != 1 || totals[2] == 0 || totals[4] == 0 ||
+                !standard_input(totals[3], contents) { return false }
+            std.sys.Stdio.write_out("Map $target  ${totals[2]} Blood objects, ${totals[3]} std archive members, ${totals[4]} SDK stubs\n")?
+            return true
+        }
+        let fields = line.split("] ")
+        if fields.len() != 2 || !fields[0].starts_with("[") || fields[0][1..].trim() != "$index" { return false }
+        if target == "clap.dylib" && fields[1] == "target/clap-entry.o" {
+            if descriptor { return false }
+            descriptor = true
+            index += 1
+            continue
+        }
+        let kind = input_kind(fields[1], roots.cache, roots.sdk)
+        if kind == 0 { std.sys.Stdio.eprintln("audit refused linker input ${fields[1]}"); return false }
+        totals[kind] += 1
+        index += 1
+    }
+    false
+}

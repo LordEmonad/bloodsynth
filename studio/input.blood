@@ -1,0 +1,299 @@
+namespace studio
+
+priv fn act(mut s: Studio, h: Hit, now: f64) {
+    s.saved = 0
+    match h {
+        .Material | .Motion => {
+            s.material = h == .Material
+            s.revision += 1
+        }
+        .Tools => {
+            if !s.take.recording {
+                lost_focus(mut s, now)
+                s.launcher = true
+            }
+        }
+        .Keep => { if !s.take.recording { s.keeping = true } }
+        .Direct => { if !s.take.recording { s.shaping = true; s.directing = true } }
+        .Lab => { if !s.take.recording { s.shaping = true } }
+        .Source => { if !s.take.recording { s.sourcing = true } }
+        .Compare => { if !s.take.recording { s.comparing = true } }
+        .Export => { if !s.take.recording { s.exporting = true; s.pcm24 = false } }
+        .Sound => { s.sound = !s.sound; s.fault = 0 }
+        .Damp => {
+            lesson_damp(mut s, now)
+            stop_motion(mut s, now)
+            s.silences += 1
+            s.captured = .None
+        }
+        .Record => record(mut s, now)
+        .Home => jump(mut s, 0.0)
+        .Play => play(mut s, now)
+        .Loop => s.looped = !s.looped
+        .Help => {
+            cancel_capture(mut s, now)
+            if pressed(s.g) { release(mut s.g); changed(mut s, now) }
+            if s.take.playing { take_stop(mut s.take, now) }
+            if s.take.recording { record(mut s, now) }
+            s.help = !s.help
+        }
+        .Guides => s.v.guides = !s.v.guides
+        .Focus => { cancel_capture(mut s, now); s.focus = !s.focus }
+        .Reset => reset(mut s, now)
+        .Snap => s.v.snap = !s.v.snap
+        .Trace => s.v.trace = !s.v.trace
+        .Undo => undo(mut s, now)
+        _ => {
+            for i in 0..3 {
+                if surface_hit(i) == h { s.mode = i }
+            }
+            for i in 0..4 {
+                if pattern_hit(i) == h { choose(mut s, i, now) }
+            }
+        }
+    }
+}
+
+priv fn adjust(mut s: Studio, l: Layout, h: Hit, p: Pair, now: f64) -> bool {
+    if rig_target(h) { fit_control(mut s, l, h, p); return true }
+    if h == .Tension || h == .Decay || h == .Size { s.saved = 0 }
+    if h == .Tension || h == .Decay {
+        let value = std.num.clamp(s.start_value + (p.y - s.start_y) / 140.0, 0.0, 1.0)
+        if h == .Tension { s.v.tension = value } else { s.v.decay = value }
+        return true
+    }
+    if h == .Size || h == .Trail {
+        let b = comb_box(l, if h == .Size { 0 } else { 1 })
+        let u = std.num.clamp((p.x - b.x) / b.w, 0.0, 1.0)
+        if h == .Size { s.v.size = u } else { s.v.trail = u }
+        return true
+    }
+    if h == .Seek {
+        let b = track(l)
+        jump(mut s, timeline_span(s.take) * (p.x - b.x) / b.w)
+        return true
+    }
+    if h != .AxisX && h != .AxisY && h != .Radius { return false }
+    let slider = axis_track(l, if h == .AxisX { 0 } else if h == .AxisY { 1 } else { 2 })
+    let amount = std.num.clamp((p.x - slider.x) / slider.w, 0.0, 1.0)
+    let g = visible_gesture(s)
+    let v = 2.0 * amount - 1.0
+    if s.v.snap { v = quantized(v) }
+    if h == .AxisX {
+        s.g.x = v
+        let limit = std.num.max(0.0, 1.0 - v * v).sqrt()
+        s.g.y = std.num.clamp(g.y, -limit, limit)
+    } else if h == .AxisY {
+        s.g.y = v
+        let limit = std.num.max(0.0, 1.0 - v * v).sqrt()
+        s.g.x = std.num.clamp(g.x, -limit, limit)
+    } else {
+        let d = distance(g)
+        let r = if s.v.snap { quantized(amount) } else { amount }
+        if d < 0.000001 { s.g.x = r; s.g.y = 0.0 }
+        else { position(mut s.g, r * g.x / d, r * g.y / d) }
+    }
+    changed(mut s, now)
+    true
+}
+
+priv fn mouse_input(mut s: Studio, l: Layout, kind: u64, p: Pair, clicks: i64, now: f64) -> bool {
+    if s.launcher {
+        let target = tool_at(l, p)
+        if kind == 1 {
+            s.tool_down = target
+            if target == 0 { select_tool(mut s, 0, now) }
+        }
+        if kind == 5 || kind == 6 || kind == 1 {
+            if target != 0 { s.tool = target }
+            s.v.hover = if target != 0 { .Tools } else { .None }
+        }
+        if kind == 2 {
+            if target != 0 && target == s.tool_down { select_tool(mut s, target, now) }
+            s.tool_down = 0
+        }
+        return true
+    }
+    if s.help {
+        if kind == 1 { s.help = false }
+        return true
+    }
+    let h = playing_hit(s, l, p)
+    if kind == 5 {
+        if h == .Surface {
+            let q = to_disc((p.x - l.cx) / reach(l), (p.y - l.cy) / l.r)
+            s.aim_x = q.x
+            s.aim_y = q.y
+        } else if h == s.v.hover { return false }
+        s.v.hover = h
+        return true
+    }
+    if kind == 1 {
+        s.captured = h
+        s.v.hover = h
+        s.start_y = p.y
+        s.start_value = if h == .Tension { s.v.tension } else { s.v.decay }
+        if clicks == 2 && rig_target(h) {
+            reset_fit(mut s, h)
+            s.captured = .None
+            return true
+        }
+        if clicks == 2 && (h == .Size || h == .Trail || h == .Tension || h == .Decay) {
+            if h == .Tension { s.v.tension = Visual {}.tension }
+            else if h == .Decay { s.v.decay = Visual {}.decay }
+            else if h == .Size { s.v.size = Visual {}.size }
+            else { s.v.trail = Visual {}.trail }
+            s.captured = .None
+            return true
+        }
+    }
+    let held = s.captured
+    if kind == 2 {
+        s.captured = .None
+        s.v.hover = h
+        let q = to_disc((p.x - l.cx) / reach(l), (p.y - l.cy) / l.r)
+        s.aim_x = q.x
+        s.aim_y = q.y
+    }
+    if held == .None { return false }
+    if held == .Surface {
+        if pointer(mut s.g, l, kind, p.x, p.y, s.v.snap) { changed(mut s, now) }
+    } else if !adjust(mut s, l, held, p, now) && kind == 2 && h == held {
+        act(mut s, h, now)
+    }
+    true
+}
+
+priv fn key_input(mut s: Studio, code: u16, down: bool, repeat: bool, mods: u64, now: f64) -> bool {
+    if s.launcher {
+        if down { tool_input(mut s, code, repeat, mods, now) }
+        return true
+    }
+    if s.help {
+        if down && !repeat { s.help = false }
+        return true
+    }
+    if down && (mods & 0x1c0000) == 0x080000 && (code == 123 || code == 124) {
+        let step: f64 = if code == 123 { -0.10 } else { 0.10 }
+        jump(mut s, s.take.head + step)
+        return true
+    }
+    if down && (mods & 0x1c0000) != 0 {
+        if code == 40 && (mods & 0x1e0000) == 0x100000 {
+            if !repeat { act(mut s, .Tools, now) }
+            return true
+        }
+        let tool = studio_shortcut(code, mods)
+        if tool != 0 {
+            if !repeat && !s.take.recording { lost_focus(mut s, now); select_tool(mut s, tool, now) }
+            return true
+        }
+        if code == 14 && (mods & 0x100000) != 0 {
+            if !repeat { act(mut s, .Export, now); s.pcm24 = (mods & 0x20000) != 0 }
+            return true
+        }
+        if code == 6 && (mods & 0x100000) != 0 {
+            if !repeat { undo(mut s, now) }
+            return true
+        }
+        return false
+    }
+    // Return can release a held Space while its physical key is still down.
+    if code == 49 && (repeat || down == s.g.space) { return true }
+    if down && (code == 33 || code == 30 || code == 43 || code == 47) { s.saved = 0 }
+    if down && (code == 33 || code == 30) {
+        let delta: f64 = if code == 33 { -0.05 } else { 0.05 }
+        if (mods & 0x20000) != 0 { s.v.trail = std.num.clamp(s.v.trail + delta, 0.0, 1.0) }
+        else { s.v.size = std.num.clamp(s.v.size + delta, 0.0, 1.0) }
+        return true
+    }
+    if down && (code == 43 || code == 47) {
+        let delta: f64 = if code == 43 { -0.025 } else { 0.025 }
+        if (mods & 0x20000) != 0 { s.v.decay = std.num.clamp(s.v.decay + delta, 0.0, 1.0) }
+        else { s.v.tension = std.num.clamp(s.v.tension + delta, 0.0, 1.0) }
+        return true
+    }
+    if down && code == 53 {
+        if s.take.recording { record(mut s, now) }
+        reset(mut s, now)
+        return true
+    }
+    if down && !repeat {
+        if code == 9 { finger_toggle(mut s, now); return true }
+        if code == 4 { lesson_start(mut s, now); return true }
+        let hit: Hit = match code {
+            46 => if s.material { .Motion } else { .Material }
+            40 => .Keep
+            35 => .Lab
+            34 => .Source
+            11 => .Compare
+            2 => .Damp
+            15 => .Record
+            36 | 76 => .Play
+            115 | 51 => .Home
+            37 => .Loop
+            44 => .Help
+            3 => .Focus
+            5 => .Guides
+            17 => .Trace
+            1 => .Snap
+            18 => .Bloom
+            19 => .Orbit
+            20 => .Fold
+            21 => .Spiral
+            23 => .Eight
+            22 => .Ripple
+            26 => .Own
+            _ => .None
+        }
+        if hit != .None { act(mut s, hit, now); return true }
+    }
+    if down && repeat && code < 123 { return true }
+    if down && s.showing_take && (code == 49 || (code >= 123 && code <= 126)) {
+        let g = visible_gesture(s)
+        s.g.x = g.x
+        s.g.y = g.y
+    }
+    if down && (code == 125 || code == 126) && (mods & 0x20000) != 0 && s.g.space && !s.g.contact {
+        s.g.pressure = std.num.clamp(s.g.pressure + (if code == 126 { 0.1 } else { -0.1 }), 0.0, 1.0)
+        changed(mut s, now)
+        return true
+    }
+    if keyboard(mut s.g, code, down, repeat) {
+        if code == 49 && !s.g.contact { s.g.pressure = if down && (mods & 0x20000) != 0 { 1.0 } else { 0.0 } }
+        if down && code >= 123 && code <= 126 && s.v.snap {
+            let dx: f64 = if code == 123 { -0.05 } else if code == 124 { 0.05 } else { 0.0 }
+            let dy: f64 = if code == 125 { -0.05 } else if code == 126 { 0.05 } else { 0.0 }
+            let x = quantized(s.g.x + dx)
+            let y = quantized(s.g.y + dy)
+            position(mut s.g, x, y)
+        }
+        changed(mut s, now)
+        return true
+    }
+    false
+}
+
+priv fn route(event: Id, mut s: Studio, l: Layout, now: f64) -> bool needs { Kit } {
+    let kind = Kit.event_type(event)
+    if kind == 34 && s.captured == .Surface && s.g.contact {
+        s.g.pressure = force_of(event)
+        changed(mut s, now)
+        return true
+    }
+    if kind == 1 || kind == 10 { s.notice = "" }
+    if (kind == 1 && !s.help && !s.launcher && hit_test(l, Kit.location(event).x, Kit.location(event).y) == .Surface) ||
+       (kind == 6 && s.captured == .Surface && s.g.contact) { s.g.pressure = force_of(event) }
+    if kind == 1 || kind == 6 || kind == 2 || kind == 5 {
+        return mouse_input(mut s, l, kind, Kit.location(event), if kind == 1 { Kit.clicks(event) } else { 0i64 }, now)
+    }
+    if kind == 10 || kind == 11 {
+        return key_input(mut s, Kit.key(event), kind == 10, kind == 10 && Kit.repeat_key(event), Kit.modifiers(event), now)
+    }
+    false
+}
+
+priv fn force_of(event: Id) -> f64 needs { Kit } {
+    let n = Kit.pressure(event).to_f64()
+    if n.is_finite() { std.num.clamp(n, 0.0, 1.0) } else { 0.0 }
+}

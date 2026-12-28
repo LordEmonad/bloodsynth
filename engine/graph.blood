@@ -1,0 +1,221 @@
+/// Typed stereo graph. A node's index is its stable ID inside this document.
+namespace engine
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Op {
+    Input, Gain, Mix, Delay, Feedback, Envelope, Compressor, Mask, DynamicEq,
+    Saturate, LoFi, Motion, Room, Convolve
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Unit { Audio, Linear, Frames, Hertz, Bits, Metres, Impulse }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Node {
+    pub op: Op
+    pub unit: Unit = .Audio
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub value: f64 = 1.0
+    pub hz: f64 = 2400.0
+    pub samples: u64 = 0
+    pub pan: f64 = 0.0
+    pub to_pan: f64 = 0.0
+    pub to_metres: f64 = 0.0
+    pub occlusion: f64 = 0.0
+    pub bypass: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Graph {
+    pub schema: u32 = 1
+    pub nodes: Vec<Node>
+    pub output: u64
+    pub tail: u64 = 0
+    pub pitch: f64 = 0.0
+    pub stretch: f64 = 1.0
+    pub impulse: Vec<f32> = []
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Shape {
+    pub frequency: f64 = 2400.0
+    pub mask: f64 = 0.0
+    pub drive: f64 = 0.0
+    pub dynamics: f64 = 0.0
+    pub room: f64 = 0.0
+    pub occlusion: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub stretch: f64 = 1.0
+}
+
+pub fn shape_graph(s: Shape) -> Graph {
+    Graph { output: 5, tail: if s.room > 0.0 { 96000u64 } else { 0u64 },
+        pitch: s.pitch, stretch: s.stretch, nodes: [
+        Node { op: .Input },
+        Node { op: .Mask, unit: .Hertz, hz: s.frequency, value: s.mask, bypass: s.mask == 0.0 },
+        Node { op: .DynamicEq, unit: .Hertz, a: 1, hz: s.frequency, value: s.dynamics, bypass: s.dynamics == 0.0 },
+        Node { op: .Saturate, unit: .Linear, a: 2, value: s.drive, bypass: s.drive == 0.0 },
+        Node { op: .Motion, unit: .Metres, a: 3, value: 0.0, occlusion: s.occlusion, bypass: s.occlusion == 0.0 },
+        Node { op: .Room, unit: .Linear, a: 4, value: s.room, bypass: s.room == 0.0 }
+    ] }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GraphIssue {
+    Schema, Budget, Input, Output, Port, Units, Range, Cycle, MissingDelay,
+    Unstable, Impulse, Nonfinite, OfflineOnly, Generation, Boundary, History
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphFault { pub node: u64, pub issue: GraphIssue }
+
+priv fn problem(node: u64, issue: GraphIssue) -> GraphFault { GraphFault { node, issue } }
+
+priv fn expected_unit(op: Op) -> Unit {
+    match op {
+        .Input | .Envelope => .Audio
+        .Delay | .Feedback => .Frames
+        .Mask | .DynamicEq => .Hertz
+        .Motion => .Metres
+        .LoFi => .Bits
+        .Convolve => .Impulse
+        .Gain | .Mix | .Saturate | .Room | .Compressor => .Linear
+    }
+}
+
+priv fn two_inputs(op: Op) -> bool { op == .Mix || op == .Compressor }
+
+priv fn inspect_node(g: Graph, i: u64) fails { GraphFault } {
+    let n = g.nodes[i]
+    if (i == 0) != (n.op == .Input) || (i == 0 && (n.a != 0 || n.bypass)) { fail problem(i, .Input) }
+    if n.unit != expected_unit(n.op) { fail problem(i, .Units) }
+    if n.a >= g.nodes.len() || n.b >= g.nodes.len() ||
+        g.nodes[n.a].op == .Envelope || (two_inputs(n.op) && (g.nodes[n.b].op == .Envelope) != (n.op == .Compressor)) ||
+        (!two_inputs(n.op) && n.b != 0) || (n.op == .Envelope && n.bypass) { fail problem(i, .Port) }
+    if !n.hz.is_finite() || !n.value.is_finite() || !n.pan.is_finite() || !n.to_pan.is_finite() ||
+        !n.to_metres.is_finite() || !n.occlusion.is_finite() { fail problem(i, .Nonfinite) }
+    if n.samples > 12000000 || n.pan.abs() > 1.0 || n.to_pan.abs() > 1.0 ||
+        n.occlusion < 0.0 || n.occlusion > 1.0 { fail problem(i, .Range) }
+    if n.op == .Feedback && (n.samples == 0 || n.bypass) { fail problem(i, .MissingDelay) }
+    if n.op == .Convolve && g.impulse.is_empty() { fail problem(i, .Impulse) }
+    let bad = match n.op {
+        .Input | .Envelope | .Convolve => false
+        .Gain | .Mix => n.value.abs() > 8.0
+        .Delay | .Feedback => n.samples > 96000 || n.value.abs() > 1.0
+        .Mask | .DynamicEq => n.hz < 80.0 || n.hz > 16000.0 || n.value.abs() > 1.0 ||
+            (n.op == .DynamicEq && n.value < 0.0)
+        .Motion => n.value < 0.0 || n.value > 343.0 || n.to_metres < 0.0 || n.to_metres > 343.0
+        .LoFi => n.value < 2.0 || n.value > 24.0 || n.value != std.f64.round(n.value) || n.samples > 128
+        .Saturate | .Compressor | .Room => n.value < 0.0 || n.value > 1.0
+    }
+    if bad { fail problem(i, .Range) }
+}
+
+@derive(Copy)
+priv struct Span { base: u64, count: u64 }
+
+@derive(Copy)
+priv struct Work { index: u64, age: u64, left: Span, right: Span, state: Span }
+
+priv fn reserve(mut total: u64, count: u64) -> Span {
+    let area = Span { base: total, count }
+    total += count
+    area
+}
+
+pub struct SignalPlan {
+    priv nodes: Vec<Node>
+    priv steps: Vec<Work>
+    priv latency_frames: u64
+    priv bank: Vec<Stereo>
+    priv cells: Vec<FilterCell>
+    priv outputs: Vec<Stereo>
+    priv response: Vec<f32>
+    priv output: u64
+    priv cursor: u64 = 0
+    priv offline: bool
+    priv cost: u64
+}
+
+pub fn SignalPlan.latency(p: SignalPlan) -> u64 { p.latency_frames }
+pub fn SignalPlan.storage_frames(p: SignalPlan) -> u64 { p.bank.len() }
+pub fn SignalPlan.operations(p: SignalPlan) -> u64 { p.cost }
+
+priv fn depth(n: Node, ir: u64, legacy: bool) -> u64 {
+    match n.op {
+        .Delay | .Feedback => n.samples
+        .Mask => 129
+        .Motion => (if legacy { 2u64 } else { 36u64 }) + std.f64.ceil(std.num.max(n.value, n.to_metres) * 48000.0 / 343.0).to_u64()
+        .Room => if legacy { 6144 } else { 11732 }
+        .Convolve => 32 + ir
+        _ => 0
+    }
+}
+
+/// Topological order cuts feedback reads from their writes. A Feedback edge
+/// is physical time, never an extra latency to compensate on a dry arm.
+pub fn compile_graph(g: Graph) -> SignalPlan fails { GraphFault } { compile_version(g, false)? }
+
+priv fn compile_version(g: Graph, legacy: bool) -> SignalPlan fails { GraphFault } {
+    let count = g.nodes.len()
+    if g.schema != 1 { fail problem(0, .Schema) }
+    if count == 0 || count > 32 || g.tail > 480000 { fail problem(0, .Budget) }
+    if g.output >= count || g.nodes[g.output].op == .Envelope { fail problem(g.output, .Output) }
+    if !g.pitch.is_finite() || !g.stretch.is_finite() || g.pitch.abs() > 12.0 ||
+        g.stretch < 0.5 || g.stretch > 2.0 { fail problem(0, .Range) }
+    if g.impulse.len() > 8192 || g.impulse.len() % 2 != 0 { fail problem(0, .Impulse) }
+    for x in g.impulse { if !x.is_finite() || x.abs() > 16.0f32 { fail problem(0, .Impulse) } }
+    for i in 0..count {
+        inspect_node(g, i)?
+        let n = g.nodes[i]
+        if !legacy && n.op == .Motion && !n.bypass && n.samples > 0 &&
+            (n.value - n.to_metres).abs() * 48000.0 >= 343.0 * n.samples.to_f64() { fail problem(i, .Range) }
+    }
+    let returns: [bool; 32] = [false; 32]
+    let ready: [bool; 32] = [false; 32]
+    let latency: [u64; 32] = [0; 32]
+    let steps = Vec.with_capacity<Work>(count)
+    let total: u64 = 0
+    let cost: u64 = 0
+    let ir = g.impulse.len() / 2
+    while steps.len() < count {
+        let prior = steps.len()
+        let unresolved: u64 = 0
+        for i in 0..count {
+            if ready[i] { continue }
+            let n = g.nodes[i]
+            let root = n.op == .Feedback || n.op == .Input
+            let split = two_inputs(n.op)
+            if (!root && !ready[n.a]) || (split && !ready[n.b]) { unresolved = i; continue }
+            let x = if root { 0u64 } else { latency[n.a] }
+            let y = if split { latency[n.b] } else { x }
+            let left_return = !root && returns[n.a]
+            let right_return = split && returns[n.b]
+            returns[i] = n.op == .Feedback || (left_return && (!split || right_return))
+            let aligned = if !legacy && split && left_return != right_return { if left_return { y } else { x } } else { std.num.max(x, y) }
+            let left = reserve(mut total, if g.nodes[n.a].op == .Feedback || (!legacy && left_return) { 0u64 } else { aligned - x })
+            let right = reserve(mut total, if !split || g.nodes[n.b].op == .Feedback || (!legacy && right_return) { 0u64 } else { aligned - y })
+            let state = reserve(mut total, depth(n, ir, legacy))
+            let added = if n.op == .Mask { 64u64 } else if n.op == .Delay { n.samples } else { 0u64 }
+            latency[i] = aligned + added
+            cost += 1 + (if n.op == .Convolve { ir } else if n.op == .Mask { 129u64 } else { 0u64 })
+            if latency[i] > 192000 || total > 524288 || cost > 8192 { fail problem(i, .Budget) }
+            steps.push(Work { index: i, age: aligned, left, right, state })
+            ready[i] = true
+        }
+        if steps.len() == prior { fail problem(unresolved, .Cycle) }
+    }
+    let cells = Vec.with_capacity<FilterCell>(count)
+    for n in g.nodes { cells.push(filter_cell(n, legacy)) }
+    validate_feedback(g, steps, cells)?
+    SignalPlan {
+        nodes: g.nodes.clone(), steps: move steps, bank: Vec.filled<Stereo>(total, Stereo {}),
+        cells: move cells, outputs: Vec.filled<Stereo>(count, Stereo {}), output: g.output,
+        latency_frames: latency[g.output], response: g.impulse.clone(), cost,
+        offline: g.pitch != 0.0 || g.stretch != 1.0
+    }
+}

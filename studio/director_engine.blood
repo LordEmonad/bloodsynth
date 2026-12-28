@@ -1,0 +1,231 @@
+/// A request runs against a snapshot. A result is a proposal until explicitly
+/// accepted. A named account receives measurements and controls. Only an
+/// explicitly requested audio-model turn can transmit a WAV excerpt.
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Direction {
+    pub brief: str
+    pub sheet: FoleySheet
+    pub selected: u64 = 0
+    pub root: str = "."
+    pub seed: u64 = 41
+    pub passes: u64 = 5
+    pub mode: str = "auto"
+    pub model: bool = false
+    pub provider: str = ""
+    pub selection: str = ""
+    pub locks: Vec<str> = []
+    pub reference: Option<EarGoal> = .None
+}
+
+@derive(std.Json)
+pub struct DirectionReport {
+    pub action: str
+    pub title: str
+    pub message: str
+    pub feedback: str = ""
+    pub model: str = ""
+    pub revision: u64 = 0
+    pub locks: Vec<str> = []
+    pub goal: EarGoal = EarGoal {}
+    pub original: EarReport = EarReport {}
+    pub before: EarReport = EarReport {}
+    pub after: EarReport = EarReport {}
+    pub attempts: u64 = 0
+    pub accepted: u64 = 0
+    pub trials: Vec<EarTrial> = []
+}
+
+pub struct Directed {
+    pub info: DirectionReport
+    pub sheet: FoleySheet
+    pub samples: Vec<f32>
+    pub original: Vec<f32>
+}
+
+priv fn direction_failure(r: Direction, text: str) -> Directed {
+    Directed { sheet: r.sheet.clone(), samples: [], original: [],
+        info: DirectionReport { action: "error", title: "No change", message: text.clone() } }
+}
+
+pub fn director_snapshot(path: str) -> Option<FoleySheet> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) ?? return .None
+    let text = bytes.to_str() ?? return .None
+    let sheet = std.json.decode<FoleySheet>(text) ?? return .None
+    if !spot_valid(sheet) { return .None }
+    .Some(move sheet)
+}
+
+priv fn direct_protected(sheet: FoleySheet, proposed: FoleySheet, locks: Vec<str>) -> bool {
+    if locks.is_empty() { return true }
+    if sheet.start != proposed.start || sheet.frames != proposed.frames { return false }
+    for id in locks {
+        let present = for cue in sheet.cues {
+            if cue.id == id {
+                let found = for edit in proposed.cues {
+                    if edit.id == id { break std.json.encode(edit) == std.json.encode(cue) }
+                } else { false }
+                break found
+            }
+        } else { false }
+        if !present { return false }
+    }
+    true
+}
+
+pub fn director_reference(r: EarReport) -> EarGoal {
+    EarGoal { weight: r.weight, brightness: r.brightness, width: r.width,
+        punch: r.punch, tail: r.tail, lufs: std.num.clamp(r.lufs, -32.0, -14.0) }
+}
+
+pub fn director_listen(brief: str, samples: [f32], model: bool, provider: str = "", selection: str = "") -> Option<DirectionReport>
+    needs { Kit, std.sys.Env, std.sys.Process, std.sys.Fs }
+{
+    if model && !provider.is_empty() || provider.is_empty() && !selection.is_empty() { return .None }
+    let .Some(m) = ear_measure(samples) else { return .None }
+    let result = DirectionReport { action: "critique", title: "Listening notes", message: ear_critique(m),
+        original: m.clone(), before: m.clone(), after: m.clone() }
+    if !provider.is_empty() {
+        let route = account_resolve(provider, selection)
+        if !route.issue.is_empty() { result.action = "error"; result.feedback = route.issue; return .Some(move result) }
+        let v = account_propose(route.model, brief, FoleySheet { frames: samples.len / 2, cues: [] }, m, [], false, true, 0)
+        if !v.ok { result.action = "error" }
+        result.feedback = v.message
+        result.model = route.model
+    } else if model {
+        let v = director_model(brief, FoleySheet { frames: samples.len / 2, cues: [] }, samples, m, true)
+        if !v.ok { result.action = "error" }
+        result.feedback = v.message
+        result.model = director_model_name()
+    }
+    .Some(move result)
+}
+
+// An explicit new design can need a source outside the local vocabulary.
+// A revision must still use the edit schema and the original protected cues.
+priv fn direct_unknown_action(r: Direction) -> str {
+    if r.mode == "create" { return "create" }
+    if r.mode != "auto" || !r.locks.is_empty() { return "edit" }
+    let s = brief_words(r.brief)
+    if brief_create(s) && !brief_keep(s) && !brief_selected(s) &&
+        !brief_has(s, "layer|layers|add|insert|replace|remove|overlay") { "create" } else { "edit" }
+}
+
+pub fn direct(r: Direction) -> Directed needs { std.sys.Fs, std.sys.Env, std.sys.Process, Kit } {
+    if !spot_valid(r.sheet) || r.selected >= r.sheet.cues.len() || r.seed > 1000000000 || r.passes > 12 ||
+        r.brief.trim().is_empty() || r.brief.len() > 3000 || r.brief.contains("\u{0}") ||
+        (r.mode != "auto" && r.mode != "create" && r.mode != "edit" && r.mode != "critique" && r.mode != "refine") {
+        return direction_failure(r, "Check the sheet, selected layer, brief and pass count.")
+    }
+    let named = !r.provider.is_empty()
+    if named && (r.model || !director_provider(r.provider)) || !named && !r.selection.is_empty() {
+        return direction_failure(r, "Choose just one provider.")
+    }
+    let assisted = r.model || named
+    if r.model && !director_model_ready() { return direction_failure(r, "No audio model configured. Use Local or configure the provider.") }
+    let p = director_plan(r.sheet, r.selected, r.brief, r.seed)
+    if r.mode == "critique" { p.action = "critique" }
+    if r.mode == "refine" && p.action != "critique" {
+        p.action = "refine"
+        p.sheet = r.sheet.clone()
+        p.title = "Refine this take"
+        p.message = "Rebalance the current layers against measured sound."
+    }
+    if p.action == "help" || (p.action == "unknown" && !assisted) {
+        let out = direction_failure(r, p.message)
+        out.info.title = p.title
+        out.info.action = p.action
+        return out
+    }
+    if assisted && p.action == "unknown" {
+        p.action = direct_unknown_action(r)
+        p.sheet = r.sheet.clone()
+        p.title = "Audio direction"
+        p.message = "Reviewed by the selected model."
+    }
+    if r.mode == "create" && p.action != "create" { return direction_failure(r, "Describe a new sound to create.") }
+    if r.mode == "edit" && p.action == "create" { return direction_failure(r, "That sounds like a new scene. Use a new take or describe an edit.") }
+    if !spot_valid(p.sheet) { return direction_failure(r, "This draft falls outside the cue sheet limits.") }
+    let changed_lock = p.action == "edit" && !direct_protected(r.sheet, p.sheet, r.locks)
+    if p.action == "edit" || p.action == "refine" {
+        for cue in r.sheet.cues {
+            if !r.locks.contains(cue.id) { continue }
+            for i in 0..p.sheet.cues.len() {
+                if cue.id == p.sheet.cues[i].id { p.sheet.cues[i] = cue.clone(); break }
+            }
+        }
+    }
+    if changed_lock && std.json.encode(p.sheet) == std.json.encode(r.sheet) {
+        return direction_failure(r, "That edit only affects locked layers. Unlock the layer to change it.")
+    }
+    if changed_lock { p.message = "Edited unlocked layers. Your locked layers were preserved." }
+    if !direct_protected(r.sheet, p.sheet, r.locks) && p.action != "critique" {
+        return direction_failure(r, "This would change a locked layer or its timeline. Unlock it to continue.")
+    }
+    let original = if p.action == "create" { spot_mix(p.sheet, r.root) ?? return direction_failure(r, "Cannot render the draft.") }
+        else { spot_mix(r.sheet, r.root) ?? return direction_failure(r, "Could not render the source. Check linked WAVs.") }
+    let .Some(first) = ear_measure(original.view_of()) else { return direction_failure(r, "Could not measure the current take.") }
+    let feedback = ""
+    let provider = if r.model { director_model_name() } else { "" }
+    if named {
+        let route = account_resolve(r.provider, r.selection)
+        if !route.issue.is_empty() { return direction_failure(r, route.issue) }
+        provider = route.model
+    }
+    if p.action == "critique" {
+        if named {
+            let reply = account_propose(provider, r.brief, r.sheet, first, r.locks, false, true, r.selected)
+            if !reply.ok { return direction_failure(r, reply.message) }
+            feedback = reply.message
+        } else if r.model {
+            let reply = director_model(r.brief, r.sheet, original.view_of(), first, true)
+            if !reply.ok { return direction_failure(r, reply.message) }
+            feedback = reply.message
+        }
+        return Directed { sheet: r.sheet.clone(), original: move original, samples: [],
+            info: DirectionReport { action: "critique", title: "Listening notes", message: ear_critique(first),
+                original: first.clone(), before: first.clone(), after: move first, feedback, model: provider } }
+    }
+    for id in r.locks { if !p.locked.contains(id) { p.locked.push(id.clone()) } }
+    if r.reference is .Some(goal) { p.goal = goal }
+    if !p.goal.valid() { return direction_failure(r, "The requested target is outside the supported range.") }
+    if assisted {
+        // Measure the complete draft. An edit may only modify unlocked
+        // layers and never supplies file paths. Recheck locks locally as well.
+        let seed = spot_mix(p.sheet, r.root) ?? return direction_failure(r, "Could not render the model preview.")
+        let .Some(meter) = ear_measure(seed.view_of()) else { return direction_failure(r, "Could not measure the model preview.") }
+        let reply = if named {
+            account_propose(provider, r.brief, p.sheet, meter, p.locked, p.action == "create", false, r.selected)
+        } else if p.action == "create" {
+            director_model_create(r.brief, p.sheet, seed.view_of(), meter)
+        } else {
+            director_model_locked(r.brief, p.sheet, seed.view_of(), meter, false, p.locked)
+        }
+        if !reply.ok { return direction_failure(r, reply.message) }
+        feedback = reply.message
+        if reply.proposal is .Some(revision) {
+            if !spot_valid(revision) || !direct_protected(p.sheet, revision, p.locked) {
+                return direction_failure(r, "Rejected changes to the locked layers or time range.")
+            }
+            p.sheet = move revision
+            p.message = if p.sheet.cues.len() == 1 { "1 layer in the model-assisted draft." }
+                else { "${p.sheet.cues.len()} layers in the model-assisted draft." }
+            if p.action == "create" { p.title = "Audio direction" }
+        }
+    }
+    let .Some(take) = ear_refine(p.sheet, r.root, p.goal, p.locked, r.passes) else {
+        return direction_failure(r, "Cannot refine this arrangement. Check the links and render budget.")
+    }
+    if !spot_valid(take.sheet) || !direct_protected(p.sheet, take.sheet, p.locked) ||
+        !direct_protected(r.sheet, take.sheet, r.locks) {
+        return direction_failure(r, "Rejected a change to a protected layer.")
+    }
+    Directed { info: DirectionReport { action: p.action, title: p.title, message: p.message,
+        feedback: if feedback.is_empty() { take.summary } else { "$feedback  ${take.summary}" },
+        original: move first, model: provider, revision: r.seed, locks: move p.locked,
+        before: move take.before, after: move take.after, goal: p.goal, trials: move take.trials,
+        attempts: take.attempts, accepted: take.accepted },
+        original: move original, samples: move take.samples, sheet: move take.sheet }
+}

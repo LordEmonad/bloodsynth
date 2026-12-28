@@ -1,0 +1,323 @@
+/// Conservative reader for the pinned compiler's line-oriented release LLVM IR.
+/// Follow ordinary returning calls, including every emitted copy of an inline body.
+namespace audit
+
+priv struct RtFunction {
+    name: str = ""
+    file: str = ""
+    calls: Vec<str> = []
+    tables: Vec<str> = []
+    problem: str = ""
+    tls: bool = false
+    enter: bool = false
+    leave: bool = false
+    preview: bool = false
+    trap: bool = false
+    pending: bool = false
+    blame: bool = false
+}
+
+priv struct RtGraph {
+    bodies: Vec<RtFunction> = []
+    constants: Vec<str> = []
+    shards: u64 = 0
+}
+
+priv fn named(line: str) -> str {
+    let pos = 0u64
+    while pos < line.len() && line.byte(pos) != '@' { pos += 1 }
+    if pos >= line.len() { return "" }
+    let start = pos + 1
+    pos = start
+    while pos < line.len() {
+        let b = line.byte(pos)
+        if b == '(' { return line[start..pos].clone() }
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '_' || b == '.' || b == '$' || b == '-') { return "" }
+        pos += 1
+    }
+    ""
+}
+
+priv fn trap_edge(name: str) -> bool {
+    name == "__blood_trap_integer_overflow" || name == "__blood_trap_division_by_zero" || name == "__blood_trap_bounds_check" ||
+        name == "__blood_trap_requires_violation" || name == "__blood_trap_bounds"
+}
+
+priv fn leaf(name: str) -> bool {
+    match name {
+        "__atomic_load_8" | "__atomic_store_8" |
+        "llvm.fabs.f64" | "llvm.sqrt.f64" | "llvm.floor.f64" | "llvm.assume" | "llvm.ctlz.i64" |
+        "llvm.usub.with.overflow.i64" | "llvm.uadd.with.overflow.i64" | "llvm.umul.with.overflow.i64" |
+        "llvm.fptosi.sat.i64.f64" | "llvm.fptoui.sat.i64.f64" |
+        "llvm.lifetime.end.p0" | "llvm.lifetime.start.p0" |
+        "llvm.memcpy.p0.p0.i64" | "llvm.memmove.p0.p0.i64" | "llvm.memset.p0.i64" => true
+        _ => false
+    }
+}
+
+priv fn direct_target(line: str) -> str {
+    let parts = line.split("call ")
+    if parts.len() != 2 { return "" }
+    let rest = parts[1].split("@")
+    // An @symbol in the argument list cannot turn %fn(...) into a direct call.
+    if rest.len() < 2 || rest[0].contains("%") || rest[0].contains("asm") ||
+        rest[0].contains("cast") || rest[0].contains("inttoptr") || !rest[0].ends_with(" ") { return "" }
+    let name = named(parts[1])
+    if rest.len() > 2 {
+        if rest.len() != 3 { return "" }
+        let site = trap_edge(name) && rest[2].starts_with(".site_")
+        let blame = name == "__blood_blame" && rest[2].starts_with(".blame_caller,")
+        if !site && !blame && !rest[2].starts_with(".fn_") { return "" }
+    }
+    name
+}
+
+priv fn instruction(mut node: RtFunction, line: str) {
+    if node.blame {
+        if !line.starts_with("call void @__blood_trap_requires_violation(") { node.problem = "nonterminal blame" }
+        node.blame = false
+    }
+    if node.pending {
+        if line != "unreachable" { node.problem = "returning trap edge" }
+        node.pending = false
+    }
+    if line.contains(" = alloca ") && (line.contains(", i64 %") || line.contains(", i32 %")) {
+        node.problem = "variable stack allocation"
+    }
+    if line.contains("threadlocal") || line.contains("thread_local") || line.contains("@__blood_rt_tls") {
+        node.tls = true
+    }
+    if line.contains("@__blood_export_enter(") { node.enter = true }
+    if line.contains("@__blood_export_leave(") { node.leave = true }
+    // AppKit targets can use invoke in the framed negative control. The
+    // signal-safe production path must continue to use ordinary direct calls.
+    if node.name == "bloodsynth_framed_render" && line.contains(" = invoke fastcc i32 @blood$$device_device.checked_render$$") {
+        node.calls.push(named(line))
+        return
+    }
+    if line.contains("invoke ") || line.contains("callbr ") || line.contains("indirectbr ") || line.contains("\t") {
+        node.problem = "unsupported control transfer or syntax"
+    }
+    if line.starts_with("call ") || line.contains(" call ") {
+        let target = direct_target(line)
+        if target.is_empty() { node.problem = "indirect or unsupported call $line"; return }
+        if target == "__blood_blame" { node.blame = true; return }
+        node.pending = trap_edge(target)
+        node.calls.push(move target)
+    } else if line.contains("getelementptr inbounds [") && line.contains("ptr @qconst_val_") {
+        let fields = line.split("@")
+        if fields.len() != 2 { node.problem = "unsupported table address"; return }
+        node.tables.push(fields[1].split(",")[0].clone())
+    } else if line.contains("@") {
+        // This graph requires no global loads. Reject even an opaque, renamed
+        // thread_local object referenced directly by the generated instructions.
+        node.problem = "unreviewed global $line"
+    }
+}
+
+priv fn read_shard(mut graph: RtGraph, file: str, contents: str) -> bool {
+    let node = RtFunction {}
+    graph.shards += 1
+    for raw in contents.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with(";") { continue }
+        if line.starts_with("@qconst_val_") {
+            if !line.contains(" constant ") || line.contains("thread_local") { return false }
+            if line.contains(" = hidden constant [") {
+                graph.constants.push(line.split(" ")[0][1..].clone())
+            }
+        }
+        if line.starts_with("define ") {
+            if !node.name.is_empty() || !line.ends_with("{") { return false }
+            node.name = named(line)
+            if node.name.is_empty() { return false }
+            node.file = file.clone()
+            node.preview = line.contains("available_externally ")
+            node.trap = line.contains(" cold noreturn ")
+        } else if !node.name.is_empty() {
+            if line == "}" {
+                if node.pending || node.blame { node.problem = "unterminated trap edge" }
+                graph.bodies.push(move node)
+                node = RtFunction {}
+            } else { instruction(mut node, line) }
+        }
+    }
+    node.name.is_empty()
+}
+
+priv struct RtResult {
+    error: str = ""
+    checked: str = ""
+    extra: str = ""
+    reached: u64 = 0
+    traps: u64 = 0
+    edges: u64 = 0
+}
+
+/// Resolve every variant across shards, even the available_externally bodies
+/// that LLVM may inline. Those previews alone cannot satisfy a definition.
+priv fn traverse(graph: RtGraph, root: str) -> RtResult {
+    let queue = Vec.new<u64>()
+    let seen = Vec.filled<bool>(graph.bodies.len(), false)
+    for i in 0..graph.bodies.len() {
+        if graph.bodies[i].name == root {
+            queue.push(i)
+            seen[i] = true
+        }
+    }
+    if queue.len() != 1 || graph.bodies[queue[0]].preview { return RtResult { error: "missing or ambiguous $root" } }
+    let report = RtResult {}
+    let rendering = false
+    let scalar = false
+    let keys = root == "bloodsynth_keys_render"
+    let midi = root == "bloodsynth_midi_input"
+    let transport = root == "bloodsynth_transport_render"
+    let handler = if transport { "blood$$device_device.transport_checked$$" } else if keys { "blood$$device_device.keys_checked$$" } else if midi { "blood$$device_device.midi_checked$$" }
+        else { "blood$$device_device.checked_render$$" }
+    let middle = if transport { "blood$$device_device.transport_span$$" } else if keys { "blood$$device_device.key_batch$$" } else if midi { "blood$$device_device.midi_byte$$" }
+        else { "blood$$device_device.render_span$$" }
+    let step = if transport { "blood$$device_device.transport_pair$$" } else if keys { "blood$$resonance_resonance.Synth.frame$$" } else if midi { "blood$$device_device.midi_send$$" }
+        else { "blood$$resonance_resonance.Body.drive$$" }
+    while report.reached < queue.len() {
+        let node = graph.bodies[queue[report.reached]]
+        report.reached += 1
+        let name = node.name
+        if node.tls || node.enter || node.leave { return RtResult { error: "framed or TLS entry in $name" } }
+        if !node.problem.is_empty() { return RtResult { error: "$name in ${node.file} has ${node.problem}" } }
+        if name.starts_with(handler) {
+            if !report.checked.is_empty() && report.checked != name { return RtResult { error: "ambiguous checked renderer" } }
+            report.checked = name.clone()
+        }
+        if name.starts_with(middle) { rendering = true }
+        if name.starts_with(step) { scalar = true }
+        for table in node.tables {
+            if !graph.constants.contains(table) { return RtResult { error: "unverified table $table in $name" } }
+        }
+        for target in node.calls {
+            report.edges += 1
+            if target == "malloc" || target == "calloc" || target == "realloc" || target == "free" ||
+                (target.starts_with("__blood_") && !trap_edge(target)) || target.starts_with("blood$$std.rt.") {
+                return RtResult { error: "runtime or heap call from $name to $target" }
+            }
+            let found = false
+            let terminal = trap_edge(target)
+            for i in 0..graph.bodies.len() {
+                if graph.bodies[i].name != target { continue }
+                if !graph.bodies[i].preview { found = true }
+                if terminal {
+                    if !graph.bodies[i].trap { return RtResult { error: "unexpected trap definition $target" } }
+                } else if !seen[i] {
+                    seen[i] = true
+                    queue.push(i)
+                }
+            }
+            let clock = name.starts_with(handler) && ((midi && target == "mach_absolute_time") ||
+                (transport && target == "clock_gettime_nsec_np"))
+            if !found && !clock && !leaf(target) { return RtResult { error: "unresolved call from $name to $target" } }
+            if terminal { report.traps += 1 }
+        }
+    }
+    if report.checked.is_empty() || !rendering || !scalar { return RtResult { error: "missing required implementation on $root" } }
+    report
+}
+
+priv fn qualify(graph: RtGraph) -> RtResult {
+    let hot = traverse(graph, "bloodsynth_live_render")
+    if !hot.error.is_empty() { return move hot }
+    let framed = false
+    for node in graph.bodies {
+        if node.name == "bloodsynth_framed_render" {
+            let shared = false
+            for call in node.calls {
+                if call == hot.checked { shared = true }
+            }
+            framed = shared && node.tls && node.enter && node.leave
+        }
+    }
+    let control = traverse(graph, "bloodsynth_framed_render")
+    if !framed || !control.error.starts_with("framed or TLS entry") {
+        return RtResult { error: "framed control did not fail the entry check" }
+    }
+    let keys = traverse(graph, "bloodsynth_keys_render")
+    if !keys.error.is_empty() { return RtResult { error: "keyboard entry failed (${keys.error})" } }
+    let midi = traverse(graph, "bloodsynth_midi_input")
+    if !midi.error.is_empty() { return RtResult { error: "MIDI entry failed (${midi.error})" } }
+    let playback = traverse(graph, "bloodsynth_transport_render")
+    if !playback.error.is_empty() { return RtResult { error: "transport entry failed (${playback.error})" } }
+    hot.extra = " Transport ${playback.reached} definitions, ${playback.edges} call sites, ${playback.traps} terminal traps. Keyboard ${keys.reached} definitions, ${keys.edges} call sites, ${keys.traps} terminal traps. MIDI ${midi.reached} definitions, ${midi.edges} call sites, ${midi.traps} terminal traps."
+    hot
+}
+
+priv struct IrPart {
+    file: str
+    bytes: u64
+}
+
+/// Check the named release target and the full file inventory. This matches
+/// the manifest rows and lengths, without authenticating their digests.
+priv fn manifest_matches(text: str, parts: Vec<IrPart>) -> bool {
+    let schema = false
+    let target = false
+    let release = false
+    let entry = false
+    let seen = Vec.filled<bool>(parts.len(), false)
+    let count = 0u64
+    for line in text.lines() {
+        if line == "schema: b2.seed.ir.v1" { schema = true }
+        if line == "target: aarch64-apple-darwin" { target = true }
+        if line.starts_with("cflags: -O3 ") { release = true }
+        if line == "entry: device.main" || line == "entry: studio.main" ||
+            line == "entry: bloodsynth.main" { entry = true }
+        if !line.contains(".ll ") { continue }
+        let fields = line.split(" ")
+        if fields.len() != 3 || !digest_text(fields[2], 64) { return false }
+        let size = std.num.parse_u64(fields[1]) ?? 0u64
+        let found = false
+        for i in 0..parts.len() {
+            if parts[i].file != fields[0] { continue }
+            if size == 0 || size != parts[i].bytes || seen[i] { return false }
+            seen[i] = true
+            found = true
+            count += 1
+            break
+        }
+        if !found { return false }
+    }
+    schema && target && release && entry && count > 0 && count == parts.len()
+}
+
+priv fn rt_ir(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let graph = RtGraph {}
+    let parts = Vec.new<IrPart>()
+    let manifest = ""
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind == .File && entry.name == "MANIFEST.txt" {
+            manifest = std.sys.Fs.read_text("$dir/MANIFEST.txt")?
+            continue
+        }
+        if entry.kind == .File && entry.name == "bootstrap.sh" { continue }
+        if entry.kind != .File || !entry.name.ends_with(".ll") {
+            std.sys.Stdio.eprintln("unexpected input in IR directory ${entry.name}")
+            return false
+        }
+        let path = "$dir/${entry.name}"
+        let contents = std.sys.Fs.read_text(path)?
+        parts.push(IrPart { file: entry.name.clone(), bytes: contents.len() })
+        if !read_shard(mut graph, entry.name, contents) {
+            std.sys.Stdio.eprintln("unsupported IR in $path")
+            return false
+        }
+    }
+    if !manifest_matches(manifest, parts) {
+        std.sys.Stdio.eprintln("expected a complete arm64 release IR directory in $dir")
+        return false
+    }
+    let result = qualify(graph)
+    if !result.error.is_empty() {
+        std.sys.Stdio.eprintln("IR rejected ${result.error}")
+        return false
+    }
+    std.sys.Stdio.write_out("IR passed. ${graph.shards} shards, ${result.reached} reached definitions, ${result.edges} call sites, ${result.traps} terminal trap edges excluded. Framed control rejected.${result.extra}\n")?
+    true
+}

@@ -1,0 +1,153 @@
+namespace engine
+
+test "active endpoints transfer events" {
+    let (tx, rx) = pipe()
+    let d = Driver.new(0)
+    assert tx.send(Event { at: 0, action: .Hit, source: SOURCES }) == .Invalid
+    assert tx.invalid() == 1
+    assert tx.send(Event { at: 0, action: .Hit, value: 0.5 }) == .Accepted
+    assert rx.drain(mut d) == 1
+    let pcm: [f32; 2] = [0.0; 2]
+    assert d.render(0, mut pcm)
+    assert pcm[0] == 0.5
+    Producer.close(move tx)
+    Consumer.close(move rx)
+}
+
+priv const TRANSFERS: u64 = 50000
+
+priv fn sequence_value(i: u64) -> f32 {
+    ((i % 257).to_f32() - 128.0) / 128.0
+}
+
+// Retry deliberately in the harness only. Both sides have a finite watchdog.
+priv fn produce(move tx: Producer) -> bool {
+    let accepted: u64 = 0
+    let tries: u64 = 0
+    while accepted < TRANSFERS && tries < 50000000 {
+        let e = Event {
+            at: accepted.to_i64(), source: accepted % SOURCES,
+            action: .Hit, value: sequence_value(accepted)
+        }
+        if tx.send(e) == .Accepted { accepted += 1 }
+        tries += 1
+    }
+    let ok = accepted == TRANSFERS && tx.full() == tries - accepted
+    Producer.close(move tx)
+    ok
+}
+
+priv fn consume(mut rx: Consumer) -> bool {
+    let d = Driver.new(0)
+    let count: u64 = 0
+    let tries: u64 = 0
+    let pcm: [f32; 2] = [0.0; 2]
+    while count < TRANSFERS && tries < 50000000 {
+        let n = rx.drain(mut d)
+        for _ in 0..n {
+            if !d.render(count.to_i64(), mut pcm) { return false }
+            if pcm[0] != sequence_value(count) || pcm[0] != pcm[1] { return false }
+            count += 1
+        }
+        tries += 1
+    }
+    count == TRANSFERS && d.stats().applied == TRANSFERS && d.stats().full == 0
+}
+
+test "dedicated native producer transfers 50000 ordered events" {
+    provide { std.sys.Threads.Live } {
+        let (tx, rx) = pipe()
+        let ok = match std.sys.Thread.spawn(move tx, std.sys.Thread.Options {}, { move owned => produce(move owned) }) {
+            .Ok(handle) => {
+                let read = consume(mut rx)
+                let written = std.sys.Thread.join(move handle)
+                read && written
+            },
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move err
+                Producer.close(move arg)
+                false
+            }
+        }
+        Consumer.close(move rx)
+        assert ok
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn saturate(mut tx: Producer, mut rx: Consumer, mut d: Driver) {
+    let pcm: [f32; 2] = [0.0; 2]
+    assert tx.send(Event { at: 0, action: .Hold, value: 0.5 }) == .Accepted
+    assert rx.drain(mut d) == 1
+    assert d.render(0, mut pcm) && pcm[0] == 0.5
+    for _ in 0..NORMAL_CAPACITY {
+        assert tx.send(Event { at: 1000, action: .Hit, value: 1.0 }) == .Accepted
+    }
+    assert tx.send(Event { at: 1, action: .Hit }) == .Full
+    assert tx.send(Event { at: 1, action: .Release }) == .Accepted
+    assert rx.drain(mut d) == NORMAL_CAPACITY + 1
+    assert d.render(1, mut pcm) && pcm[0] == 0.0
+    assert d.stats().applied == 2 && d.stats().high_water == 65
+    assert tx.full() == 1 && tx.emergencies() == 0
+}
+
+test "saturation cannot eclipse an urgent release under zero allocation and copy budgets" {
+    let (tx, rx) = pipe()
+    let d = Driver.new(0)
+    saturate(mut tx, mut rx, mut d)
+    Producer.close(move tx)
+    Consumer.close(move rx)
+}
+
+test "out of band panic survives two full rings and rejects a stale restart" {
+    let offsets: [i64; 3] = [127, 128, 129]
+    for t in offsets {
+        let (tx, rx) = pipe()
+        let d = Driver.new(t - 1)
+        let pcm: [f32; 2] = [0.0; 2]
+        assert d.push(Event { at: t - 1, action: .Hold, value: 1.0 }) == .Accepted
+        assert d.render(t - 1, mut pcm) && pcm[0] == 1.0
+        for _ in 0..NORMAL_CAPACITY {
+            assert tx.send(Event { at: t, action: .Hit, value: 0.25 }) == .Accepted
+        }
+        for _ in 0..RELEASE_CAPACITY {
+            assert tx.send(Event { at: t, action: .Release }) == .Accepted
+        }
+        if t == 128 {
+            assert tx.send(Event { at: t, action: .Release }) == .EmergencyStop
+            assert tx.emergencies() == 1
+        } else { tx.panic() }
+        assert rx.drain(mut d) == 80
+        assert d.stats().stale == 80 && d.stats().stops == 1
+        assert !d.restart(0, t)
+        assert d.render(t, mut pcm) && pcm[0] == 0.0
+        assert d.restart(1, t + 1)
+        assert tx.send(Event { at: t + 1, action: .Hold, value: 1.0 }) == .Accepted
+        assert rx.drain(mut d) == 1 && d.stats().stale == 81
+        assert d.render(t + 1, mut pcm) && pcm[0] == 0.0
+        Producer.close(move tx)
+        Consumer.close(move rx)
+    }
+}
+
+test "a starved producer never stalls rendering and both lanes wrap independently" {
+    let (tx, rx) = pipe()
+    let d = Driver.new(0)
+    let pcm: [f32; 4] = [1.0; 4]
+    for _ in 0..2048 {
+        assert rx.drain(mut d) == 0
+        let now = d.position()
+        assert d.render(now, mut pcm) && pcm[0] == 0.0
+    }
+    for _ in 0..4096 {
+        let now = d.position()
+        assert tx.send(Event { at: now, action: .Hold, value: 0.25 }) == .Accepted
+        assert tx.send(Event { at: now + 1, action: .Release }) == .Accepted
+        assert rx.drain(mut d) == 2
+        assert d.render(now, mut pcm)
+        assert pcm[0] == 0.25 && pcm[2] == 0.0
+    }
+    assert d.stats().applied == 8192 && d.pending() == 0
+    Producer.close(move tx)
+    Consumer.close(move rx)
+}

@@ -1,0 +1,168 @@
+namespace au
+
+priv fn size(id: u32, scope: u32, elem: u32) -> u32 {
+    if id == 4 && elem < 8 && scope == 0 { return 104 }
+    if elem != 0 || scope > 2 { return 0 }
+    if id == 11 { return 4 }
+    if scope == 1 { return 0 }
+    if id == 2 { return 8 }
+    if id == 8 { return 40 }
+    if scope == 2 { return if id == 51 { 4u32 } else { 0u32 } }
+    match id {
+        0 => 8
+        3 => 32
+        12 => 8
+        13 => 4
+        14 => 4
+        20 => 8
+        22 => 4
+        24 => 8
+        27 => 40
+        31 => 16
+        36 => 16
+        37 => 4
+        58 => 4
+        _ => 0
+    }
+}
+
+priv fn writable(id: u32) -> bool {
+    id == 0 || id == 2 || id == 8 || id == 14 || id == 27 || id == 36 || id == 37 || id == 51
+}
+
+@c_fn("bsau_info")
+pub fn info(_p: u64, id: u32, scope: u32, elem: u32, bytes: u64, can_write: u64) -> i32 {
+    provide { std.Unsafe } {
+        let n = size(id, scope, elem)
+        if n == 0 { return -10879 }
+        if bytes != 0 { std.ffi.MutPtr.from_raw<u32>(bytes).write(n) }
+        if can_write != 0 { std.ffi.MutPtr.from_raw<u8>(can_write).write(if writable(id) { 1u8 } else { 0u8 }) }
+        0
+    }
+}
+
+priv fn param_info(out: u64, i: u64) needs { std.Unsafe, Native } {
+    let names = ["Engine", "Color", "Motion", "Drive", "Release", "Spread", "Output", "Beat pulse"]
+    let _ = Native.zero(out, 0, 104)
+    let title = std.ffi.MutPtr.from_raw<u8>(out)
+    for j in 0..names[i].len() { title.write_at(j, names[i].byte(j)) }
+    let unit = std.ffi.MutPtr.from_raw<u32>(out + 80)
+    unit.write(if i == 0 { 1u32 } else { 0u32 })
+    unit.write_at(2, if i == 0 { 3.0f32.to_bits() } else { 1.0f32.to_bits() })
+    unit.write_at(3, initial(i).to_bits())
+    unit.write_at(4, 0xC0000000)
+}
+
+priv fn write_format(p: u64, out: u64) needs { Native, std.Unsafe } {
+    let planar = get(p + PLANAR) == 1
+    let format = std.ffi.MutPtr.from_raw<u32>(out)
+    std.ffi.MutPtr.from_raw<f64>(out).write(get(p + RATE).to_f64())
+    format.write_at(2, 0x6c70636d)
+    format.write_at(3, if planar { 41u32 } else { 9u32 })
+    format.write_at(4, if planar { 4u32 } else { 8u32 })
+    format.write_at(5, 1)
+    format.write_at(6, format.read_at(4))
+    format.write_at(7, 2)
+    format.write_at(8, 32)
+    format.write_at(9, 0)
+}
+
+@c_fn("bsau_get")
+pub fn get_property(p: u64, id: u32, scope: u32, elem: u32, out: u64, bytes: u64) -> i32 {
+    provide { Native, std.Unsafe, CF, Presets, Ui } {
+        let n = size(id, scope, elem)
+        if n == 0 { return -10879 }
+        if bytes == 0 { return -50 }
+        let count = std.ffi.MutPtr.from_raw<u32>(bytes)
+        if out == 0 { count.write(n); return 0 }
+        if count.read() < n { return -50 }
+        count.write(n)
+        let dst = std.ffi.MutPtr.from_raw<u32>(out)
+        match id {
+            0 => {
+                let dict = save_state(p)
+                if dict == 0 { return -10851 }
+                std.ffi.MutPtr.from_raw<u64>(out).write(dict)
+            }
+            2 => std.ffi.MutPtr.from_raw<f64>(out).write(get(p + RATE).to_f64())
+            3 => { for i in 0..8 { dst.write_at(i, i.to_u32()) } }
+            4 => param_info(out, elem.to_u64())
+            8 => write_format(p, out)
+            11 => dst.write(if scope == 1 { 0u32 } else { 1u32 })
+            12 => std.ffi.MutPtr.from_raw<f64>(out).write(0.0)
+            13 => dst.write(2 << 16)
+            14 => dst.write(get(p + MAXIMUM).to_u32())
+            20 => std.ffi.MutPtr.from_raw<f64>(out).write(10.0)
+            22 => std.ffi.MutPtr.from_raw<i32>(out).write(-Native.swap(p + ERROR, 0, 4).to_i32())
+            27 => { for i in 0..5 { std.ffi.MutPtr.from_raw<u64>(out).write_at(i, get(p + HOST + i * 8)) } }
+            24 => {
+                let list = catalog()
+                if list == 0 { return -10851 }
+                std.ffi.MutPtr.from_raw<u64>(out).write(list)
+            }
+            31 => { if !publish_view(out) { return -10851 } }
+            36 => current(p, out)
+            37 => dst.write(get(p + OFFLINE).to_u32())
+            51 => dst.write(get(p + OWNS).to_u32())
+            58 => dst.write(1)
+            _ => return -10879
+        }
+        0
+    }
+}
+
+priv fn read_format(p: u64, data: u64, stream: bool) -> i32 needs { Native, std.Unsafe } {
+    let hz = std.ffi.Ptr.from_raw<f64>(data).read()
+    if !hz.is_finite() || hz < 32000.0 || hz > 192000.0 || hz != hz.to_u64().to_f64() { return -10868 }
+    let planar = get(p + PLANAR)
+    if stream {
+        let f = std.ffi.Ptr.from_raw<u32>(data)
+        let flags = f.read_at(3)
+        planar = if flags & 32 != 0 { 1u64 } else { 0u64 }
+        let stride = if planar == 1 { 4u32 } else { 8u32 }
+        if f.read_at(2) != 0x6c70636d || flags & 31 != 9 || f.read_at(4) != stride || f.read_at(5) != 1 ||
+            f.read_at(6) != stride || f.read_at(7) != 2 || f.read_at(8) != 32 { return -10868 }
+    }
+    if get(p + RATE) == hz.to_u64() && get(p + PLANAR) == planar { return 0 }
+    if get(p + READY) != 0 { return -10849 }
+    put(p + RATE, hz.to_u64())
+    put(p + PLANAR, planar)
+    0
+}
+
+@c_fn("bsau_set")
+pub fn set_property(p: u64, id: u32, scope: u32, elem: u32, data: u64, bytes: u32) -> i32 {
+    provide { Native, std.Unsafe, CF, Presets } {
+        let n = size(id, scope, elem)
+        if n == 0 { return -10879 }
+        if !writable(id) { return -10865 }
+        if id == 27 {
+            if bytes > 40 || bytes % 8 != 0 || (bytes > 0 && data == 0) { return -10851 }
+            for i in 0..5 {
+                let word = if i * 8 < bytes.to_u64() { std.ffi.Ptr.from_raw<u64>(data).read_at(i) } else { 0u64 }
+                put(p + HOST + 8 * i, word)
+            }
+        } else {
+            if bytes != n || data == 0 { return -10851 }
+            if id == 0 {
+                if !load_state(p, std.ffi.Ptr.from_raw<u64>(data).read()) { return -10851 }
+            } else if id == 36 {
+                if !choose(p, data) { return -10851 }
+            } else if id == 2 || id == 8 {
+                let code = read_format(p, data, id == 8)
+                if code != 0 { return code }
+            } else {
+                let v = std.ffi.Ptr.from_raw<u32>(data).read().to_u64()
+                if id == 14 {
+                    if v == 0 || v > CAP { return -10851 }
+                    put(p + MAXIMUM, v)
+                } else {
+                    if v > 1 { return -10851 }
+                    put(p + (if id == 37 { OFFLINE } else { OWNS }), v)
+                }
+            }
+        }
+        provide { Host } { notify(p, id, scope, elem) }
+        0
+    }
+}

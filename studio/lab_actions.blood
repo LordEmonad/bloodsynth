@@ -1,0 +1,207 @@
+namespace studio
+
+priv fn lab_open(mut q: Lab) needs { Kit, std.sys.Fs } {
+    let .Some(panel) = Kit.open_panel(Kit.open_class()) else { return }
+    Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("json")))
+    if Kit.save_modal(panel) != 1 { return }
+    let .Some(url) = Kit.save_url(panel) else { return }
+    let .Some(path) = Kit.path_of(url) else { return }
+    if !Kit.is_file(url) { return }
+    let .Some(p) = read_patch(native_text(path)) else { q.message = "Invalid patch. Previous sound preserved."; return }
+    lab_remember(mut q)
+    q.p = move p
+    q.baseline = std.json.encode(q.p)
+    q.bank = q.p.draft.model / 17
+    q.message = if q.p.schema == 1 { "Legacy sound preserved. Reset starts a new v2 patch." } else { "Patch loaded" }
+}
+
+priv fn lab_output(q: Lab) -> Option<Vec<u8>> {
+    if q.frozen is .Some(bytes) { return .Some(bytes.clone()) }
+    shape_wav(q.input.view_of(), q.p, .Draft)
+}
+
+priv fn play_print(mut deck: device.Transport, move wav: Vec<u8>, looped: bool) -> bool needs { device.Output } {
+    let .Ok(s) = try session.Source.take(move wav) else { return false }
+    if s.rate() != 48000 { return false }
+    let pcm = stereo_selection(s)
+    let peak = 1.0f32
+    for v in pcm.view_of() { peak = std.num.max(peak, v.abs()) }
+    let gain = 0.25f32 / peak
+    for v in mut pcm { v *= gain }
+    deck.play(pcm.view_of(), looped)
+}
+
+/// A submitted final buffer may still be sounding. Wait for two more
+/// callbacks before tearing down, and fail closed if the device stalls.
+@derive(Copy)
+priv struct DeckWatch {
+    last: u64 = 0
+    drain: u64 = 0
+    until: f64 = 0.0
+}
+
+priv fn deck_done(mut w: DeckWatch, t: device.Progress, now: f64) -> bool {
+    if t.error != 0 || t.length == 0 { return true }
+    if w.until == 0.0 || t.callbacks != w.last {
+        w.last = t.callbacks
+        w.until = now + 1.0
+    }
+    if t.position < t.length { w.drain = 0 }
+    else if w.drain == 0 { w.drain = t.callbacks + 2 }
+    now >= w.until || (w.drain > 0 && t.callbacks >= w.drain)
+}
+
+priv fn lab_listen(mut q: Lab, id: u64) needs { device.Output } {
+    let was = q.deck.active()
+    q.deck.close()
+    if was && (id == 8 || id == q.mode) { return }
+    q.mode = id
+    let mode: Listen = if id == 9 { .Difference }
+        else if id == 7 { if q.matched { .MatchedPin } else { .Pin } }
+        else if q.matched { .MatchedDraft } else { .Draft }
+    let bytes = if mode is .Draft { lab_output(q) } else { shape_wav(q.input.view_of(), q.p, mode) }
+    let .Some(wave) = move bytes else { q.message = "Render unavailable for this selection"; return }
+    q.message = if play_print(mut q.deck, move wave, false) { "" } else { "Unable to start preview" }
+}
+
+priv fn lab_save(mut q: Lab, s: session.Source) needs { Kit, std.sys.Fs, std.sys.Env } {
+    let shelf = make_shelf()
+    refresh_shelf(mut shelf)
+    if !shelf.ready { q.message = shelf.message.clone(); return }
+    let state = std.json.encode(q.p)
+    if q.listen.request.is_empty() || q.request_state != state {
+        q.listen.request = "shape-${Kit.draw_seed()}-${Kit.draw_seed()}-${Kit.draw_seed()}-${Kit.draw_seed()}"
+        q.request_state = move state
+        q.listen.expected = shelf.revision
+    }
+    let result = try keep_shape(shelf.home, q.listen.request, q.listen.expected, s, q.p)
+    if result is .Err(err) {
+        if err == .Stale { q.listen.request = "" }
+        q.message = "Save failed (${std.text.show(err)}). Press K to retry."
+    }
+    if result is .Ok(rev) {
+        q.listen.request = ""
+        q.message = if recipe_path(s.link_path) { "Saved #$rev with linked patch" } else { "Saved print #$rev. Save patch to reuse the controls." }
+    }
+}
+
+priv fn lab_export(mut q: Lab, as_patch: bool) needs { Kit } {
+    let name = model_name(q.p.draft.model).replace("/", "-")
+    let result = 0u64
+    if as_patch {
+        let bytes = std.bytes.of_str(std.json.encode(q.p))
+        result = save_wav("$name.bloodpatch.json", bytes.view_of())
+        if result == 1 { q.baseline = std.json.encode(q.p) }
+    } else {
+        let .Some(wav) = lab_output(q) else { q.message = "Unable to render this patch"; return }
+        result = save_wav("$name.wav", wav.view_of())
+    }
+    q.message = match result { 1 => "Saved", 2 => "Could not write this file", _ => "Cancelled" }
+}
+
+priv fn lab_change(mut q: Lab, id: u64) {
+    lab_remember(mut q)
+    if id >= 100 && id < 117 {
+        let model = q.bank * 17 + id - 100
+        if q.p.schema == 1 && model >= 17 { q.message = "Legacy sound. Use Shift-R to start a new patch."; return }
+        select_model(mut q.p, model)
+    }
+    else if id >= 70 && id < 73 {
+        if q.p.factory(id - 70) {
+            q.message = "${model_name(q.p.draft.model)}    /    ${factory_name(q.p.draft.model, id - 70)}    ·    Space to play"
+        } else { q.message = "Legacy patch. Reset to start a v2 sound, or keep editing this one." }
+    }
+    else if id >= 73 && id <= 76 {
+        if id <= 74 {
+            let gain = q.p.draft.fx.mask + (if id == 73 { -0.05 } else { 0.05 })
+            q.p.draft.fx.mask = std.num.clamp(gain, -1.0, 1.0)
+        } else {
+            let freq = q.p.draft.fx.frequency * (if id == 75 { 0.9438743127 } else { 1.0594630944 })
+            q.p.draft.fx.frequency = std.num.clamp(freq, 80.0, 16000.0)
+        }
+        q.p.draft.bypass &= 30
+        q.message = "Mask    ${q.p.draft.fx.frequency.to_u64()} Hz    /    ${pct(q.p.draft.fx.mask)}"
+    }
+    else if id >= 77 && id <= 80 {
+        let step = if id == 77 || id == 79 { -0.05 } else { 0.05 }
+        let m = q.p.controls[q.select]
+        if id < 79 { q.p.controls[q.select].low = std.num.clamp(m.low + step, 0.0, 1.0) }
+        else { q.p.controls[q.select].high = std.num.clamp(m.high + step, 0.0, 1.0) }
+    }
+    else if id >= 60 && id < 65 { q.p.draft.bypass ^= 1u64 << (id - 60) }
+    else if id == 11 { q.p.anchor(); q.message = "Pinned B as the new A" }
+    else if id == 12 { q.p.vary() }
+    else if id == 13 { q.p.draft.protect = !q.p.draft.protect }
+    else if id == 14 { q.p = patch(0); q.bank = 0 }
+    else if id == 19 { q.p.stroke = []; q.paint = false; q.p.punch = false }
+    else if id == 21 { q.p.punch = !q.p.punch; q.paint = false }
+    else if id == 24 {
+        q.p.controls[q.select].cc = 128
+        q.p.controls[q.select].low = 0.0
+        q.p.controls[q.select].high = 1.0
+        q.learn = false
+    } else if id == 30 { q.p.draft.residual = !q.p.draft.residual }
+    else if id == 31 || id == 32 {
+        let index = parameter(q)
+        let value = dial(q.p.draft, index)
+        set_dial(mut q.p.draft, index, value + (if id == 31 { -0.01 } else { 0.01 }))
+    } else if id == 33 && q.p.draft.note >= 12 { q.p.draft.note -= 12 }
+    else if id == 34 && q.p.draft.note <= 103 { q.p.draft.note += 12 }
+}
+
+priv fn shape_key(q: Lab, code: u16, mods: u64) -> u64 {
+    if (mods & 0x100000) != 0 {
+        if code == 46 && (mods & 0x20000) != 0 { return 93 }
+        let target = workspace_key(code)
+        if target != 0 { return target }
+        return match code { 15 => 89, 46 => 91, 123 => 77, 124 => 78, 125 => 79, 126 => 80, 6 => 4, 1 => 16, 31 => 5, 14 => 2, 40 => 3, _ => 0 }
+    }
+    if (mods & 0x80000) != 0 {
+        return match code { 46 => 92, 18 => 60, 19 => 61, 20 => 62, 21 => 63, 23 => 64, 125 => 37, 126 => 38, _ => 0 }
+    }
+    if (mods & 0x20000) != 0 {
+        let key = match code { 123 => 73u64, 124 => 74, 125 => 75, 126 => 76, 48 => 36, 15 => 14, 37 => 24, _ => 0 }
+        if key != 0 { return key }
+    }
+    match code {
+        26 => 81
+        28 => 82
+        25 => 83
+        44 => 39
+        21 => 70
+        23 => 71
+        22 => 72
+        53 => 1
+        49 => 8
+        18 => 7
+        19 => 8
+        20 => 9
+        35 => 11
+        9 => 12
+        11 => 13
+        15 => 22
+        37 => 23
+        46 => 28
+        36 => 27
+        45 => 15
+        8 if (mods & 0x20000) != 0 => 19
+        17 if (mods & 0x20000) != 0 => 10
+        40 if !q.playing => 3
+        33 => if q.p.draft.model / 17 != q.bank { 116 } else { 100 + (q.p.draft.model + 16) % 17 }
+        30 => if q.p.draft.model / 17 != q.bank { 100 } else { 100 + (q.p.draft.model + 1) % 17 }
+        123 => 31
+        124 => 32
+        6 => 33
+        7 => 34
+        48 | 125 => 35
+        126 => 36
+        8 => 30
+        17 => 21
+        3 if !q.playing => 6
+        _ => 0
+    }
+}
+
+priv fn key_offset(key: u16) -> u64 {
+    match key { 0 => 0, 1 => 2, 2 => 4, 3 => 5, 4 => 7, 5 => 9, 38 => 11, 40 => 12, _ => 128 }
+}

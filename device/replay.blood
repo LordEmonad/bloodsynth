@@ -1,0 +1,120 @@
+/// BSHIST01. All offsets are little-endian client frames, never UI time.
+/// One exact predecessor at the selected edge, then applied batches only.
+namespace device
+
+priv const LOG_MAGIC: u64 = 0x3130545349485342
+priv const HEADER: u64 = 1024
+priv const STEP: u64 = WORDS * 8
+
+priv fn header(mut out: Vec<u8>, rate: u64, token: u64, first: u64, end: u64, n: u64) {
+    out.push_u64_le(LOG_MAGIC)
+    out.push_u64_le(rate)
+    out.push_u64_le(token)
+    out.push_u64_le(first)
+    out.push_u64_le(end)
+    out.push_u64_le(n)
+}
+
+priv struct Replay {
+    voice: Voice
+    body: resonance.Body
+    rate: u64
+    generation: u64
+    at: u64
+    end: u64
+    offset: u64 = HEADER
+}
+
+priv fn restore(log: [u8]) -> Option<Replay> {
+    if log.len < HEADER || std.bytes.load_u64_le(log, 0) != LOG_MAGIC { return .None }
+    let rate = std.bytes.load_u64_le(log, 8)
+    let generation = std.bytes.load_u64_le(log, 16)
+    let at = std.bytes.load_u64_le(log, 24)
+    let end = std.bytes.load_u64_le(log, 32)
+    let n = std.bytes.load_u64_le(log, 40)
+    if rate < 32000 || rate > 192000 || generation == 0 || end <= at ||
+        end - at > 60 * rate + PAGE || n > 360128 || log.len != HEADER + STEP * n { return .None }
+    let stereo = std.bytes.load_u64_le(log, 64)
+    let voice = Voice { seen: std.bytes.load_u64_le(log, 48), last: std.bytes.load_u64_le(log, 56),
+        left: low_sample(stereo), right: high_sample(stereo), fade: std.bytes.load_u64_le(log, 72),
+        rig: std.bytes.load_u64_le(log, 80), pressure: std.bytes.load_u64_le(log, 88) }
+    if !voice.left.is_finite() || !voice.right.is_finite() || voice.fade > 48 ||
+        voice.left.abs() > 0.201f32 || voice.right.abs() > 0.201f32 { return .None }
+    let .Some(body) = resonance.restore_plate(log[96..HEADER], rate) else { return .None }
+    let previous = at
+    for j in 0..n {
+        let pos = HEADER + j * STEP
+        let frame = std.bytes.load_u64_le(log, pos)
+        if frame < previous || frame >= end || std.bytes.load_u64_le(log, pos + 48) > 8 ||
+            std.bytes.load_u64_le(log, pos + 32) > 4094 || std.bytes.load_u64_le(log, pos + 40) > 0xFFFF_FFFFu64 {
+            return .None
+        }
+        previous = frame + 1
+    }
+    .Some(Replay { voice, body: move body, rate, generation, at, end })
+}
+
+priv fn advance_replay(mut r: Replay, log: [u8]) {
+    if r.offset < log.len && std.bytes.load_u64_le(log, r.offset) == r.at {
+        let event: [u64; 15] = [0; 15]
+        for i in 0..WORDS { event[i] = std.bytes.load_u64_le(log, r.offset + 8 * i) }
+        apply_effective(mut r.voice, mut r.body, event)
+        r.offset += STEP
+    }
+    program(mut r.voice, mut r.body)
+    r.at += 1
+}
+
+priv fn seek(log: [u8], first: u64, end: u64) -> Option<Replay> {
+    let .Some(r) = restore(log) else { return .None }
+    if first < r.at || first >= end || end > r.end { return .None }
+    while r.at < first { advance_replay(mut r, log) }
+    .Some(move r)
+}
+
+/// Every request owns an independent state. No completion can overwrite the live voice.
+pub fn replay_history(log: [u8], first: u64, end: u64) -> Option<Vec<f32>> {
+    let .Some(r) = seek(log, first, end) else { return .None }
+    let pcm = Vec.with_capacity<f32>((end - first) * 2)
+    while r.at < end {
+        advance_replay(mut r, log)
+        pcm.push(r.voice.left)
+        pcm.push(r.voice.right)
+    }
+    .Some(move pcm)
+}
+
+pub fn trim_history(log: [u8], first: u64, end: u64) -> Option<Vec<u8>> {
+    let .Some(r) = seek(log, first, end) else { return .None }
+    let stop = r.offset
+    while stop < log.len && std.bytes.load_u64_le(log, stop) < end { stop += STEP }
+    let out = Vec.with_capacity<u8>(HEADER + stop - r.offset)
+    header(mut out, r.rate, r.generation, first, end, (stop - r.offset) / STEP)
+    out.push_u64_le(r.voice.seen)
+    out.push_u64_le(r.voice.last)
+    out.push_u64_le(pair(r.voice.left, r.voice.right))
+    out.push_u64_le(r.voice.fade)
+    out.push_u64_le(r.voice.rig)
+    out.push_u64_le(r.voice.pressure)
+    let words: [u64; 116] = [0; 116]
+    r.body.snapshot_words(mut words)
+    for word in words { out.push_u64_le(word) }
+    for k in r.offset..stop { out.push(log[k]) }
+    .Some(move out)
+}
+
+/// 1 is bit-identical replay. 2 preserves usable audio without that proof.
+/// 3 means absent, malformed or incomplete stereo audio.
+pub fn verify_history(pcm: [f32], log: [u8]) -> u64 {
+    if pcm.len == 0 || pcm.len % 2 != 0 { return 3 }
+    for sample in pcm { if !sample.is_finite() { return 3 } }
+    let .Some(r) = restore(log) else { return 2 }
+    if pcm.len != 2 * (r.end - r.at) { return 3 }
+    let i = 0u64
+    while r.at < r.end {
+        advance_replay(mut r, log)
+        if pcm[i].to_bits() != r.voice.left.to_bits() || pcm[i + 1].to_bits() != r.voice.right.to_bits() { return 2 }
+        i += 2
+    }
+    1
+}

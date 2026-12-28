@@ -1,0 +1,36 @@
+namespace studio
+
+priv struct Audition {
+    samples: Vec<f32>
+    start: u64
+    frames: u64
+}
+
+// Audition only the audible part of the selected B layer. Keep the cursor
+// in full-sheet coordinates even for a riser trimmed by the left edge.
+priv fn solo_layer(sheet: FoleySheet, index: u64, root: str) -> Option<Audition> needs { std.sys.Fs } {
+    if index >= sheet.cues.len() || !spot_valid(sheet) { return .None }
+    let cue = sheet.cues[index]
+    let first = spot_first(cue) ?? return .None
+    let start = std.num.max(sheet.start, first)
+    let end = std.num.min(sheet.start + sheet.frames.to_i64(), first + cue.length.to_i64())
+    if end <= start { return .None }
+    let one = FoleySheet { start, frames: std.num.max(128u64, (end - start).to_u64()), cues: [cue.clone()] }
+    let pcm = spot_mix(one, root) ?? return .None
+    let n = (end - start).to_u64()
+    let out = pcm.slice(0, n * 2)
+    let top = 1.0f32
+    for sample in out.view_of() { top = std.num.max(top, sample.abs()) }
+    let gain = 0.25f32 / top
+    for sample in mut out { sample *= gain }
+    .Some(Audition { samples: move out, start: (start - sheet.start).to_u64(), frames: sheet.frames })
+}
+
+priv fn preview_position(first: u64, played: u64, frames: u64) -> f64 {
+    if frames == 0 || first >= frames { return 0.0 }
+    (first + std.num.min(played, frames - first - 1)).to_f64() / frames.to_f64()
+}
+
+priv fn room_peak(value: f64) -> str {
+    "${std.f64.round(value * 1000.0).to_i64().to_f64() / 1000.0}"
+}

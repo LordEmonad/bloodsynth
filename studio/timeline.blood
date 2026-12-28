@@ -1,0 +1,115 @@
+namespace studio
+
+priv fn seconds_text(secs: f64) -> str {
+    let ms = (secs * 1000.0 + 0.5).floor().to_u64()
+    let whole = ms / 1000
+    let f = ms % 1000
+    if f == 0 { return "${whole}s" }
+    if f % 100 == 0 { return "$whole.${f / 100}s" }
+    let fraction = if f < 10 { "00$f" } else if f < 100 { "0$f" } else { "$f" }
+    if f % 10 == 0 { return "$whole.${fraction[0..2]}s" }
+    "$whole.${fraction}s"
+}
+
+priv fn timeline_span(t: Take) -> f64 {
+    if t.recording { std.num.min(30.0, 6.0 * (1.0 + (t.head / 6.0).floor())) }
+    else { std.num.max(0.1, t.duration) }
+}
+
+priv fn plot_line(c: Id, b: Rect, t: Take, span: f64, horizontal: bool, mode: u64) needs { Kit } {
+    let mid = middle(b)
+    let hex = if horizontal { accent(mode) } else { second_ink(mode) }
+    for layer in 0..2 {
+        pen(c, hex, if layer == 0 { 6.0 } else { 1.65 }, if layer == 0 { 0.07 } else { 0.95 })
+        let active = false
+        let held = mid.y
+        for k in t.points {
+            let x = b.x + b.w * k.at / span
+            let y = mid.y + b.h * 0.46 * (if horizontal { k.x } else { k.y })
+            if k.down {
+                if active { Kit.line(c, x, y) } else {
+                    Kit.start(c, x, y)
+                }
+                held = y
+            } else if active {
+                // Playback holds the last contact until release, even if the
+                // pointer was lifted at a different coordinate.
+                Kit.line(c, x, held)
+            }
+            active = k.down
+        }
+        if active { Kit.line(c, b.x + b.w * t.head / span, held) }
+        Kit.draw(c)
+    }
+    // Filling a disc clears the current Core Graphics path. Add the press
+    // markers only after both line passes are complete.
+    let held = false
+    for k in t.points {
+        if !held {
+            let x = b.x + b.w * k.at / span
+            let y = mid.y + b.h * 0.46 * (if horizontal { k.x } else { k.y })
+            if k.down { dot(c, x, y, 2.5, hex) }
+            else if t.points.len() < 512 {
+                dye(c, hex, 0.52)
+                Kit.disc(c, bounds(x, y, 1.4))
+            }
+        }
+        held = k.down
+    }
+}
+
+priv fn tick_text(f: f64, span: f64) -> str {
+    if span < 1.0 { return "${(f * span * 1000.0 + 0.5).floor().to_u64()} ms" }
+    seconds_text(f * span)
+}
+
+priv fn timeline(l: Layout, s: Studio) needs { Kit } {
+    let c = context()
+    let b = track(l)
+    let mid = middle(b)
+    let t = s.take
+    let span = timeline_span(t)
+    box(c, row(l.left, FOOT, l.right - l.left, l.bottom - FOOT), SIDE)
+    mono("X", b.x - 20.0, mid.y + 11.0, 11.0, accent(s.mode), 1)
+    mono("Y", b.x - 20.0, mid.y - 11.0, 11.0, second_ink(s.mode), 1)
+    let divisions: u64 = if span == 3.0 || span == 6.0 { 6 } else if span <= 4.0 { 4 } else { 5 }
+    for i in 0..=(divisions * 4) {
+        let f = i.to_f64() / (divisions * 4).to_f64()
+        let x = (b.x + b.w * f).floor()
+        let major = i % 4 == 0
+        if major {
+            mono(tick_text(f, span), x, l.bottom - 17.0, 11.0, DIM, if i == divisions * 4 { 2 } else { 1 })
+            box(c, row(x, b.y, 1.0, b.h + 4.0), 0x32343c)
+        } else {
+            box(c, row(x, b.y, 1.0, b.h), 0x1e2026)
+            box(c, row(x, b.y + b.h, 1.0, 3.0), 0x494b52)
+        }
+    }
+    box(c, row(b.x, mid.y.floor(), b.w, 1.0), 0x393b44)
+    plot_line(c, b, t, span, false, s.mode)
+    plot_line(c, b, t, span, true, s.mode)
+}
+
+priv fn scrub_frame(l: Layout, t: Take) -> Rect {
+    let b = track(l)
+    row((b.x + b.w * t.head / timeline_span(t)).floor() - 5.0, FOOT + 9.0, 11.0, b.h + 17.0)
+}
+
+priv fn playhead(b: Rect) needs { Kit } {
+    let c = context()
+    let x = b.x + 5.5
+    let y = b.y + b.h - 1.0
+    pen(c, PAPER, 1.3, 0.96)
+    segment(c, x, b.y, x, y)
+    dye(c, PAPER, 1.0)
+    Kit.start(c, x - 5.0, y)
+    Kit.line(c, x + 5.0, y)
+    Kit.line(c, x + 5.0, y - 4.0)
+    Kit.line(c, x, y - 9.0)
+    Kit.line(c, x - 5.0, y - 4.0)
+    Kit.paint(c)
+}
+
+priv fn second_ink(mode: u64) -> u64 {
+    if mode == 1 { 0xa0b3ff } else if mode == 2 { 0xe88b93 } else { 0xccc6b9 }
+}

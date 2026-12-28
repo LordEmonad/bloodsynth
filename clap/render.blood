@@ -1,0 +1,160 @@
+/// Host-owned planar output. The synth is inline and never allocated or
+/// initialized from process(). Only the scalar state crosses threads.
+namespace clap
+
+@derive(Copy)
+priv struct Beat {
+    phase: f64 = 0.0
+    step: f64 = 0.0
+    acceleration: f64 = 0.0
+}
+
+priv fn beat_at(p: u64, transport: u64, mut s: resonance.Synth, mut rate: Converter) -> Beat needs { Native, std.Unsafe } {
+    if transport == 0 { return Beat {} }
+    let flags = get32(transport + 16)
+    if flags & 16 == 0 {
+        if word(p + PLAYING) != 0 { s.panic(); clear_history(mut rate) }
+        put(p + PLAYING, 0)
+        return Beat {}
+    }
+    put(p + PLAYING, 1)
+    if flags & 3 != 3 { return Beat {} }
+    let bpm = std.f64.from_bits(word(transport + 40))
+    let inc = std.f64.from_bits(word(transport + 48))
+    if !bpm.is_finite() || bpm < 1.0 || bpm > 2000.0 || !inc.is_finite() || inc.abs() > 10.0 { return Beat {} }
+    let pos = std.ffi.Ptr.from_raw<i64>(transport + 24).read().to_f64() / 2147483648.0
+    let scale = word(p + RATE).to_f64() * 60.0
+    Beat { phase: pos - std.f64.floor(pos), step: bpm / scale, acceleration: inc / scale }
+}
+
+priv fn sync_editor(p: u64) needs { Native, Host, std.Unsafe } {
+    if Native.read(p + LIVE, 2) == 0 || Native.exchange(p + NEEDS_SYNC, 1, 4) != 0 { return }
+    let host = word(p + HOST)
+    if host != 0 && word(host + 80) != 0 { Host.notify(word(host + 80), host) }
+}
+
+priv fn patch(p: u64) -> resonance.VoicePatch needs { Native } {
+    resonance.VoicePatch { mode: value(p, 0).to_u64(), color: value(p, 1), motion: value(p, 2),
+        drive: value(p, 3), release: value(p, 4), spread: value(p, 5) }
+}
+
+priv fn incoming(p: u64, event: u64) -> bool needs { Native, std.Unsafe } {
+    if get32(event) < 56 || get16(event + 8) != 0 || get16(event + 10) != 5 { return false }
+    let id = get32(event + 16).to_u64()
+    let x = std.f64.from_bits(word(event + 48))
+    if !valid(id, x) { return false }
+    set_value(p, id, x)
+    true
+}
+
+// Each UI edit is a self-contained gesture. The audio thread is the sole
+// producer of the host output list during process and flush.
+priv fn send_edits(p: u64, out: u64) needs { Native, Host, std.Unsafe } {
+    let event = p + EVENT
+    for i in 0..9 {
+        let pending = Native.exchange(p + EDITS + i * 8, 0, 4)
+        if pending == 0 { continue }
+        let x = std.f64.from_bits(pending - 1)
+        set_value(p, i, x)
+        if out == 0 || word(out + 8) == 0 { continue }
+        let _ = Native.clear(event, 0, 56)
+        put32(event + 12, 1)
+        put32(event + 16, i.to_u32())
+        put(event + 32, std.u64.MAX)
+        put16(event + 40, 65535)
+        put(event + 48, x.to_bits())
+        for kind in [7u16, 5u16, 8u16] {
+            put32(event, if kind == 5 { 56 } else { 20 })
+            put16(event + 10, kind)
+            if !Host.event(word(out + 8), out, event) && kind == 7 { break }
+        }
+    }
+}
+
+priv fn flush_parameters(p: u64, list: u64, out: u64) needs { Host, Native, std.Unsafe } {
+    let changed = false
+    if list != 0 {
+        let n = std.num.min(8192u64, Host.count(word(list + 8), list).to_u64())
+        for i in 0..n {
+            let event = Host.get(word(list + 16), list, i.to_u32())
+            if event != 0 && incoming(p, event) { changed = true }
+        }
+    }
+    send_edits(p, out)
+    if changed { sync_editor(p) }
+}
+
+priv fn render(p: u64, block: u64) -> i32 needs { Native, Host, std.Unsafe } {
+    if block == 0 || word(p + RUNNING) == 0 || get32(block + 44) != 1 { return 0 }
+    let frames = get32(block + 8).to_u64()
+    let bus = word(block + 32)
+    if frames > word(p + MAX_BLOCK) || bus == 0 || get32(bus + 16) != 2 { return 0 }
+    let wide = word(bus) == 0
+    let data = if wide { word(bus + 8) } else { word(bus) }
+    if data == 0 { return 0 }
+    let a = word(data)
+    let b = word(data + 8)
+    if a == 0 || b == 0 { return 0 }
+    put(bus + 24, 0)
+    let list = word(block + 48)
+    let count = if list == 0 { 0u32 } else { Host.count(word(list + 8), list) }
+    send_edits(p, word(block + 56))
+    let ptr = std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK)
+    let s = ptr.read()
+    let conversion = converter(p)
+    let rate = conversion.read()
+    s.patch(patch(p))
+    let beat = beat_at(p, word(block + 16), mut s, mut rate)
+    let i = 0u32
+    let event = 0u64
+    let bad = count > 8192
+    let changed = false
+    let gain = value(p, 6)
+    let depth = value(p, 7)
+    let mute = value(p, 8) == 1.0
+    for t in 0..frames {
+        while !bad && i < count {
+            if event == 0 { event = Host.get(word(list + 16), list, i) }
+            if event == 0 || get32(event) < 16 { bad = true; break }
+            let time = get32(event + 4).to_u64()
+            if time >= frames || time < t { bad = true; break }
+            if time > t { break }
+            if get16(event + 8) == 0 {
+                let kind = get16(event + 10)
+                if kind == 10 && get32(event) >= 21 && get16(event + 16) == 0 {
+                    let m = std.ffi.Ptr.from_raw<u8>(event + 18)
+                    s.midi(m.read(), m.read_at(1), m.read_at(2))
+                } else if kind == 9 && get32(event) >= 56 {
+                    beat = beat_at(p, event, mut s, mut rate)
+                } else if kind == 5 && incoming(p, event) {
+                    s.patch(patch(p))
+                    gain = value(p, 6)
+                    depth = value(p, 7)
+                    mute = value(p, 8) == 1.0
+                    changed = true
+                }
+            }
+            i += 1
+            event = 0
+        }
+        if bad { s.panic(); clear_history(mut rate); bad = false; i = count }
+        let amp = if mute { 0.0 } else if beat.step == 0.0 || depth == 0.0 { gain }
+            else { gain * (1.0 - depth * 0.5 * (1.0 - std.f64.cos(6.283185307179586 * beat.phase))) }
+        beat.phase += beat.step
+        beat.step += beat.acceleration
+        let pair = if rate.factor == 1 { s.frame() } else { convert(mut rate, mut s) }
+        let l = pair.left.to_f64() * amp
+        let r = pair.right.to_f64() * amp
+        if wide {
+            std.ffi.MutPtr.from_raw<f64>(a).write_at(t, l)
+            std.ffi.MutPtr.from_raw<f64>(b).write_at(t, r)
+        } else {
+            std.ffi.MutPtr.from_raw<f32>(a).write_at(t, l.to_f32())
+            std.ffi.MutPtr.from_raw<f32>(b).write_at(t, r.to_f32())
+        }
+    }
+    ptr.write(move s)
+    conversion.write(move rate)
+    if changed { sync_editor(p) }
+    1
+}
