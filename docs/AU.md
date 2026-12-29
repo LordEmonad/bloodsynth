@@ -1,14 +1,14 @@
 # Bloodsynth Audio Unit
 
-**Apple silicon developer build 0.1.0, build 13.** The [Audio Unit v2 instrument](../au/factory.blood) plays the [24-voice Bloodsynth engine](Voices.md) in a Mac music host. It has one stereo output, MIDI input and no audio input. The [native Cocoa editor](../au/editor.blood) provides a preset menu, an engine selector and seven continuous sliders. The same parameters remain available in a host’s generic editor. It opens silent and the host owns the audio route. The standalone Studio, Director and other editing windows run separately.
+**Apple silicon developer build 0.3.0, build 18.** The [Audio Unit v2 instrument](../au/factory.blood) plays the [24-voice Bloodsynth engine](Voices.md) in a Mac music host. It has one stereo output, MIDI input and no audio input. The [native Cocoa editor](../au/editor.blood) provides a preset menu, an engine selector and seven continuous sliders. The same parameters remain available in a host’s generic editor. It opens silent and the host owns the audio route. The standalone Studio, Director and other editing windows run separately.
 
-The component was built and tested in this workspace. No plug-in was installed in either Library folder. GarageBand, Logic Pro, system discovery, Apple's `auval`, distribution signing and notarization remain unverified.
+See [build 18 checks](Plugin-030.md) for the new recall fix. The earlier build 15 component passed discovery and Apple’s `auval -strict -v aumu Bsyn Blda` at version 0.2.0 with no warnings. Class state preserves the preset name. Parameters publish Core Foundation names. GarageBand 10.4.8 saved and reopened a one-note instrument project and exported audio twice. Logic, live performance, automation, distribution signing and notarization remain unverified.
 
 ## Cocoa editor
 
 The component publishes a 580 × 374 point child view through [Apple’s Cocoa UI property](https://developer.apple.com/documentation/audiotoolbox/kaudiounitproperty_cocoaui). The host owns the window. The sliders send parameter changes through AudioToolbox, with one automation gesture per drag and discrete gestures for keyboard actions. An attached view reads back host changes on the main run loop every 60 ms. An editor instance owns its controls and timer. The runtime keeps the registered classes and a retained bundle for the lifetime of the process.
 
-The local host resolved the published factory through the bundle’s principal class and [NSClassFromString](https://developer.apple.com/documentation/foundation/nsclassfromstring%28_%3A%29?language=objc). Direct `NSBundle.classNamed:` lookup did not resolve the dynamically registered class. Hosts that require this lookup or load views in a separate process may need their generic editor. Specific DAW support remains unverified.
+Some hosts load the editor in a separate process. The [Blood bundle tool](../au/factory_object.blood) emits an arm64 object with one Objective-C class, its metaclass and a reference to a Blood initializer. All method implementations are Blood. The factory resolves through `NSBundle.classNamed:`, the principal class and [NSClassFromString](https://developer.apple.com/documentation/foundation/nsclassfromstring%28_%3A%29?language=objc). The cold-load test checks discovery before requesting a view from an Audio Unit. The release audit accepts only the reviewed 1,376-byte object in the AU library.
 
 ## Play and automate
 
@@ -38,19 +38,21 @@ Use the [pinned toolchain](../README.md) from the Bloodsynth workspace. The bund
 ```sh
 blood test au/au_tests.blood --engine native
 blood test au/au_tests.blood --engine native --release
-blood build au --emit cdylib --release --lto off -o target/au.dylib
 blood build au.main --release -o target/au-host
+target/au-host --entry
+BLOOD_DIRECT_LD=0 CCC_OVERRIDE_OPTIONS="#+-Wl,target/au-entry.o" blood build au --emit cdylib --release --lto off -o target/au.dylib
 target/au-host --bundle
 plutil -lint target/Bloodsynth.component/Contents/Info.plist
 codesign --force --sign - target/Bloodsynth.component
 codesign --verify --strict target/Bloodsynth.component
+target/au-host --cold
 target/au-host --check
 target/au-host --editor
 ```
 
 ### Local results
 
-The [host](../au/main.blood) loaded the ad hoc signed arm64 component on macOS 26.5.2 (25F84) with Blood 0.0.23. Nine AudioToolbox instances exercised all twelve factory presets, parameter discovery, ClassInfo round trips, host buffers, note on/off, channel pressure, slide, bend, an immediate scheduled parameter, decay and reset. Six instances rendered one extra block apiece on fresh pthreads. The [native tests](../au/au_tests.blood) passed 4/4 in debug and release, including a zero Blood heap allocation and zero buffer copy budget around a guarded render. These counters do not measure native host allocations or certify real-time performance.
+The [host](../au/main.blood) loaded the ad hoc signed arm64 component on macOS 26.5.2 (25F84) with Blood 0.0.23. Nine AudioToolbox instances exercised all twelve factory presets, parameter discovery, ClassInfo round trips, host buffers, note on/off, channel pressure, slide, bend, an immediate scheduled parameter, decay and reset. Six instances rendered one extra block apiece on fresh pthreads. The [native tests](../au/au_tests.blood) passed 7/7 in debug and release, including a zero Blood heap allocation and zero buffer copy budget around a guarded render. These counters do not measure native host allocations or certify real-time performance.
 
 The [editor check](../au/editor_check.blood) queried the signed component’s view property, checked `AUCocoaUIBase` conformance and created six independent views over three lifetimes, before, during and after Audio Unit initialization. It sent Cocoa actions to each parameter, observed begin, value and end events through a real AudioToolbox listener, selected all twelve presets and confirmed timer-driven host updates on a second view attached to an invisible window. It did not exercise a physical mouse drag, a visible host or a DAW automation recording.
 
@@ -64,6 +66,8 @@ The table shows the sum of the absolute values of both channels for a synthetic 
 
 ### GarageBand and Logic trial
 
-The bundle identifies itself as `aumu Bsyn Blda`, with factory `BloodsynthAUFactory`. It declares sandbox support and operates on in-memory parameters and MIDI. Apple describes [sandbox requirements for Audio Units](https://developer.apple.com/library/archive/technotes/tn2312/index.html). Actual sandboxed hosting remains a separate qualification step.
+The bundle identifies itself as `aumu Bsyn Blda`, with factory `BloodsynthAUFactory`. It declares sandbox support and operates on in-memory parameters and MIDI. Apple describes [sandbox requirements for Audio Units](https://developer.apple.com/library/archive/technotes/tn2312/index.html). On this Mac, GarageBand 10.4.8 opened the native editor under **AU Instruments → Bloodsynth → Bloodsynth**. Selecting **Bent bell** changed the engine to FM, Color to 89% and Drive to 12%. Closing and reopening the editor preserved those values. The final signed component also restored all three values on reopening the project in a fresh GarageBand process. The **Load preset** menu is a command and resets its caption when a new editor opens. These initial checks covered editor state.
+
+In a separate test, the installed AU played a one-note MIDI region during an offline GarageBand export. The first export produced a stereo 44.1 kHz 16-bit WAV with no detected clicks or clipped samples. After saving, closing and reopening the project, the same instrument remained assigned and a second export produced a non-silent stereo AAC file. This test covered offline rendering and session recall. Live input, transport changes and automation still need testing.
 
 For an optional local trial, use [Apple's per-user Components folder](https://support.apple.com/en-us/102239) at `~/Library/Audio/Plug-Ins/Components` and preserve any previous copy. After the system discovers the component, run `auval -strict -v aumu Bsyn Blda` and review the entire result. In a new GarageBand project with [Audio Units enabled](https://support.apple.com/en-us/102247), choose Bloodsynth in the instrument slot on a software instrument track. Confirm a preset change, tempo changes and looping, automation, transport stop, project save and reopen, and offline bounce. Record the host version and any validation messages before treating that host as supported.

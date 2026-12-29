@@ -29,6 +29,7 @@ priv fn events(app: Id, win: Id, panel: Panels, smoke: bool) needs { Kit, device
     let info = Kit.process(Kit.process_class())
     let start = Kit.uptime(info)
     let s = initial()
+    if !smoke { s.focus = workspace_pref("FocusField") }
     s.reduced = Kit.reduce_motion(Kit.workspace(Kit.workspace_class()))
     let cache = Cache {}
     let source: Option<session.Source> = .None
@@ -40,10 +41,15 @@ priv fn events(app: Id, win: Id, panel: Panels, smoke: bool) needs { Kit, device
     let queue = BounceQueue {}
     defer queue_close(mut queue)
     if !smoke { project_start(mut book,mut s,work,source) }
+    let welcome=Welcome12 {open:!smoke,home:true}
+    let entry=name_field(Kit.content(win))
+    defer Kit.detach(entry)
+    if welcome.open {welcome12_field(entry);welcome12_instrument(panel,win,true)}
     let mon = Monitor {}
     let dirty = true
     let previous = start - 1.0
     let focused = Kit.key_window(win)
+    let focus_layout = s.focus
     loop {
         while Kit.visible(win) || Kit.minimized(win) {
             let pool = Kit.pool()
@@ -56,17 +62,25 @@ priv fn events(app: Id, win: Id, panel: Panels, smoke: bool) needs { Kit, device
                 dirty = true
             }
             if pending_file(panel.overlay, mut s, now) {
+                if welcome.open {
+                    welcome12_close(win,entry,mut welcome)
+                    welcome12_instrument(panel,win,false)
+                    cache.ready=false
+                }
                 book.due = now + 0.5
                 if Kit.editor(panel.name) is .Some(_) { finish_name(win, panel.name, mut s, true) }
                 dirty = true
             }
+            // A restored project replaces the instrument state, but the
+            // window's focus layout belongs to this Mac.
+            s.focus = focus_layout
             let current = geometry(win, s.focus)
             let scale = Kit.scale(win)
             let resized = !cache.ready || current.w != cache.w || current.h != cache.h || scale != cache.scale
             if resized && cache.ready { cancel_capture(mut s, now) }
             if focused && !Kit.key_window(win) { lost_focus(mut s, now); dirty = true }
             focused = Kit.key_window(win)
-            if finger_sync(panel.overlay, mut s, current, !smoke && focused && Kit.editor(panel.name) is .None, now) {
+            if !welcome.open && finger_sync(panel.overlay, mut s, current, !smoke && focused && Kit.editor(panel.name) is .None, now) {
                 dirty = true
                 if !smoke && s.sound { update_audio(mut live, mut mon, mut s) }
             }
@@ -82,7 +96,21 @@ priv fn events(app: Id, win: Id, panel: Panels, smoke: bool) needs { Kit, device
                 s.revision += 1
                 dirty = true
             }
-            if dirty || active || cache.path_live || resized {
+            if welcome.open {
+                if dirty || resized {
+                    if resized || !focused {welcome.held=0}
+                    welcome12_paint(panel.overlay,current,welcome)
+                    Kit.frame(entry,welcome12_box(current,15,true))
+                    Kit.hidden(entry,false)
+                    if !cache.ready {Kit.select_text(entry,win)}
+                    Kit.update(app)
+                    cache.ready=true
+                    cache.w=current.w
+                    cache.h=current.h
+                    cache.scale=scale
+                    dirty=false
+                }
+            } else if dirty || active || cache.path_live || resized {
                 if now - previous >= 0.0155 || resized || !active {
                     advance(mut s, now)
                     if !smoke && s.sound { update_audio(mut live, mut mon, mut s) }
@@ -109,19 +137,41 @@ priv fn events(app: Id, win: Id, panel: Panels, smoke: bool) needs { Kit, device
                 let stamp = Kit.stamp(e)
                 let before = Kit.uptime(info)
                 let at = if stamp >= start && stamp <= before { stamp } else { before }
-                if (Kit.event_window(e) ?? Id { raw: 0 }).raw == win.raw && (finger_mouse(e, mut s, current, at) || route_window(e, win, panel.name, mut s, current, at)) {
+                if (Kit.event_window(e) ?? Id {raw:0}).raw!=win.raw {Kit.dispatch(app,e);continue}
+                let from_home=welcome.open
+                if from_home {
+                    let hover=welcome.hover
+                    let focus=welcome.focus
+                    let selected=welcome.selected
+                    let notice=welcome.notice.clone()
+                    let choice=welcome12_event(mut welcome,app,win,entry,current,e)
+                    dirty=dirty || hover!=welcome.hover || focus!=welcome.focus || selected!=welcome.selected || notice!=welcome.notice || choice!=0
+                    if welcome.open && focus!=welcome.focus {
+                        Kit.accessible_value(panel.overlay,text_id(welcome12_help(welcome)))
+                        Kit.notify_value(panel.overlay,text_id("AXValueChanged"))
+                    }
+                    if choice==0 {continue}
+                    welcome12_instrument(panel,win,false)
+                    cache.ready=false
+                    welcome12_route(choice,native_text(Kit.get_text(entry)),mut s,mut work,at)
+                    if choice==12 {continue}
+                }
+                if from_home || finger_mouse(e, mut s, current, at) || route_window(e, win, panel.name, mut s, current, at) {
+                    if !smoke && focus_layout != s.focus {
+                        focus_layout = s.focus
+                        workspace_save("FocusField",focus_layout)
+                    }
                     if !smoke && (kind == 2 || kind == 10 || kind == 11) { book.due = now + 0.8 }
-                    if (s.document == 10 || s.document == 21) && !smoke {
-                        let fx = s.document == 21
+                    if (s.document == 10 || s.document == 21 || s.document == 25) && !smoke {
+                        let tool = s.document
                         s.document = 0
                         lost_focus(mut s,at)
                         s.silences += 1
                         update_audio(mut live,mut mon,mut s)
                         Kit.hidden(panel.name,true)
                         Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
-                        if fx {
-                            if !finish_window(app,win,s,mut work,source) { break }
-                        } else if !dna_window(app,win,mut work.dna) { break }
+                        if !desk_session(app,win,tool,mut s,mut work,mut source,mut book,mut queue,mut live,mut mon) { break }
+                        s.pending = draft.is_some()
                         book.due = now
                         cache.ready = false
                     } else if s.document == 19 && !smoke {
@@ -147,7 +197,14 @@ priv fn events(app: Id, win: Id, panel: Panels, smoke: bool) needs { Kit, device
                         lost_focus(mut s,at)
                         s.silences += 1
                         update_audio(mut live,mut mon,mut s)
-                        if project_command(id,mut book,mut s,mut work,mut source) {
+                        let changed_project = project_command(id,mut book,mut s,mut work,mut source)
+                        // AppKit may leave the file panel's field editor in
+                        // the key path. Restore the canvas on cancel too.
+                        if (id == 11 || id == 12 || id == 17) && Kit.visible(win) {
+                            Kit.front(win, app)
+                            let _ = Kit.responder(win, .None)
+                        }
+                        if changed_project {
                             live.close()
                             mon = Monitor {}
                             s.pending = draft.is_some()
@@ -188,11 +245,8 @@ priv fn events(app: Id, win: Id, panel: Panels, smoke: bool) needs { Kit, device
                         Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
                         Kit.hidden(panel.name, true)
                         s.pcm24 = false
-                        if render_take(s) is .Some(wav) {
-                            if (try session.Source.take(move wav)) is .Ok(clip) {
-                                if !shape_window(app, win, clip, false, mut work.field, mut work.desks, first) { break }
-                            }
-                        } else { s.notice = "Unable to render this gesture" }
+                        if !desk_session(app,win,lab_tool(first),mut s,mut work,mut source,mut book,mut queue,mut live,mut mon) { break }
+                        s.pending = draft.is_some()
                         Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
                         cache.ready = false
                     } else if s.sourcing && !smoke {
@@ -226,14 +280,8 @@ priv fn events(app: Id, win: Id, panel: Panels, smoke: bool) needs { Kit, device
                         s.silences += 1
                         update_audio(mut live,mut mon,mut s)
                         Kit.hidden(panel.name,true)
-                        if project_checkpoint(mut book,mut s,work,source) {
-                            live.close()
-                            mon = Monitor {}
-                            s.sound = false
-                            s.armed = false
-                            if !pilot_window(app,win,mut book,mut s,mut work,mut source,mut queue) { break }
-                            s.pending = draft.is_some()
-                        }
+                        if !desk_session(app,win,23,mut s,mut work,mut source,mut book,mut queue,mut live,mut mon) { break }
+                        s.pending = draft.is_some()
                         cache.ready = false
                     }
                     dirty = true
@@ -314,6 +362,7 @@ priv fn launch_field(smoke: bool, check_director: bool) -> u8 needs { std.sys.St
     let panel = install(Kit.content(w))
     Kit.center(w)
     if smoke { Kit.show(w, app) } else {
+        let _ = Kit.remember_frame(w,text_id("BloodsynthMain"))
         Kit.front(w, app)
         Kit.activate(app)
     }
@@ -352,6 +401,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             return touch_run(std.num.parse_u64(args[1]) ?? 0u64, std.num.parse_u64(args[2]) ?? 0u64)?
         }
         if args.contains("--window-check") { return window_check() }
+        if args.len() == 1 && args[0] == "--workspace-check" { return workspace_check()? }
+        if args.len() == 1 && args[0] == "--profile-workspaces" { return workspace_profile()? }
+        if args.len() == 2 && args[0] == "--profile-session" { return session_profile(std.num.parse_u64(args[1]) ?? 0)? }
         if args.len() == 1 && args[0] == "--stress" { return stress()? }
         if args.contains("--bench-check") { return bench_check()? }
         return run(args.contains("--smoke"))

@@ -1,0 +1,125 @@
+namespace studio
+
+priv fn mask_example() -> LoadedStudio needs { std.sys.Fs } {
+    let doc = LoadedStudio { s:initial(),work:Workspace {} }
+    for step in [
+        PilotStep { op:"cue.new",name:"Bed",input:"Driving rain",value:144000.0,values:[0.0,144000.0,-9.0,-0.18,0.44,0.57,0.54,3399.0] },
+        PilotStep { op:"timeline.automation",index:0,name:"gain",values:[0.46,0.58,0.39] },
+        PilotStep { op:"timeline.spectrum",index:0,values:[0.2,0.5,8500.0,16000.0],value:-2.0 },
+        PilotStep { op:"cue.add",name:"Private walk",input:"Wood knock",values:[24000.0,96000.0,-18.0,0.0,0.31,0.52,0.4,3401.0] },
+        PilotStep { op:"cue.set",index:1,name:"interaction",value:6.0 },
+        PilotStep { op:"cue.set",index:1,name:"surface",value:1.0 }
+    ] { assert pilot_scene(mut doc,step) }
+    doc.work.desks.direction = .Some(DirectorRoom { locks:["Private walk"] })
+    move doc
+}
+
+test "Masking distinguishes automatic foreground from zero and requires an editable bed" {
+    provide { std.sys.Host } {
+        let .Some(auto) = pilot_plan(r#"{"listen":"cues","steps":[{"op":"director.unmask","index":0}]}"#,0) else { assert false; return }
+        let .Some(first) = pilot_plan(r#"{"listen":"cues","steps":[{"op":"director.unmask","index":1,"value":0}]}"#,0) else { assert false; return }
+        assert auto.steps[0].value == -1.0 && first.steps[0].value == 0.0
+        assert pilot_plan(r#"{"listen":"cues","steps":[{"op":"director.unmask","value":1}]}"#,0).is_none()
+        let doc = mask_example()
+        let req = PilotRequest { brief:"Make the footsteps clearer" }
+        assert pilot_mask_intent(req) && pilot_mask_scope(doc,mut req).is_empty()
+        assert req.focus == "cues" && req.only == .Some(0u64)
+        assert pilot_mask_requested(doc,req,auto.steps) && !pilot_mask_requested(doc,req,first.steps)
+        assert pilot_allowed(doc,auto.steps[0],[],["Private walk"])
+        assert !pilot_allowed(doc,auto.steps[0],[],["Bed"]) && !pilot_allowed(doc,auto.steps[0],["cues"],[])
+        assert !pilot_allowed(doc,auto.steps[0],["take"],[])
+        let .Some(a) = pilot_mask_span(doc,auto.steps[0],"cues") else { assert false; return }
+        let .Some(b) = pilot_mask_span(doc,first.steps[0],"cues") else { assert false; return }
+        assert a.bed == 0 && a.target == 1 && a.at == 24000 && a.frames == 96000 && a.origin == 24000
+        assert b.target == 0 && b.origin == 0
+        for bad in [0.0f64,0.5,7.0,-2.0] {
+            assert pilot_mask_span(doc,PilotStep { op:"director.unmask",value:bad },"cues").is_none()
+        }
+        let q = pilot_prompt(doc,req,EarReport {},125)
+        assert q.contains("director.unmask") && q.contains("index=0 and value=1") && !q.contains("Private walk")
+        assert pilot_scene(mut doc,PilotStep { op:"timeline.mute",index:1,value:1.0 })
+        assert !pilot_mask_scope(doc,mut req).is_empty() && pilot_mask_span(doc,auto.steps[0],"cues").is_none()
+        for text in ["Add clearer footsteps", "Measure the footsteps", "Do not make footsteps clearer", "New footsteps scene"] {
+            assert !pilot_mask_intent(PilotRequest { brief:text.clone() })
+        }
+    }
+}
+
+test "Masking rejects silent or unrelated bands and preserves stereo energy in opposite phase" {
+    let pcm = Vec.filled<f32>(8192,0.0)
+    for i in 0..4096 {
+        let y = std.f64.sin(i.to_f64()*2.0*std.f64.PI/64.0).to_f32()
+        pcm[2*i] = y
+        pcm[2*i+1] = -y
+    }
+    let bands = pilot_mask_bands(pcm.view_of())
+    let empty = Vec.filled<f64>(bands.len(),0.0)
+    let pair = PilotMaskPair { target:bands.clone(),background:bands.clone(),meter:EarReport {} }
+    let .Some(map) = pilot_mask_map(pair,bands) else { assert false; return }
+    assert pilot_mask_score(pair,map).abs() < 0.0001
+    assert pilot_mask_map(pair,empty).is_none()
+    pair.target = empty.clone()
+    assert pilot_mask_map(pair,bands).is_none()
+}
+
+test "Local footsteps search preserves locked sources and existing regions and exports an exact replay" {
+    provide { std.sys.Host,Kit } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-unmask")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let doc = mask_example()
+        let .Some(before) = doc.work.desks.session_cues else { assert false; return }
+        let .Some(bytes) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let req = PilotRequest { brief:"Make the footsteps clearer",focus:"cues" }
+        let result = PilotReport {}
+        assert pilot_make(bytes.view_of(),dir,req,mut result).is_empty()
+        assert result.choices.len() == 1 && result.choices[0].difference.is_some()
+        let c = result.choices[0]
+        assert c.observations[0].contains("weighted contrast") && c.observations[4].contains("Trial 3")
+        assert !c.steps.is_empty() && c.steps.len() <= 15
+        for s in c.steps {
+            assert s.op == "timeline.spectrum" && s.index == 0 && s.value < 0.0
+            assert s.values[0] >= 1.0/6.0 && s.values[1] <= 5.0/6.0
+        }
+        let .Some(reopened) = project_read("$dir/1/Project.bloodstudio","") else { assert false; return }
+        let .Some(after) = reopened.work.desks.session_cues else { assert false; return }
+        assert std.json.encode(before.sheet) == std.json.encode(after.sheet)
+        assert std.json.encode(timeline_get(before,1)) == std.json.encode(timeline_get(after,1))
+        let strip = timeline_get(after,0)
+        assert strip.gain == timeline_get(before,0).gain && strip.masks.len() == c.steps.len()+1
+        assert strip.masks[0].db == -2.0 && strip.masks[0].low == 8500.0
+        let replay = "$dir/Replay"
+        std.sys.Fs.make_dir_all(replay)?
+        let next = pilot_test_run(bytes.view_of(),replay,std.json.encode(PilotOption { listen:"cues",steps:c.steps.clone() }),[])
+        assert next.issue.is_empty() && next.choices[0].after == c.after
+        assert job_audio("$replay/1/Preview.wav",144000) == job_audio("$dir/1/Preview.wav",144000)
+        let .Some(a) = job_audio("$dir/Before.wav",144000) else { assert false; return }
+        let .Some(b) = job_audio("$dir/1/Preview.wav",144000) else { assert false; return }
+        assert a != b
+        for i in 0..42000 { assert a[i] == b[i] && a[287999-i] == b[287999-i] }
+    }
+}
+
+test "Masking refuses full strips, invalid operations and out of scope provider substitutions" {
+    provide { std.sys.Host,Kit } {
+        let doc = mask_example()
+        let a = PilotStep { op:"director.unmask",index:0,value:1.0 }
+        let request = PilotRequest { brief:"Make footsteps clearer",focus:"cues",only:.Some(0),provider:"chatgpt" }
+        assert pilot_mask_requested(doc,request,[a.clone()])
+        assert !pilot_mask_requested(doc,request,[a.clone(),a.clone()])
+        assert !pilot_mask_requested(doc,request,[a.clone(),PilotStep { op:"cue.set",name:"gain",value:-66.0 }])
+        let b = a.clone()
+        b.input = "other"
+        assert pilot_mask_span(doc,b,"cues").is_none()
+        for _ in 0..15 {
+            assert pilot_scene(mut doc,PilotStep { op:"timeline.spectrum",index:0,values:[0.0,0.1,15000.0,22000.0],value:-0.5 })
+        }
+        let .Some(before) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let notes = Vec.new<str>()
+        let resolved = Vec.new<PilotStep>()
+        assert pilot_mask_run(mut doc,a,"cues",mut notes,mut resolved).contains("16 spectral regions")
+        assert notes.is_empty() && resolved.is_empty() && project_bytes(doc.s,doc.work,doc.audio) == .Some(before.clone())
+        assert pilot_scene(mut doc,PilotStep { op:"cue.set",index:1,name:"at",value:141953.0 })
+        assert pilot_mask_span(doc,a,"cues").is_none()
+    }
+}

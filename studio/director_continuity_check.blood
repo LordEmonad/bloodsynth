@@ -1,0 +1,132 @@
+/// The normal text field, transport selections and native helper. Only
+/// disposable in-memory projects enter this diagnostic.
+namespace studio
+
+priv fn room_check_request(app:Id,win:Id,panel:Id,field:Id,mut d:DirectorRoom,mut c:CueDesk,
+    text:str,id:u64,cancel:bool=false)->bool needs {Kit,std.sys.Fs,std.sys.Stdio} {
+    Kit.set_text(field,text_id(text))
+    d.prompt=native_text(Kit.get_text(field))
+    let clock=Kit.process(Kit.process_class())
+    let mode=text_id("kCFRunLoopDefaultMode")
+    let start=Kit.uptime(clock)
+    room_control(mut d,mut c,id,start,field)
+    if !d.busy {return false}
+    let stall=0.0
+    let opening=0u64
+    while d.busy {
+        let _=Kit.next(app,0,Kit.after(Kit.date_class(),if d.transferring {0.001} else {0.016}),mode,true)
+        let now=Kit.uptime(clock)
+        let _=room_poll(mut d,now,cancel)
+        stall=std.num.max(stall,Kit.uptime(clock)-now)
+        if !d.opening.is_empty() && opening==0 {opening=((Kit.uptime(clock)-start)*1000.0).to_u64()}
+    }
+    room_paint(panel,geometry(win,false),d)
+    Kit.update(app)
+    let ms=((Kit.uptime(clock)-start)*1000.0).to_u64()
+    if opening>0 {if (try std.sys.Stdio.write_out("Draft ready in $opening ms\n")).is_err() {return false}}
+    if (try std.sys.Stdio.write_out("Director check · $ms ms · longest poll ${(stall*1000.0).to_u64()} ms · ${d.takes.len()} takes\n")).is_err() {return false}
+    true
+}
+
+priv fn room_continuity_check(app:Id,win:Id,panel:Id,field:Id)->bool needs {Kit,std.sys.Fs,std.sys.Env,std.sys.Stdio} {
+    let c=cue_model()
+    let strip=timeline_get(c,0)
+    strip.mute=true
+    timeline_put(mut c,move strip)
+    let before=director_source(c)
+    let d=DirectorRoom {source:before.clone(),root:c.root.clone(),passes:6}
+    let text="Rain on a copper roof while a dog barks twice behind a closed door. Total duration 8 seconds."
+    let enter=room_key(36,false)
+    if !room_check_request(app,win,panel,field,mut d,mut c,text,enter) || d.takes.len()!=1 || !d.groups {return false}
+    if !welcome12_check(mut d) {return false}
+    d.seed=41
+    if !room_check_request(app,win,panel,field,mut d,mut c,text,21) || d.takes.len()!=2 ||
+        d.takes[0].print.samples!=d.takes[1].print.samples || d.takes[1].print.info.scene.len()!=2 {return false}
+    room_event_select(mut d,1)
+    let solo=room_event_solo(d.takes[1].print,1,d.root) ?? return false
+    if solo.samples.is_empty() || !review_commit(mut d,mut c) || !c.timeline.strips.is_empty() {return false}
+    let key=director_source(c)
+    if timeline_mix(c)!=.Some(d.takes[1].print.samples.clone()) {return false}
+    room_event_lock(mut d)
+    let change="Move the second bark half a second later. Keep the rain unchanged."
+    if !room_check_request(app,win,panel,field,mut d,mut c,change,enter) || d.takes.len()!=2 || d.locks.is_empty() {return false}
+    room_event_lock(mut d)
+    if !room_check_request(app,win,panel,field,mut d,mut c,change,enter) || d.takes.len()!=3 || director_source(c)!=key {return false}
+    if d.takes[2].print.original!=d.takes[1].print.samples || !review_commit(mut d,mut c) {return false}
+    let revised=director_source(c)
+    if revised==key || timeline_mix(c)!=.Some(d.takes[2].print.samples.clone()) {return false}
+    room_undo(mut d,mut c)
+    if director_source(c)!=key {return false}
+    cue_history(mut c,true)
+    if director_source(c)!=revised || review_commit(mut d,mut c) {return false}
+    d.source=director_source(c)
+    if !room_check_request(app,win,panel,field,mut d,mut c,text,enter,true) ||
+        d.takes.len()!=3 || director_source(c)!=revised {return false}
+    let w=Workspace {}
+    w.desks.session_cues=.Some(move c)
+    w.desks.direction=.Some(move d)
+    let bytes=project_bytes(initial(),w,.None) ?? return false
+    let doc=project_decode(bytes.view_of(),"") ?? return false
+    let .Some(opened)=doc.work.desks.session_cues else {return false}
+    let .Some(room)=doc.work.desks.direction else {return false}
+    if director_source(opened)!=revised || timeline_mix(opened)!=.Some(room.takes[room.selected].print.samples.clone()) {return false}
+    let count=std.num.parse_u64(std.sys.Env.var("BLOODSYNTH_CHECK_CYCLES") ?? "0") ?? return false
+    let lengthy=std.sys.Env.var("BLOODSYNTH_CHECK_SCENE") ?? ""
+    if !lengthy.is_empty() && !room_check_long(app,win,panel,field,lengthy) {return false}
+    if count>1000 {return false}
+    let loopdesk=cue_model()
+    let sessionroom=DirectorRoom {source:director_source(loopdesk),root:loopdesk.root.clone()}
+    for i in 0..count {
+        let demo=["Boots cross gravel in 3 seconds","A van starts in a courtyard in 4 seconds","A clay tile drops on stone","A dog barks twice in 4 seconds","Rain against a window in 3 seconds"]
+        if !room_check_request(app,win,panel,field,mut sessionroom,mut loopdesk,demo[i%5],enter) ||
+            sessionroom.seed!=42+i || !review_commit(mut sessionroom,mut loopdesk) {return false}
+        let snapshot=Workspace {}
+        snapshot.desks.session_cues=.Some(loopdesk.clone())
+        snapshot.desks.direction=.Some(sessionroom.clone())
+        let data=project_bytes(initial(),snapshot,.None) ?? return false
+        let again=project_decode(data.view_of(),"") ?? return false
+        let .Some(fresh)=again.work.desks.session_cues else {return false}
+        if director_source(fresh)!=director_source(loopdesk) || timeline_mix(fresh)!=.Some(sessionroom.takes[sessionroom.selected].print.samples.clone()) {return false}
+    }
+    true
+}
+
+priv fn room_check_long(app:Id,win:Id,panel:Id,field:Id,text:str)->bool needs {Kit,std.sys.Fs,std.sys.Stdio} {
+    let c=cue_model()
+    let d=DirectorRoom {source:director_source(c),root:c.root.clone()}
+    if !room_check_request(app,win,panel,field,mut d,mut c,text,room_key(36,false)) || d.takes.len()!=1 ||
+        !review_commit(mut d,mut c) || c.sheet.frames!=STORY10_LIMIT || c.scene.len()!=STORY10_ACTIONS {return false}
+    if (try std.sys.Stdio.write_out("Long check · ${c.sheet.frames} frames · ${c.sheet.cues.len()} layers · ${c.scene.len()} events\n")).is_err() {return false}
+    let before=director_source(c)
+    room_event_select(mut d,c.scene.len()-1)
+    if d.position<0.5 {return false}
+    room_control(mut d,mut c,23,0.0,field)
+    if !room_check_request(app,win,panel,field,mut d,mut c,"3 dB quieter",room_key(36,false)) ||
+        d.takes.len()!=2 || d.takes[1].print.info.action!="edit" || !review_commit(mut d,mut c) {return false}
+    if d.takes[1].print.original!=d.takes[0].print.samples {return false}
+    let at=c.scene[c.scene.len()-1].first
+    if room_difference(d.takes[1].print,at).is_none() {return false}
+    for i in 0..at*2 {if d.takes[1].print.samples[i]!=d.takes[0].print.samples[i] {return false}}
+    let w=Workspace {}
+    w.desks.session_cues=.Some(move c)
+    w.desks.direction=.Some(move d)
+    let clock=Kit.process(Kit.process_class())
+    let now=Kit.uptime(clock)
+    let bytes=project_bytes(initial(),w,.None) ?? return false
+    let saved=Kit.uptime(clock)
+    let restored=project_decode(bytes.view_of(),"") ?? return false
+    if (try std.sys.Stdio.write_out("Save ${((saved-now)*1000.0).to_u64()} ms · load ${((Kit.uptime(clock)-saved)*1000.0).to_u64()} ms · ${bytes.len()} bytes\n")).is_err() {return false}
+    let .Some(desk)=restored.work.desks.session_cues else {return false}
+    let .Some(room)=restored.work.desks.direction else {return false}
+    let whole=director_region(desk,0,desk.sheet.frames) ?? return false
+    if room.takes[room.selected].print.samples!=whole {return false}
+    for pos in [0u64,239993u64,6060000u64,13104031u64,14350000u64] {
+        let span=director_region(desk,pos,48000) ?? return false
+        if span!=whole.slice(pos*2,pos*2+96000) {return false}
+    }
+    let back=desk.clone()
+    cue_undo(mut back)
+    if director_source(back)!=before {return false}
+    cue_history(mut back,true)
+    director_source(back)==director_source(desk)
+}

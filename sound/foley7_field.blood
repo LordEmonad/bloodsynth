@@ -1,0 +1,189 @@
+/// sfxwright continuous generators. A segment runs at most eight seconds
+/// plus an 80 ms overlap. Rendering a late page has bounded warmup and
+/// exactly the same inputs, event clocks and overlap as a full pass.
+namespace sound
+
+priv const F7_SEG:u64 = 384000
+priv const F7_BLEND:u64 = 3840
+
+@derive(Copy)
+priv struct F7Block {
+    at:u64
+    end:u64
+    seed:u64
+}
+
+priv fn f7_write(mut p:F7,b:F7Block,i:u64,x:f64,panning:f64=0.0) {
+    if i < p.first { return }
+    let j = i-b.at
+    let env = if j >= F7_SEG { 1.0-world_curve((j-F7_SEG).to_f64()/3840.0) }
+        else if j < F7_BLEND && b.at != 0 { world_curve(j.to_f64()/3840.0) } else { 1.0 }
+    physical_stereo(mut p.data,i-p.first,x*env,1.0-panning,1.0+panning)
+}
+
+priv fn f7_field(mut p:F7,id:str,category:u64) {
+    let low = std.num.max(F7_BLEND,p.first)-F7_BLEND
+    for epoch in low/F7_SEG..=(p.end-1)/F7_SEG {
+        let at = epoch*F7_SEG
+        let b = F7Block { at,end:std.num.min(p.end,at+F7_SEG+F7_BLEND),seed:std.rand.splitmix_word(p.seed,epoch) }
+        if category == 7 { f7_rain(mut p,b,id); continue }
+        if category == 8 { f7_wind(mut p,b,id); continue }
+        if category == 9 { f7_flame(mut p,b,id); continue }
+        if category == 10 { f7_water(mut p,b,id); continue }
+        if category == 11 { f7_vehicle(mut p,b,id); continue }
+        match id {
+            "engine" | "motor" | "jet" => f7_machine(mut p,b,id)
+            "wind" | "fire" | "roomtone" | "sea" | "cloth" | "granular" | "ir" => f7_noise(mut p,b,id)
+            "rolling" | "scrape" => f7_slide(mut p,b,id == "rolling")
+            "squeal" => f7_squeal(mut p,b)
+            "rain" | "bubbles" => f7_drops(mut p,b,id == "rain")
+            _ => f7_sweep(mut p,b,id)
+        }
+    }
+}
+
+priv fn f7_machine(mut p:F7,b:F7Block,id:str) {
+    let rng = std.rand.seeded(b.seed)
+    let motor = id == "motor"
+    let jet = id == "jet"
+    let gain = [0.88f64,0.71,0.98,0.83]
+    let delay = Vec.filled<f64>(616,0.0)
+    let d = (192.0*(0.55+1.3*p.mass)).to_u64()
+    let cylinder = 0u64
+    let dc = 0.0f64
+    let phase = rng.range_f64(0.0,0.2)
+    let speed = 0.40f64
+    let back = 0.0f64
+    let low = 0.0f64
+    let rate = 1.0f64
+    let a = F7Band {}
+    let z = F7Band {}
+    f7_tune(mut a,if motor { 4000.0 } else { 170.0 },if motor { 0.7 } else { 2.5 })
+    f7_tune(mut z,660.0,1.3)
+    let duration = p.total.to_f64()/48000.0
+    for i in b.at..b.end {
+        let t = i.to_f64()/48000.0
+        let u = t/duration
+        let noise = rng.range_f64(-1.0,1.0)
+        let x = 0.0f64
+        if motor {
+            let up = std.num.min(1.0,t/std.num.min(0.3,duration*0.34))
+            let down = std.num.min(1.0,(duration-t)/std.num.min(0.6,duration*0.38))
+            speed = (1.0-f7_sq(f7_sq(1.0-up)*(1.0-up)))*down*(1.0+0.004*std.f64.sin(3.1*TAU*t))
+            phase += 100.0*p.pitch*speed/48000.0
+            let pulse = 1.0/(5.0-4.0*std.f64.cos(4.0*TAU*phase))
+            let trigger = f7_sq(f7_sq(f7_sq(f7_sq(std.f64.sin(std.f64.PI*phase)))))
+            x = speed*(pulse+0.15*trigger*f7_band(mut a,noise))
+        } else if jet {
+            speed += (p.force*0.68+0.23+0.22*(p.speed-1.0)*u-speed)/72000.0
+            if i%64 == 0 { f7_tune(mut a,140.0+2600.0*speed*speed,0.6) }
+            phase += TAU*p.pitch*speed*(1.0+0.002*noise)/48000.0
+            let whine = std.f64.sin(1170.0*phase)+0.6*std.f64.sin(2490.0*phase)+0.32*std.f64.sin(3810.0*phase)
+            low += 0.015*(noise-low)
+            x = speed*(0.054*whine+f7_band(mut a,noise)+2.0*low)
+        } else {
+            let rpm = 900.0*p.pitch*(1.0+2.4*(p.speed-1.0)*world_curve(u))
+            phase += rpm*rate/(30.0*48000.0)
+            if phase >= 1.0 {
+                phase -= 1.0
+                cylinder = (cylinder+1)%4
+                rate = rng.range_f64(0.976,1.024)
+            }
+            let q = std.num.min(1.0,phase/0.45)
+            let pressure = gain[cylinder]*4.0*q*(1.0-q)*(1.0+p.force*1.6*noise*(1.0-q))
+            back += 0.25*(delay[i%d]-back)
+            delay[i%d] = pressure+0.62*back
+            x = 0.48*delay[i%d]+0.34*f7_band(mut a,pressure)+0.19*f7_band(mut z,pressure)
+        }
+        dc += 0.0045*(x-dc)
+        f7_write(mut p,b,i,0.84*(x-dc))
+    }
+}
+
+priv fn f7_noise(mut p:F7,b:F7Block,id:str) {
+    let wind = id == "wind"
+    let fire = id == "fire"
+    let room = id == "roomtone"
+    let cloth = id == "cloth"
+    let grain = id == "granular"
+    let ir = id == "ir"
+    let rng = std.rand.seeded(b.seed)
+    let a = F7Band {}
+    let z = F7Band {}
+    let y = F7Band {}
+    let base = if cloth { 6500.0*std.f64.pow(0.5,1.5*p.mass) } else { 1800.0*p.pitch }
+    f7_tune(mut a,0.25*base,5.0)
+    f7_tune(mut z,0.5*base,5.0)
+    f7_tune(mut y,0.85*base,5.0)
+    let low = 0.0f64
+    let slow = 0.0f64
+    let fast = 0.0f64
+    let gust = 0.0f64
+    let flutter = 0.0f64
+    let age = 0u64
+    let length = 0.0f64
+    let level = 0.0f64
+    let gap = 0u64
+    let pan = 0.0f64
+    let dc = 0.0f64
+    let movement = 2.0*p.speed
+    let spin = 0.8+0.4*p.bright
+    for i in b.at..b.end {
+        let t = i.to_f64()/48000.0
+        if i%48 == 0 {
+            gust = 0.63+0.37*world_waypoint(p.seed,i,24293)
+            flutter = world_waypoint(p.seed^61,i,if fire { 1200 } else { 6000 })
+            if wind {
+                f7_tune(mut a,180.0+430.0*gust,0.75)
+                f7_tune(mut z,p.pitch*(622.0+125.0*world_waypoint(p.seed,i+9500,24293)),24.0)
+                f7_tune(mut y,p.pitch*(1035.0+150.0*world_waypoint(p.seed,i+16800,24293)),35.0)
+            } else if room {
+                f7_tune(mut a,260.0*spin*(1.0+0.03*std.f64.sin(0.13*TAU*t)),14.0-10.0*p.bright)
+                f7_tune(mut z,470.0*spin*(1.0+0.03*std.f64.sin(0.21*TAU*t)),14.0-10.0*p.bright)
+            } else if !cloth && !grain { pan = 0.25*flutter }
+        }
+        let n = rng.range_f64(-1.0,1.0)
+        low += 0.023*(n-low)
+        slow += 0.041*(low-slow)
+        fast += 0.31*(n-fast)
+        let x = 0.0f64
+        if cloth || grain {
+            if i >= gap {
+                age = 0
+                let dur = if cloth { rng.range_f64(0.45,0.75)/movement } else { rng.range_f64(0.012,0.04) }
+                length = dur*48000.0
+                level = rng.range_f64(0.43,1.0)
+                gap = i+f7_sec(if cloth { rng.range_f64(0.88,1.12)/movement } else { dur*rng.range_f64(0.75,1.9) })
+                pan = rng.range_f64(-0.43,0.43)
+                if grain { f7_tune(mut a,base*rng.range_f64(0.5,1.75),3.4) }
+            }
+            let swell = f7_sq(std.f64.sin(std.f64.PI*std.num.min(1.0,age.to_f64()/length)))
+            age += 1
+            let bands = 0.6*f7_band(mut a,n)+f7_band(mut z,n)+0.7*f7_band(mut y,n)
+            x = 1.45*bands*level*swell*(0.62+0.38*flutter)
+        } else if wind {
+            x = gust*(1.45*slow+0.85*f7_band(mut a,n)+gust*(0.55*f7_band(mut z,n)+0.38*f7_band(mut y,n)))
+        } else if fire {
+            if i >= gap {
+                gap = i+f7_sec(rng.range_f64(0.002,0.21)/p.speed)
+                level = std.f64.pow(rng.range_f64(1.0,7.94),-1.11)
+                f7_tune(mut a,rng.range_f64(600.0,9000.0),2.0)
+                pan = rng.range_f64(-0.55,0.55)
+            }
+            x = 0.88*slow*(1.0+flutter)+0.12*(fast-low)*gust+2.17*level*f7_band(mut a,n)
+            level *= 0.997
+        } else if room {
+            let beat = std.f64.cos(TAU*0.15*t)
+            let ph = 100.0*spin*p.pitch*TAU*t
+            let hum = beat*(std.f64.sin(ph)+0.50*std.f64.sin(2.0*ph)+0.25*std.f64.sin(3.0*ph))
+            x = 0.73*slow+0.74*(f7_band(mut a,n)+f7_band(mut z,n))+0.043*hum
+        } else if ir {
+            x = (fast+n*std.f64.exp(-7.0*t))*std.f64.exp(-6.908*t/(0.55+p.mass*2.5))
+        } else {
+            let sw = 0.55+0.45*f7_sq(0.5+0.5*std.f64.sin(TAU*t*p.speed/7.3+1.5*gust))
+            x = 2.5*slow*sw+0.22*(fast-low)*(0.4+0.9*sw*gust)
+        }
+        dc += 0.0025*(x-dc)
+        f7_write(mut p,b,i,x-dc,pan)
+    }
+}

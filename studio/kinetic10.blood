@@ -1,0 +1,282 @@
+/// Offline mechanical clocks. Positions are scene-local milliseconds,
+/// velocities in m/s. Coefficients are estimates for performance design.
+namespace studio
+
+priv fn kinetic10_quantity(w:str)->Option<f64> {
+    let words=["zero","one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve",
+        "thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen","twenty"]
+    for i in 0..words.len() {if words[i]==w {return .Some(i.to_f64())}}
+    if w=="half" {return .Some(0.5)}
+    let n:Option<f64>=try std.num.parse_f64(w)
+    n
+}
+
+priv fn kinetic10_unit(s:str,kind:str)->f64 {
+    let words=s.trim().split(" ")
+    let fall=physics11_falling(s)
+    for i in 1..words.len() {
+        let m=physics11_measure(words,i,fall)
+        if m.kind==kind && m.value.is_finite() && m.value>0.0 && m.value<=100000.0 {return m.value}
+    }
+    0.0
+}
+
+priv struct Contact10 {
+    body:str
+    floor:str
+    kg:f64
+    height:f64
+    restitution:f64
+    friction:f64
+    color:f64
+    ring:u64
+}
+
+priv fn kinetic10_pair(s:str)->Contact10 {
+    let body=compose9_material(s)
+    let floor=""
+    for sep in [" onto "," against "," on "," into "," across "," along "," hitting "," hits "," strikes "," down "," off "] {
+        if !s.contains(sep) {continue}
+        let pieces=s.split(sep)
+        let target=compose9_material(" ${pieces[1]} ")
+        if !target.is_empty() {
+            body=compose9_material(" ${pieces[0]} ")
+            floor=target
+            break
+        }
+    }
+    let soft=floor=="cloth" || floor=="snow" || floor=="grass" || floor=="dirt"
+    let small=brief_has(s,"coin|coins|keys|token|bead|pebble|marbles|ring|nut|bolt|nail") || floor!="stone" && brief_has(s,"marble")
+    let ball=brief_has(s,"ball|basketball|football|rubber|bouncy|tennis")
+    let hard=body=="metal" || body=="ceramic" || body=="glass" || body=="stone"
+    let kg=kinetic10_unit(s,"kg")
+    if kg==0.0 {
+        kg=if small {0.035} else if brief_has(s,"boulder|anvil|massive|huge") {48.0}
+            else if brief_has(s,"heavy|crate|chair|table|barrel|log") {8.0}
+            else if brief_has(s,"light|tiny|empty") {0.12} else if ball {0.49} else {0.84}
+    }
+    let height=kinetic10_unit(s,"m")
+    if height==0.0 {
+        height=if brief_has(s,"shelf|head height|high|thrown|hurls") {1.6}
+            else if brief_has(s,"low|short|gently|small drop") {0.16}
+            else if brief_has(s,"table|desk|counter") {0.82} else {0.62}
+    }
+    let e:f64=if brief_has(s,"trampoline|sprung|elastic") {0.84} else if ball {0.79} else if body=="cloth" || body=="paper" {0.19}
+        else if small && hard {0.65} else if hard {0.54} else if body=="wood" {0.38} else {0.48}
+    e*=if soft {0.31} else if floor=="gravel" || floor=="leaves" {0.55} else if floor=="wood" {0.84} else {1.0}
+    let friction=if floor=="ice" {0.075} else if soft || floor=="gravel" {0.72}
+        else if brief_has(s,"slick|smooth|polished|wet|slippery") {0.22} else {0.44}
+    let color=if soft {-0.21} else if floor=="wood" {-0.048} else if hard {0.073} else {-0.028}
+    let ring=if soft {124u64} else if body=="metal" || body=="glass" {968u64}
+        else if body=="ceramic" {636u64} else if body=="wood" {319u64} else {224u64}
+    Contact10 {body,floor,kg:std.num.clamp(kg,0.001,1000.0),height:std.num.clamp(height,0.01,30.0),restitution:e,friction,color,ring}
+}
+
+@derive(Copy)
+priv struct Pulse10 {
+    at:u64
+    rate:f64
+}
+
+// v' = e*v at the contact. Solve y(t) = v't - gt²/2 at y = -step.
+// For a flat floor energy decays by e². Stairs add m*g*step per tread.
+priv fn kinetic10_flight(c:Contact10,at:u64,span:u64,count:u64,step:f64)->Vec<Pulse10> {
+    let events=Vec.new<Pulse10>()
+    let t=at.to_f64()
+    let speed=std.f64.sqrt(19.62*c.height)
+    for _ in 0..std.num.min(12u64,count) {
+        if t+40.0>span.to_f64() || speed<0.20 {break}
+        events.push(Pulse10 {at:t.to_u64(),rate:speed})
+        let outgoing=speed*c.restitution
+        speed=std.f64.sqrt(outgoing*outgoing+19.62*step)
+        t+=1000.0*(outgoing+speed)/9.81
+    }
+    events
+}
+
+// Integrate alternating stance lengths before fitting the explicit count.
+// Keep dynamics and weight transfer coupled to each local interval.
+priv fn kinetic10_gait(seed:u64,n:u64,span:u64,period:f64,ramp:f64,limp:bool,hold:bool)->Vec<Pulse10> {
+    let events=Vec.new<Pulse10>()
+    let elapsed=0.0
+    for i in 0..std.num.min(12u64,n) {
+        let side=if i%2==0 {-1.0} else {1.0}
+        let u=i.to_f64()/std.num.max(1u64,n-1).to_f64()
+        let rate=1.0+ramp*(u-0.5)
+        if hold && i==n/2 && i>0 {elapsed+=period*0.87}
+        events.push(Pulse10 {at:elapsed.to_u64(),rate})
+        let weight=if limp {0.26} else {0.028}
+        elapsed+=period*(1.0-side*weight+0.056*(compose9_number(seed,i+17)-0.5))/rate
+    }
+    if !events.is_empty() {
+        let last=std.num.max(events[events.len()-1].at,1u64)
+        let fit=std.num.min(1.0,span.saturating_sub(188).to_f64()/last.to_f64())
+        for e in mut events {e.at=67+(fit*e.at.to_f64()).to_u64()}
+    }
+    events
+}
+
+// Treat a paired landing as one audible beat. A canter has a gathering
+// beat, a paired beat, the leading foot and a suspension. Fast running
+// can split the paired beat, giving four contacts before suspension.
+priv fn kinetic10_stride(mut events:Vec<Pulse10>,s:str,paws:bool) {
+    let split=brief_has(s,"bounds|bounding|leaps|gallop|gallops|galloping|scurry|scurries|scampers|runs|running|races|sprints")
+    let triple=brief_has(s,"canters|canter|cantering")
+    if !triple && !split {return}
+    let group=if triple {3u64} else {4u64}
+    let i=0u64
+    while i<events.len() {
+        let next=std.num.min(i+group,events.len())
+        let start=events[i].at
+        let finish=if next<events.len() {events[next].at} else {events[next-1].at}
+        let gap=if next==events.len() {std.num.max(1u64,next-i-1)} else {group}
+        let period=finish.saturating_sub(start).to_f64()/gap.to_f64()
+        for j in i..next {
+            let leg=j-i
+            let phase:f64=if triple {if leg==0 {0.0} else if leg==1 {0.68} else {1.41}}
+                else if leg==0 {0.0} else if leg==1 {0.51} else if leg==2 {if paws {1.48} else {1.19}} else {2.07}
+            let load:f64=if leg==0 {0.78} else if leg==1 && triple {1.35} else if leg==2 {1.23} else {0.93}
+            events[j].at=start+(period*phase).to_u64()
+            events[j].rate*=load
+        }
+        i=next
+    }
+}
+
+// A first-order motor under load. Integrate angular velocity to phase,
+// interpolating each audible mechanical cycle between the 5 ms steps.
+// High shaft rates drive a reduction stage instead of aliasing every tooth.
+priv fn kinetic10_drive(span:u64,rpm:f64,start:bool,stop:bool,load:bool)->Vec<Pulse10> {
+    let events=Vec.new<Pulse10>()
+    let hz=std.num.clamp(rpm,1.0,30000.0)/60.0
+    let ratio=1.0+(hz*span.to_f64()/8500.0).to_u64().to_f64()
+    let speed:f64=if start {0.0} else {1.0}
+    let phase=0.0
+    let target=0.33
+    let tau=std.num.clamp(span.to_f64()*0.154,82.0,850.0)
+    for i in 1..std.num.min(2401u64,span/5+1) {
+        let t=i*5
+        let braking=stop && t>=span*71/100
+        let loaded=load && t>span/3 && t<span*2/3
+        let effort:f64=if braking {0.0} else if loaded {0.61} else {1.0}
+        let prior=speed
+        speed+=(effort-speed)*5.0/(if braking {tau*0.51} else {tau})
+        let turns=(speed+prior)*0.0025*hz/ratio
+        if phase+turns>=target && speed>0.08 {
+            let dt=std.num.clamp((target-phase)/turns,0.0,1.0)
+            events.push(Pulse10 {at:t-5+(dt*5.0).to_u64(),rate:speed})
+            target+=1.0
+            if events.len()>=9 {break}
+        }
+        phase+=turns
+    }
+    events
+}
+
+// Couple the existing second-body resonators to a single placed source.
+// Never operate on the previous voice if a requested layer was omitted.
+priv fn kinetic10_surface(mut a:Score9,index:u64,mat:str,s:str,action:u64,force:f64,size:f64) {
+    if index>=a.sheet.cues.len() {return}
+    let target=if mat=="grass" || mat=="leaves" {"dirt"} else {mat}
+    let surface=brief_panel(s) ?? (brief_surface(" $target ") ?? 0u64)
+    a.sheet.cues[index].surface=surface
+    if surface>0 {a.sheet.cues[index].interaction=action}
+    a.sheet.cues[index].force=std.num.clamp(force,0.14,0.94)
+    a.sheet.cues[index].scale=std.num.clamp(size,0.21,0.91)
+    a.sheet.cues[index].wetness=if brief_has(s,"wet|damp|rain|puddle|muddy|slush|water") {0.54} else {0.0}
+    a.sheet.cues[index].roughness=if brief_has(s,"smooth|polished|ice|slick") {0.13}
+        else if brief_has(s,"rough|gravel|gritty|rusty|rusted|coarse") {0.84} else {0.45}
+}
+
+priv fn kinetic10_slide(mut a:Score9,b:Vec<Stock9>,c:Contact10,s:str,at:u64,span:u64,roll:bool) {
+    let push=brief_has(s,"drag|dragged|dragging|push|pull|scraping|scrapes|grinds")
+    let measured=velocity11(s)
+    let speed=if measured>0.0 {measured} else if brief_has(s,"slow|slowly|gently") {1.4} else if brief_has(s,"fast|quick|skids") {5.8} else {3.3}
+    let resistance=c.friction*(if roll {0.32} else {1.0})
+    let time=std.num.min(span,(1000.0*speed/(9.81*resistance)).to_u64())
+    let total=if push {span*9/10} else {time}
+    let container=brief_has(s,"can|cans|tin|tins|container|tub|drum|pipe|tube|flask|thermos")
+    let query=if roll && container {"rolling|can can aluminum metal tick !coin !money !thunder !thunderstorm !toy !car !wood !glass"}
+        else if roll && c.body=="glass" {"rolling glass bottle floor !coin !thunder"}
+        else if roll && brief_has(s,"coin|coins|money|change") {"rolling coin spinning money !thunder"}
+        else if roll {"rolling|roll ball ${c.floor} ${c.body} !thunder !storm !wind !coin !money !traffic"}
+        else {"scrape|drag ${c.body} ${c.floor} !door !engine !coin"}
+    let level=if at==0 {-13.0} else {-7.0}
+    let prior=a.sheet.cues.len()
+    voice9(mut a,b,"motion",query,"performance",at,total,level,0.468,-0.08,"Friction",c.color)
+    kinetic10_surface(mut a,prior,c.floor,s,if roll {3u64} else {4u64},0.51+0.04*speed,0.5)
+    // Equal spatial intervals under Coulomb friction become progressively
+    // farther apart in time. A driven scrape maintains work against friction.
+    for i in 0..4 {
+        let x=(i.to_f64()+0.17)/4.0
+        let u=if push {x} else {1.0-std.f64.sqrt(1.0-x)}
+        let t=at+(u*total.to_f64()).to_u64()
+        let rate=if push {0.87+compose9_number(a.seed,i)*0.13} else {1.0-u}
+        let q=if roll {""} else {"rubbing|scrape ${c.floor} !voice !door !cat !metal"}
+        let body=if c.body=="metal" {"gesture.steel-shell"} else if c.body=="wood" {"gesture.oak-block"}
+            else if c.body=="glass" {"gesture.glass-rim"} else {"Tap"}
+        voice9(mut a,b,"detail",q,"hit",t,std.num.min(if roll {99u64} else {327u64},total+at-t),level-13.0+8.69*std.f64.ln(rate),0.35+0.18*rate,0.16*u,body,c.color)
+    }
+    let motion=if push {"driven scrape"} else if roll {"roll"} else {"skid"}
+    a.notes.push("$motion · $total ms · resistance ${match8_value(resistance)}")
+}
+
+priv fn kinetic10_rotor(mut a:Score9,b:Vec<Stock9>,s:str,q:str,span:u64,engine:bool,spin:bool,start:bool,stop:bool,chain:bool,hiss:bool) {
+    let load=brief_has(s,"strains|straining|load|loaded|heavy|grinds|grinding|jam|jammed|struggling|gears|shift|shifts|clutch")
+    let clicks=brief_has(s,"ratchet|ratcheting|sewing|printer|printing|clockwork|gearbox|cogs|gears|rattle|rattles|clicks|knocking")
+    let rpm=kinetic10_unit(s,"rpm")
+    if rpm==0.0 {rpm=if engine {960.0} else if chain {121.0} else if clicks {287.0} else {530.0}}
+    rpm=std.num.clamp(rpm,1.0,30000.0)
+    let ignition=start || (spin && !stop && !brief_has(s,"steady|steadily|constant|idling|idle|rpm"))
+    let origin=if start {std.num.min(193u64,span/5)} else {54u64}
+    let duration=span-origin
+    let pulses=kinetic10_drive(duration,rpm,ignition,stop,load)
+    let abrupt=brief_has(s,"cuts out|dies|seizes|jams|jammed|stalled|stalls|suddenly|abruptly|cut off")
+    let live=if stop {if abrupt {std.num.min(duration*55/100,795u64)} else {duration*79/100}} else {duration}
+    voice9(mut a,b,"lead",q,"performance",origin,live,-7.0,if load {0.443} else {0.499},-0.02,"Mechanism")
+    let transmission=brief_has(s,"winch|hoist|pulley|lift|chain|crane")
+    let diesel=brief_has(s,"diesel|truck|tractor|bus|lorry|van")
+    let key=if transmission {"gesture.winch-load"} else if diesel {"gesture.diesel-idle"} else {"gesture.motor-run"}
+    let nominal:f64=if transmission {768.0} else if diesel {804.0} else {2868.0}
+    let pitch=if kinetic10_unit(s,"rpm")>0.0 {std.num.clamp(0.50+std.f64.ln(rpm/nominal)/1.338,0.21,0.77)}
+        else if diesel {0.515} else if brief_has(s,"fan|vacuum|drill|sewing|motorcycle|motorbike") {0.571} else {0.422}
+    let level=if transmission {-14.0} else if diesel {-13.0} else if engine {-16.0} else {-18.0}
+    let shaft=a.sheet.cues.len()
+    voice9(mut a,b,"body","","texture",origin,live,level,pitch,0.03,key)
+    if shaft<a.sheet.cues.len() && ignition {
+        a.sheet.cues[shaft].fade_in=a.sheet.cues[shaft].length/3
+    }
+    if start && brief_has(s,"key|keys|switch|switches|button|presses|click|clicks") {
+        voice9(mut a,b,"detail",if engine {"ignition|keys click car !lighter !flame !fire"} else {"switch|button click"},"hit",39,152,-16.0,0.49,0.13,"Click")
+    }
+    if chain {voice9(mut a,b,"motion","chain metal rattle","performance",origin+32,live,-12.0,0.43,0.13,"Steel plate")}
+    if stop {
+        let end=origin+live
+        if hiss {voice9(mut a,b,"air","hiss air pressure !metal !cat !voice","gesture",end,span-end,-16.0,0.47,0.10,"Vent")}
+        let coast=end-std.num.min(live/4,580u64)
+        let release=if abrupt {std.num.min(span-coast,427u64)} else {span-coast}
+        voice9(mut a,b,"tail","","texture",coast,release,level+1.0,pitch,-0.02,"gesture.engine-rundown")
+        for i in 0..a.sheet.cues.len() {
+            if a.roles[i].lo==a.anchor && a.roles[i].target==a.anchor+origin*48 {a.sheet.cues[i].fade_out=a.sheet.cues[i].length/4}
+        }
+        a.notes.push("Motor freewheels from $coast ms · drive off at $end ms")
+    } else if hiss {
+        voice9(mut a,b,"air","hiss compressed air","gesture",origin+duration/3,duration/3,-14.0,0.49,0.19,"Vent")
+    }
+    if brief_has(s,"grinding|grinds|jammed|scrapes") {voice9(mut a,b,"detail","metal grinding","gesture",origin+live/3,live/3,-13.0,0.44,0.11,"Friction")}
+    if !clicks && !chain {
+        a.notes.push("Motor · ${match8_value(rpm)} rpm nominal · power up $ignition · load $load · coast $stop")
+        return
+    }
+    let tooth=if chain {"chain clank metal"} else if brief_has(s,"sewing|printer|printing") {"click|typewriter key"}
+        else {"ratchet|click metal !hammer !door"}
+    for i in 0..pulses.len() {
+        let p=pulses[i]
+        let t=p.at+origin
+        if stop && t>=origin+live {break}
+        let gap=if i+1<pulses.len() {pulses[i+1].at-p.at} else {span-t}
+        voice9(mut a,b,"motion",tooth,"hit",t,std.num.min(551u64,gap+57),-15.5+7.3*std.f64.ln(p.rate),
+            0.312+0.197*p.rate,0.043,"Key tick",0.11*(p.rate-1.0))
+    }
+    a.notes.push("Shaft ${match8_value(rpm)} rpm · ${pulses.len()} reduced cycles · startup $ignition · load $load · brake $stop")
+}

@@ -1,0 +1,153 @@
+namespace studio
+
+test "desk navigation parks a Cue Director task once without serializing it or invoking a provider again" {
+    let n = DeskNav { current:5,next:1 }
+    let d = DirectorRoom { busy:true,request:"Add a tail",job:.Some(DirectionJob { task:Id { raw:0 },dir:"dummy",start:10.0 }) }
+    room_suspend(mut n,mut d)
+    assert !d.busy && d.job.is_none() && n.cue_job.is_some() && n.cue_deadline == 100.0
+    let bytes = Vec.new<u8>()
+    let .Some(saved) = project_director(d,mut bytes) else { assert false; return }
+    assert !std.json.encode(saved).contains("dummy")
+    desk_advance(mut n)
+    desk_advance(mut n)
+    room_resume(mut n,mut d)
+    room_resume(mut n,mut d)
+    assert n.current == 5 && n.cue_job.is_none() && n.cue_deadline == 0.0
+    assert d.busy && d.job.is_some() && d.request == "Add a tail"
+}
+
+test "desk navigation preserves comparisons and makes a changed project's review read only until explicitly replaced" {
+    provide { device.Output,std.sys.Host,Kit } {
+        let nav = DeskNav { current:23,next:1 }
+        let deck = device.Transport.new()
+        let v = PilotReview { origin:"first",round:4,latest:6,focus:2,frozen:["cues"],chain:true }
+        let d = DirectorRoom { looping:true,playing:true,position:0.25,held:5,hover:4,scroll:3 }
+        pilot_park(mut nav,mut v,mut d,mut deck,"Move only the impact")
+        assert v.origin.is_empty() && !d.busy && !d.playing && nav.project_review.is_some()
+        desk_advance(mut nav)
+        assert nav.current == 1
+        desk_advance(mut nav)
+        assert nav.current == 23
+        v.origin = "first"
+        pilot_restore(mut nav,mut v,mut d,mut deck)
+        assert v.chain && v.round == 4 && v.latest == 6 && v.focus == 2 && v.frozen[0] == "cues"
+        assert d.prompt == "Move only the impact" && d.scroll == 3 && d.looping
+        assert d.held == 0 && d.hover == 0 && !d.playing && d.position == 0.0 && nav.project_review.is_none()
+        v.share = true
+        v.report = PilotReport { choices:[PilotChoice { note:"test",listen:"forge",steps:[],after:EarReport {} }] }
+        v.done = .Some(DirectionJob { task:Id { raw:0 },dir:"dummy",start:0.0 })
+        pilot_park(mut nav,mut v,mut d,mut deck,"Save my plan")
+        v.origin = "second"
+        pilot_restore(mut nav,mut v,mut d,mut deck)
+        assert v.origin == "first" && !v.share && !v.chain && v.round == 4 && pilot_ready(v)
+        assert nav.owner == 0 && nav.project_review.is_none() && d.status.contains("changed")
+        assert d.prompt == "Save my plan"
+        v.done = .None
+        let fresh = pilot_fresh(v,"second")
+        assert fresh.origin == "second" && fresh.focus == 2 && fresh.frozen[0] == "cues"
+        assert fresh.round == 0 && fresh.done.is_none() && fresh.rounds.is_empty() && !fresh.chain
+        pilot_park(mut nav,mut v,mut d,mut deck,"Draft only")
+        v.origin = "third"
+        pilot_restore(mut nav,mut v,mut d,mut deck)
+        assert v.origin == "third" && d.prompt == "Draft only"
+        pilot_park(mut nav,mut v,mut d,mut deck,"Final")
+        pilot_forget(mut nav)
+        assert nav.project_review.is_none() && !deck.active()
+    }
+}
+
+test "desk navigation crosses local and project tools and unwinds without recursive loops or stray audio" {
+    let n = DeskNav { current:7 }
+    let codes = [18u16,17,19,20,21,23,22,26,28,25,29,37]
+    let tools = [1u64,24,2,3,4,5,6,9,10,21,23,25]
+    for j in 0..codes.len {
+        let mods = if tools[j] == 25 { 0x120000u64 } else { 0x100000u64 }
+        let target = desk_jump(n,codes[j],mods)
+        assert target == tools[j]
+        if local_tool(target) { assert lab_tool(lab_target(target)) == target }
+        n.next = target
+        desk_advance(mut n)
+        assert n.current == target && n.history.len() == j+1
+        assert n.owner == 0 && n.parked.is_none()
+    }
+    for j in 1..tools.len {
+        desk_advance(mut n)
+        assert n.current == tools[tools.len-j-1]
+    }
+    assert n.current == 1 && n.history.len() == 1
+    for _ in 0..100 {
+        n.next = 24
+        desk_advance(mut n)
+        n.next = 1
+        desk_advance(mut n)
+        assert n.history.len() == 1 && n.current == 1 && n.next == 0
+    }
+    desk_advance(mut n)
+    assert n.current == 7 && n.history.is_empty()
+    desk_advance(mut n)
+    assert n.current == 0
+    n.external = false
+    assert desk_jump(n,28,0x100000) == 0 && desk_jump(n,29,0x100000) == 0
+    assert desk_jump(n,17,0x100000) == 24 && desk_jump(n,35,0x100000) == 7
+    assert desk_jump(n,17,0) == 0 && desk_jump(n,18,0x180000) == 0
+    assert desk_jump(n,31,0x120000) == 0 && desk_jump(n,1,0x120000) == 0
+}
+
+test "desk navigation preserves the shared range and clears pending starts on focus loss" {
+    provide { device.Output,std.sys.Host } {
+        let d = cue_model()
+        d.cycle = true
+        d.head = 34000
+        let t = TimelineView { playing:true,pending:true,first:24000,end:48000,origin:24000,tab:2 }
+        let n = DeskNav { current:1,next:24 }
+        desk_advance(mut n)
+        assert preview_owner(n.current) == 1 && preview_owner(2) != 1
+        let deck = device.Transport.new()
+        let watch = DeckWatch {}
+        assert cue_progress(mut t,mut d,mut deck,mut watch,false,1.0)
+        assert d.cycle && d.head == 34000 && !deck.active()
+        assert !t.pending && !t.playing && !t.restart && t.tab == 2 && t.first == 24000 && t.end == 48000
+        assert !cue_progress(mut t,mut d,mut deck,mut watch,true,2.0)
+        assert !deck.active()
+        desk_park(mut n,mut deck,1)
+        assert n.parked.is_none() && !desk_resume(mut n,mut deck,24)
+        n.owner = 1
+        n.view = move t
+        n.view.playing = true
+        n.view.pending = true
+        desk_stop(mut n)
+        assert n.owner == 0 && !n.view.pending && !n.view.playing && n.view.first == 24000
+    }
+}
+
+test "desk navigation lets Mix and Shape edit a loop without baking the monitor gain into exports" {
+    let s = session.Source.take(recipe_input())?
+    let .Some(q) = lab_model(s,patch(2)) else { assert false; return }
+    let d = MixDesk {}
+    assert shape_key(q,37,0x80000) == 96 && shape_key(q,37,0) == 23
+    assert desk_key(mut d,37) == 35
+    for w in [MIN_W,WIDTH] {
+        let l = layout(w,MIN_H,false)
+        assert shape_hit(l,middle(lab_box(l,96))) == 96
+        assert desk_hit(l,middle(desk_box(l,35))) == 35
+    }
+    let a = cinema.synthesize_sine_stereo(48000,0.15,143.0,0.1)
+    mixdesk_set(mut d,0,move a.samples)
+    assert mixdesk_render(mut d)
+    let before = d.print.clone()
+    d.playing = true
+    d.looped = true
+    d.position = 1234
+    desk_adjust(mut d,13,0.95)
+    assert d.playing && d.looped && d.position == 1234 && d.report.is_none()
+    assert mixdesk_render(mut d) && d.print != before
+    q.nav.shape_cycle = true
+    q.matched = false
+    let wave = lab_output(q) ?? { assert false; return }
+    let check = lab_audition(q,8) ?? { assert false; return }
+    for sample in check { assert sample.is_finite() && sample.abs() <= 0.251 }
+    assert (lab_output(q) ?? []) == wave
+    lab_change(mut q,12)
+    assert q.nav.shape_cycle && !q.deck.active() && !q.preview_changed
+    assert (lab_audition(q,8) ?? []) != check
+}

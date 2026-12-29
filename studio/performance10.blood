@@ -1,0 +1,107 @@
+/// Distances are listener-relative only when the request specifies range.
+/// A release height, roof height and an unqualified size are not ranges.
+namespace studio
+
+/// Repeated strokes belong to one mechanism. Re-use the recording,
+/// keeping level and playback rate editable for each operation.
+priv fn cycle10_source(a:Score9,query:str,role:str)->Option<Pick9> {
+    for i in 0..a.roles.len() {
+        let r=a.roles[i]
+        let v=a.sheet.cues[i]
+        if r.lo!=a.anchor || query!=r.query || !v.id.starts_with("$role-") {continue}
+        let parent=review10_parent(v.sound)
+        if !parent.starts_with("field.") {continue}
+        return .Some(Pick9 {key:v.sound.clone(),parent:move parent,size:sound.model_frames(v.sound,41),
+            peer:r.peer,witness:r.witness.clone(),rank:r.rank,neighbors:r.neighbors})
+    }
+    .None
+}
+
+priv fn range10(s:str)->f64 {
+    let m=kinetic10_unit(s,"range")
+    if m==0.0 {0.0} else {std.num.clamp(m,1.0,10000.0)}
+}
+
+priv fn storm10(s:str)->bool {
+    brief_has(s,"lightning|thunder|thunderclap|thunderstorm|thundering")
+}
+
+priv fn arrival10(meters:f64)->u64 {
+    std.f64.round(1000.0*meters/343.0).to_u64()
+}
+
+priv fn place10(mut a:Score9,s:str) {
+    let meters=range10(s)
+    let exterior=brief_has(s,"outside|open air|open field|outdoors|across the valley")
+    let barrier=brief_has(s,"behind a door|behind the door|closed door|shut door|through a door|through a wall|behind a wall|next room|behind glass|through glass|outside the window|inside a car|inside the car")
+    let ajar=brief_has(s,"open door|doorway|open window|ajar|partly open|half open")
+    let bright=brief_has(s,"bare|empty|tiled|marble|glass walls|concrete walls|stone walls|echoing|echoes|echo")
+    let dead=brief_has(s,"carpet|carpeted|padded|curtains|packed|furnished|damped|soundproof|snowy|snow covered|dry room")
+    if barrier {a.muffled=0.71}
+    if ajar {a.muffled=0.24}
+    if !exterior && a.space==0 && (barrier || dead || bright) {a.space=if bright {6u64} else {7u64}}
+    if a.space==4 || a.space==8 {a.decay=34560}
+    else if a.space==3 || a.space==5 {a.decay=23040}
+    else if a.space==7 || a.space==9 {a.decay=6720}
+    if dead {a.depth*=0.54;a.decay/=2;a.absorb=0.056}
+    else if bright {a.depth*=1.24;a.decay=a.decay*5/4;a.absorb= -0.028}
+    if meters>0.0 && !storm10(s) {a.far=std.num.min(meters,200.0)}
+    if a.far>1.0 || a.muffled>0.0 || a.space!=0 {
+        a.notes.push("Perspective · ${match8_value(a.far)} m · space ${a.space} · obstruction ${match8_value(a.muffled)} · tail allowance ${a.decay/48} ms")
+    }
+}
+
+// Keep a repeated subject recognisable. Prefer a different, comparable
+// articulation recorded in the same take, before reusing a single hit.
+priv fn performer10(a:Score9,query:str,role:str,span:u64,seed:u64)->Option<Pick9> {
+    if role!="step" && role!="strike" && role!="call" && role!="drop" && role!="wing" {return .None}
+    for i in 0..a.roles.len() {
+        let r=a.roles[i]
+        if r.query!=query || r.lo!=a.anchor || r.mode!="hit" {continue}
+        let c=a.sheet.cues[i]
+        if !(c.id=="lead" || c.id.starts_with("$role-")) {continue}
+        let parent=review10_parent(c.sound)
+        if !parent.starts_with("field.") {continue}
+        let best=Pick9 {key:c.sound.clone(),parent:parent.clone(),size:sound.model_frames(c.sound,41),
+            peer:r.peer,witness:r.witness.clone(),neighbors:r.neighbors,rank:r.rank}
+        let tone=""
+        if c.sound.starts_with("cut.") {
+            let prev=sound.cut9_info(c.sound)
+            best.fragment=true
+            best.peak=prev.peak
+            tone=prev.tone
+        }
+        let ranked=Peers10 {}
+        let options=sound.cut9_for(parent)
+        for j in 0..options.len() {
+            let key=options[j]
+            let cut=sound.cut9_info(key)
+            if cut.kind!="hit" || cut.peak>4800 || cut.frames<4096 || cut.frames>span*72 {continue}
+            if role=="step" && cut.frames<6250 {continue}
+            let jitter=compose9_number(seed,cut.first)
+            let boost:f64=if tone==cut.tone {2.8} else {0.0}
+            let reuse:f64=if a.pieces.contains(key) {8.0} else {0.0}
+            if !a.pieces.is_empty() && key==a.pieces[a.pieces.len()-1] {reuse+=3.0}
+            let score=boost+jitter-reuse-std.f64.ln(cut.frames.to_f64()/c.length.to_f64()).abs()
+            peers10_insert(mut ranked,j,score)
+        }
+        if ranked.score[0]> -60.0 {
+            let candidate=best.clone()
+            let score=bank11_rerank(mut candidate,options,ranked,span*48,role=="step")
+            if score> -11.0 {
+                candidate.fragment=true
+                return .Some(move candidate)
+            }
+        }
+        return .Some(move best)
+    }
+    .None
+}
+
+priv fn group10(roles:Vec<Role10>,i:u64)->bool {
+    if roles[i].mode!="hit" || roles[i].query.is_empty() {return false}
+    for j in 0..roles.len() {
+        if j!=i && roles[j].lo==roles[i].lo && roles[j].query==roles[i].query && roles[j].mode=="hit" {return true}
+    }
+    false
+}

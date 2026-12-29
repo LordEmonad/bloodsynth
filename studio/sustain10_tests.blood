@@ -1,0 +1,52 @@
+namespace studio
+
+test "Sustain admits only ongoing layers and preserves releases" {
+    let r=Role10 {query:"rain weather !thunder",mode:"performance",span:384000,target:0,lo:0,hi:384000,pinned:false}
+    assert sustain10_kind(r)=="rain"
+    r.query="thunder thunderstorm weather !rain"
+    assert sustain10_kind(r).is_empty()
+    r.query="dog barking"
+    assert sustain10_kind(r).is_empty()
+    r.query="engine motor idle"
+    assert sustain10_kind(r)=="motor"
+    r.span=304000
+    assert sustain10_kind(r).is_empty()
+    r.span=384000
+    r.mode="hit"
+    assert sustain10_kind(r).is_empty()
+    r.mode="texture"
+    r.pinned=true
+    assert sustain10_kind(r).is_empty()
+    assert !sustain10_allowed("motor"," engine idle ignition starting ")
+    assert !sustain10_allowed("rain"," thunder rain weather ")
+    assert !sustain10_allowed("wind"," cat meow forest ")
+    assert !sustain10_allowed("motor"," motorcycle engine motor motorbike pass ")
+}
+
+test "Sustain overlaps a matched rain performance without borrowing the next phase" {
+    let bank=Vec.new<Stock9>()
+    for k in ["field.a.weather-storm-rain-244055","field.a.rain-water-shower-weather-320520"] {
+        let m=sound.field8_meta(k)
+        bank.push(Stock9 {key:k.clone(),caption:" ${m.tags} ",title:" weather rain ",frames:m.frames,profile:sound.field10_profile(m.id)})
+    }
+    let a=Score9 {sheet:FoleySheet {frames:576000,cues:[]},seed:41,space:0,mass:0.0,air:0.0,
+        far:1.0,move_by:0.0,muffled:0.0,anchor:48000,end:480000}
+    voice9(mut a,bank,"lead","rain water weather !thunder","performance",0,10000,-8.5,0.49)
+    voice9(mut a,bank,"bed","","texture",0,10000,-16.0,0.46,0.15,"Drizzle")
+    assert a.sheet.cues.len()==2 && a.sheet.cues[1].length==288000
+    a.anchor=480000
+    a.end=576000
+    sustain10(mut a,bank)
+    assert a.sheet.cues.len()>=4 && a.sheet.cues.len()<=16
+    assert a.roles.len()==a.sheet.cues.len() && a.used.len()==a.pieces.len() && a.used.len()+1==a.roles.len()
+    assert a.sheet.cues[1].length==432000 && a.sheet.cues[0].sound!=a.sheet.cues[2].sound
+    let edge=48000+a.sheet.cues[0].length
+    for i in 2..a.roles.len() {
+        let c=a.sheet.cues[i]
+        let r=a.roles[i]
+        assert r.pinned && r.lo==48000 && r.hi==480000 && r.target==c.at.ticks.to_u64()
+        assert r.target<edge && r.target>=48000 && r.target+c.length<=480000 && c.fade_in>0
+        edge=r.target+c.length
+    }
+    assert edge==480000 && a.anchor==480000 && a.end==576000 && spot_valid(a.sheet)
+}

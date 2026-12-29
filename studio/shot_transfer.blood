@@ -12,28 +12,36 @@ priv struct ShotLane {
     r#in: u64 = 0
 }
 
-priv fn print_shot_lane(sheet: FoleySheet, i: u64, last: bool, root: str, folder: str) -> Option<ShotLane> needs { std.sys.Fs } {
+// Keep every event, contact and track number, including silent tracks.
+priv fn delivery_strip(m: TimelineMix, id: str) -> TimelineStrip {
+    let strip = TimelineStrip { id: id.clone() }
+    let solo = false
+    for v in m.strips {
+        if v.id == id { strip = v.clone() }
+        if v.solo { solo = true }
+    }
+    if strip.mute || (solo && !strip.solo) { strip.gain = [0.0,0.0] }
+    move strip
+}
+
+priv fn print_shot_lane(sheet: FoleySheet, i: u64, last: bool, root: str, folder: str, m: TimelineMix) -> Option<ShotLane> needs { std.sys.Fs } {
     let cue = sheet.cues[i]
     let rel = (spot_first(cue) ?? return .None) - sheet.start
     let first = std.num.max(0i64, rel).to_u64()
     let at = first / 800
     let end = if last { sheet.frames } else { std.num.min(sheet.frames, (rel + cue.length.to_i64()).to_u64()) }
     let duration = (end + 799) / 800 - at
-    let one = FoleySheet { start: sheet.start + (at * 800).to_i64(), frames: std.num.max(128u64, end - at * 800), cues: [cue.clone()] }
-    let out = spot_mix(one, root) ?? return .None
-    for j in (2 * (end - at * 800))..out.len() { out[j] = 0.0 }
-    let padded = duration * 1600
-    if out.len() < padded {
-        out.reserve(padded - out.len())
-        while out.len() < padded { out.push(0.0) }
-    }
-    let bytes = resonance.stereo_wave(out.view_of(), 48000) ?? return .None
     let tag = "layer${i + 1}"
-    if !shot_save_file(std.path.join(folder, "$tag.wav"), bytes.view_of()) { return .None }
+    let one = FoleySheet { start:sheet.start, frames:sheet.frames, cues:[cue.clone()] }
+    let d = CueDesk { sheet:move one, root:root.clone() }
+    timeline_put(mut d,delivery_strip(m,cue.id))
+    let n = end - at*800
+    let route = TimelinePrint { start:at*800, frames:n, pad:duration*800-n }
+    let _ = timeline_write(d,route,std.path.join(folder,"$tag.wav")) ?? return .None
     .Some(ShotLane { id: "cue${i + 1}", src: tag, track: i, at, duration })
 }
 
-priv fn shot_layers(sheet: FoleySheet, root: str, folder: str) -> bool needs { std.sys.Fs } {
+priv fn shot_layers(sheet: FoleySheet, root: str, folder: str, m: TimelineMix) -> bool needs { std.sys.Fs } {
     let latest = 0u64
     let finish = std.i64.MIN
     for i in 0..sheet.cues.len() {
@@ -45,7 +53,7 @@ priv fn shot_layers(sheet: FoleySheet, root: str, folder: str) -> bool needs { s
     let media = Vec.new<str>()
     let markers = Vec.new<str>()
     for i in 0..sheet.cues.len() {
-        let .Some(layer) = print_shot_lane(sheet, i, i == latest, root, folder) else { return false }
+        let .Some(layer) = print_shot_lane(sheet, i, i == latest, root, folder, m) else { return false }
         let tag = layer.src
         media.push("\"$tag\":\"$tag.wav\"")
         let contact = (sheet.cues[i].at.samples() ?? return false) - sheet.start
@@ -57,10 +65,15 @@ priv fn shot_layers(sheet: FoleySheet, root: str, folder: str) -> bool needs { s
     let assets = std.text.join(media, ",")
     let hits = std.text.join(markers, ",")
     let project = "{\"version\":1,\"size\":[1920,1080],\"rate\":\"60\",\"media\":{$assets},\"markers\":{$hits},\"clips\":${std.json.encode(lanes)}}"
-    shot_save_file(std.path.join(folder, "edit.json"), project)
+    credits10_stage(sheet,folder) && shot_save_file(std.path.join(folder, "edit.json"), project)
 }
 
 pub fn export_shot(sheet: FoleySheet, root: str, folder: str) -> bool needs { std.sys.Fs } {
+    export_tracks(sheet,root,folder,TimelineMix {})
+}
+
+priv fn export_tracks(sheet: FoleySheet, root: str, folder: str, m: TimelineMix) -> bool needs { std.sys.Fs } {
+    if !timeline_valid(sheet,m) { return false }
     if !spot_valid(sheet) || folder.is_empty() || folder.ends_with("/") || folder.contains("\u{0}") { return false }
     if std.sys.Fs.exists(folder) ?? return false { return false }
     let (pid, token) = std.sys.Fs.temp_seed("shot")
@@ -68,7 +81,7 @@ pub fn export_shot(sheet: FoleySheet, root: str, folder: str) -> bool needs { st
     if (try std.sys.Fs.create_dir_mode(stage, 448u32)).is_err() { return false }
     let published = false
     defer { if !published { let _ = try std.sys.Fs.remove_tree(stage) } }
-    if !shot_layers(sheet, root, stage) || (try std.sys.Fs.create_dir_mode(folder, 448u32)).is_err() { return false }
+    if !shot_layers(sheet, root, stage, m) || (try std.sys.Fs.create_dir_mode(folder, 448u32)).is_err() { return false }
     if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(stage), std.path.OsPath.from_str(folder))).is_err() {
         if (try std.sys.Fs.remove(folder)).is_err() { return false }
         return false

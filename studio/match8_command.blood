@@ -1,0 +1,86 @@
+/// Offline commands. All paths come from the user, never a model request.
+namespace studio
+
+priv fn match8_read(path:str)->Option<Vec<f32>> needs {std.sys.Fs} {
+    if path.is_empty() || path.contains("\0") {return .None}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,session.PCM_MAX_BYTES) ?? return .None
+    let src=session.Source.for_analysis(std.bytes.Bytes.into_vec(move bytes)) ?? return .None
+    if src.length()>30*src.rate().to_u64() {return .None}
+    lab_input(src)
+}
+
+priv fn match8_start(pcm:[f32],key:str,seed:u64)->Option<sound.Cue> {
+    if key=="auto" {
+        let hit=sound.nearest8_find(pcm,seed) ?? return .None
+        return .Some(move hit.cue)
+    }
+    if key=="fit" {
+        let captured=sound.modal7_fit(pcm) ?? return .None
+        return .Some(sound.Cue {sound:move captured,length:pcm.len/2,seed,gain_db:-3.0})
+    }
+    let sheet=model7_sheet(key,seed) ?? return .None
+    let c=spot_cue(sheet.cues[0])
+    if key.starts_with("field.") || key.starts_with("cut.") {c.gain_db=0.0}
+    .Some(move c)
+}
+
+priv fn match8_write(path:str,c:sound.Cue)->bool needs {std.sys.Fs} {
+    if path.is_empty() || path.contains("\0") {return false}
+    if path.ends_with(".wav") {
+        let pcm=sound.render(c) ?? return false
+        let wave=audio.encode_wav_f32(pcm) ?? return false
+        return shot_save_file(path,wave.view_of())
+    }
+    let sheet=sound_sheet([c.clone()],c.length) ?? return false
+    if path.ends_with(".json") {return shot_save_file(path,std.bytes.of_str(std.json.encode_pretty(sheet)))}
+    // Reuse the canonical model validation and key-character allowlist.
+    // Include all controls that the search can change.
+    if !path.ends_with(".blood") {return false}
+    let model=model7_export(sheet.cues[0]) ?? return false
+    if c.sound.starts_with("field.") || c.sound.starts_with("cut.") {return shot_save_file(path,std.bytes.of_str(model))}
+    let src="namespace instrument\n\n/// Requires Bloodsynth 0.8 sound and audio. Stereo, 48 kHz.\npub fn strike(seed:u64=${c.seed},force:f64=${c.force},pitch:f64=${c.pitch})->Option<audio.Buffer> {\n"
+    src.push("    sound.render(sound.Cue {sound:\"${c.sound}\",length:${c.length},gain_db:${c.gain_db},color:${c.color},room:${c.room},seed,force,pitch,\n")
+    src.push("        wetness:${c.wetness},roughness:${c.roughness},scale:${c.scale},obstruction:${c.obstruction}})\n}\n")
+    shot_save_file(path,std.bytes.of_str(src))
+}
+
+priv fn match8_command(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let compare=args[0]=="compare"
+    if compare && args.len!=3 || !compare && (args.len<4 || args.len>6) {
+        std.sys.Stdio.eprintln("Use sound compare TARGET.wav CANDIDATE.wav or sound refine TARGET.wav KEY|fit|auto NEW.wav|NEW.json|NEW.blood [BUDGET [SEED]].")
+        return 2
+    }
+    let .Some(target)=match8_read(args[1]) else {
+        std.sys.Stdio.eprintln("Supply a local mono or stereo WAV no longer than 30 seconds.")
+        return 1
+    }
+    if compare {
+        let .Some(other)=match8_read(args[2]) else {
+            std.sys.Stdio.eprintln("Cannot read the comparison WAV. Check its format and length.")
+            return 1
+        }
+        let .Some(score)=sound.match8_compare(target,other) else {
+            std.sys.Stdio.eprintln("Both clips need a measurable signal and at least 128 frames.")
+            return 1
+        }
+        std.sys.Stdio.write_out("${std.json.encode(score)}\n")?
+        return 0
+    }
+    let budget=if args.len>=5 {std.num.parse_u64(args[4]) ?? return 2} else {24u64}
+    let seed=if args.len==6 {std.num.parse_u64(args[5]) ?? return 2} else {41u64}
+    if budget>96 {std.sys.Stdio.eprintln("Choose 0 to 96 trials.");return 2}
+    let .Some(start)=match8_start(target,args[2],seed) else {
+        std.sys.Stdio.eprintln("Supply an audible reference and choose a model key, fit or auto.")
+        return 1
+    }
+    let .Some(result)=sound.match8_refine(target,start,budget) else {
+        std.sys.Stdio.eprintln("The reference or the initial model has no usable signal.")
+        return 1
+    }
+    if !match8_write(args[3],result.cue) {
+        std.sys.Stdio.eprintln("Choose a new, writable .wav, .json or .blood destination.")
+        return 1
+    }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+    0
+}

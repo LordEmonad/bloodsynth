@@ -1,5 +1,34 @@
 namespace studio
 
+test "Director distinguishes thunder from wet storms and preserves unrelated layers on a rain edit" {
+    let base = spot_example()
+    let dry = director_plan(base, 0, "Distant thunder", 43)
+    assert dry.action == "create" && brief_layers(dry.sheet,"Rainfall") == 0
+    let missed = director_plan(dry.sheet, 0, "Make the rain 3 dB quieter", 45)
+    assert missed.action == "unknown" && std.json.encode(missed.sheet) == std.json.encode(dry.sheet)
+    for brief in ["A thunderstorm", "A rainstorm", "Hard rain in a thunderstorm", "A downpour in a thunderstorm"] {
+        let a = director_plan(base, 0, brief, 43)
+        assert a.action == "create" && brief_layers(a.sheet,"Rainfall") > 0
+        if brief.contains("thunderstorm") { assert brief_layers(a.sheet,"Rumble") > 0 }
+        for request in ["Make the rain 3 dB quieter", "Turn the rain down", "Cut the rainfall by 3 dB"] {
+            let b = director_plan(a.sheet, 0, request, 44)
+            assert b.action == "edit" && b.sheet.cues.len() == a.sheet.cues.len()
+            assert b.locked.len() == a.sheet.cues.len()
+            for i in 0..a.sheet.cues.len() {
+                let expected = a.sheet.cues[i].clone()
+                if expected.sound == "Rainfall" { expected.gain_db -= 3.0 }
+                assert std.json.encode(b.sheet.cues[i]) == std.json.encode(expected)
+            }
+        }
+        let up = director_plan(a.sheet, 0, "Add 2 dB to the rain", 45)
+        assert up.action == "edit" && up.sheet.cues.len() == a.sheet.cues.len()
+        for i in 0..a.sheet.cues.len() {
+            let c = a.sheet.cues[i]
+            assert up.sheet.cues[i].gain_db == c.gain_db + (if c.sound == "Rainfall" { 2.0 } else { 0.0 })
+        }
+    }
+}
+
 test "Director brief makes editable layers for the ice creature and variations reproduce exactly" {
     let prompt = "Make me the sound of a colossal mechanical creature waking up beneath a frozen lake. I want to feel its weight before I hear it."
     let a = director_plan(spot_example(), 0, prompt, 32)

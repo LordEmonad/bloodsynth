@@ -1,0 +1,45 @@
+namespace studio
+
+// Only the headless render path requests in-memory archive attachments.
+// Ordinary editor sessions continue to materialize their editable copies.
+priv struct RenderMedia {
+    name: str
+    bytes: Vec<u8>
+}
+
+// Resolve only names authenticated by project_decode. Never fall back to
+// the process's current directory when a project has an embedded bank.
+priv fn render_media_index(d: CueDesk,leaf: str) -> Option<u64> {
+    for i in 0..d.media.len() { if d.media[i].name == leaf { return .Some(i) } }
+    .None
+}
+
+priv fn render_recording(d: CueDesk,c: SpotSound,id: u64,at: u64,seed: u64,span: u64)
+    -> Option<Vec<f32>> needs { std.sys.Fs }
+{
+    let i = render_media_index(d,c.body) ?? return .None
+    let bytes = d.media[i].bytes.view_of()
+    if id == 41 && bytes.len > TIMELINE_SHORT*8 {
+        if session.recording_range(bytes[0..TIMELINE_HEADER_MAX],bytes.len) is .Some(info) {
+            let (data,frames) = info
+            if frames > TIMELINE_SHORT {
+                let w = TimelineRecording { path:"",data,frames }
+                return timeline_recording_block(w,c,at,span,bytes)
+            }
+        }
+    }
+    let src = session.Source.open(bytes) ?? return .None
+    let body = audio.Buffer { sample_rate:48000,samples:lab_input(src) ?? return .None }
+    if id == 41 && c.length != span { return timeline_hit_page(body,c,at,span) }
+    let bank = Vec.new<sound.Recording>()
+    bank.push(sound.Recording { name:c.body.clone(),audio:move body })
+    if !c.edge.is_empty() && c.edge != c.body {
+        let j = render_media_index(d,c.edge) ?? return .None
+        let next = session.Source.open(d.media[j].bytes.view_of()) ?? return .None
+        let edge = audio.Buffer { sample_rate:48000,samples:lab_input(next) ?? return .None }
+        bank.push(sound.Recording { name:c.edge.clone(),audio:move edge })
+    }
+    let wet = if c.length == span { sound.layer(spot_cue(c),bank.view_of()) ?? return .None }
+        else { sound.layer(spot_cue(c),bank.view_of(),at,seed,span) ?? return .None }
+    .Some(move wet.samples)
+}

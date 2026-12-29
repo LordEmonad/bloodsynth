@@ -1,0 +1,54 @@
+/// Data-only access to the same local renderer used by the Compose button.
+namespace studio
+
+priv fn compose9_guide()->str {
+    "For a NEW realistic layered scene made from library recordings use director.compose once instead of director.explore. Replaces Cues and retains an editable take. listen=cues, text=English sound brief including material, action, environment, distance, speed and duration (up to 48 actions, maximum 300 seconds, use while for concurrent performers and then for sequential actions, one total duration, optional absolute phase starts like then at 10 seconds). Optional input=impact|steps|machine|weather|creature. Optional name=exact field. or cut. model key to pin the lead. index=seed 1..1000000000 (0 defaults to 41). value=1..96 local trials (0 defaults to 6). Optional values=[room multiplier 0..2, detail gain factor 0.25..2]. Alternatively values=[room,detail,listenerMetres,massKg,dropMetres,rate] with zero meaning unspecified in the last four fields. Use with one action and explicit input only. Range 1..200 m (weather thunder up to 3800 m), mass 0.001..1000 kg and height 0.01..30 m for impact only, rate 30..300 bpm for steps or 1..30000 rpm for machines. Put qualitative instructions in text. Use words like faster then slower, behind a closed door, or three barks in free text. Say CC0 only to exclude field recordings requiring individual attribution. inspect.models reports measured parent profiles, inspect.layer and inspect.hearing report rendered events. Local review compares peers, checks timing, auditioning replacements before balancing. No setup. Observations give the choices and errors. Inspect and refine the resulting cues like any other layers. Do not replace a scene when asked to edit it.\n"
+}
+
+priv fn pilot_compose9_plan(r:PilotRequest)->str {
+    let step=PilotStep {op:"director.compose",text:r.brief.clone(),value:6.0}
+    let p=PilotPlan {note:"Build and compare layered performances locally.",listen:"cues",steps:[step.clone()]}
+    if r.variants {
+        for i in 1..3 {
+            let next=step.clone()
+            next.index=41+i
+            p.alternatives.push(PilotOption {note:"Alternative seed ${next.index}",listen:"cues",steps:[move next]})
+        }
+    }
+    std.json.encode(p)
+}
+
+priv fn pilot_compose9(mut doc:LoadedStudio,s:PilotStep,mut notes:Vec<str>)->bool {
+    if s.setup.is_some() || !timbre_integer(s.value,0.0,96.0) || s.index>1000000000 ||
+        (!s.values.is_empty() && s.values.len()!=2 && s.values.len()!=6) {return false}
+    if doc.work.desks.direction is .Some(held) && !held.locks.is_empty() {return false}
+    let seed=if s.index>0 {s.index} else {41u64}
+    let passes=if s.value>0.0 {s.value.to_u64()} else {6u64}
+    let room=if s.values.is_empty() {1.0} else {s.values[0]}
+    let detail=if s.values.is_empty() {1.0} else {s.values[1]}
+    let description=compose10_description(s) ?? return false
+    let take=compose9_run(description,s.input,seed,passes,s.name,room,detail) ?? return false
+    notes.push("${take.info.message} · seed $seed · ${take.info.feedback}")
+    notes.push(take.info.performance.clone())
+    for line in take.info.phases {
+        if line.starts_with("Credit · field.") {
+            // Send only the canonical catalog key and license to a
+            // provider. Titles and uploader names stay in local credits.
+            let key=line.split(" · ")[1].clone()
+            let info=sound.field8_meta(key)
+            if info.tags.contains(" by3") {notes.push("Credit required · $key · CC BY 3.0")}
+            else if info.id>0 {notes.push("Recorded source · $key · CC0")}
+        } else {notes.push(line.clone())}
+    }
+    let c=std.mem.replace(mut doc.work.desks.session_cues,Option<CueDesk>.None) ?? cue_model()
+    let d=std.mem.replace(mut doc.work.desks.direction,Option<DirectorRoom>.None) ?? DirectorRoom {}
+    d.source=director_source(c)
+    d.root=c.root.clone()
+    d.request=description.clone()
+    d.prompt=description.clone()
+    review_receive(mut d,move take)
+    if !review_commit(mut d,mut c) {return false}
+    doc.work.desks.session_cues=.Some(move c)
+    doc.work.desks.direction=.Some(move d)
+    true
+}

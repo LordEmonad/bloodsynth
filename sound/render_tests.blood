@@ -1,0 +1,142 @@
+namespace sound
+
+test "Every generated cue is finite, audible, repeatable and available without a recording bank" {
+    let total = 0u64
+    for i in 0..COUNT {
+        assert kind(name(i)) == .Some(i) && world_voice(name(i)) == (i >= 55)
+        if !generated(i) { continue }
+        total += 1
+        let c = Cue { sound:name(i), length:18000 }
+        assert valid(c)
+        let .Some(a) = render(c) else { assert false; return }
+        let .Some(b) = render(c) else { assert false; return }
+        assert a.sample_rate == 48000 && a.frames() == c.length && a.all_finite()
+        let live = false
+        for j in 0..a.samples.len() {
+            assert a.samples[j].to_bits() == b.samples[j].to_bits()
+            if a.samples[j] != 0.0f32 { live = true }
+        }
+        assert live
+    }
+    assert total == 82 && !generated(COUNT) && name(COUNT).is_empty() && kind("").is_none()
+}
+
+test "Signed window mixing clips voices, ends risers on contact and applies each gain once" {
+    let lead = Cue { sound:"Riser", at: -200, length:18000, gain_db: -15.0 }
+    let hit = Cue { sound:"Impact", at: -200, length:2600, gain_db: -2.0, fade_out:128 }
+    let .Some(a) = render(lead) else { assert false; return }
+    let .Some(b) = render(hit) else { assert false; return }
+    let .Some(raw) = layer(hit,[]) else { assert false; return }
+    let .Some(m) = mix([lead.clone(),hit.clone()],4200,-3200) else { assert false; return }
+    assert m.frames() == 4200 && m.sample_rate == 48000
+    for i in 0..6000 { assert m.samples[i] == a.samples[30000+i] }
+    for i in 0..2400 {
+        assert m.samples[6000+i] == b.samples[i]
+        assert b.samples[i] == raw.samples[i]*audio.db_to_lin(-2.0)
+    }
+    let .Some(overlap) = mix([hit.clone(),hit.clone()],1200,-200) else { assert false; return }
+    for i in 0..2400 { assert overlap.samples[i] == b.samples[i]+b.samples[i] }
+    let .Some(silent) = mix([move hit],1,2400) else { assert false; return }
+    assert silent.samples == [0.0f32,0.0f32]
+}
+
+test "The shared recording bank supports one shots, impact pairs and hybrid weather" {
+    let .Some(body) = render(Cue { sound:"Wood knock", length:9000 }) else { assert false; return }
+    let .Some(edge) = render(Cue { sound:"Click", length:4000 }) else { assert false; return }
+    let bank = [Recording { name:"floor",audio:move body },Recording { name:"shoe",audio:move edge }]
+    let c = Cue { sound:"Sample", body:"floor", length:10000 }
+    let .Some(one) = render_with(c,bank) else { assert false; return }
+    c.sound = "Kit impact"
+    c.edge = "shoe"
+    let .Some(pair) = mix_with([c.clone()],10000,0,bank) else { assert false; return }
+    assert pair.samples != one.samples && pair.all_finite() && one.all_finite()
+    c.sound = "Driving rain"
+    c.edge = ""
+    c.blend = 1.0
+    let .Some(wet) = render_with(c,bank) else { assert false; return }
+    for i in 18000..20000 { assert wet.samples[i] == 0.0f32 }
+    c.blend = 0.0
+    let .Some(dry) = render_with(c,bank) else { assert false; return }
+    c.body = ""
+    let .Some(generated_only) = render(c) else { assert false; return }
+    assert generated_only.samples == dry.samples && wet.samples != dry.samples
+}
+
+test "Unknown, missing, ambiguous and malformed recordings fail without using a fallback" {
+    let c = Cue { sound:"Sample",body:"hit" }
+    assert render(c).is_none()
+    let bank = Vec.new<Recording>()
+    bank.push(Recording { name:"hit",audio:audio.Buffer { sample_rate:44100,samples:[0.2f32,0.9f32,0.0f32,0.0f32] } })
+    assert render_with(c,bank.view_of()).is_none()
+    bank[0].audio.sample_rate = 48000
+    bank[0].audio.samples.push(0.0)
+    assert render_with(c,bank.view_of()).is_none()
+    bank[0].audio.samples.push(std.f32.from_bits(0x7fc00000))
+    assert render_with(c,bank.view_of()).is_none()
+    bank[0].audio.samples[5] = 0.0
+    bank.push(Recording { name:"hit",audio:audio.Buffer { sample_rate:48000,samples:[0.0f32,0.5f32,0.0f32,0.0f32] } })
+    assert render_with(c,bank.view_of()).is_none()
+    c.edge = "extra"
+    assert !valid(c)
+    c.sound = "Kit impact"
+    c.edge = ""
+    assert !valid(c)
+    c.sound = "Impact"
+    assert !valid(c)
+}
+
+test "Invalid cue parameters and oversized prints fail before sample generation" {
+    let c = Cue { sound:"Lightning",length:128 }
+    assert valid(c) && render(c).is_some()
+    assert mix([],1).is_none() && mix([c.clone()],0).is_none() && mix([c.clone()],MAX_FRAMES+1).is_none()
+    assert mix([c.clone()],1,MAX_TIME+1).is_none() && mix([c.clone()],1,-MAX_TIME-1).is_none()
+    let many = Vec.new<Cue>()
+    for _ in 0..(MAX_CUES+1) { many.push(c.clone()) }
+    assert mix(many.view_of(),1).is_none()
+    c.length = MAX_LENGTH+1
+    assert render(c).is_none()
+    c.length = 127
+    assert render(c).is_none()
+    c.length = 128
+    c.fade_in = 129
+    assert render(c).is_none()
+    c.fade_in = 0
+    c.environment = LAST_ENVIRONMENT+1
+    assert render(c).is_none()
+    c.environment = LAST_ENVIRONMENT
+    c.surface = LAST_SURFACE+1
+    assert render(c).is_none()
+    c.surface = LAST_SURFACE
+    c.interaction = 7
+    assert render(c).is_none()
+    c.interaction = 6
+    c.travel = -1.01
+    assert render(c).is_none()
+    c.travel = 1.0
+    c.roughness = std.f64.from_bits(0x7ff8000000000000)
+    assert render(c).is_none()
+    c.roughness = 0.5
+    c.gain_db = 6.1
+    assert render(c).is_none()
+    c.gain_db = 6.0
+    assert valid(c)
+    c.sound = "Unknown"
+    assert !valid(c)
+}
+
+test "Extreme pan and distance fit the cavern delay, and malformed page offsets are refused" {
+    let c = Cue { sound:"Lightning", length:16000, environment:4, pan:-1.0, travel:-1.0,
+        at:-MAX_TIME, evolution:1.0, seed:18446744073709551615 }
+    let .Some(longest) = render(c) else { assert false; return }
+    assert longest.all_finite() && longest.frames() == 16000
+    c.distance_m = 200.0
+    c.pan = 1.0
+    c.at = MAX_TIME
+    assert mix([c.clone()],1,MAX_TIME).is_some()
+    assert layer(c,[],18446744073709551615).is_none()
+    assert layer(c,[],1,41,16000).is_none()
+    let pcm = Vec.filled<f32>(32000,0.0)
+    pcm[20] = std.f32.from_bits(0x7fc00000)
+    assert !finish(mut pcm,c,0,0,0)
+    assert mix([Cue { sound:"Sample",body:"missing",at:80 }],1).is_none()
+}

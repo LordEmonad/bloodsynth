@@ -1,0 +1,113 @@
+/// Edits record knobs and switches. Only an operation replacing PCM owns
+/// the old samples for that single bus. Frame count alone cannot identify
+/// a new import, so compare the changed bus once when closing its edit.
+namespace studio
+
+priv struct MixEdit {
+    controls: ProjectMix
+    channel: u64
+    pcm: Vec<f32> = []
+}
+
+priv struct MixEdits {
+    key: str
+    generation: u64 = 0
+    before: Option<MixEdit> = .None
+    undo: Vec<MixEdit> = []
+    redo: Vec<MixEdit> = []
+}
+
+priv fn mixdesk_key(d: MixDesk, generation: u64) -> str {
+    let m = project_mix_controls(d)
+    // Navigating the desk must not invalidate redo or create an autosave.
+    m.selected = 0
+    m.focus = 10
+    "$generation ${std.json.encode(m)}"
+}
+
+priv fn mixdesk_capture(d: MixDesk, channel: u64) -> MixEdit {
+    let snapshot = MixEdit { controls: project_mix_controls(d), channel }
+    if channel < 3 { snapshot.pcm = d.lanes[channel].audio.clone() }
+    if channel == 3 { snapshot.pcm = d.impulse.clone() }
+    move snapshot
+}
+
+priv fn mixdesk_begin(mut edits: MixEdits, d: MixDesk, channel: u64 = 4) {
+    if edits.before.is_none() { edits.before = .Some(mixdesk_capture(d, channel)) }
+}
+
+priv fn mixdesk_shelve(mut stack: Vec<MixEdit>, move edit: MixEdit) {
+    let samples = edit.pcm.len()
+    for item in stack { samples += item.pcm.len() }
+    // Bound each direction by both entry count and 96 MiB of audio.
+    let count = stack.len()
+    if count >= 32 || samples > 25165824 {
+        stack.retain(|old: MixEdit| -> bool {
+            if count < 32 && samples <= 25165824 { return true }
+            count -= 1
+            samples -= old.pcm.len()
+            false
+        })
+    }
+    stack.push(move edit)
+}
+
+priv fn mixdesk_commit(mut edits: MixEdits, d: MixDesk) {
+    if d.held != 0 { return }
+    let previous = std.mem.replace(mut edits.before, Option<MixEdit>.None) ?? return
+    let lane = previous.channel
+    let changed = if lane < 3 { previous.pcm != d.lanes[lane].audio }
+        else { lane == 3 && previous.pcm != d.impulse }
+    if changed { edits.generation += 1 }
+    let current = mixdesk_key(d, edits.generation)
+    if current == edits.key { return }
+    edits.key = move current
+    mixdesk_shelve(mut edits.undo, move previous)
+    edits.redo.clear()
+}
+
+priv fn mixdesk_history(mut d: MixDesk, mut edits: MixEdits, redo: bool) -> bool {
+    if d.held != 0 { return false }
+    mixdesk_commit(mut edits, d)
+    let previous = if redo { edits.redo.pop() ?? return false } else { edits.undo.pop() ?? return false }
+    let lane = previous.channel
+    let inverse = mixdesk_capture(d, lane)
+    if redo { mixdesk_shelve(mut edits.undo, move inverse) }
+    else { mixdesk_shelve(mut edits.redo, move inverse) }
+    if lane < 3 {
+        if lane == 0 {
+            d.frozen_fx = if previous.controls.frozen_fx { previous.pcm.clone() } else { [] }
+        }
+        mixdesk_set(mut d, lane, move previous.pcm)
+    } else if lane == 3 { d.impulse = move previous.pcm }
+    if lane < 4 { edits.generation += 1 }
+    project_mix_apply(mut d, previous.controls)
+    d.playing = false
+    desk_invalidate(mut d)
+    d.message = if redo { "Redone" } else { "Undone" }
+    edits.key = mixdesk_key(d, edits.generation)
+    true
+}
+
+// A Mix-only file cannot depend on a different project's Shape, Cues or
+// Rack. Freeze the exact pre-fader FX frames in the checkpoint. Leave the
+// live desk and its source route unchanged. Never store preview or meters.
+priv fn mixdesk_checkpoint(d: MixDesk) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let w = Workspace {}
+    let mix = MixDesk {}
+    project_mix_apply(mut mix, project_mix_controls(d))
+    if d.lanes[0].audio.is_empty() { return .None }
+    mix.frozen_fx = d.lanes[0].audio.clone()
+    for lane in 1..3 { mix.lanes[lane].audio = d.lanes[lane].audio.clone() }
+    mix.impulse = d.impulse.clone()
+    w.desks.session_mix = .Some(move mix)
+    project_bytes(initial(), w, .None)
+}
+
+priv fn mixdesk_recover(mut draft: DeskDraft, mut edits: MixEdits, d: MixDesk, now: f64) -> bool needs { std.sys.Fs } {
+    if d.held != 0 { return true }
+    mixdesk_commit(mut edits, d)
+    if !desk_due(mut draft, edits.key, now) { return true }
+    let bytes = mixdesk_checkpoint(d) ?? return false
+    desk_store(mut draft, bytes.view_of())
+}

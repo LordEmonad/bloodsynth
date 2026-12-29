@@ -1,0 +1,100 @@
+namespace studio
+
+test "Project Director routes Timeline processing through Cues, protects locked strips and redacts their identities" {
+    provide { std.sys.Host, Kit } {
+        let raw = pilot_test_snapshot()
+        let .Some(doc) = project_decode(raw.view_of(),"") else { assert false; return }
+        let .Some(base) = pilot_audio(doc,"cues") else { assert false; return }
+        let mute = PilotStep { op: "timeline.mute", text: "landing", value: 1.0 }
+        assert !pilot_allowed(doc,mute,[],["landing"]) && !pilot_allowed(doc,mute,["cues"],[])
+        assert !pilot_allowed(doc,PilotStep { op: "timeline.solo", index: 2, value: 1.0 },[],["landing"])
+        let locked = std.r#test.TempDir.new_in("/private/tmp","bs-review-frozen")?
+        defer std.r#test.TempDir.close_quiet(move locked)
+        let refusal = pilot_test_run(raw.view_of(),locked.path(),std.json.encode(PilotOption { listen: "cues", steps: [mute] }),[])
+        assert refusal.choices.is_empty() && refusal.issue.contains("locked")
+        let steps = [
+            PilotStep { op: "timeline.fx", name: "lowpass", index: 2, value: 0.7, values: [2.0,0.0] },
+            PilotStep { op: "timeline.automation", name: "gain", index: 2, values: [0.2,0.44,0.17] },
+            PilotStep { op: "timeline.spectrum", index: 2, values: [0.2,0.8,120.0,6400.0], value: -5.0 }
+        ]
+        for step in steps {
+            assert pilot_allowed(doc,step,[],["landing"]) && pilot_step(mut doc,step,"")
+        }
+        let .Some(changed) = pilot_audio(doc,"cues") else { assert false; return }
+        assert changed != base
+        let .Some(fx) = pilot_scene_fx(doc,1) else { assert false; return }
+        assert fx == changed
+        let .Some(b) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(after) = project_decode(b.view_of(),"") else { assert false; return }
+        assert pilot_audio(after,"cues") == .Some(changed.clone())
+        let .Some(c) = after.work.desks.session_cues else { assert false; return }
+        assert timeline_get(c,2).masks.len() == 1
+        let ctx = pilot_context(after,false)
+        assert ctx.contains("Timeline mute") && ctx.contains("gain points 3") && ctx.contains("masks 1")
+        assert !ctx.contains("landing") && !ctx.contains("debris")
+        assert pilot_step(mut doc,PilotStep { op: "timeline.clear", index: 2 },"")
+        assert pilot_audio(doc,"cues") == .Some(base.clone())
+    }
+}
+
+test "Project Director hybrid layer uses only a validated existing link and World controls survive replay" {
+    provide { std.sys.Host, Kit } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-review-hybrid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = cue_model()
+        d.root = tmp.path().clone()
+        d.sheet.cues[1].sound = "Sample"
+        d.sheet.cues[1].body = "private-source.wav"
+        assert shot_save_file("${d.root}/private-source.wav",recipe_input().view_of())
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        doc.work.desks.session_cues = .Some(move d)
+        let bad = PilotStep { op: "cue.link", input: "../other.wav", index: 2, values: [1.0] }
+        assert !pilot_scene(mut doc,bad)
+        assert !pilot_scene(mut doc,PilotStep { op: "cue.set", name: "blend", index: 2, value: 0.75 })
+        assert pilot_scene(mut doc,PilotStep { op: "cue.link", input: "Steel plate", index: 2, values: [1.0] })
+        for name in ["room","obstruction","blend","distance_m"] {
+            let n = if name == "distance_m" { 10.0f64 } else { 0.35f64 }
+            assert pilot_scene(mut doc,PilotStep { op: "cue.set", index: 2, name: name.clone(), value: n })
+            assert !pilot_scene(mut doc,PilotStep { op: "cue.set", index: 2, name: name.clone(), value: -1.0 })
+        }
+        let sheet = pilot_sheet(doc)
+        assert sheet.cues[2].distance_m == 10.0 && sheet.cues[2].sound == "Steel plate"
+        let ctx = pilot_context(doc,false)
+        assert !ctx.contains("private-source.wav") && ctx.contains("\"linked\":true") && ctx.contains("distance_m")
+        let .Some(b) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(replay) = project_decode(b.view_of(),"${tmp.path()}/Replay") else { assert false; return }
+        let .Some(samples) = pilot_audio(doc,"cues") else { assert false; return }
+        assert pilot_audio(replay,"cues") == .Some(samples.clone())
+        let edit = ModelEdit { layer: 3, blend: .Some(0.7), distance_m: .Some(12.0), obstruction: .Some(0.4) }
+        assert model_change(sheet,[edit.clone()],["ring"]).is_none()
+        let .Some(hybrid) = model_change(sheet,[edit.clone()],[]) else { assert false; return }
+        assert hybrid.cues[2].blend == 0.7 && hybrid.cues[2].distance_m == 12.0
+        assert model_change(sheet,[ModelEdit { layer: 1, blend: .Some(0.9) }],[]).is_none()
+        assert model_change(sheet,[ModelEdit { layer: 3, room: .Some(1.1) }],[]).is_none()
+    }
+}
+
+test "Project Director round navigation keeps selection, focus, local privacy and boundaries" {
+    for l in [layout(960.0,640.0,false), layout(WIDTH,HEIGHT,false)] {
+        for i in 1..42 {
+            let b = pilot_box(l,i)
+            if b.w == 0.0 { continue }
+            assert b.x >= 0.0 && b.y >= 0.0 && b.x+b.w <= l.w && b.y+b.h <= l.h
+            assert pilot_hit(l,middle(b)) == i
+        }
+    }
+    let choice = PilotChoice { note: "test", listen: "forge", steps: [], after: EarReport {} }
+    let report = PilotReport { choices: [choice.clone(),choice.clone()] }
+    let job = DirectionJob { task: Id { raw: 0 }, dir: "dummy", start: 0.0 }
+    let round = PilotRound { number: 1, job: job.clone(), report: report.clone(), selected: 1, before: "forge", assessment: "safe", focus: 5 }
+    let v = PilotReview { round: 2, latest: 2, done: .Some(job.clone()), report: report.clone(), selected: 0, rounds: [round], focus: 11 }
+    let d = DirectorRoom {}
+    assert !pilot_revisit(mut v,mut d,true,false)
+    assert pilot_revisit(mut v,mut d,false,false)
+    assert v.round == 1 && v.selected == 1 && v.assessment == "safe" && v.focus == 5
+    assert !pilot_revisit(mut v,mut d,false,false)
+    assert pilot_revisit(mut v,mut d,true,true)
+    assert v.round == 2 && v.selected == 0 && v.focus == 5
+    d.busy = true
+    assert !pilot_revisit(mut v,mut d,false,false)
+}

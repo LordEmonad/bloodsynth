@@ -58,7 +58,8 @@ priv fn check_editor(component: u64) needs { Probe, CF, Ui, Listener, Native, st
         let .Some(k) = Ui.principal(bundle) else { assert false; return }
         let .Some(found) = Ui.runtime_class(name) else { assert false; return }
         assert k.raw == found.raw
-        if Ui.named_class(bundle, name) is .Some(direct) { assert direct.raw == k.raw }
+        let .Some(direct) = Ui.named_class(bundle, name) else { assert false; return }
+        assert direct.raw == k.raw
         let .Some(base) = Ui.protocol(c"AUCocoaUIBase") else { assert false; return }
         assert Ui.conforms(k, base)
         let maker = Ui.init(Ui.alloc(k))
@@ -114,4 +115,30 @@ priv fn check_editor(component: u64) needs { Probe, CF, Ui, Listener, Native, st
         if pass == 1 { assert Probe.stop(unit) == 0 }
     }
     std.sys.Stdio.write_out("Audio Unit editor passed. Six Cocoa views, eight parameter controls with begin, value and end events, twelve presets and host refresh.\n")?
+}
+
+// No AU registration, component or property request in this process.
+priv fn cold_test() needs { Ui, Probe, CF, std.sys.Stdio } fails { std.sys.IoError } {
+    let pool = Ui.pool()
+    defer Ui.drain(pool)
+    let path = "./target/Bloodsynth.component"
+    let url = Probe.url(0, std.bytes.of_str(path), path.len().to_i64(), 1)
+    assert url != 0
+    defer CF.release(url)
+    let .Some(bundle) = Ui.bundle(Ui.package(), Obj { raw: url }) else { assert false; return }
+    let name = title("BloodsynthAUViewFactory11")
+    assert Ui.runtime_class(name).is_none()
+    assert Ui.load(bundle)
+    let .Some(k) = Ui.named_class(bundle, name) else { assert false; return }
+    let .Some(principal) = Ui.principal(bundle) else { assert false; return }
+    let .Some(found) = Ui.runtime_class(name) else { assert false; return }
+    assert principal.raw == k.raw && found.raw == k.raw
+    assert Ui.method(k, Ui.selector(c"uiViewForAudioUnit:withSize:")) != 0
+    let .Some(base) = Ui.protocol(c"AUCocoaUIBase") else { assert false; return }
+    assert Ui.conforms(k, base)
+    let maker = Ui.init(Ui.alloc(k))
+    defer Ui.release(maker)
+    assert Ui.version(maker) == 0
+    assert Ui.create(maker, 0, Preferred { w: 580.0, h: 374.0 }).is_none()
+    std.sys.Stdio.write_out("Cold NSBundle load and AUCocoaUIBase factory passed.\n")?
 }

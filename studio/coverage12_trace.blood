@@ -1,0 +1,182 @@
+/// Reconcile the request with the final cue IDs. A named source is a
+/// tag match, not a claim that an ear can identify it or hear every hit.
+namespace studio
+
+priv fn coverage12_subject(e:SceneEvent,source:str)->bool {
+    if e.origin=="inferred" || source.is_empty() {return false}
+    let noun=e.actor.split(" ")[0]
+    let aliases=scene11_aliases(noun)
+    let name=review10_parent(source)
+    if brief_has(brief_words(name),aliases) {return true}
+    if !name.starts_with("field.") {return false}
+    brief_has(" ${sound.field8_meta(name).tags} ",aliases)
+}
+
+priv fn coverage12_trace(mut e:SceneEvent,sheet:FoleySheet) {
+    if e.family=="rest" && e.state=="unresolved" {
+        let text=e.words.clone()
+        coverage12_add(mut e,"actor",text,.Unresolved,"No sound was assigned to this action.","Name the object and its action.")
+        return
+    }
+    let w=" ${e.words} "
+    let range="${e.first/48}–${e.end/48} ms"
+    if e.family=="rest" {
+        let choice=e.state.clone()
+        coverage12_add(mut e,"interval",choice,.Mapped,"$range on the scene clock")
+        return
+    }
+    let n=0u64
+    let lead=0u64
+    let moving=false
+    let crossing=false
+    let tag=false
+    let blocked=false
+    let payload=false
+    for id in e.cues {
+        let .Some(i)=hearing11_index(sheet,id) else {continue}
+        let c=sheet.cues[i]
+        if id.starts_with("passenger-") {payload=true}
+        if !hearing11_lead(i,id,e.cues.len()==1) || id.starts_with("passenger-") {continue}
+        if n==0 {lead=i}
+        if coverage12_subject(e,c.sound) {tag=true}
+        if c.motion.is_some() {moving=true}
+        if c.travel.abs()>0.05 {crossing=true}
+        if c.obstruction>0.1 {blocked=true}
+        n+=1
+    }
+    let actor=e.actor.clone()
+    if n==0 {
+        coverage12_add(mut e,"actor",actor,.Unresolved,"No principal layer linked.","Check the layer list.")
+        return
+    }
+    let c=sheet.cues[lead]
+    let proof="${e.family} · ${c.sound}"
+    let field=c.sound.starts_with("field.") || c.sound.starts_with("cut.")
+    if !field && sound.field12_size()==0 {
+        coverage12_add(mut e,"source","Core synthesis",.Estimated,"Generated lead · ${c.sound}","Check the timbre. This edition has no field recordings.")
+    } else if !field && !tag {
+        coverage12_add(mut e,"source","Synthetic lead",.Estimated,"Generated substitute · ${c.sound}","Solo the lead and check its timbre.")
+    }
+    if tag {coverage12_add(mut e,"actor",actor,.Mapped,"Lead name or tag · $proof")}
+    else {
+        let question=if e.origin=="inferred" {"Name the actor in this clause."} else {"Solo the lead to check the source."}
+        coverage12_add(mut e,"actor",actor,.Estimated,proof,question)
+    }
+    if brief_has(w,"left") && brief_has(w,"right") && !brief_has(w,"left to right|right to left|across|crosses|cross|passes|from left|from right|from the right|from the left") {
+        coverage12_add(mut e,"position","left and right",.Unresolved,"One actor has two positions.","Split the sources or give a travel direction.")
+    }
+    if brief_has(w,"loud|loudly|forceful") && brief_has(w,"quiet|quietly|softly|soft|faint") && !brief_has(w,"from|becomes|fades|builds|gets|goes|growing") {
+        coverage12_add(mut e,"intensity","loud and quiet",.Unresolved,"One actor has two intensities.","Use separate actions or a rising or falling level.")
+    }
+    if !e.anchor.is_empty() || brief_has(w,"seconds|second|sec|ms|minutes|minute|lasting|until|throughout|continuously|while|during|when|before|after|meanwhile") {
+        let label=if e.anchor.is_empty() {"event window"} else {"${e.anchor} start"}
+        coverage12_add(mut e,"timing",label,.Mapped,"$range · lead at ${c.at.ticks/48} ms")
+    }
+    if e.count>0 {
+        let count=e.count
+        let nr=n
+        if nr==count {coverage12_add(mut e,"count","$count requested",.Mapped,"$nr principal cues","A recording can contain extra hits.")}
+        else {
+            coverage12_add(mut e,"count","$count requested",.Unresolved,"$nr principal cues","Give each hit its own start.")
+        }
+    }
+    if !e.passenger.is_empty() {
+        let load=e.passenger.clone()
+        if payload {coverage12_add(mut e,"passenger",load,.Mapped,"Separate passenger layer")}
+        else {coverage12_add(mut e,"passenger",load,.Estimated,"Linked to $actor","Give the load a separate action.")}
+    }
+    let room=e.room.clone()
+    if !room.is_empty() && brief_has(w,room) {
+        coverage12_add(mut e,"room",room,.Estimated,"Space ${c.environment} · room ${short_number(c.room)}","Check the reflections in solo.")
+    }
+    let material=e.material.clone()
+    if !material.is_empty() {
+        if e.family=="weather" {
+            let surface=""
+            for id in e.cues {
+                let .Some(i)=hearing11_index(sheet,id) else {continue}
+                let name=sheet.cues[i].sound
+                if name=="gesture.rain-on-tin" {surface="tin roof"}
+                if name=="gesture.window-rain" {surface="window glass"}
+                if name=="gesture.rain-on-canvas" {surface="canvas"}
+                if name=="gesture.leaf-drizzle" {surface="leaves"}
+            }
+            let evidence=if surface.is_empty() {"Surface suggested by the weather layer"} else {"Rain modeled on $surface"}
+            coverage12_add(mut e,"surface",material,.Estimated,evidence,"Listen for the texture of drops on the surface.")
+        } else if e.family=="steps" {
+            coverage12_add(mut e,"surface",material,.Estimated,"Surface used for the footfalls","Check the tread and ground texture.")
+        } else {
+            coverage12_add(mut e,"material",material,.Estimated,"Inferred from the object or surface","Describe the object and landing surface separately.")
+        }
+    }
+    if !e.barrier.is_empty() {
+        let barrier=e.barrier.clone()
+        if blocked {coverage12_add(mut e,"barrier",barrier,.Mapped,"Obstruction on lead")}
+        else {coverage12_add(mut e,"barrier",barrier,.Estimated,"No fixed obstruction on lead","Check the doorway transition.")}
+    }
+    if e.distance_m>0.0 || brief_has(w,"distant|far|faraway|nearby|close up|distantly") {
+        let label=if e.distance_m>0.0 {"${short_number(e.distance_m)} m"} else {"listener distance"}
+        coverage12_add(mut e,"distance",label,.Estimated,"Lead distance ${short_number(c.distance_m)} m","Check the perceived distance in context.")
+    }
+    if !e.motion.is_empty() || e.speed_mps>0.0 {
+        let label=if e.speed_mps>0.0 {"${short_number(e.speed_mps)} m/s"} else {e.motion.clone()}
+        let control=if moving {"Motion path on lead"} else if crossing {"Stereo movement"} else {"Positioned one-shots"}
+        coverage12_add(mut e,"motion",label,.Estimated,control,"Check the direction and speed in stereo.")
+    }
+    let side=coverage12_side(w)
+    if side!=0.0 {
+        let label=if side<0.0 {"left"} else {"right"}
+        let pan="Lead pan ${short_number(c.pan)}"
+        if c.pan*side>0.05 && !crossing {coverage12_add(mut e,"position",label,.Mapped,pan)}
+        else {coverage12_add(mut e,"position",label,.Estimated,pan,"Check the moving source in stereo.")}
+    }
+    if !e.intensity.is_empty() {
+        let style=e.intensity.clone()
+        coverage12_add(mut e,"intensity",style,.Estimated,"${short_number(c.gain_db)} dB lead trim","Check against nearby sounds.")
+    }
+    if !e.exclude.is_empty() {
+        let avoid=std.text.join(e.exclude,", ")
+        coverage12_add(mut e,"exclusion",avoid,.Mapped,"Source names and tags filtered","Listen for incidental sounds in recordings.")
+    }
+    if e.cc0 && sound.field12_size()>0 {coverage12_add(mut e,"recordings","CC0",.Mapped,"CC0 recording filter")}
+    let verbs=scene11_articulation(w)
+    if !verbs.is_empty() && !brief_has(" $actor ",verbs) {
+        let label=""
+        for word in verbs.split("|") {
+            if !e.exclude.contains(word) && w.contains(" $word ") {label=word.clone();break}
+        }
+        if !label.is_empty() {
+            let parent=review10_parent(c.sound)
+            let tags=if field {" ${sound.field8_meta(parent).tags} "} else {""}
+            if brief_has(tags,verbs) || brief_has(brief_words(parent),verbs) {
+                coverage12_add(mut e,"action",label,.Mapped,"Lead name or tag · ${c.sound}")
+            } else {
+                coverage12_add(mut e,"action",label,.Estimated,"Lead · ${c.sound}","Solo the action to check its character.")
+            }
+        }
+    }
+    coverage12_remainder(mut e,w)
+}
+
+// "From the left" describes a still position unless travel is requested.
+// A moving source keeps its time-varying path and Doppler controls.
+priv fn coverage12_side(w:str)->f64 {
+    let left=brief_has(w,"left|leftward|leftmost") && !brief_has(w,"left behind|left alone|left over|left standing|left running|left the")
+    let right=brief_has(w,"right|rightward|rightmost") && !brief_has(w,"right after|right before|right away|right now|right at|right next")
+    if left==right {return 0.0}
+    if left {-1.0} else {1.0}
+}
+
+priv fn coverage12_stage(mut a:Score9,first:u64,w:str) {
+    let side=coverage12_side(w)
+    if side==0.0 || brief_has(w,"across|past|passes|crosses|crossing|flies by|passing|towards|toward|overhead") {return}
+    let spread:f64=if brief_has(w,"hard left|hard right|far left|far right|extreme") {0.91}
+        else if brief_has(w,"slightly|slight|just left|just right") {0.31} else {0.66}
+    for i in first..a.sheet.cues.len() {
+        let c=a.sheet.cues[i].clone()
+        if c.motion.is_some() || c.id.starts_with("bed-") || c.id.starts_with("echo-") {continue}
+        c.pan=std.num.clamp(side*spread+c.pan*0.09,-0.96,0.96)
+        c.travel=0.0
+        a.sheet.cues[i]=move c
+    }
+}

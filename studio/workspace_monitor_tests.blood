@@ -1,0 +1,93 @@
+namespace studio
+
+test "workspace monitor keeps loop phase through voice and duration changes but retriggers one-shot previews" {
+    let d = rackdesk_model()
+    d.playing = true
+    d.looped = true
+    d.cursor = 34567
+    let old = d.frames
+    rackdesk_action(mut d,32)
+    assert d.voice == 12 && d.playing && d.replace_pending && d.cursor == 34567 && d.frames == old
+    rackdesk_change(mut d,2,0.75)
+    rackdesk_render(mut d)
+    assert d.frames != old && d.cursor == 34567*d.frames/old && !rackdesk_retrigger(d)
+    assert monitor_name(d).contains("FM glass")
+    d.looped = false
+    rackdesk_arrow(mut d,83)
+    assert rackdesk_retrigger(d) && d.playing && d.cursor == 0
+    assert timestamp(65.25) == "01:05.250" && timestamp(7200.0) == "120:00.000"
+}
+
+test "workspace monitor uses the sounding Rack on first Mix visit and honors a saved route on return" {
+    provide { std.sys.Host } {
+        let src = session.Source.take(recipe_input())?
+        let q = lab_model(src,patch(2)) ?? { assert false; return }
+        let r = rackdesk_model()
+        r.looped = true
+        rackdesk_action(mut r,36)
+        let original = audio.decode_wav(r.wav.view_of())?
+        q.desks.rack_state = .Some(move r)
+        q.nav.owner = 2
+        let m = mixdesk_arrive(mut q)
+        assert m.source == 2 && m.looped
+        assert desk_route(mut m,mut q,2) && m.lanes[0].audio == original.samples
+        assert desk_route_live(mut m,mut q,0)
+        m.looped = false
+        mixdesk_park(mut q,move m)
+        let reopened = mixdesk_arrive(mut q)
+        assert reopened.source == 0 && !reopened.looped
+        q.nav.owner = 0
+        let fresh = mixdesk_arrive(mut q)
+        assert fresh.source == 0
+    }
+}
+
+test "workspace monitor named Back and bank layout retain selection and history across a Mix round trip" {
+    let n = DeskNav { current:2 }
+    let r = rackdesk_model()
+    let edits = rackdesk_resume_edits(mut n,r)
+    rackdesk_begin(mut edits,r)
+    rackdesk_action(mut r,32)
+    rackdesk_commit(mut edits,r)
+    n.rack_history = .Some(move edits)
+    assert desk_back(n) == "Home"
+    n.next = desk_jump(n,20,0x100000)
+    desk_advance(mut n)
+    assert desk_back(n) == "Rack" && n.current == 3 && r.voice == 12
+    desk_advance(mut n)
+    assert desk_back(n) == "Home" && n.current == 2 && r.voice == 12
+    let resumed = rackdesk_resume_edits(mut n,r)
+    let key = std.json.encode(project_rack(r))
+    r.bank_hidden = true
+    assert key == std.json.encode(project_rack(r)) && rackdesk_key(11) == 12
+    assert rackdesk_history(mut r,mut resumed,false) && r.voice == 4 && r.bank_hidden
+    assert rackdesk_history(mut r,mut resumed,true) && r.voice == 12 && r.bank_hidden
+    n.rack_history = .Some(move resumed)
+    rackdesk_action(mut r,28)
+    assert rackdesk_resume_edits(mut n,r).undo.is_empty()
+    n.external = false
+    assert desk_back(n) == "Source"
+}
+
+test "workspace monitor aligns the native transport controls and keeps every displayed button reachable" {
+    let d = rackdesk_model()
+    for w in [MIN_W,1000.0,WIDTH,1920.0] {
+        let l = layout(w,MIN_H,false)
+        let play = middle(rackdesk_box(l,d,5))
+        let cycle = middle(rackdesk_box(l,d,6))
+        assert desk_hit(l,play) == 2 && desk_hit(l,cycle) == 35
+        assert desk_hit(l,middle(monitor_stop(l,false))) == 0
+        for hidden in [false,true] {
+            d.bank_hidden = hidden
+            let b = rackdesk_box(l,d,20)
+            assert (b.w == 0.0) == hidden
+            for id in 1..76 {
+                let r = rackdesk_box(l,d,id)
+                if r.w == 0.0 { continue }
+                assert r.x >= 0.0 && r.y >= 0.0 && r.x+r.w <= l.w && r.y+r.h <= l.h
+                assert rackdesk_hit(l,d,middle(r)) == id
+            }
+            assert rackdesk_hit(l,d,middle(monitor_stop(l,true))) == 0
+        }
+    }
+}

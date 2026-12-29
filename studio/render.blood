@@ -1,0 +1,169 @@
+/// Offline stereo rendering for Blood applications. A request returns the
+/// complete signal or None, never a preview or a shortened programme.
+namespace studio
+
+/// 120 seconds plus the longest release of a recorded MIDI performance.
+/// Use render_project_wav or render_foley_wav for longer timeline prints.
+pub const RENDER_MAX_FRAMES: u64 = 129 * 48000
+
+@derive(Copy,Eq)
+pub enum RenderSignal {
+    Gesture, Source, Shape, SourceShape, Arrangement, SourceArrangement,
+    Rack, RackTrack, RackRoom, Forge, Dna, Cues, Layer, Master, Mix, MixLane,
+    Finish, Midi, Director
+}
+
+priv const RENDER_NAMES: [str;19] = [
+    "gesture","source","shape","source-shape","arrangement","source-arrangement",
+    "rack","rack-track","rack-room","forge","dna","cues","layer","master","mix","mix-lane",
+    "finish","midi","director"
+]
+
+/// Canonical signal names. A given project may contain only a subset.
+pub fn render_signals() -> Vec<str> { [name.clone() for name in RENDER_NAMES] }
+
+pub fn render_signal(name: str) -> Option<RenderSignal> {
+    let signals: [RenderSignal;19] = [
+        .Gesture,.Source,.Shape,.SourceShape,.Arrangement,.SourceArrangement,
+        .Rack,.RackTrack,.RackRoom,.Forge,.Dna,.Cues,.Layer,.Master,.Mix,.MixLane,
+        .Finish,.Midi,.Director
+    ]
+    for i in 0..19 { if name == RENDER_NAMES[i] { return .Some(signals[i]) } }
+    .None
+}
+
+priv fn render_buffer(move pcm: Vec<f32>) -> Option<audio.Buffer> {
+    if pcm.is_empty() || pcm.len()%2 != 0 || pcm.len() > RENDER_MAX_FRAMES*2 { return .None }
+    let b = audio.Buffer { sample_rate:48000,samples:move pcm }
+    if !b.all_finite() { return .None }
+    .Some(move b)
+}
+
+priv fn render_index(signal: RenderSignal,index: u64) -> bool {
+    match signal {
+        .Layer => index < 512
+        .RackTrack => index < 256
+        .MixLane => index < 3
+        .Director => index < 5
+        _ => index == 0
+    }
+}
+
+priv fn render_input(s: session.Source) -> Option<Vec<f32>> {
+    let rate = s.rate().to_u64()
+    if s.length() <= rate*60 { return lab_input(s) }
+    let n = (s.length()*48000+rate/2)/rate
+    if n > RENDER_MAX_FRAMES { return .None }
+    let input = stereo_selection(s)
+    if rate == 48000 { return .Some(move input) }
+    let bank = engine.RateBank.offline(s.rate()) ?? return .None
+    let out = Vec.with_capacity<f32>(n*2)
+    for i in 0..n {
+        let f = bank.frame(input.view_of(),0,i)
+        out.push(f.left)
+        out.push(f.right)
+    }
+    .Some(move out)
+}
+
+priv fn render_rack_track(r: RackDesk,signal: RenderSignal,index: u64) -> Option<Vec<f32>> {
+    let score = if r.loaded { r.score.clone() } else { rackdesk_sketch(r) }
+    let plan = score.validate() ?? return .None
+    if plan.output_frames > RENDER_MAX_FRAMES || index >= score.tracks.len() { return .None }
+    let mix = score.render() ?? return .None
+    if signal == .RackRoom { return .Some(move mix.room.samples) }
+    let stem = mix.stems.swap_remove(index) ?? return .None
+    .Some(move stem.samples)
+}
+
+priv fn render_track(doc: LoadedStudio,signal: RenderSignal,index: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if !render_index(signal,index) { return .None }
+    let w = doc.work
+    match signal {
+        .Gesture => finish_source(doc.s,w,doc.audio,0)
+        .Source => {
+            let .Some(s) = doc.audio else { return .None }
+            if w.effect == 0 { return render_input(s) }
+            let wave = effect_render(s,w.effect) ?? return .None
+            let processed = session.Source.take(move wave) ?? return .None
+            render_input(processed)
+        }
+        .Shape | .Arrangement | .SourceShape | .SourceArrangement => {
+            let src = signal == .SourceShape || signal == .SourceArrangement
+            let patch_state = if src { w.source } else { w.field }
+            if patch_state.patch_json.is_empty() { return .None }
+            let pcm = finish_source(doc.s,w,doc.audio,if src { 5u64 } else { 0u64 }) ?? return .None
+            let mode = if signal == .Shape || signal == .SourceShape { "shape" } else { "arrange" }
+            pilot_shaped(pcm,patch_state,mode)
+        }
+        .Rack => finish_source(doc.s,w,doc.audio,1)
+        .RackTrack | .RackRoom => {
+            let .Some(r) = w.desks.rack_state else { return .None }
+            render_rack_track(r,signal,index)
+        }
+        .Forge => finish_source(doc.s,w,doc.audio,2)
+        .Dna => finish_source(doc.s,w,doc.audio,3)
+        .Cues | .Layer | .Master => {
+            let .Some(c) = w.desks.session_cues else { return .None }
+            render_sheet(c,signal,index)
+        }
+        .Mix => pilot_mix_render(doc)
+        .MixLane => {
+            let .Some(m) = w.desks.session_mix else { return .None }
+            if index > 0 { return .Some(m.lanes[index].audio.clone()) }
+            if !m.frozen_fx.is_empty() { return .Some(m.frozen_fx.clone()) }
+            pilot_scene_fx(doc,m.source)
+        }
+        .Finish => {
+            let .Some(f) = w.finish else { return .None }
+            if finish_long(w,f) {
+                let .Some(c) = w.desks.session_cues else { return .None }
+                let route = TimelinePrint { frames:finish_total(c.sheet.frames,f),finish:.Some(f.clone()),ceiling:-1.5 }
+                return render_pages(c,route,finish_target(f.level).to_f64())
+            }
+            let pcm = finish_source(doc.s,w,doc.audio,f.input) ?? return .None
+            finish_render(pcm.view_of(),f)
+        }
+        .Midi => pilot_midi_render(doc)
+        .Director => {
+            let .Some(r) = w.desks.direction else { return .None }
+            if index >= r.takes.len() { return .None }
+            .Some(r.takes[index].print.samples.clone())
+        }
+    }
+}
+
+/// Render from a portable .bloodstudio file with no output files, scratch
+/// directory, UI or device. The index is zero-based for Timeline layers,
+/// Rack tracks, Director takes and pre-fader Mix lanes (FX, voice, music).
+/// All other signals require index zero. Master levels the Cues mix.
+pub fn render_project(path: str,signal: RenderSignal,index: u64 = 0) -> Option<audio.Buffer> needs { std.sys.Fs } {
+    if !render_index(signal,index) { return .None }
+    let doc = render_open(path) ?? return .None
+    let pcm = render_track(doc,signal,index) ?? return .None
+    render_buffer(move pcm)
+}
+
+/// Write the complete signal as a new 48 kHz stereo float32 WAV. Stream
+/// long Cues, individual layers, Master and Cues-based Finish to disk.
+pub fn render_project_wav(path: str,dest: str,signal: RenderSignal,index: u64 = 0) -> bool needs { std.sys.Fs } {
+    if !render_index(signal,index) || !render_new_file(dest) { return false }
+    let doc = render_open(path) ?? return false
+    if signal == .Cues || signal == .Master || signal == .Layer {
+        let .Some(d) = doc.work.desks.session_cues else { return false }
+        return render_sheet_wav(d,dest,signal,index)
+    }
+    if signal == .Finish && doc.work.finish is .Some(f) && finish_long(doc.work,f) {
+        let .Some(d) = doc.work.desks.session_cues else { return false }
+        return finish_timeline(d,f,dest).is_some()
+    }
+    let pcm = render_track(doc,signal,index) ?? return false
+    if signal == .Director && pcm.len() > RENDER_MAX_FRAMES*2 {
+        if pcm.len() > STORY10_LIMIT*2 { return false }
+        let wav = resonance.stereo_wave(pcm.view_of(),48000) ?? return false
+        return shot_save_file(dest,wav.view_of())
+    }
+    let output = render_buffer(move pcm) ?? return false
+    let bytes = resonance.stereo_wave(output.samples.view_of(),48000) ?? return false
+    shot_save_file(dest,bytes.view_of())
+}

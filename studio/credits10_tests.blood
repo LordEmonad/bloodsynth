@@ -1,0 +1,117 @@
+namespace studio
+
+priv fn credits10_fixture()->FoleySheet {
+    let at=session.Time {ticks:0,scale:48000}
+    FoleySheet {frames:12000,cues:[
+        SpotSound {id:"private-id",at,sound:"field.a.dog-bark-236967",length:12000},
+        SpotSound {id:"window",at,sound:"cut.236967.2",length:12000},
+        SpotSound {id:"record",at,sound:"field.r.footstep-walk-wood-barefoot-396055",length:12000},
+        SpotSound {id:"expanded",at,sound:"field.x.fast-steps-running-430007",length:12000},
+        SpotSound {id:"by",at,sound:"field.x.rock-splash-water-60908",length:12000}
+    ]}
+}
+
+test "Credits10 deduplicates cuts and distinguishes both collection notices and clip licenses" {
+    let sheet=credits10_fixture()
+    let list=Credits10 {}
+    assert credits10_collect(mut list,sheet)
+    assert list.rows.len()==4 && list.by3 && list.cc0 && list.foley && list.archive
+    let foley=Credits10 {}
+    assert credits10_add(mut foley,"field.x.latch-14100") && foley.foley && !foley.archive && foley.cc0
+    assert !credits10_text(foley,false).contains("FSD50K")
+    let bus=Credits10 {}
+    assert credits10_add(mut bus,"field.x.bus-engine-111905") && bus.by3
+    assert credits10_text(bus,false).contains("Estaci[U+0097]")
+    let text=credits10_text(list,false)
+    assert text.split("https://freesound.org/s/236967/").len()==2
+    assert text.contains("zenodo.20735877") && text.contains("zenodo.4060432")
+    assert text.contains("CC BY 3.0") && text.contains("CC BY 4.0") && text.contains("CC0")
+    assert text.contains("/s/430007/") && text.contains("/s/60908/")
+    assert !text.contains("private-id") && !text.contains("cut.236967.2")
+    assert !credits10_clean("unsafe\u{1b}") && !credits10_clean("control\u{202e}")
+    let take=Directed {sheet:FoleySheet {frames:12000,cues:[sheet.cues[2].clone()]},
+        info:DirectionReport {action:"create",title:"",message:""},original:[],samples:[]}
+    assert credits10_file(take).is_empty()
+    take.info.phases=credits10_lines(sheet,take.sheet)
+    take.info.phases.push("Credit · field.x.rock-splash-water-60908 · /private/secret.wav\u{1b}")
+    let draft=credits10_file(take)
+    assert draft.contains("/s/60908/") && draft.contains("/s/396055/") && !draft.contains("secret.wav") && !draft.contains("\u{1b}")
+}
+
+test "Credits10 reads saved Cues without disclosing linked media or inventing an absent sheet" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.new_in("/private/tmp","credits10-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=tmp.path()
+        let d=CueDesk {sheet:credits10_fixture()}
+        let w=Workspace {}
+        let empty=project_bytes(initial(),w,.None) ?? {assert false;return}
+        assert shot_save_file("$root/Empty.bloodstudio",empty.view_of())
+        assert credits10_read("$root/Empty.bloodstudio").is_none()
+        w.desks.session_cues=.Some(d.clone())
+        let image=project_bytes(initial(),w,.None) ?? {assert false;return}
+        assert shot_save_file("$root/Saved.bloodstudio",image.view_of())
+        assert dir_write(root,"Raw.json",std.json.encode(d.sheet))
+        assert dir_write(root,"Timeline.json",std.json.encode(project_cues(d)))
+        let text=credits10_read("$root/Saved.bloodstudio") ?? {assert false;return}
+        assert text.contains("/s/60908/") && !text.contains(root)
+        assert text==(credits10_read("$root/Raw.json") ?? "")
+        assert text==(credits10_read("$root/Timeline.json") ?? "")
+        d.sheet.cues[4].sound="Sample"
+        d.sheet.cues[4].body="confidential-mic.wav"
+        assert dir_write(root,"Edited.json",std.json.encode(d.sheet))
+        let changed=credits10_read("$root/Edited.json") ?? {assert false;return}
+        assert !changed.contains("/s/60908/") && changed.contains("user-provided") && !changed.contains("confidential")
+        d.sheet.cues[4].body="../invalid.wav"
+        assert dir_write(root,"Invalid.json",std.json.encode(d.sheet))
+        assert credits10_read("$root/Invalid.json").is_none()
+        assert !credits10_stage(d.sheet,root)
+        assert !std.sys.Fs.exists("$root/Credits.txt")?
+    }
+}
+
+test "Credits10 stages a source notice for both game and Bloodshot without changing the game manifest" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.new_in("/private/tmp","credits10-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=tmp.path()
+        let sheet=credits10_fixture()
+        let _=game_export(sheet,root,"$root/Game",GameLayout {})?
+        assert export_shot(sheet,root,"$root/Shot")
+        let game=std.sys.Fs.read_text("$root/Game/Credits.txt")?
+        assert game.contains("CC BY 3.0") && game==std.sys.Fs.read_text("$root/Shot/Credits.txt")?
+        assert game_verify("$root/Game")?.assets.len()==sheet.cues.len()+6
+        assert !credits10_stage(sheet,"$root/Game")
+        assert game==std.sys.Fs.read_text("$root/Game/Credits.txt")?
+    }
+}
+
+test "Printed cue parents survive event conversion and repeated rendering" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.new_in("/private/tmp","print-parent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w=Workspace {}
+        w.desks.session_cues=.Some(CueDesk {sheet:credits10_fixture()})
+        let data=project_bytes(initial(),w,.None) ?? {assert false;return}
+        let doc=project_decode(data.view_of(),"") ?? {assert false;return}
+        let op=PilotStep {op:"cue.start_print",input:"cues",name:"Frozen"}
+        assert pilot_snapshot_ok(doc,op)
+        assert pilot_snapshot_ok(doc,PilotStep {op:"mix.route",input:"cues",index:0})
+        assert pilot_snapshot_ok(doc,PilotStep {op:"source.load",input:"gesture"})
+        assert !pilot_snapshot_ok(doc,PilotStep {op:"mix.route",input:"cues",index:2})
+        assert !pilot_snapshot_ok(doc,PilotStep {op:"source.load",input:"cues"})
+        for k in 0..2 {
+            assert pilot_print(mut doc,op,tmp.path())
+            assert !pilot_snapshot_ok(doc,PilotStep {op:"source.load",input:"cues"})
+            let current=pilot_sheet(doc)
+            let events=sound_events(current) ?? {assert false;return}
+            let back=sound_sheet(events.view_of(),current.frames) ?? {assert false;return}
+            let list=Credits10 {}
+            assert credits10_collect(mut list,back)
+            assert list.keys.len()==4 && list.by3 && credits10_text(list,false).contains("/s/60908/")
+            assert back.cues[0].sound=="Sample" && back.cues[0].printed_from.is_some()
+            back.cues[0].printed_from=.Some(["field.x.fake/private"])
+            assert !spot_valid(back)
+        }
+    }
+}

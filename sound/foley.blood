@@ -1,0 +1,81 @@
+namespace sound
+
+// Sample-aligned raised-cosine ramps. Leave the rest of the voice untouched.
+pub fn fade(mut pcm: Vec<f32>, count: u64, reverse: bool) {
+    let n = pcm.len()/2
+    if count > n || pcm.len()%2 != 0 { return }
+    for i in 0..count {
+        let k = if reverse { n-1-i } else { i }
+        let u = i.to_f64() / count.to_f64()
+        let a = 0.5-0.5*std.f64.cos(std.f64.PI*u)
+        let gain = (a*a).to_f32()
+        pcm[2*k] *= gain
+        pcm[2*k+1] *= gain
+    }
+}
+
+priv fn dry(c: Cue, id: u64, bank: [Recording], phase: u64, span: u64) -> Option<audio.Buffer> {
+    if id == MODEL_ID { return model_render(c,phase,span) }
+    if id < 26 {
+        // The ramp's end, including very short leads, is the hit boundary.
+        let h = cinema.Hit { color: c.color, speed: c.force,
+            span: std.num.clamp(std.f64.sqrt(std.num.max(0.0, c.length.to_f64() / 48.0 - 45.0) / 2955.0), 0.0, 1.0),
+            pitch: c.pitch, pan: (1.0 + c.pan) * 0.5, seed: c.seed, fit: true }
+        return cinema.effect(id, c.length, h)
+    }
+    if id >= 55 {
+        if c.body.is_empty() { return .Some(world_render(c,id,[],phase > 0,phase,span)) }
+        let i = recording(bank,c.body) ?? return .None
+        return .Some(world_render(c,id,bank[i].audio.samples.view_of(),phase > 0,phase,span))
+    }
+    if id >= 43 { return .Some(spot_texture(c,id)) }
+    let tr = audio.sfx.Track.new(audio.frame_to_ns(c.length, 48000), 48000)
+    let f = 220.0 * std.f64.pow(2.0, 4.0 * c.pitch - 2.0)
+    let d = c.length.to_f64() / 48.0
+    let g = 0.1 + c.force * 0.5
+    tr.rng = std.rand.splitmix_word(c.seed, id) | 1
+    match id {
+        26 => tr.tap(0, f * 3.0, 0.7, d, c.color, 0.0, g)
+        27 => tr.chime(0, f * 2.0, d, c.color, 0.0, g)
+        28 => tr.brush(0, d, f * 4.0, 0.0, g)
+        29 => tr.key_tick(0, 0.0, g)
+        30 => tr.mouse_click(0, 0.0, g)
+        31 => tr.stamp_thunk(0, 0.0, g)
+        32 => tr.wipe_zip(0, d, 0.0, g)
+        33 => tr.modal_pop(0, g)
+        34 => tr.tab_switch(0, 0.0, g)
+        35 => tr.cha_ching(0, g)
+        36 => tr.highlighter_swipe(0, d, -0.75, 0.75, g)
+        37 => tr.add_room_tone(-48.0f32 + 24.0f32 * c.force.to_f32())
+        38 => tr.add_studio_bed(d / 1000.0, f, -20.0)
+        39 => tr.cascade_tick(0, (c.pitch * 12.0).to_u64(), 0.0, .Accent)
+        40 => tr.verify_chime(0, .Hero)
+        41 => {
+            let i = recording(bank,c.body) ?? return .None
+            tr.sample_hit(bank[i].audio, 0, 0.0, 0.0, f / 220.0)
+        }
+        42 => {
+            let i = recording(bank,c.body) ?? return .None
+            let j = recording(bank,c.edge) ?? return .None
+            tr.add_cinema_impact_with(bank[i].audio.samples.view_of(), 48000, bank[j].audio.samples.view_of(), 48000, 0.0, f / 220.0, -6.0)
+        }
+        _ => { return .None }
+    }
+    if (id >= 29 && id <= 37) || id == 40 {
+        cinema.tune_event(mut tr.samples, c.length, f / 220.0, false)
+    }
+    let gain = if id >= 38 { 0.3 + c.force } else { 1.0 }
+    if id >= 28 {
+        let cutoff = 0.025 + c.color * 0.975
+        let l = 0.0
+        let r = 0.0
+        for j in 0..c.length {
+            l += cutoff * (tr.samples[2 * j].to_f64() - l)
+            r += cutoff * (tr.samples[2 * j + 1].to_f64() - r)
+            tr.samples[2 * j] = l.to_f32()
+            tr.samples[2 * j + 1] = r.to_f32()
+        }
+    }
+    cinema.position(mut tr.samples[0..(c.length * 2)], c.pan, gain)
+    .Some(tr.to_buffer())
+}

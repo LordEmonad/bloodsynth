@@ -1,0 +1,247 @@
+/// Clip-local page boundaries do not depend on transport blocks, loop
+/// positions, other voices, or the export buffer size. Arbitrary slices of
+/// a print can therefore be reproduced without rendering the previous hour.
+namespace studio
+
+priv const TIMELINE_PAGE: u64 = 8 * 48000
+priv const TIMELINE_OVERLAP: u64 = 2 * 48000
+priv const TIMELINE_RESIDENT: u64 = 8 * 1024 * 1024
+
+priv struct TimelinePage {
+    key: str
+    origin: u64
+    samples: Vec<f32>
+    last_used: u64
+}
+
+priv struct TimelinePages {
+    blocks: Vec<TimelinePage> = []
+    frames: u64 = 0
+    stamp: u64 = 0
+}
+
+priv fn timeline_key_for(root: str, cue: SpotSound, strip: TimelineStrip) -> str {
+    let c = cue.clone()
+    let s = strip.clone()
+    s.solo = false
+    s.mute = false
+    c.gain_db = 0.0
+    c.at = session.Time { ticks: 0, scale: 48000 }
+    "$root\n${std.json.encode(c)}\n${std.json.encode(s)}"
+}
+
+// A bell, door, strike or explosion only fires once. Sustained generators
+// overlap fresh deterministic variations. The absolute world clock and
+// envelope never reset at a seek or a write boundary.
+priv fn timeline_sustains(c: SpotSound, id: u64) -> bool {
+    if id >= 55 {
+        return id <= 58 || id == 67 || c.interaction == 3 || c.interaction == 4 || c.interaction == 6
+    }
+    match id {
+        1 | 7 | 8 | 9 | 17 | 18 | 19 | 20 | 22 | 23 | 24 | 28 | 37 | 38 | 41 => true
+        44 | 45 | 46 | 47 | 49 | 50 | 51 | 52 | 53 => true
+        _ => false
+    }
+}
+
+priv fn timeline_ramp(at: u64, length: u64) -> f32 {
+    if at >= length { return 1.0 }
+    let v = 0.5 - 0.5 * std.f64.cos(std.f64.PI * at.to_f64() / length.to_f64())
+    (v * v).to_f32()
+}
+
+// The linked sample is a one-shot. Preserve its true pitch, absolute
+// onset and 3 ms edge, including when the clip is slower than the source.
+priv fn timeline_sample_page(root: str, c: SpotSound, at: u64, span: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if timeline_recording(root,c.body) is .Some(w) { return timeline_recording_page(w,c,at,span) }
+    let source = spot_file(root,c.body) ?? return .None
+    timeline_hit_page(source,c,at,span)
+}
+
+priv fn timeline_hit_page(source: audio.Buffer,c: SpotSound,at: u64,span: u64) -> Option<Vec<f32>> {
+    if source.frames() < 2 { return .None }
+    let data = Vec.filled<f32>(c.length * 2,0.0)
+    let pitch = std.f64.pow(2.0,4.0*c.pitch-2.0)
+    let delay = (audio.frame_to_ns(source.onset_frame(),48000).to_f64()/pitch).to_u64()
+    let skip = audio.resampled_frames(delay,1000000000,48000) + at
+    let n = ((source.frames()-1).to_f64()/pitch).to_u64()+1
+    let cutoff = 0.025 + c.color * 0.975
+    let l = 0.0
+    let r = 0.0
+    for j in 0..c.length {
+        let i = skip+j
+        if i >= n { break }
+        let (x,y) = audio.sinc_stereo_bandlimited(source.samples.view_of(),source.frames(),i.to_f64()*pitch,pitch)
+        let edge = std.num.min(i,n-i-1)
+        let v = if edge >= 144 { 1.0 } else { std.f64.sin((edge.to_f64()+0.5)*std.f64.PI/288.0) }
+        l += cutoff * (x.to_f64()*v*v-l)
+        r += cutoff * (y.to_f64()*v*v-r)
+        data[2*j] = l.to_f32()
+        data[2*j+1] = r.to_f32()
+    }
+    cinema.position(mut data[0..(c.length*2)],c.pan,0.3+c.force)
+    world_finish(mut data,c,41,at,c.seed,span)
+    .Some(move data)
+}
+
+priv fn timeline_make_page(d: CueDesk, c: SpotSound, s: TimelineStrip, id: u64, at: u64, length: u64)
+    -> Option<Vec<f32>> needs { std.sys.Fs }
+{
+    let archived = !d.media.is_empty() && !c.body.is_empty()
+    if length == c.length && !archived { return timeline_clip(d.root,c,s) }
+    let part = c.clone()
+    part.length = length
+    part.fade_in = 0
+    part.fade_out = 0
+    if at > 0 && id != 41 { part.seed = std.rand.splitmix_word(c.seed,at) }
+    let samples = if archived { render_recording(d,part,id,at,c.seed,c.length) ?? return .None }
+        else if id == 41 { timeline_sample_page(d.root,part,at,c.length) ?? return .None }
+        else {
+            let b = spot_render(d.root,part,id,at,c.seed,c.length) ?? return .None
+            move b.samples
+        }
+    if samples.len() != 2 * length { return .None }
+    if length == c.length {
+        // Apply both fades in native order even where they overlap,
+        // preserving the individual float rounding of a disk-linked hit.
+        if c.fade_in > 0 { sound.fade(mut samples,c.fade_in,false) }
+        if c.fade_out > 0 { sound.fade(mut samples,c.fade_out,true) }
+    } else if c.fade_in != 0 || c.fade_out != 0 || id == 1 {
+        for j in 0..length {
+            let frame = at+j
+            let g = timeline_ramp(frame,c.fade_in)*timeline_ramp(c.length-1-frame,c.fade_out)
+            if id == 1 { g *= (frame.to_f64()/(c.length-1).to_f64()).to_f32() }
+            samples[2*j] *= g
+            samples[2*j+1] *= g
+        }
+    }
+    timeline_process(mut samples,s,at,c.length)
+    for v in samples.view_of() { if !v.is_finite() { return .None } }
+    .Some(move samples)
+}
+
+priv fn timeline_fetch(mut pages: TimelinePages, d: CueDesk, c: SpotSound, s: TimelineStrip, key: str,
+    id: u64, at: u64, length: u64) -> Option<u64> needs { std.sys.Fs }
+{
+    pages.stamp += 1
+    for k in 0..pages.blocks.len() {
+        if pages.blocks[k].origin == at && pages.blocks[k].key == key {
+            pages.blocks[k].last_used = pages.stamp
+            return .Some(k)
+        }
+    }
+    while !pages.blocks.is_empty() && (pages.frames + length > TIMELINE_RESIDENT || pages.blocks.len() >= 512) {
+        let oldest = 0u64
+        for j in 1..pages.blocks.len() {
+            if pages.blocks[j].last_used < pages.blocks[oldest].last_used { oldest = j }
+        }
+        let evicted = pages.blocks.swap_remove(oldest) ?? return .None
+        pages.frames -= evicted.samples.len()/2
+    }
+    let pcm = timeline_make_page(d,c,s,id,at,length) ?? return .None
+    pages.blocks.push(TimelinePage { key: key.clone(), origin: at, samples: move pcm, last_used:pages.stamp })
+    pages.frames += length
+    .Some(pages.blocks.len()-1)
+}
+
+priv fn timeline_region(d: CueDesk, c: SpotSound, s: TimelineStrip, first: u64, count: u64, mut pages: TimelinePages)
+    -> Option<Vec<f32>> needs { std.sys.Fs }
+{
+    if count == 0 || count > SPOT_BUFFER || first >= c.length || count > c.length-first { return .None }
+    let id = spot_type(c.sound) ?? return .None
+    // Cache up to the last insert. Curves are evaluated on read, before
+    // the overlap mix so each channel keeps its original float rounding.
+    let automated = !s.gain.is_empty() || !s.pan.is_empty()
+    let insert = TimelineStrip { id:s.id.clone(),fx:s.fx.clone(),masks:s.masks.clone() }
+    let key = timeline_key_for(d.root,c,insert)
+    let paged = c.length > SPOT_DIRECT && timeline_sustains(c,id)
+    let end = first+count
+    let audio_out = Vec.filled<f32>(count*2,0.0)
+    let at = if paged && first > TIMELINE_OVERLAP {
+        (first-TIMELINE_OVERLAP)/TIMELINE_PAGE*TIMELINE_PAGE
+    } else { 0u64 }
+    while at < end {
+        if paged && at > 0 && at+TIMELINE_OVERLAP >= c.length { break }
+        let length = if paged { std.num.min(c.length-at,TIMELINE_PAGE+TIMELINE_OVERLAP) }
+            else { std.num.min(c.length,SPOT_DIRECT) }
+        let begin = std.num.max(first,at)
+        let stop = std.num.min(end,at+length)
+        if begin < stop {
+            let k = timeline_fetch(mut pages,d,c,insert,key,id,at,length) ?? return .None
+            let pcm = pages.blocks[k].samples
+            for j in begin..stop {
+                let index = j-at
+                let left = pcm[2*index]
+                let right = pcm[2*index+1]
+                if automated {
+                    let (l,r) = timeline_automation_gains(s,j,c.length)
+                    left *= l
+                    right *= r
+                    if !left.is_finite() || !right.is_finite() { return .None }
+                }
+                // Both Sample pages reference the same source clock.
+                // Interpolate their difference to keep identical inputs
+                // sample-exact throughout every overlap.
+                if paged && id == 41 {
+                    let out = 2*(j-first)
+                    if at > 0 && index < TIMELINE_OVERLAP {
+                        let a = std.f64.sin(std.f64.PI*0.5*index.to_f64()/(TIMELINE_OVERLAP-1).to_f64())
+                        let weight = (a*a).to_f32()
+                        audio_out[out] += (left-audio_out[out])*weight
+                        audio_out[out+1] += (right-audio_out[out+1])*weight
+                    } else {
+                        audio_out[out] = left
+                        audio_out[out+1] = right
+                    }
+                    continue
+                }
+                let v = 1.0f32
+                if paged && ((at > 0 && index < TIMELINE_OVERLAP) ||
+                    (at+length < c.length && index >= TIMELINE_PAGE)) {
+                    let edge = if index < TIMELINE_OVERLAP { index } else { length-index-1 }
+                    let a = std.f64.sin(std.f64.PI*0.5*edge.to_f64()/(TIMELINE_OVERLAP-1).to_f64())
+                    v = a.to_f32()
+                }
+                audio_out[2*(j-first)] += left*v
+                audio_out[2*(j-first)+1] += right*v
+            }
+        }
+        if !paged { break }
+        at += TIMELINE_PAGE
+    }
+    .Some(move audio_out)
+}
+
+priv fn timeline_segment(d: CueDesk, start: u64, frames: u64, only: Option<u64>, mut pages: TimelinePages)
+    -> Option<Vec<f32>> needs { std.sys.Fs }
+{
+    if frames == 0 || frames > SPOT_BUFFER || !spot_valid(d.sheet) || !timeline_valid(d.sheet,d.timeline) ||
+        start >= d.sheet.frames || frames > d.sheet.frames-start { return .None }
+    if only is .Some(index) { if index >= d.sheet.cues.len() { return .None } }
+    let out = Vec.filled<f32>(frames*2,0.0)
+    let solo = timeline_solo(d)
+    for i in 0..d.sheet.cues.len() {
+        let c = d.sheet.cues[i]
+        let offset = (spot_first(c) ?? return .None) - d.sheet.start - start.to_i64()
+        if offset >= frames.to_i64() || offset+c.length.to_i64() <= 0 { continue }
+        let s = timeline_get(d,i)
+        if only is .Some(index) { if i != index { continue } }
+        else if s.mute || (solo && !s.solo) { continue }
+        let begin = std.num.max(0i64,offset).to_u64()
+        let skip = std.num.max(0i64,-offset).to_u64()
+        let n = std.num.min(frames-begin,c.length-skip)
+        let data = timeline_region(d,c,s,skip,n,mut pages) ?? return .None
+        let gain = audio.db_to_lin(c.gain_db.to_f32())
+        for j in 0..(2*n) {
+            out[begin*2+j] += gain*data[j]
+            if !out[begin*2+j].is_finite() { return .None }
+        }
+    }
+    .Some(move out)
+}
+
+// The interval is half-open and relative to the sheet's signed start.
+priv fn spot_segment(c: CueDesk, start: u64, frames: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let pages = TimelinePages {}
+    timeline_segment(c,start,frames,.None,mut pages)
+}

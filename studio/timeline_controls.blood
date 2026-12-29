@@ -1,0 +1,324 @@
+namespace studio
+
+priv fn timeline_box(l: Layout, id: u64) -> Rect {
+    let x = l.w - 247.0
+    let y = l.h - 57.0
+    if id >= 30 && id < 45 {
+        let h = (l.h - 403.0) / 5.0
+        let a = l.h - 151.0 - ((id - 30) % 5 + 1).to_f64() * h + 2.0
+        if id >= 35 { return row(if id < 40 { 136.0 } else { 166.0 }, a + (h - 30.0) * 0.5, 26.0, 26.0) }
+        return row(20.0, a, x - 44.0, h - 4.0)
+    }
+    if id >= 50 && id < 66 {
+        let b = l.h - 383.0 - ((id - 50) % 4).to_f64() * 54.0
+        if id < 54 { return row(x, b + 20.0, 98.0, 25.0) }
+        if id < 58 { return row(x + 104.0, b + 20.0, 53.0, 25.0) }
+        if id < 62 { return row(x, b, 225.0, 18.0) }
+        return row(x + 163.0, b + 20.0, 62.0, 25.0)
+    }
+    if id >= 66 && id < 70 { return row(x, l.h - 190.0 - (id - 66).to_f64() * 37.0, 225.0, 35.0) }
+    match id {
+        1 => row(l.w - 86.0, y, 65.0, 33.0)
+        2 => row(l.w - 419.0, y, 57.0, 33.0)
+        3 => row(l.w - 356.0, y, 57.0, 33.0)
+        4 => row(l.w - 191.0, y, 99.0, 33.0)
+        45 => row(l.w - 293.0, y, 96.0, 33.0)
+        5 => row(216.0, y, 78.0, 33.0)
+        6 => row(300.0, y, 61.0, 33.0)
+        15 => row(378.0, y, 55.0, 33.0)
+        18 => row(439.0, y, 55.0, 33.0)
+        7 => row(204.0, l.h - 150.0, x - 228.0, 33.0)
+        8 => row(20.0, l.h - 110.0, 66.0, 27.0)
+        14 => row(92.0, l.h - 110.0, 60.0, 27.0)
+        9 => row(158.0, l.h - 110.0, 71.0, 27.0)
+        19 => row(235.0, l.h - 110.0, 74.0, 27.0)
+        27 => row(315.0, l.h - 110.0, 67.0, 27.0)
+        26 => row(388.0, l.h - 110.0, 59.0, 27.0)
+        28 => row(453.0, l.h - 110.0, 48.0, 27.0)
+        29 => row(507.0, l.h - 110.0, 48.0, 27.0)
+        16 => row(130.0, l.h - 146.0, 28.0, 26.0)
+        17 => row(164.0, l.h - 146.0, 28.0, 26.0)
+        10 => row(x, l.h - 149.0, 109.0, 28.0)
+        11 => row(x + 115.0, l.h - 149.0, 110.0, 28.0)
+        20 => row(20.0, 215.0, 72.0, 28.0)
+        21 => row(98.0, 215.0, 64.0, 28.0)
+        22 => row(168.0, 215.0, 93.0, 28.0)
+        23 => row(x - 89.0, 215.0, 65.0, 28.0)
+        24 => row(267.0, 215.0, 75.0, 28.0)
+        25 => row(69.0, 53.0, x - 93.0, 147.0)
+        72 => row(x, 49.0, 225.0, 29.0)
+        _ => row(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn timeline_hit(l: Layout, t: TimelineView, d: CueDesk, p: Pair) -> u64 {
+    for n in 1..73 {
+        let id = 73 - n
+        if id >= 30 && id < 45 && d.selected / 5 * 5 + (id - 30) % 5 >= d.sheet.cues.len() { continue }
+        let b = timeline_box(l, id)
+        if b.w > 0.0 && inside(b, p.x, p.y) { return id }
+    }
+    0
+}
+
+priv fn timeline_drag_id(id: u64) -> bool {
+    id == 7 || id == 25 || (id >= 30 && id < 35) || (id >= 58 && id < 62) || (id >= 66 && id < 70)
+}
+
+priv fn timeline_x(b: Rect, p: Pair) -> f64 { std.num.clamp((p.x - b.x) / b.w, 0.0, 1.0) }
+priv fn timeline_y(b: Rect, p: Pair) -> f64 { std.num.clamp((p.y - b.y) / b.h, 0.0, 1.0) }
+
+priv fn timeline_viewport(t: TimelineView,d: CueDesk) -> (u64,u64) {
+    if t.view_frames == 0 || t.view_frames >= d.sheet.frames { return (0u64,d.sheet.frames) }
+    let n = std.num.max(t.view_frames,128u64)
+    (std.num.min(t.view_start,d.sheet.frames-n),n)
+}
+
+priv fn timeline_navigate(mut t: TimelineView,d: CueDesk,id: u64) {
+    let (a,n) = timeline_viewport(t,d)
+    if id == 73 {
+        let c = d.sheet.cues[d.selected]
+        let origin = (spot_first(c) ?? d.sheet.start)-d.sheet.start
+        let begin = std.num.max(0i64,origin).to_u64()
+        let end = std.num.min(d.sheet.frames,(origin+c.length.to_i64()).to_u64())
+        let margin = (end-begin)/12
+        t.view_start = begin-std.num.min(begin,margin)
+        t.view_frames = std.num.max(128u64,end+margin-t.view_start)
+    } else if id == 74 {
+        if t.end > t.first {
+            t.view_start = t.first
+            t.view_frames = t.end-t.first
+        } else {
+            let span = std.num.max(128u64,std.num.min(TIMELINE_PAGE,n/4))
+            t.view_start = d.head-std.num.min(d.head,span/2)
+            t.view_frames = span
+        }
+    } else {
+        t.view_start = if id == 75 { a-std.num.min(n,a) } else { std.num.min(a+n,d.sheet.frames-n) }
+        t.view_frames = n
+    }
+    t.refresh = true
+}
+
+priv fn timeline_fit(mut d: CueDesk, layer: bool) {
+    cue_remember(mut d)
+    if layer {
+        let c = d.sheet.cues[d.selected]
+        let at = (c.at.samples() ?? d.sheet.start)-d.sheet.start
+        let n = if c.sound == "Riser" { at } else { d.sheet.frames.to_i64()-at }
+        d.sheet.cues[d.selected].length = std.num.clamp(n,128i64,SPOT_CLIP.to_i64()).to_u64()
+    } else {
+        let length = 128i64
+        for c in d.sheet.cues {
+            let origin = (spot_first(c) ?? d.sheet.start)-d.sheet.start
+            length = std.num.max(length,origin+c.length.to_i64())
+        }
+        d.sheet.frames = length.to_u64()
+    }
+    if !spot_valid(d.sheet) {
+        cue_rollback(mut d)
+        d.message = "Cannot fit. Check the sheet limit, total duration and fades."
+    }
+    d.head = std.num.min(d.head,d.sheet.frames-1)
+}
+
+priv fn timeline_press(mut t: TimelineView, mut d: CueDesk, l: Layout, hit: u64, p: Pair) {
+    d.message = ""
+    d.held = hit
+    t.changed = false
+    t.down = p.x
+    if hit >= 30 && hit < 35 {
+        let i = d.selected / 5 * 5 + hit - 30
+        if i >= d.sheet.cues.len() { d.held = 0; return }
+        d.selected = i
+        t.at = d.sheet.cues[i].at.samples() ?? 0i64
+        t.refresh = true
+    } else if timeline_drag_id(hit) {
+        let b = timeline_box(l, hit)
+        t.ax = timeline_x(b, p)
+        t.ay = timeline_y(b, p)
+        t.bx = t.ax
+        t.by = t.ay
+        t.from = (t.ax * 32.0).round().to_u64()
+        if hit != 7 && !(hit == 25 && t.tab == 2) { cue_remember(mut d); t.changed = true }
+    }
+}
+
+priv fn timeline_motion(mut t: TimelineView, mut d: CueDesk, l: Layout, p: Pair) {
+    let id = d.held
+    if !timeline_drag_id(id) { return }
+    let b = timeline_box(l, id)
+    let x = timeline_x(b, p)
+    if id == 7 {
+        let (origin,n) = timeline_viewport(t,d)
+        let a = origin + std.num.min(n - 128, (t.ax * n.to_f64()).round().to_u64())
+        let z = origin + std.num.min(n, (x * n.to_f64()).round().to_u64())
+        let drag = (p.x - t.down).abs() > 3.0
+        t.first = if drag { std.num.min(a, z) } else { a }
+        t.end = if drag { std.num.max(t.first + 128, std.num.max(a, z)) } else { 0 }
+        d.head = t.first
+        t.restart = true
+        t.changed = true
+    } else if id >= 30 && id < 35 {
+        let ruler = timeline_box(l, 7)
+        if t.down < ruler.x || (!t.changed && (p.x - t.down).abs() < 1.5) { return }
+        if !t.changed { cue_remember(mut d); t.changed = true }
+        let delta = std.num.clamp((p.x - t.down) / ruler.w, -1.0, 1.0)
+        let (_,span) = timeline_viewport(t,d)
+        let at = t.at + (delta * span.to_f64()).round().to_i64()
+        if t.grid { at = d.sheet.start + (((at - d.sheet.start).to_f64() / 2400.0).round().to_i64() * 2400) }
+        cue_shift(mut d, at)
+    } else if id >= 66 && id < 70 {
+        cue_set(mut d, if id == 68 { 5 } else if id == 69 { 2 } else { id - 66 }, x)
+        d.world_mode = false
+        if !spot_valid(d.sheet) {
+            cue_rollback(mut d)
+            d.held = 0
+            d.message = "This edit would exceed the cue budget"
+            t.changed = false
+        }
+    } else {
+        let s = timeline_get(d, d.selected)
+        if id == 25 {
+            t.bx = x
+            t.by = timeline_y(b, p)
+            if t.tab == 2 { return }
+            let to = (x * 32.0).round().to_u64()
+            if t.tab == 0 { timeline_draw(mut s.gain, t.from, to, t.by) }
+            else { timeline_draw(mut s.pan, t.from, to, t.by) }
+            t.from = to
+        } else { s.fx[id - 58].amount = x }
+        timeline_put(mut d, move s)
+    }
+}
+
+priv fn timeline_depth(t: TimelineView) -> f64 { [-72.0f64, -18.0, -6.0, 3.0, 6.0, 12.0][t.depth] }
+
+// Modifier-click operates on the topmost mask in the displayed page.
+// A miss must never become an accidental new brush stroke.
+priv fn timeline_retouch(mut t: TimelineView,mut d: CueDesk,l: Layout,p: Pair,remove: bool) {
+    let b = timeline_box(l,25)
+    let x = timeline_x(b,p)
+    let hz = timeline_hz(timeline_y(b,p))
+    if d.selected < t.clips.len() && t.clips[d.selected].frames != 0 {
+        let page = t.clips[d.selected]
+        x = (page.offset.to_f64()+x*page.frames.to_f64())/d.sheet.cues[d.selected].length.to_f64()
+    }
+    let s = timeline_get(d,d.selected)
+    for j in 0..s.masks.len() {
+        let k = s.masks.len()-1-j
+        let m = s.masks[k]
+        if x < m.start || x > m.end || hz < m.low || hz > m.high { continue }
+        if !remove && m.db == timeline_depth(t) { d.message = "This region already has the selected gain."; return }
+        cue_remember(mut d)
+        if remove {
+            let _ = s.masks.remove(k) ?? return
+            d.message = "Removed region ${k+1}. ⌘Z restores it."
+        } else {
+            s.masks[k].db = timeline_depth(t)
+            d.message = "Region ${k+1}   ·   ${m.low.round().to_u64()}–${m.high.round().to_u64()} Hz   ·   ${timeline_depth(t).to_i64()} dB"
+        }
+        timeline_put(mut d,move s)
+        timeline_changed(mut t)
+        return
+    }
+    d.message = "Click inside a spectral region. Shift removes it. Option applies the selected gain."
+}
+
+priv fn timeline_smooth(mut curve: Vec<f64>) {
+    if curve.len() < 3 { return }
+    let before = curve.clone()
+    for i in 1..(before.len()-1) { curve[i] = (before[i-1]+2.0*before[i]+before[i+1])*0.25 }
+}
+
+priv fn timeline_brush(t: TimelineView) -> TimelineMask {
+    let a = std.num.min(1.0 - 1.0 / TL_COLS.to_f64(), std.num.min(t.ax, t.bx))
+    let y = std.num.min(1.0 - 1.0 / TL_ROWS.to_f64(), std.num.min(t.ay, t.by))
+    TimelineMask { start: a, end: std.num.max(a + 1.0 / TL_COLS.to_f64(), std.num.max(t.ax, t.bx)),
+        low: timeline_hz(y), high: timeline_hz(std.num.max(y + 1.0 / TL_ROWS.to_f64(), std.num.max(t.ay, t.by))), db: timeline_depth(t) }
+}
+
+priv fn timeline_release(mut t: TimelineView, mut d: CueDesk, commit: bool) {
+    if d.held == 25 && t.tab == 2 && commit {
+        let s = timeline_get(d, d.selected)
+        if s.masks.len() < 16 {
+            cue_remember(mut d)
+            let mask = timeline_brush(t)
+            if d.selected < t.clips.len() && t.clips[d.selected].frames != 0 {
+                let cache = t.clips[d.selected]
+                let span = d.sheet.cues[d.selected].length.to_f64()
+                mask.start = (cache.offset.to_f64()+cache.frames.to_f64()*mask.start)/span
+                mask.end = std.num.min(1.0,(cache.offset.to_f64()+cache.frames.to_f64()*mask.end)/span)
+            }
+            s.masks.push(mask)
+            timeline_put(mut d, move s)
+            t.changed = true
+        } else { d.message = "16 spectral edits on this clip. Clear or undo to free a slot." }
+    }
+    if t.changed { timeline_changed(mut t) }
+    t.changed = false
+    d.held = 0
+}
+
+priv fn timeline_duplicate(mut d: CueDesk) {
+    if d.sheet.cues.len() >= 512 { d.message = "512 layers is the limit"; return }
+    let old = d.sheet.cues[d.selected].clone()
+    let s = timeline_get(d, d.selected)
+    let n = d.sheet.cues.len()
+    cue_edit(mut d, 8, false)
+    if d.sheet.cues.len() == n { return }
+    old.id = d.sheet.cues[n].id.clone()
+    s.id = old.id.clone()
+    d.sheet.cues[n] = move old
+    timeline_put(mut d, move s)
+    let at = d.sheet.start + d.head.to_i64()
+    cue_shift(mut d, at)
+    if !spot_valid(d.sheet) { cue_rollback(mut d); d.message = "This copy would exceed the cue budget" }
+}
+
+priv fn timeline_action(mut t: TimelineView, mut d: CueDesk, id: u64, shift: bool) {
+    if id == 16 || id == 17 { cue_edit(mut d, id, false); t.refresh = true; return }
+    if id >= 20 && id <= 22 { t.tab = id - 20; t.refresh = true; return }
+    if id == 24 && t.tab == 2 { t.depth = (t.depth + (if shift { 5u64 } else { 1u64 })) % 6; return }
+    if id == 27 { t.grid = !t.grid; return }
+    if id >= 73 && id <= 76 { timeline_navigate(mut t,d,id); return }
+    if id == 26 { t.view_frames = 0; t.first = 0; t.end = 0; d.head = 0; t.restart = true }
+    else if id == 77 { timeline_fit(mut d,shift); t.view_frames = 0 }
+    else if id == 14 { timeline_duplicate(mut d) }
+    else if id == 15 || id == 18 { cue_history(mut d, id == 18) }
+    else if id == 28 || id == 29 { cue_edit(mut d, if id == 28 { 21 } else { 22 }, shift) }
+    else if id == 8 || id == 9 || (id >= 10 && id <= 13) || id == 72 {
+        cue_edit(mut d, if id == 72 { 62 } else { id }, shift)
+    } else {
+        if id >= 35 && id < 45 { d.selected = d.selected / 5 * 5 + (id - 35) % 5 }
+        if d.selected >= d.sheet.cues.len() { d.selected = 0; return }
+        let s = timeline_get(d, d.selected)
+        if id == 70 || (id >= 35 && id < 40) { s.mute = !s.mute }
+        else if id == 71 || (id >= 40 && id < 45) { s.solo = !s.solo }
+        else if id == 24 && t.tab != 2 {
+            let old = std.json.encode(s)
+            if t.tab == 0 { timeline_smooth(mut s.gain) } else { timeline_smooth(mut s.pan) }
+            if old == std.json.encode(s) { d.message = "Draw a curve first. Straight lines stay unchanged."; return }
+        } else if id == 23 {
+            if t.tab == 0 { s.gain.clear() }
+            else if t.tab == 1 { s.pan.clear() }
+            else { s.masks.clear() }
+        } else if id >= 50 && id < 54 {
+            let k = id - 50
+            let next = (s.fx[k].kind + (if shift { 6u64 } else { 1u64 })) % 7
+            s.fx[k] = TimelineFx { kind: next }
+        } else if id >= 54 && id < 58 {
+            let k = id - 54
+            s.fx[k].bypass = !s.fx[k].bypass
+        } else if id >= 62 && id < 66 {
+            let k = id - 62
+            let j = if k == 0 { 1u64 } else { k - 1 }
+            let first = s.fx[k]
+            s.fx[k] = s.fx[j]
+            s.fx[j] = first
+        } else { return }
+        cue_remember(mut d)
+        timeline_put(mut d, move s)
+    }
+    timeline_changed(mut t)
+}

@@ -1,0 +1,183 @@
+namespace studio
+
+// Two damped modes, equal and opposite stereo for a mono-collapse stress
+// case. The second strike follows 500 ms after the first. Synthetic only.
+priv fn capture_fixture(gain: f64,hz: f64,decay: f64) -> Vec<f32> {
+    let wave = Vec.filled<f32>(2*57600,0.0)
+    for offset in [4800u64,28800u64] {
+        for i in 0..24000 {
+            let t = i.to_f64()/48000.0
+            let x = gain*std.f64.exp(-t/decay)*(std.f64.sin(6.28318530718*hz*t)+0.55*std.f64.sin(6.28318530718*1300.0*t))
+            wave[(offset+i)*2] = x.to_f32()
+            wave[(offset+i)*2+1] = -x.to_f32()
+        }
+    }
+    move wave
+}
+
+test "Acoustic capture recovers measured ridges, timing and decay without folding the side channel" {
+    let a = capture_fixture(0.4,500.0,0.045)
+    let .Some(p) = capture_room(a.view_of()) else { assert false; return }
+    assert p.width > 0.99 && p.events == 2.0
+    assert p.onset_ms == 100.0 && p.gap_ms == 500.0
+    assert (p.mode_hz-500.0).abs() < 4.0
+    assert (p.second_hz-1300.0).abs() < 4.0
+    assert p.strength > 0.3 && p.noise < 0.18 && p.confidence > 0.6
+    assert p.decay_ms >= 95.0 && p.decay_ms <= 115.0
+    assert capture_from(capture_values(p)) == .Some(p.clone())
+    assert capture_notes(p).len() >= 2
+    assert capture_loss(a.view_of(),p) < 1e-9
+    let quiet = capture_fixture(0.025,500.0,0.045)
+    let changed = capture_fixture(0.4,830.0,0.11)
+    assert capture_loss(quiet.view_of(),p) < 0.02
+    assert capture_loss(changed.view_of(),p) > 0.4
+}
+
+test "Acoustic capture rejects malformed, silent and unbounded data" {
+    let silent = Vec.filled<f32>(96000,0.0)
+    assert capture_room(silent.view_of()).is_none()
+    silent[12] = std.f32.from_bits(0x7fc00001u32)
+    assert capture_room(silent.view_of()).is_none()
+    assert capture_room([0.1f32,0.1,0.1]).is_none()
+    let flat = Vec.filled<f32>(14400,0.02)
+    assert capture_room(flat.view_of()).is_none()
+    assert capture_from([]).is_none()
+    assert capture_from([100.0,120.0,0.3,120001.0,1.0,2.0,1.0,2.0,120.0,0.2,0.6,0.1]).is_none()
+    assert capture_from([100.0,120.0,0.3,200.0,1.0,2.0,1.0,2.2,120.0,0.2,0.6,0.1]).is_none()
+    assert capture_from([0.0,120.0,0.3,0.0,1.0,2.0,1.0,2.0,120.0,0.2,0.6,0.1]).is_none()
+}
+
+priv fn acoustic_fixture(voice: str) -> FoleySheet {
+    FoleySheet { frames:96000,start:-3000,cues:[SpotSound { id:"contact",at:session.Time { ticks:12910,scale:48000 },
+        sound:voice.clone(),length:65000,seed:845,force:0.56,gain_db:-12.0 }] }
+}
+
+test "Acoustic first arrivals retain signed sample sync and the image source paths survive native rendering" {
+    provide { std.sys.Host,Kit } {
+        let r = AcousticScene { width:5.0,depth:10.0,height:4.0,source_y:0.6,listener_y:0.3 }
+        assert environment_from(environment_values(r)) == .Some(r.clone())
+        assert !environment_notes(r).is_empty()
+        let d = acoustic_route(r,0)
+        assert (d.length-3.0).abs() < 0.000001
+        let s = acoustic_fixture("Mechanism")
+        assert environment_apply(mut s,.Some(r.clone()),.None)
+        assert s.cues.len() == 3 && s.cues[0].id == "contact"
+        assert s.cues[0].at.samples()? == 12910
+        let floor = (acoustic_length(3.0,0.0,2.84)-3.0)*48000.0/343.0
+        assert s.cues[1].at.samples()? == 12910+floor.round().to_i64()
+        assert s.cues[1].seed == s.cues[0].seed && s.cues[1].gain_db < s.cues[0].gain_db
+        assert s.cues[2].at.samples()? > s.cues[1].at.samples()?
+        let actual = spot_mix(s,".")?
+        let replay = std.json.decode<FoleySheet>(std.json.encode(s))?
+        assert actual == spot_mix(replay,".")?
+        let before = std.json.encode(s)
+        assert !environment_apply(mut s,.Some(r.clone()),.None)
+        assert std.json.encode(s) == before
+        let _ = s.cues.pop()?
+        let _ = s.cues.pop()?
+        let direct = spot_mix(s,".")?
+        let start = 2*(15910+floor.round().to_u64())
+        let same = true
+        for i in 0..start { if actual[i] != direct[i] { same = false; break } }
+        assert same && actual != direct
+    }
+}
+
+test "Acoustic linked room controls change shadowing, travel, reflections and listener viewpoint" {
+    provide { std.sys.Host,Kit } {
+        let r = AcousticScene { adjacent:5.0,source_x:0.1,listener_x:0.2,portal:0.04,travel:-0.9 }
+        let open = r.clone()
+        open.portal = 1.0
+        let a = acoustic_route(r,0)
+        let b = acoustic_route(open,0)
+        assert a.bend > 0.1 && a.length > b.length
+        let s = acoustic_fixture("Footfall")
+        let t = s.clone()
+        assert environment_apply(mut s,.Some(r.clone()),.None)
+        assert environment_apply(mut t,.Some(open.clone()),.None)
+        assert s.cues[0].obstruction > t.cues[0].obstruction+0.5
+        assert s.cues[0].pan > t.cues[0].pan
+        assert s.cues[0].travel == -0.9
+        let first = spot_mix(s,".")?
+        let second = spot_mix(t,".")?
+        assert first != second
+        let .Some(meter) = ear_measure(first.view_of()) else { assert false; return }
+        let .Some(other) = ear_measure(second.view_of()) else { assert false; return }
+        assert meter.rms < other.rms-3.0
+        let dead = AcousticScene { absorb_low:1.0,absorb_high:1.0 }
+        let hard = AcousticScene { absorb_low:0.07,absorb_high:0.17 }
+        let d = acoustic_fixture("Vocal tract")
+        let e = d.clone()
+        assert environment_apply(mut d,.Some(dead),.None)
+        assert environment_apply(mut e,.Some(hard),.None)
+        assert d.cues.len() == 1 && e.cues.len() == 3 && e.cues[0].room > d.cues[0].room
+    }
+}
+
+test "Acoustic presets and measured fits leave valid, editable performances across the five families" {
+    provide { std.sys.Host,Kit } {
+        let a = capture_fixture(0.4,500.0,0.045)
+        let .Some(p) = capture_room(a.view_of()) else { assert false; return }
+        let .Some(r) = environment_brief("A creature in a tiled corridor behind a wall moving right to left") else { assert false; return }
+        assert r.adjacent > 0.0 && r.portal < 0.1 && r.travel < 0.0
+        assert environment_brief("Wind through a forest").is_none()
+        for voice in ["Fracture","Footfall","Mechanism","Squall","Vocal tract"] {
+            let s = acoustic_fixture(voice)
+            let neutral = std.json.encode(s)
+            assert environment_apply(mut s,.None,.None) && std.json.encode(s) == neutral
+            assert environment_apply(mut s,.None,.Some(p.clone()))
+            assert s.cues[0].sound == voice && s.cues[0].at.samples()? == 12910
+            assert s.cues[0].color != 0.73 && spot_valid(s)
+            let tuned = spot_mix(s,".")?
+            assert environment_apply(mut s,.Some(r.clone()),.None)
+            let spatial = spot_mix(s,".")?
+            assert capture_loss(spatial.view_of(),p) < 10.0 && spatial != tuned
+        }
+    }
+}
+
+test "Acoustic invalid controls are rejected transactionally" {
+    let s = acoustic_fixture("Vocal tract")
+    let before = std.json.encode(s)
+    assert environment_from([0.0,0.0]).is_none()
+    for r in [AcousticScene { width:0.99 },AcousticScene { portal:1.1 },AcousticScene { travel:-1.1 },
+        AcousticScene { source_x:-0.1 },AcousticScene { depth:120.0 },AcousticScene { absorb_low:1.1 }] {
+        assert !environment_valid(r)
+        assert !environment_apply(mut s,.Some(r.clone()),.None)
+        assert std.json.encode(s) == before
+    }
+    assert !environment_apply(mut s,.Some(AcousticScene {}),.Some(AcousticFingerprint {}))
+    assert std.json.encode(s) == before
+}
+
+test "Acoustic guide inverts gait and voice controls and keeps generated echoes on the same excitation" {
+    let gait = acoustic_fixture("Run").cues[0].clone()
+    gait.scale = 0.5
+    let pulse = AcousticFingerprint { gap_ms:329.5 }
+    assert (capture_pitch(gait,pulse)-0.5).abs() < 0.0001
+    gait.sound = "Walk"
+    pulse.gap_ms = 584.0
+    assert (capture_pitch(gait,pulse)-0.5).abs() < 0.0001
+    gait.scale = 0.52
+    gait.sound = "Howl"
+    pulse.strength = 0.9
+    pulse.mode_hz = 381.0
+    assert (capture_pitch(gait,pulse)-0.5).abs() < 0.0001
+    let s = acoustic_fixture("Howl")
+    assert environment_apply(mut s,.Some(AcousticScene {}),.None)
+    assert s.cues.len() == 3
+    let old = s.cues[1].clone()
+    s.cues[0].force = 0.87
+    s.cues[0].pitch = 0.61
+    s.cues[0].roughness = 0.14
+    environment_follow(mut s)
+    assert s.cues[1].force == 0.87 && s.cues[1].pitch == 0.61 && s.cues[2].roughness == 0.14
+    assert s.cues[1].at == old.at && s.cues[1].pan == old.pan && s.cues[1].obstruction == old.obstruction
+    let reference = s.clone()
+    s.cues[0].gain_db = 6.0
+    s.cues[1].gain_db = 6.0
+    s.cues[1].pan = 1.0
+    environment_follow(mut s,.Some(reference.clone()))
+    assert s.cues[1].pan == old.pan
+    assert (s.cues[1].gain_db-6.0-old.gain_db+reference.cues[0].gain_db).abs() < 0.00001
+}

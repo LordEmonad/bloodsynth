@@ -1,0 +1,85 @@
+namespace studio
+
+test "Council sees an anchored event through a background and measures relative spectral masking" {
+    let bed = listening_tone(330.0,48000)
+    let same = bed.clone()
+    let split = bed.clone()
+    let high = listening_tone(3500.0,48000)
+    for i in 48000..53800 {
+        same[i] += bed[i]
+        split[i] += high[i]
+    }
+    let s = critic_hit(24000)
+    let .Some(dull) = council_review(bed.view_of(),.Some(s.clone()),"impact","realistic","crack") else { assert false; return }
+    let .Some(louder) = council_review(same.view_of(),.Some(s.clone()),"impact","realistic","crack") else { assert false; return }
+    let .Some(bright) = council_review(split.view_of(),.Some(s.clone()),"impact","realistic","crack") else { assert false; return }
+    assert bright.focus == 24000 && bright.anchored && bright.material == 0
+    assert bright.notes.len() == 7 && bright.roles.len() == 7 && bright.penalties.len() == 7
+    assert bright.evidence.len() == 10 && bright.trace.len() == 48
+    for i in 1..7 { assert bright.penalties[i-1] >= bright.penalties[i] }
+    assert louder.masking_db > dull.masking_db+3.0 && bright.masking_db > louder.masking_db
+    assert dull.offset_ms > 100.0 && bright.offset_ms.abs() < 22.0
+    for v in mut split { v *= 0.125f32 }
+    let .Some(quiet) = council_review(split.view_of(),.Some(s.clone()),"impact","realistic","crack") else { assert false; return }
+    assert quiet == bright && council_difference(bright,quiet) == 0.0
+    assert council_difference(bright,dull) > 0.025
+}
+
+test "Council handles silence, invalid values, an unaligned sheet, clipping and cancelling channels" {
+    let pcm = Vec.filled<f32>(9600,0.0)
+    let .Some(silent) = council_review(pcm.view_of(),.None,"steps","game","run") else { assert false; return }
+    assert silent.rejected && silent.loss >= 7.0 && silent.roles[0] == "Quality engineer"
+    pcm[99] = std.f32.from_bits(0x7fc00000u32)
+    assert council_review(pcm.view_of(),.None,"steps","game","run").is_none()
+    pcm[99] = 1.1f32
+    let .Some(over) = council_review(pcm.view_of(),.None,"machine","horror","open") else { assert false; return }
+    assert over.rejected
+    assert council_review(pcm.view_of(),.Some(critic_hit(6000)),"machine","horror","open").is_none()
+    let stereo = listening_tone(680.0,48000)
+    for i in 0..48000 { stereo[i*2+1] *= -1.0f32 }
+    let .Some(sides) = council_review(stereo.view_of(),.None,"machine","horror","open") else { assert false; return }
+    assert sides.rejected && sides.notes[0].contains("cancellation")
+}
+
+test "Council distinguishes repeated footfalls, pace and stereo path" {
+    let tone = listening_tone(375.0,96000)
+    for i in 0..96000 {
+        if i%12288 >= 3400 { tone[2*i] = 0.0; tone[2*i+1] = 0.0 }
+        if i < 48000 { tone[2*i] = 0.0 } else { tone[2*i+1] = 0.0 }
+    }
+    let .Some(run) = council_review(tone.view_of(),.None,"steps","realistic","run") else { assert false; return }
+    let .Some(walk) = council_review(tone.view_of(),.None,"steps","realistic","walk") else { assert false; return }
+    assert run.events == 8 && run.interval_ms == 256.0 && run.repetition > 0.90
+    assert run.evidence[5] > 0.9 && walk.loss > run.loss
+}
+
+test "Council listener enforces family, style and bounded independent targets" {
+    let tone = listening_tone(750.0,24000)
+    let a = Vec.filled<f64>(10,-1.0)
+    assert memory_target("weather","game",a).is_none()
+    a[8] = 2.0
+    assert memory_target("weather","game",a).is_none()
+    a[8] = 1.0
+    let .Some(m) = memory_target("weather","game",a) else { assert false; return }
+    assert !memory_valid(m,"weather","horror") && !memory_valid(m,"machine","game")
+    assert council_review(tone.view_of(),.None,"weather","horror","drizzle",.Some(m.clone())).is_none()
+    let .Some(b) = council_review(tone.view_of(),.None,"weather","game","drizzle") else { assert false; return }
+    let .Some(c) = council_review(tone.view_of(),.None,"weather","game","drizzle",.Some(m)) else { assert false; return }
+    assert c.memory_gap > 0.9 && c.loss > b.loss+3.0 && c.roles[0] == "Listener"
+}
+
+test "Council holds an inaudible second performance for revision" {
+    let sheet = critic_hit(0)
+    let second = sheet.cues[0].clone()
+    second.id = "phase-1"
+    second.at = session.Time { ticks:12000,scale:48000 }
+    sheet.cues.push(move second)
+    let pcm = listening_tone(580.0,48000)
+    for i in 12000..96000 { pcm[i] = 0.0 }
+    let .Some(dropped) = council_review(pcm.view_of(),.Some(sheet.clone()),"impact","game","crack") else { assert false; return }
+    assert dropped.rejected && dropped.missing == 1 && dropped.marks.len() == 2 && dropped.marks[1] == 24000
+    assert dropped.levels_db[1] < -40.0 && dropped.roles[0] == "Picture editor"
+    for i in 0..12000 { pcm[48000+i] = pcm[i] }
+    let .Some(restored) = council_review(pcm.view_of(),.Some(sheet.clone()),"impact","game","crack") else { assert false; return }
+    assert !restored.rejected && restored.missing == 0 && restored.levels_db[1] > -1.0
+}

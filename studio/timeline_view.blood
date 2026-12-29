@@ -1,0 +1,320 @@
+namespace studio
+
+priv fn timeline_button(c: Id, b: Rect, text: str, selected: bool, hovered: bool, ink: u64) needs { Kit } {
+    tile(c, b, 6.0, if selected { ink } else if hovered { 0x3a3a43 } else { 0x25262c })
+    if hovered { outline(c, inset(b, 0.5), 5.5, ink, 1.0) }
+    words(text, middle(b).x, middle(b).y, 12.0, 0.28, if selected { CANVAS } else { ink }, false, 1)
+}
+
+priv fn timeline_label(id: u64, t: TimelineView) -> str {
+    match id {
+        1 => "Back"
+        2 => "Open"
+        3 => "Save"
+        4 => "⠿   Mix WAV"
+        45 => "⠿   Layer WAV"
+        5 => if t.playing { "Stop" } else { "▶    Play" }
+        6 => "Loop"
+        8 => "+ Layer"
+        9 => "Remove"
+        10 => "‹  Previous"
+        11 => "Next  ›"
+        14 => "Copy"
+        15 => "Undo"
+        18 => "Redo"
+        16 => "↑"
+        17 => "↓"
+        19 => "Link WAV"
+        20 => "Gain"
+        21 => "Pan"
+        22 => "Spectrum"
+        23 => "Reset"
+        24 => if t.tab == 2 { "${timeline_depth(t).to_i64()} dB" } else { "Smooth" }
+        26 => "All"
+        27 => "50 ms"
+        28 => "+ 1 s"
+        29 => "− 1 s"
+        72 => "Next World voice    ·    Y"
+        _ => ""
+    }
+}
+
+priv fn timeline_hint(d: CueDesk, t: TimelineView) -> str {
+    let id = d.hover
+    if id == 45 { return "Drag the processed layer to a DAW or Finder. It keeps the full timing and ignores mute and solo. Click to save." }
+    if id == 4 { return "Click or drag the full stereo mix. ⌘E masters to −18 LUFS with a −1.5 dBTP ceiling." }
+    if id == 7 { return "Drag a range, then press V to zoom in. F focuses the selected clip. H and J page the ruler. All restores the full sheet." }
+    if id == 28 || id == 29 { return "Shift changes duration by a minute. T fits the sheet to its clips. Shift T fits the selected clip to the sheet." }
+    if id == 68 { return "Drag to change length up to two hours. Press T to fit the sheet to all clip ends." }
+    if id == 3 { return "Save editable Timeline JSON next to linked files. To embed the media, return to the instrument and press ⇧⌘S." }
+    if id == 19 { return "Replace this voice with a linked WAV. World voices blend the recording with their generator." }
+    if id == 14 { return "Duplicate the selected layer and effects at the playhead." }
+    if id == 27 { return "Snap dragged clips to 50 ms. Shift + arrows nudges by one sample." }
+    if id == 25 || id == 24 {
+        if t.tab == 2 { return "Drag to paint   ·   ⌥ click sets a region to the chosen dB   ·   ⇧ click removes it   ·   Reset clears this layer’s masks" }
+        return "Draw a curve across the clip. Smooth softens abrupt changes and keeps both endpoints. Reset restores the center line."
+    }
+    if id >= 50 && id < 66 { return "Click an effect name to cycle. Shift cycles backwards. Drag below to adjust, bypass or reorder the four slots." }
+    if !d.message.is_empty() { return d.message.clone() }
+    "Drag a waveform to move   ·   M mute   ·   S solo   ·   [ ] sound   ·   Space preview   ·   L loop   ·   ⌘Z undo   ·   ⇧⌘Z redo"
+}
+
+priv fn timeline_trace(c: Id, b: Rect, peaks: Vec<f32>, start: f64, end: f64, ink: u64) needs { Kit } {
+    if peaks.is_empty() || b.w < 1.0 || end <= start { return }
+    let bars = std.num.max(1u64, (b.w / 2.0).floor().to_u64())
+    let dx = b.w / bars.to_f64()
+    let step = (end - start) * peaks.len().to_f64() / bars.to_f64()
+    let first = start * peaks.len().to_f64()
+    dye(c, ink, 0.92)
+    let y = middle(b).y
+    for j in 0..bars {
+        let from = std.num.min(peaks.len()-1, (first + step * j.to_f64()).to_u64())
+        let to = std.num.min(peaks.len(), std.num.max(from+1, (first + step * (j+1).to_f64()).to_u64()))
+        let peak = 0.0f32
+        for k in from..to { peak = std.num.max(peak, peaks[k]) }
+        let h = std.num.max(0.2, peak.to_f64() * b.h * 0.46)
+        let x = b.x + (j.to_f64()+0.5) * dx
+        Kit.rect(c, row(x-0.575, y-h, 1.15, 2.0*h))
+    }
+}
+
+priv fn timeline_tracks(c: Id, l: Layout, t: TimelineView, d: CueDesk) needs { Kit } {
+    let ruler = timeline_box(l, 7)
+    let count = d.sheet.cues.len()
+    let solo = timeline_solo(d)
+    let (origin,frames) = timeline_viewport(t,d)
+    let scale = ruler.w / frames.to_f64()
+    let page = d.selected / 5 * 5
+    mono("LAYER ${d.selected+1}/$count", 21.0, middle(ruler).y, 10.5, MINT, 0)
+    if !t.playing { timeline_counter(l,d) }
+    for j in 0..=8 {
+        let x = ruler.x + ruler.w * j.to_f64() / 8.0
+        if j % 2 == 0 {
+            let label = seconds_text((origin.to_f64()+frames.to_f64()*j.to_f64()/8.0)/48000.0)
+            mono(label, x, middle(ruler).y, 10.5, SUB, if j == 0 { 0 } else if j == 8 { 2 } else { 1 })
+        }
+        box(c, row(x, 252.0, 1.0, ruler.y - 249.0), EDGE)
+    }
+    if t.first > 0 || t.end > 0 {
+        let start = std.num.clamp(t.first,origin,origin+frames)
+        let end = std.num.clamp(if t.end == 0 { d.sheet.frames } else { t.end },start,origin+frames)
+        let b = row(ruler.x + (start-origin).to_f64() * scale, 252.0, (end-start).to_f64() * scale, ruler.y - 250.0)
+        dye(c, MINT, 0.1)
+        Kit.rect(c, b)
+        box(c, row(b.x, ruler.y, b.w, 2.0), MINT)
+    }
+    for j in 0..5 {
+        let b = timeline_box(l, 30+j)
+        let i = page + j
+        if i >= count { continue }
+        let cue = d.sheet.cues[i]
+        let s = timeline_get(d, i)
+        let selected = d.selected == i
+        let quiet = s.mute || (solo && !s.solo)
+        let ink = if quiet { DIM } else if selected { WARM } else { MINT }
+        let y = middle(b).y
+        tile(c, row(b.x, b.y, 110.0, b.h), 6.0, if selected { 0x452923 } else { 0x1a1b20 })
+        words(model7_display(cue.sound,15), b.x+8.0, y+7.0, 12.0, 0.27, if selected { WARM } else { PAPER }, false, 0)
+        mono("${i+1}  ${short_number(cue.gain_db)} dB", b.x+8.0, y-9.0, 10.0, SUB, 0)
+        timeline_button(c, timeline_box(l,35+j), "M", s.mute, d.hover == 35+j, WARM)
+        timeline_button(c, timeline_box(l,40+j), "S", s.solo, d.hover == 40+j, MINT)
+        let a = (spot_first(cue) ?? d.sheet.start) - d.sheet.start - origin.to_i64()
+        let start = std.num.max(0i64, a)
+        let end = std.num.min(frames.to_i64(), a + cue.length.to_i64())
+        if start >= end { continue }
+        let left = ruler.x + start.to_f64() * scale
+        let w = std.num.max(1.0, (end - start).to_f64() * scale)
+        let box_h = std.num.min(b.h - 4.0, 84.0)
+        let clip = row(left, y - box_h * 0.5, w, box_h)
+        tile(c, clip, std.num.min(5.0,w*0.4), if quiet { 0x26262b } else if selected { 0x523027 } else { 0x193334 })
+        if i < t.clips.len() {
+            let cache = t.clips[i]
+            let at = a+cache.offset.to_i64()
+            let from = std.num.max(start,at)
+            let to = std.num.min(end,at+cache.frames.to_i64())
+            if cache.peaks.is_empty() && w > 75.0 { mono("No audio", left+6.0, y, 10.5, WARM, 0) }
+            else if to > from {
+                let visible = row(ruler.x+from.to_f64()*scale,clip.y,(to-from).to_f64()*scale,clip.h)
+                timeline_trace(c,visible,cache.peaks,(from-at).to_f64()/cache.frames.to_f64(),
+                    (to-at).to_f64()/cache.frames.to_f64(),ink)
+            }
+            if cache.frames < cue.length && !cache.peaks.is_empty() && w > 155.0 {
+                mono("${seconds_text(cue.length.to_f64()/48000.0)}   ·   V zoom",left+w-8.0,y,10.5,ink,2)
+            }
+        }
+        box(c, row(if cue.sound == "Riser" { left+w-1.0 } else { left }, clip.y, 1.5, clip.h), ink)
+    }
+    let cursor = ruler.x + (d.head.to_f64()-origin.to_f64()) * scale
+    if !t.playing && d.head >= origin && d.head < origin+frames {
+        box(c, row(cursor, 252.0, 1.0, ruler.y - 251.0), PAPER)
+        dot(c, cursor, ruler.y, 3.0, PAPER)
+    }
+}
+
+priv fn timeline_counter(l: Layout, d: CueDesk) needs { Kit } {
+    let ruler = timeline_box(l, 7)
+    mono("${seconds_text(d.head.to_f64() / 48000.0)} / ${seconds_text(d.sheet.frames.to_f64() / 48000.0)}", ruler.x + ruler.w, l.h - 96.0, 11.0, WARM, 2)
+}
+
+// Playback changes only the position and clock. Keep the waveforms,
+// spectrum and control labels resident while the transport runs.
+priv fn timeline_cursor(head: Id, counter: Id, l: Layout, d: CueDesk, refresh: bool, t: TimelineView) needs { Kit } {
+    let ruler = timeline_box(l,7)
+    let (origin,frames) = timeline_viewport(t,d)
+    let visible = d.head >= origin && d.head < origin+frames
+    Kit.hidden(head,!visible)
+    let pos = std.num.clamp(d.head,origin,origin+frames)-origin
+    let left = (ruler.x + ruler.w*pos.to_f64()/frames.to_f64()).floor()
+    let b = row(left-4.0, 252.0, 9.0, ruler.y-248.0)
+    if refresh {
+        let layer = layer_at(b)
+        let c = context()
+        box(c,row(left, b.y, 1.0, ruler.y-b.y),PAPER)
+        dot(c,left+0.5,ruler.y,3.0,PAPER)
+        complete(layer,head,b)
+    } else { Kit.frame(head,b) }
+    let area = row(ruler.x+ruler.w-132.0,l.h-108.0,134.0,24.0)
+    let time = layer_at(area)
+    timeline_counter(l,d)
+    complete(time,counter,area)
+}
+
+priv fn timeline_mask_box(c: Id, b: Rect, m: TimelineMask, preview: bool) needs { Kit } {
+    let a = std.f64.sqrt(m.low / 24000.0)
+    let z = std.f64.sqrt(m.high / 24000.0)
+    let mask_rect = row(b.x + b.w*m.start, b.y + b.h*a, std.num.max(1.0,b.w*(m.end-m.start)), std.num.max(1.0,b.h*(z-a)))
+    let ink = if preview { PAPER } else if m.db <= 0.0 { WARM } else { MINT }
+    dye(c, ink, 0.13)
+    Kit.rect(c, mask_rect)
+    outline(c, mask_rect, 0.0, ink, 1.0)
+}
+
+priv fn timeline_graph(c: Id, l: Layout, t: TimelineView, d: CueDesk, s: TimelineStrip) needs { Kit } {
+    let b = timeline_box(l, 25)
+    let cue = d.sheet.cues[d.selected]
+    let span = seconds_text(cue.length.to_f64()/48000.0)
+    let text = if t.tab == 2 { "${s.masks.len()}/16    ·    $span" } else { "${model7_display(cue.sound)}    ·    $span" }
+    mono(text, b.x+b.w-80.0, 229.0, 10.5, SUB, 2)
+    box(c, b, 0x15161b)
+    if t.tab == 2 {
+        if t.heat.len() == TL_COLS * TL_ROWS {
+            let dx = b.w / TL_COLS.to_f64()
+            let dy = b.h / TL_ROWS.to_f64()
+            for j in 0..TL_COLS {
+                for k in 0..TL_ROWS {
+                    let v = t.heat[j*TL_ROWS+k]
+                    if v < 0.035 { continue }
+                    let ink = if v < 0.55 { dna_color(0x15161b, 0x326b86, v/0.55) }
+                        else { dna_color(0x326b86, 0xffcf83, (v-0.55)/0.45) }
+                    box(c, row(b.x+j.to_f64()*dx, b.y+k.to_f64()*dy, dx+0.35, dy+0.35), ink)
+                }
+            }
+        }
+        if d.selected < t.clips.len() && t.clips[d.selected].frames > 0 {
+            let page = t.clips[d.selected]
+            let width = page.frames.to_f64()
+            if page.frames < cue.length {
+                let offset = seconds_text(page.offset.to_f64()/48000.0)
+                let finish = seconds_text((page.offset+page.frames).to_f64()/48000.0)
+                mono("$offset – $finish",b.x+7.0,b.y+b.h-12.0,10.0,PAPER,0)
+            }
+            for m in s.masks {
+                let visible = m
+                visible.start = std.num.clamp((m.start*cue.length.to_f64()-page.offset.to_f64())/width,0.0,1.0)
+                visible.end = std.num.clamp((m.end*cue.length.to_f64()-page.offset.to_f64())/width,0.0,1.0)
+                if visible.end > visible.start { timeline_mask_box(c,b,visible,false) }
+            }
+        }
+        if d.held == 25 { timeline_mask_box(c, b, timeline_brush(t), true) }
+        for i in 0..5 {
+            let v = i.to_f64()/4.0
+            mono("${timeline_hz(v).round().to_u64()}", b.x-9.0, b.y+v*b.h, 10.0, SUB, 2)
+        }
+        return
+    }
+    if d.selected < t.clips.len() {
+        let page = t.clips[d.selected]
+        let scale = b.w/cue.length.to_f64()
+        let visible = row(b.x+page.offset.to_f64()*scale,b.y,page.frames.to_f64()*scale,b.h)
+        timeline_trace(c,visible,page.peaks,0.0,1.0,0x334046)
+    }
+    for j in 1..8 { box(c, row(b.x + b.w*j.to_f64()/8.0, b.y, 1.0, b.h), EDGE) }
+    box(c, row(b.x, middle(b).y, b.w, 1.0), 0x46474e)
+    let labels = if t.tab == 0 { ["Mute", "0 dB", "+6 dB"] } else { ["Left", "C", "Right"] }
+    for j in 0..3 { mono(labels[j], b.x-9.0, b.y + b.h * j.to_f64() * 0.5, 10.0, SUB, 2) }
+    let ink = if t.tab == 0 { WARM } else { MINT }
+    let curve = if t.tab == 0 { s.gain.clone() } else { s.pan.clone() }
+    pen(c, ink, 1.6, 1.0)
+    for j in 0..33 {
+        let f = j.to_f64()/32.0
+        let x = b.x + b.w * f
+        let y = b.y + b.h * timeline_value(curve,f)
+        if j == 0 { Kit.start(c, x, y) } else { Kit.line(c, x, y) }
+    }
+    Kit.draw(c)
+    for j in 0..33 {
+        let f = j.to_f64()/32.0
+        dot(c, b.x+b.w*f, b.y+b.h*timeline_value(curve,f), 2.3, ink)
+    }
+}
+
+priv fn timeline_inspect(c: Id, l: Layout, d: CueDesk, s: TimelineStrip) needs { Kit } {
+    let cue = d.sheet.cues[d.selected]
+    let x = l.w - 247.0
+    title(model7_display(cue.sound), x, l.h-98.0, 18.0, PAPER)
+    mono("CH ${d.selected+1}", l.w-22.0, l.h-98.0, 10.5, MINT, 2)
+    let names = ["Gain", "Pan", "Length", "Pitch"]
+    let words = ["${short_number(cue.gain_db)} dB", "${short_number(cue.pan*100.0)}", seconds_text(cue.length.to_f64()/48000.0), pct(cue.pitch)]
+    for j in 0..4 {
+        let b = timeline_box(l,66+j)
+        let v = cue_param(cue, [0u64,1,5,2][j])
+        type_in(names[j], b.x, b.y+22.0, 12.0, PAPER)
+        mono(words[j], b.x+b.w, b.y+22.0, 10.5, MINT, 2)
+        box(c, row(b.x,b.y+6.0,b.w,2.0), EDGE)
+        box(c, row(b.x,b.y+6.0,b.w*v,2.0), MINT)
+        dot(c, b.x+b.w*v, b.y+7.0, 3.0, MINT)
+    }
+    mono("INSERTS    /    TOP TO BOTTOM", x, l.h-320.0, 10.5, WARM, 0)
+    let effects = ["+ Effect", "Low pass", "High pass", "Drive", "Echo", "Width", "Compress"]
+    for j in 0..4 {
+        let e = s.fx[j]
+        let ink = if e.kind == 0 || e.bypass { DIM } else { WARM }
+        timeline_button(c, timeline_box(l,50+j), effects[e.kind], false, d.hover == 50+j, ink)
+        timeline_button(c, timeline_box(l,54+j), if e.bypass { "Off" } else { "On" }, e.kind > 0 && !e.bypass, d.hover == 54+j, ink)
+        timeline_button(c, timeline_box(l,62+j), if j == 0 { "↓ Move" } else { "↑ Move" }, false, d.hover == 62+j, SUB)
+        let b = timeline_box(l,58+j)
+        let y = middle(b).y
+        box(c,row(b.x,y,b.w,2.0),EDGE)
+        if e.kind > 0 {
+            box(c,row(b.x,y,b.w*e.amount,2.0),ink)
+            dot(c,b.x+b.w*e.amount,y+1.0,3.0,ink)
+        }
+    }
+}
+
+priv fn timeline_paint(panel: Id, l: Layout, t: TimelineView, d: CueDesk) needs { Kit } {
+    let area = row(0.0, 0.0, l.w, l.h)
+    let image = layer_at(area)
+    let c = context()
+    box(c, area, CANVAS)
+    box(c, row(l.w-264.0, 37.0, 264.0, l.h-110.0), 0x151519)
+    box(c, row(0.0, l.h-73.0, l.w, 1.0), EDGE)
+    editorial("Timeline", 73.0, l.h-41.0, 32.0)
+    for id in 1..73 {
+        let label = timeline_label(id,t)
+        if label.is_empty() { continue }
+        let selected = id == 4 || id == 5 || (id == 6 && d.cycle) || (id == 27 && t.grid) || id == 20 + t.tab
+        let ink = if id == 4 || id == 5 || id == 20 || id == 24 { WARM }
+            else if id == 6 || id == 27 || id == 45 || id == 72 || id == 21 || id == 22 { MINT }
+            else if (id == 15 && d.undo.is_empty()) || (id == 18 && d.redo.is_empty()) { DIM } else { PAPER }
+        timeline_button(c, timeline_box(l,id), label, selected, d.hover == id, ink)
+    }
+    let s = timeline_get(d, d.selected)
+    timeline_tracks(c,l,t,d)
+    timeline_graph(c,l,t,d,s)
+    timeline_inspect(c,l,d,s)
+    let hint = timeline_hint(d,t)
+    type_in(hint, 20.0, 19.0, 11.5, SUB)
+    complete(image,panel,area)
+    Kit.accessible_value(panel,text_id("Timeline. Layer ${d.selected+1} of ${d.sheet.cues.len()}. ${model7_display(d.sheet.cues[d.selected].sound)}. $hint"))
+}

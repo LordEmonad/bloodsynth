@@ -1,0 +1,40 @@
+namespace studio
+
+test "Edition12 detects missing models and nested parent keys without following paths" {
+    let input=spot_example()
+    let r=Edition12 {edition:"",recordings:0,cuts:0,by3:0}
+    input.cues[0].body="local.wav"
+    input.cues[0].sound="cut.999999999.1"
+    input.cues[0].printed_from=.Some(["field.a.unknown-999999999","field.a.unknown-999999999"])
+    assert edition12_sheet(mut r,input) && r.linked_audio && r.missing.len()==2
+    assert r.required==r.missing && !std.json.encode(r).contains("local.wav")
+    assert !edition12_key(mut r,"field.a.unknown-1234\n")
+    assert !edition12_key(mut r,"field../private")
+    assert !edition12_project(mut r,[])
+    assert edition12_notice([]).contains("preserved")
+}
+
+test "Edition12 filters reviewed voices and declines cross-species substitutes in a sparse bank" {
+    assert !bank11_eligible("field.a.footsteps-slow-429322","footstep")
+    assert !bank11_eligible("field.a.steps-sand-beach-74924","walk")
+    assert !bank11_eligible("field.x.other-1","walking conversation")
+    assert bank11_eligible("field.x.other-2","walking")
+    let other=Stock9 {key:"field.x.test-1",title:" pig snort ",caption:" snort pig ",frames:24000,profile:sound.Profile10 {}}
+    assert compose9_find([other],[],[],"snort !pig !pigs",24000,7,"gesture") is .None
+}
+
+test "Edition12 a direct pan edit upgrades only the recorded target" {
+    let c=spot_example().cues[0].clone()
+    spot_pan(mut c,0.5)
+    assert c.pan==0.5 && c.field_pan.is_none()
+    c.sound="cut.236967.1"
+    let legacy=spot_cue(c)
+    assert legacy.field_pan.is_none()
+    assert pilot_scene_parameter(mut c,"pan",-0.65,0)
+    let changed=spot_cue(c)
+    assert changed.field_pan==.Some(true) && changed.pan== -0.65
+    if sound.model_valid(c.sound) {
+        let .Some(sheet)=sound_sheet([changed],96000) else {assert false;return}
+        assert sheet.cues[0].field_pan==.Some(true)
+    }
+}

@@ -1,0 +1,132 @@
+/// Penalties are comparisons within one direction, never a listener rating.
+/// Technical problems are shared. Family and intent choose different
+/// tradeoffs on otherwise valid audio. Keep the largest objections first.
+namespace studio
+
+priv struct CriticReason {
+    cost: f64
+    note: str
+}
+
+priv fn critic_reason(mut reasons:Vec<CriticReason>,cost:f64,note:str) {
+    if cost > 0.001 { reasons.push(CriticReason { cost,note:note.clone() }) }
+}
+
+priv fn critic_weigh(p:ListeningPrint,family:str,intent:str,mut r:CriticalReview) {
+    let reasons = Vec.new<CriticReason>()
+    let mechanical = family == "machine"
+    let hit = family == "impact" || mechanical
+    let natural = intent == "realistic"
+    let exact = intent == "game" || intent == "cinematic"
+    let before = r.focus_frame >= 960
+    let after = r.focus_frame+6240 < p.frames
+    let violent = intent == "horror" || intent == "sci-fi"
+    let tone = if violent || mechanical { 0.4 } else { 1.0 }
+    let ring = ear_unit((p.ring-0.23)/0.56)
+    let translation = ear_unit((p.small_loss_db-8.0)/12.0)
+    let busy = ear_unit((r.density-0.40)/0.60)
+    let shift = ear_unit((r.motion-0.20)/0.65)
+    let marker = if r.anchored { "Sync" } else { "Peak" }
+    let at = short_number(r.focus_frame.to_f64()/48.0)
+    if family == "steps" && r.pulses >= 2 {
+        r.notes.push("${r.pulses} body rises · ${short_number(r.pulse_db)} dB local contrast · motion ${pct(r.motion)}. Rises can include the background.")
+    } else if hit && before {
+        let contrast = if r.contrast_db >= 36.0 { "at least 36" } else if r.contrast_db <= -36.0 { "at most −36" } else { short_number(r.contrast_db) }
+        r.notes.push("$marker at $at ms · lead-in contrast $contrast dB · focus ${pct(r.precision)} · body ${pct(r.size)}.")
+    } else if family == "weather" && p.end_frame-p.onset_frame >= 48000 {
+        r.notes.push("Half-second level range ${short_number(r.swell_db)} dB · occupied ${pct(r.density)} · sustained edge ${pct(r.fatigue)}.")
+    } else if family == "creature" {
+        r.notes.push("Call motion ${pct(r.motion)} · pulse regularity ${pct(r.voice_pulse)} · body ${pct(r.size)}.")
+    } else {
+        r.notes.push("$marker at $at ms · occupied ${pct(r.density)} · motion ${pct(r.motion)} · sustained edge ${pct(r.fatigue)}.")
+    }
+    critic_reason(mut reasons,2.8*ear_unit((p.mono_loss_db-3.5)/7.0),"Mono loses ${short_number(p.mono_loss_db)} dB. Check polarity before opening the sides.")
+    critic_reason(mut reasons,0.9*ear_unit((p.balance.abs()-0.82)/0.18),"Strong lateral bias. Check the source path against the picture.")
+    critic_reason(mut reasons,(if violent { 0.8 } else if family == "steps" || family == "weather" { 1.15 } else { 1.7 })*ear_unit((r.fatigue-0.20)/0.80),
+        "Sustained presence ${pct(r.fatigue)}. Soften continuous upper mids and keep the attack.")
+    critic_reason(mut reasons,(if intent == "game" { 1.65 } else { 0.35 })*translation,
+        "Estimated small-speaker loss ${short_number(p.small_loss_db)} dB. Try a midrange detail.")
+    let repeat = (if natural { 1.7 } else { 1.0 })*tone*ear_unit((r.repetition-0.16)/0.84)
+    critic_reason(mut reasons,repeat,"Repeat evidence ${pct(r.repetition)}. Compare adjacent events before varying the articulation.")
+    let still = if p.end_frame-p.onset_frame >= 24000 { ear_unit(1.0-r.motion/0.22) } else { 0.0 }
+    if hit {
+        let penalty = (if exact { 2.1 } else { 1.35 })*(1.0-r.precision)
+        critic_reason(mut reasons,penalty,"Focus ${pct(r.precision)}. Check the attack in isolation and clear the lead-in before adding gain.")
+        if after {
+            critic_reason(mut reasons,(if mechanical { 0.38 } else { 0.76 })*ear_unit((7.0-r.relief_db)/12.0),
+                "Release clearance ${short_number(r.relief_db)} dB. Check for a competing return or a hidden latch.")
+        }
+        if r.detail_frame > 0 {
+            let where = short_number(r.detail_frame.to_f64()/48.0)
+            critic_reason(mut reasons,0.76*ear_unit((6.0-r.detail_db)/9.0),
+                "Later contact at $where ms has ${short_number(r.detail_db)} dB of local contrast. Check the previous decay against it.")
+        }
+        if mechanical {
+            if natural && before && r.anchored {
+                critic_reason(mut reasons,0.25*ear_unit((r.contrast_db-26.0)/10.0),
+                    "Little drive before the contact. Check whether a short mechanical lead-in would help.")
+            }
+            critic_reason(mut reasons,0.7*still,"Little change between 100 ms windows. Check the drive, closure and latch for separate gestures.")
+        } else {
+            if p.transients > 1 {
+                critic_reason(mut reasons,0.88*tone*ear_unit((p.ring-0.12)/0.72),
+                    "A narrow mode near ${short_number(p.ring_hz)} Hz may dominate the scatter. Check damping on the first strike.")
+            }
+            critic_reason(mut reasons,0.65*ear_unit((0.23-r.size)/0.23),"Light body ${pct(r.size)}. Check whether the impact needs a lower structural response.")
+        }
+    } else if family == "steps" {
+        critic_reason(mut reasons,(if natural { 0.95 } else { 0.48 })*r.stride_lock,
+            "Similar pulse spacing and strength. Check alternating load and pace before adding more layers.")
+        if r.pulses >= 2 {
+            critic_reason(mut reasons,2.8*ear_unit((10.0-r.pulse_db)/8.0),
+                "Body rises average ${short_number(r.pulse_db)} dB locally. Solo the walk and compare the same contacts in the mix.")
+        } else if p.end_frame-p.onset_frame > 72000 {
+            critic_reason(mut reasons,1.9,"Little pulse contrast across the walk. Check for a buried heel strike before changing cadence.")
+        }
+        critic_reason(mut reasons,1.45*ring*tone,"A narrow tone near ${short_number(p.ring_hz)} Hz can make a step read as a drum. Check damping under load.")
+        critic_reason(mut reasons,0.8*busy*(1.0-shift),"Occupied ${pct(r.density)}. Check whether the bed fills the gaps between steps.")
+    } else if family == "weather" {
+        if p.end_frame-p.onset_frame >= 96000 {
+            critic_reason(mut reasons,0.55*ear_unit((5.0-r.swell_db)/5.0),
+                "Small change across longer windows. Try one slow gust if the bed sounds static.")
+            critic_reason(mut reasons,0.62*ear_unit((r.swell_db-21.0)/15.0),
+                "Large level swing. Check for a hole in the weather bed during quieter passages.")
+        }
+        critic_reason(mut reasons,0.52*ear_unit((0.26-r.density)/0.26),"Sparse weather bed. Check continuity around gusts and fades.")
+        critic_reason(mut reasons,0.75*tone*ring,"Narrow peak near ${short_number(p.ring_hz)} Hz. Check that a whistle or resonant surface belongs here.")
+        critic_reason(mut reasons,0.46*still,"Nearly stationary bed. Check for a static noise texture at the center of the scene.")
+    } else if family == "creature" {
+        let motor = ear_unit((p.repetition-0.15)/0.55)*ear_unit(1.0-r.motion/0.65)
+        critic_reason(mut reasons,tone*std.num.max(motor,ear_unit((r.voice_pulse-0.32)/0.54)),
+            "Regular pulses in the call. Check for a motor-like rhythm and vary pressure across the phrase.")
+        critic_reason(mut reasons,1.30*still,"Little change across the call. Vary breath pressure or vowel shape within the gesture.")
+        critic_reason(mut reasons,0.84*tone*ring*(1.0-shift),"Sustained pitch near ${short_number(p.ring_hz)} Hz. Check whether a held note has replaced throat motion.")
+    }
+    if intent == "cinematic" {
+        critic_reason(mut reasons,1.1*ear_unit((0.68-r.size)/0.68),"Body ${pct(r.size)}. Try a longer structural response before raising the peak.")
+        critic_reason(mut reasons,0.62*busy,"Dense build. Try a moment of space before the reveal.")
+    } else if intent == "game" {
+        if after && hit { critic_reason(mut reasons,0.75*ear_unit((10.0-r.relief_db)/12.0),"Shorten the return and check fast retriggers.") }
+    } else if intent == "minimal" {
+        critic_reason(mut reasons,1.3*busy,"Occupied ${pct(r.density)}. Remove one supporting voice and compare the remaining space.")
+        critic_reason(mut reasons,0.42*shift,"Frequent changes compete for attention. Try a steadier bed.")
+    } else if intent == "horror" {
+        critic_reason(mut reasons,0.74*still,"Even texture. Try an uneven swell before the strongest gesture.")
+        critic_reason(mut reasons,0.58*busy,"Little negative space for suspense. Leave a gap before the next event.")
+    } else if intent == "sci-fi" {
+        critic_reason(mut reasons,0.8*still,"Little internal movement. Try evolving the resonances across the event.")
+        critic_reason(mut reasons,0.35*ear_unit((0.25-p.width)/0.25),"Narrow field. Try a moving side reflection while keeping the body centered.")
+    } else if natural {
+        critic_reason(mut reasons,0.72*ear_unit((p.roughness-0.65)/0.35),"Rapid envelope changes. Check the contact and decay for discontinuities.")
+    }
+    for issue in reasons { r.loss += issue.cost }
+    r.loss = std.num.clamp(r.loss,0.0,10.0)
+    for i in 0..std.num.min(4u64,reasons.len()) {
+        let best = 0u64
+        for j in 1..reasons.len() { if reasons[j].cost > reasons[best].cost { best = j } }
+        if reasons[best].cost < 0.12 { break }
+        r.notes.push(reasons[best].note.clone())
+        reasons[best].cost = 0.0
+    }
+    if r.notes.len() == 1 { r.notes.push("No strong objection on these checks. Compare at matched loudness in the scene.") }
+}

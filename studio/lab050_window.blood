@@ -1,0 +1,147 @@
+namespace studio
+
+priv fn ballot_root(path: str) -> Option<str> {
+    if (std.path.file_name(path) ?? "") != "Ballot.txt" { return .None }
+    let dir = std.path.parent(path) ?? return .None
+    if (std.path.file_name(dir) ?? "") != "Listen" { return .None }
+    .Some(std.path.parent(dir) ?? return .None)
+}
+
+priv fn lab_studio(app: Id,win: Id) -> str needs { Kit,std.sys.Fs,device.Output } {
+    let panel = Kit.open_panel(Kit.open_class()) ?? return "Could not open the file picker."
+    Kit.file_types(panel,Kit.array_one(Kit.array_class(),text_id("txt")))
+    if Kit.save_modal(panel) != 1 { return "Blind listening cancelled." }
+    let bad = "Choose Listen/Ballot.txt inside a local blind pack."
+    let url = Kit.save_url(panel) ?? return bad
+    if !Kit.is_file(url) { return bad }
+    if Kit.host_of(url) is .Some(host) {
+        if !native_text(host).is_empty() && native_text(host) != "localhost" { return bad }
+    }
+    let path = Kit.path_of(url) ?? return bad
+    let root = ballot_root(native_text(path)) ?? return bad
+    let stage = panel_stage(root) ?? return "Cannot open this pack. Check the key, files and ballots."
+    let _ = Kit.responder(win,.None)
+    ballot_window(app,win,root,move stage) ?? "Vote saved. Check the remaining listening files."
+}
+
+pub fn lab_ballot(folder: str) -> u8 needs { Kit,std.sys.Fs,device.Output } {
+    let stage = panel_stage(folder) ?? return 2
+    let p = Kit.pool()
+    defer Kit.drain(p)
+    let app = Kit.app(Kit.app_class())
+    let _ = Kit.policy(app,0)
+    Kit.launch(app)
+    let w = Kit.window(Kit.alloc(Kit.window_class()),row(0.0,0.0,960.0,640.0),32783,2,false) ?? return 1
+    Kit.minimum(w,Pair { x:960.0,y:640.0 })
+    Kit.tracking(w,true)
+    Kit.release_on_close(w,false)
+    defer Kit.release(w)
+    defer Kit.close(w)
+    Kit.title(w,text_id("Bloodsynth · Blind listening"))
+    Kit.hide_title(w,1)
+    Kit.transparent(w,true)
+    Kit.set_appearance(w,Kit.appearance(Kit.appearance_class(),text_id("NSAppearanceNameDarkAqua")))
+    Kit.background(w,color(0.035,0.035,0.051))
+    Kit.center(w)
+    Kit.front(w,app)
+    Kit.activate(app)
+    if !Kit.visible(w) { return 1 }
+    if ballot_window(app,w,folder,move stage).is_none() { return 2 }
+    0
+}
+
+priv fn ballot_window(app: Id,win: Id,root: str,move initial: PanelStage) -> Option<str> needs { Kit,std.sys.Fs,device.Output } {
+    let panel = plane(Kit.content(win),"Blind listening. Play both sides with A and B. Vote with 1, 2 or 3 for tie. Choose a reason with the arrows. Return to save. Escape to close.")
+    defer Kit.detach(panel)
+    defer Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let deck = device.Transport.new()
+    defer deck.close()
+    let watch = DeckWatch {}
+    let q = move initial
+    let dirty = true
+    let hover = 0u64
+    let held = 0u64
+    let width = -1.0
+    let height = -1.0
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win,false)
+        let active = Kit.key_window(win)
+        if !active || width != l.w || height != l.h { held = 0 }
+        if deck.active() {
+            if panel_tick(mut q,mut watch,deck.progress(),active,Kit.uptime(clock)) { deck.close() }
+            dirty = true
+        }
+        if dirty || width != l.w || height != l.h {
+            ballot_paint(panel,l,q,hover)
+            Kit.update(app)
+            width = l.w
+            height = l.h
+            dirty = false
+        }
+        let wait = if q.loading { 0.001 } else if deck.active() { 0.04 } else { 0.12 }
+        let .Some(e) = Kit.next(app,std.u64.MAX,Kit.after(Kit.date_class(),wait),mode,true) else {
+            if q.loading { panel_step(mut q,root); dirty = true }
+            continue
+        }
+        if (Kit.event_window(e) ?? Id { raw:0 }).raw != win.raw { Kit.dispatch(app,e); continue }
+        let typ = Kit.event_type(e)
+        let id = 0u64
+        if typ == 10 {
+            let key = Kit.key(e)
+            if (Kit.modifiers(e) & 0x100000) != 0 && (key == 13 || key == 12) { break }
+            if !Kit.repeat_key(e) && (Kit.modifiers(e) & 0x1c0000) == 0 { id = panel_shortcut(q,key) }
+        } else if typ == 1 || typ == 2 || typ == 5 {
+            let p = Kit.location(e)
+            let hit = ballot_hit(l,q,p)
+            if hit != hover {
+                hover = hit
+                dirty = true
+                let k = Kit.cursor_class()
+                Kit.use_cursor(if hover == 0 { Kit.arrow(k) } else { Kit.hand(k) })
+            }
+            if typ == 1 {
+                held = hit
+                if hit == 0 && !inside(ballot_card(l),p.x,p.y) { Kit.dispatch(app,e) }
+            }
+            if typ == 2 {
+                if held == hit { id = hit }
+                held = 0
+            }
+        } else { Kit.dispatch(app,e) }
+        if id == 1 { break }
+        if !active || !panel_enabled(q,id) { continue }
+        dirty = true
+        if id == 2 || id == 3 || id == 27 || id == 28 {
+            let side = if id >= 27 { id-25 } else { id }
+            let stop = q.playing == side
+            deck.close()
+            panel_halt(mut q)
+            q.notice = ""
+            if stop { continue }
+            watch = DeckWatch {}
+            let ok = if id >= 27 {
+                let pcm = panel_replay(root,q,id) ?? { q.notice = "Cannot replay. Check the pack."; continue }
+                deck.play(pcm.view_of(),false)
+            } else if id == 2 { deck.play(q.a.view_of(),false) } else { deck.play(q.b.view_of(),false) }
+            if ok { q.playing = side } else { q.notice = "Output unavailable. Check your audio device and try again." }
+        } else if id == 7 {
+            if !panel_commit(root,q) { q.notice = "Vote could not be saved. Check the files and reopen the pack."; continue }
+            q = panel_stage(root,q.seal) ?? return .None
+            hover = 0
+            held = 0
+        } else if id == 8 { panel_begin(mut q) }
+        else if id == 25 { q.page -= 1 }
+        else if id == 26 { q.page += 1 }
+        else if id == 23 || id == 24 {
+            let name = if id == 23 { "Listening report.json" } else { "Family taste.json" }
+            let path = taste_path(true,name) ?? continue
+            let result = panel_export(mut q,root,id,path)
+            q.notice = move result
+        } else { panel_decide(mut q,id) }
+    }
+    .Some("Blind listening · ${q.saved} of ${q.total} votes saved locally.")
+}

@@ -1,0 +1,731 @@
+/// Bloodsynth 0.10.0 private build input. Run as tool.main (.Fs, .Stdio,
+/// .Env, .Process) from a fresh .noindex workspace with zip/, raw/, wav/,
+/// trim/, source/ and omit.ids (one prior Freesound ID per line). To
+/// reproduce the delivered selection set keep.ids to column 1 of the TSV
+/// in docs/licenses/field/Extended.md. Omit keep.ids for new exploration.
+/// Use that document's introduction through the Recording credits heading
+/// as header.md. Extract its verified *metadata* and ground-truth archives.
+/// At https://zenodo.org/records/4060432/files/ fetch only the final
+/// 3,962,815 bytes of FSD50K.dev_audio.zip as dev.dir and final 1,000,382
+/// bytes of FSD50K.eval_audio.zip as eval.dir (ZIP central directories).
+/// Run with "plan" to create selected.tsv and thirty curl input lists.
+/// Inspect selected.tsv and remove uncertain IDs via omit.ids before
+/// requesting the individual members. Honor the host's shared quota
+/// across lists, for example curl --rate 4/m --config fetch0.
+/// Run with a positive numerical limit for manifest.tsv, licenses.tsv
+/// and Extended.md. A cached trim is accepted only with matching PCM.
+/// Compile with archive10audit.blood and archive10terms.blood. Build the
+/// additional FoleySet input separately using archive10foley.blood. Verify
+/// manifest.tsv and licenses.tsv together before fieldpack10. Keep local.
+namespace tool
+
+@derive(std.Json)
+priv struct Clip {
+ title:str
+ description:str
+ uploader:str
+ license:str
+ tags:Vec<str>
+}
+priv fn load(split:str)->Option<Map<str,Clip>> needs {std.sys.Fs} {
+    let text=std.sys.Fs.read_text("FSD50K.metadata/${split}_clips_info_FSD50K.json") ?? return .None
+    let data=std.json.decode<Map<str,Clip>>(text) ?? return .None
+    .Some(move data)
+}
+
+priv fn check_inputs()->bool needs {std.sys.Fs,std.sys.Stdio} {
+    // Unmodified metadata and ZIP directory bytes from Zenodo record 4060432.
+    let files=["dev.dir","eval.dir","FSD50K.metadata/dev_clips_info_FSD50K.json","FSD50K.metadata/eval_clips_info_FSD50K.json","FSD50K.ground_truth/dev.csv","FSD50K.ground_truth/eval.csv"]
+    let pins=[
+        "824cec0dc0f7c0026abc5a6f9ab91ea86d026525c14bae6cc7980dbb403bd6e7",
+        "f8bb5a65cbf9666e2f5317e648b22540ca8c3441f4ebdb36e768e1b36116ecca",
+        "4a620170b08ca9fc698cbd2d3a75c59bb9ad636ef9f77ce0b2d14e36ea263b99",
+        "8f6de21b6d42faecda6e45ed9f43fc1d44157e1765d2e11288f2de2bc54792a3",
+        "e3335c0421d37cfa49a73f6c9ededfcc4f6904cc687884bf98f86934c49e715e",
+        "5749d836d2672c097b7b8a04ed1be9ce22021a65249ed6074049f71e4f59516b"
+    ]
+    for i in 0..files.len() {
+        let data=std.sys.Fs.read_regular_bounded_nofollow(files[i],24000000) ?? return false
+        let digest=std.enc.hex_32(std.hash.blake3(data.view_of()))
+        if digest!=pins[i] {
+            std.sys.Stdio.eprintln("Unexpected metadata: ${files[i]}")
+            return false
+        }
+    }
+    true
+}
+
+priv struct Entry {
+    id:u64
+    rank:u64
+    category:str
+    path:str
+    url:str
+    first:u64
+    last:u64
+    crc:u32
+    length:u64
+    name:str
+    author:str
+    slug:str
+    terms:str
+    rights:str
+}
+
+priv fn words(s:str,n:u64)->str {
+    let b=std.bytes.Bytes.new()
+    let gap=false
+    for c in std.bytes.of_str(s.ascii_lower_str()) {
+        if b.len()>=n { break }
+        if std.text.is_ascii_alnum(c) {
+            if gap && b.len()>0 {b.push_byte(32)}
+            gap=false
+            b.push_byte(c)
+        } else {gap=true}
+    }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+priv fn usable(s:str)->bool {
+    for bad in "music song lyrics sing tune melody melodic rhythm vocal speech speak voice talking talk whisper chat crowd people audience announc conversation dialog child kids yelling shout scream breathing snore radio tv piano drum guitar synth midi techno electronically generated artificial beat samplepack dj youtube remix mp3 soundtrack cover copyright license by-nc by-sa royalty attribution downloaded ripped commercial publicdomain composite layered manipulated pitch loop soundfont trailer game soundscape daxophone idiophone turntable vinyl record-player mix-deck choir laugh hurt coughing grunting singing giggle language garageband concert festival".split(" ") {
+        if s.contains(bad) {return false}
+    }
+    true
+}
+
+priv fn approved(clip:Clip)->bool {
+    if clip.license!="http://creativecommons.org/publicdomain/zero/1.0/" && clip.license!="http://creativecommons.org/licenses/by/3.0/" {return false}
+    if clip.uploader.trim().is_empty() || clip.uploader.contains("@") || clip.description.len()<8 || clip.title.trim().is_empty() {return false}
+    let s="${clip.title} ${clip.description}".ascii_lower_str()
+    let tags=""
+    for tag in clip.tags {tags.push("$tag ")}
+    let all="$s ${tags.ascii_lower_str()}"
+    // An additional named recordist or conflicting source link needs a
+    // separate credit review. Defer these even if the upload carries a
+    // permissive license. Also catch animal impressions labeled as calls.
+    for phrase in ["recorded by","recording by","recordings by","recording done by","enregistré par","recordist","recorded for","courtesy of","provided by","captured by","audio by","additional credits","field recording workshop","workshops","by students","performed and recorded","performed by","human imitation","human impression","my impression of","not a real","no animals were harmed","freesound.org","freesound.com","based on","source material","source:","created from","reworked version","recording of someone else's","original uploaded","version of sound","recorded from my tv","published by","used with permission","by g de courtivron","by robert","by krucifix productions","©","(copyright)"] {
+        if all.contains(phrase) {return false}
+    }
+    for phrase in ["mixed record","mixed with","mixed the ","mixing different","made in reason","made in logic","added echo","added delay","delay and echo","re-mastered"," processed version","processed with","generated using","emulated","virtual instrument","made of samples","do not distribute","third-party","please ask","for personal","must notify","licensed only","licenced only","can hear me","remain seated","remainseated","imitating","borrowed from","took from","from a video","taken from a movie"] {
+        if all.contains(phrase) {return false}
+    }
+    for phrase in ["sound processed","time stretch","time-stretch","pitch bend","time warp","inverted_cheek","reverse_sheep","human made","made with my mouth","recorded from another","free for personal","non profit","non-profit","tape recording of","artificial sound","processed in","multiple layers","distorted version","backing track","recorded from television","another website","an edited sample","made with a plugin","created in software","uncleared"] {
+        if all.contains(phrase) {return false}
+    }
+    for bad in "beatbox percussion muzik musique ringtone flute harp metallica sprach tuned concert mp4 track hummin orchestra opera-house samplecd cassette bands album podcast theatre mixer licence score stems effectpack derivativ derived borrowed transpos credit author broadcast baby flickr karaoke dubstep spotify vhs sale noncommercial noncommer non-profit noncomercial redistribution resale resell redistribut permission royalties prohibited copyrighted combination reproducc sysex mangled fxp samplebank xylophone violin jawharp phantom-vst looped catcall generated-software vocifer".split(" ") {
+        if all.contains(bad) {return false}
+    }
+    for bad in ["cc-by","cc by","cc nc","must be","not for","cannot use","do not use","personal use","don't sell","do not sell","all rights","third party","free use only","contact me","read terms","sample library","soundbank","audio book","composed of","a recording of a recording","sound pack","edited version","other users","an existing recording","sound file of","made in fl","contact for","heart beat","sound design","a combination","made from several","combined with","cartoon","sci-fi","science fiction","other sounds","a compilation","composite of","a sequence of samples","this is a mix","mixed together","reversing","synthetic","telephone message","announcement","dialogue","people talking","television","train station announcement","sound library","wind chimes","public address","loudspeaker","megafon","megáfon","intercom","windchime","from a dvd","sound effect made in","recording from a","speed up","speeded down","totally processed","sample cd","modified version","simulation","synthesis","cyber","space ship","beastie","ghostly","wumpus","dragon roar"] {
+        if all.contains(bad) {return false}
+    }
+    usable(all) && safe(all)
+}
+
+priv fn cleaned(s:str)->str {
+    s.replace("\n"," ").replace("\r"," ").replace("\t"," ").trim()
+}
+
+priv fn catalogue()->Option<Vec<Entry>> needs {std.sys.Fs} {
+    let dev=load("dev") ?? return .None
+    let evalDB=load("eval") ?? return .None
+    let truth=std.sys.Fs.read_text("FSD50K.ground_truth/dev.csv") ?? return .None
+    truth.push("\n")
+    truth.push(std.sys.Fs.read_text("FSD50K.ground_truth/eval.csv") ?? return .None)
+    let omit=std.sys.Fs.read_text("omit.ids") ?? return .None
+    let exact=std.sys.Fs.exists("keep.ids") ?? return .None
+    let eligible=Set.new<str>()
+    let skip=Set.new<str>()
+    for id in omit.lines() {skip.insert(id.clone())}
+    if exact {
+        let keep=std.sys.Fs.read_text("keep.ids") ?? return .None
+        for id in keep.lines() {eligible.insert(id.clone())}
+    }
+    let events=Map.new<str,str>()
+    let allowed="Accelerating_and_revving_and_vroom Aircraft Animal Bark Bathtub_(filling_or_washing) Bicycle Bicycle_bell Bird Bird_vocalization_and_bird_call_and_bird_song Boat_and_Water_vehicle Boiling Bus Buzz Camera Car Car_passing_by Cat Chicken_and_rooster Chink_and_clink Chirp_and_tweet Clock Coin_(dropping) Computer_keyboard Crack Crackle Cricket Crow Crumpling_and_crinkling Crushing Cupboard_open_or_close Cutlery_and_silverware Dishes_and_pots_and_pans Dog Domestic_animals_and_pets Domestic_sounds_and_home_sounds Door Drawer_open_or_close Drill Drip Engine Engine_starting Fill_(with_liquid) Finger_snapping Fire Fireworks Fixed-wing_aircraft_and_airplane Fowl Frog Frying_(food) Glass Growling Gull_and_seagull Gurgling Hammer Hands Hiss Idling Insect Keys_jangling Knock Liquid Livestock_and_farm_animals_and_working_animals Mechanical_fan Mechanisms Meow Microwave_oven Motor_vehicle_(road) Motorcycle Ocean Packing_tape_and_duct_tape Pour Power_tool Printer Purr Race_car_and_auto_racing Rail_transport Rain Raindrop Ratchet_and_pawl Rattle Run Sawing Scissors Screech Shatter Sink_(filling_or_washing) Skateboard Slam Sliding_door Splash_and_splatter Squeak Stream Tap Tearing Thump_and_thud Thunder Thunderstorm Tick Tick-tock Toilet_flush Tools Traffic_noise_and_roadway_noise Train Trickle_and_dribble Truck Typewriter Typing Vehicle Vehicle_horn_and_car_horn_and_honking Walk_and_footsteps Water Water_tap_and_faucet Waves_and_surf Whoosh_and_swoosh_and_swish Wild_animals Wind Wood Writing Zipper_(clothing) "
+    for row in truth.lines() {
+        let idx=row.split(",")
+        if idx.len()<3 || idx[0]=="fname" {continue}
+        let kinds=row.replace("\"","").split(",/")
+        if kinds.len()<2 {continue}
+        let ok=true
+        let tags=""
+        let cols=kinds[0].split(",")
+        for j in 1..cols.len() {
+            let cat=cols[j]
+            if !" $allowed".contains(" $cat ") {ok=false;break}
+            tags.push("$cat ")
+        }
+        if ok {
+            events.insert(idx[0].clone(),tags.clone())
+        }
+    }
+    let result=Vec.new<Entry>()
+    let counts=Map.new<str,u64>()
+    let authors=Map.new<str,u64>()
+    let seen=Set.new<str>()
+    for split in ["eval","dev"] {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("$split.dir",4200000) ?? return .None
+        let b=bytes.view_of()
+        let p=0u64
+        while p+46<b.len && std.bytes.load_u32_le(b,p)==0x02014b50 {
+            let n=std.bytes.load_u16_le(b,p+28).to_u64()
+            let disk=std.bytes.load_u16_le(b,p+34).to_u64()
+            let crc=std.bytes.load_u32_le(b,p+16)
+            let size=std.bytes.load_u32_le(b,p+20).to_u64()
+            let raw=std.bytes.load_u32_le(b,p+24).to_u64()
+            let begin=std.bytes.load_u32_le(b,p+42).to_u64()
+            // Pinned members have 28 bytes of local extra fields.
+            let end=begin+30+n+28+size-1
+            if p+46+n>b.len {return .None}
+            let path=std.text.from_utf8_slice(b[p+46..p+46+n]) ?? return .None
+            p+=46+n+std.bytes.load_u16_le(b,p+30).to_u64()+std.bytes.load_u16_le(b,p+32).to_u64()
+            if !path.starts_with("FSD50K.${split}_audio/") || !path.ends_with(".wav") || end>=4294967296 || raw>2646200 || raw<17000 {continue}
+            let id=path.split("/")[1].replace(".wav","")
+            let num=std.num.parse_u64(id) ?? return .None
+            if "$num"!=id || !seen.insert(id.clone()) {return .None}
+            let tag=events.get(id) ?? continue
+            let clip=if split=="dev" {dev.get(id) ?? return .None} else {evalDB.get(id) ?? return .None}
+            if !approved(clip) {continue}
+            // Rank first by rarity of the label combination and the contributor.
+            let count=counts.get(tag) ?? 0
+            let author=authors.get(clip.uploader) ?? 0
+            counts.insert(tag.clone(),count+1)
+            authors.insert(clip.uploader.clone(),author+1)
+            if skip.contains(id) || (exact && !eligible.contains(id)) {continue}
+            let cat=words(tag.replace("_and_"," "),360)
+            let (title,base)=label(clip,cat)
+            if title.is_empty() || base.is_empty() {continue}
+            let terms=enrich(num,base,clip.title,cat)
+            let ext=if (disk==1 && split=="eval") || disk==5 {"zip"} else {"z0${disk+1}"}
+            let url="https://zenodo.org/records/4060432/files/FSD50K.${split}_audio.$ext?download=1"
+            let tier=3u64
+            for kind in ["animal","machine","engine","mechanism","fan","thunder","rain","wind","water","tool","drill","bird","cricket","rail","aircraft","fowl","dog","cat","bark","livestock","vehicle","insect","fire","surf","ocean"] {
+                if cat.contains(kind) {tier=if raw<521000 {0u64} else {1u64};break}
+            }
+            if tier==3 && raw<521000 {tier=2}
+            result.push(Entry {
+                id:num, rank:count+author*2+raw/28000+tier*32, category:cat.clone(),
+                path:path.clone(), url:url.clone(), first:begin, last:end, crc:crc, length:raw,
+                name:cleaned(clip.title).replace("`","'"), author:cleaned(clip.uploader).replace("`","'"),
+                slug:title.replace(" ","-"), terms:terms.clone(), rights:clip.license.clone()
+            })
+        }
+    }
+    // Supplementary FoleySet metadata is prepared offline by
+    // archive10foley.blood. Reject conflicting IDs or rights even if the
+    // two collections were curated in different years.
+    if std.sys.Fs.exists("fx/additional.tsv") ?? return .None {
+        let old=std.sys.Fs.read_text("fx/old.ids") ?? return .None
+        let taken=Set.new<str>()
+        for id in old.lines() {taken.insert(id.clone())}
+        for item in result {taken.insert("${item.id}")}
+        let more=std.sys.Fs.read_text("fx/additional.tsv") ?? return .None
+        let zero="http://creativecommons.org/publicdomain/zero/1.0/"
+        for line in more.lines() {
+            let c=line.split("\t")
+            if c.len()!=6 {return .None}
+            let id=c[0]
+            let file=c[1]
+            let num=std.num.parse_u64(id) ?? return .None
+            if num==0 || "$num"!=id || file.len()!=9 || !file.ends_with(".wav") || (std.num.parse_u64(file[0..5]) ?? 0)==0 {return .None}
+            if !taken.insert(id.clone()) || (exact && !eligible.contains(id)) {continue}
+            if !c[4].ends_with(" foleyset") || c[3].is_empty() || c[3].len()>56 {return .None}
+            if seen.contains(id) {
+                let clip=dev.get(id) ?? (evalDB.get(id) ?? return .None)
+                let event=events.get(id) ?? continue
+                if clip.license!=zero || !approved(clip) || event.is_empty() {continue}
+            }
+            result.push(Entry {
+                id:num, rank:1000000, category:c[5].clone(),
+                path:"fx/FoleySet/audio/$file",url:"",first:0,last:0,crc:0,length:0,
+                name:"FoleySet $file (${c[5]})",author:c[2].clone(),
+                // The source label remains Walk for attribution. The
+                // audible action is a set of shifting creaks and clunks.
+                slug:if num==452631 {"wood-floor-creak"} else {c[3].clone()},
+                terms:if num==452631 {"wood floor creak shift clunk squeak foleyset"} else {token("${c[4]} ${related(c[4])}",95)},
+                rights:zero.clone()
+            })
+        }
+    }
+    result.sort_by { a,b=> if a.rank==b.rank {a.id.cmp(b.id)} else {a.rank.cmp(b.rank)} }
+    if exact && result.len()!=eligible.len() {return .None}
+    .Some(move result)
+}
+
+priv fn plan(rows:Vec<Entry>)->u8 needs {std.sys.Fs} fails {std.sys.IoError} {
+    let denied=Set.new<str>()
+    for id in (std.sys.Fs.read_text("rejected.ids") ?? "").lines() {denied.insert(id.clone())}
+    let files=Vec.filled<str>(30,"")
+    let index=""
+    let j=0u64
+    for row in rows {
+        let id=row.id
+        let range="${row.first}-${row.last}"
+        let u=row.url
+        if u.is_empty() || denied.contains("$id") {continue}
+        index.push("$id\t${row.slug}\t${row.category}\t${row.author}\t${row.name}\t$u\t$range\t${row.rights}\t${row.length}\n")
+        let raw=std.sys.Fs.read_regular_bounded_nofollow("zip/$id.zip",2650000) ?? std.bytes.Bytes.new()
+        if std.sys.Fs.exists("retired/$id")? {
+            if !retired_ok(row) {return 8}
+            continue
+        }
+        if raw.len()==row.last-row.first+1 {continue}
+        if !files[j%30].is_empty() {files[j%30].push("next\n")}
+        files[j%30].push("url = \"$u\"\nrange = \"$range\"\noutput = \"zip/$id.zip\"\nfail\nmax-filesize = 2650000\nmax-time = 85\n")
+        j+=1
+    }
+    for i in 0..30 {std.sys.write_text("fetch$i",files[i])?}
+    std.sys.write_text("selected.tsv",index)?
+    return 0
+}
+
+priv fn command(app:str,args:Vec<str>)->bool needs {std.sys.Process} {
+    let cmd=std.sys.command(app)
+    for arg in args {std.sys.arg(mut cmd,arg)}
+    let result=std.sys.Process.run_status(cmd) ?? return false
+    result.status==(std.sys.Exit.Code {code:0u8})
+}
+
+priv fn mag(b:[u8],i:u64)->u64 {
+    let x=std.bytes.load_u16_le(b,i).to_u64()
+    if x>=32768 {65536-x} else {x}
+}
+
+// Ten-millisecond power bins distinguish a complete strike, release or
+// sequence from a sustained texture. A loud, brief spike alone should
+// not choose the cut. Prefer groups with sustained evidence and room
+// for the leading transient, tail and a little recorded air.
+priv fn excerpt(power:[u64])->(u64,u64) {
+    if power.len<=590 {return (0,power.len)}
+    let top=0u64
+    for i in 0..power.len {top=std.num.max(top,power[i])}
+    let floor=std.num.max(1u64,top/2000)
+    let start=0u64
+    let end=0u64
+    let score=0u64
+    let best=0u64
+    let l=0u64
+    let r=0u64
+    // Join adjacent actions separated by less than a quarter second.
+    for k in 0..power.len+1 {
+        if k<power.len && power[k]>=floor {
+            if score==0 {start=k}
+            score+=std.num.min(power[k],top/10+1)
+            end=k+1
+        } else if score>0 && (k==power.len || k>=end+24) {
+            if score>best {
+                l=std.num.max(start,7u64)-7
+                r=std.num.min(power.len,end+16)
+                best=score
+            }
+            score=0
+        }
+    }
+    if best>0 && r-l>=15 && r-l<=590 {return (l,r)}
+    // No natural break in a long continuous sound. Prefer three seconds
+    // of useful detail, penalizing hard attacks at either edit boundary.
+    let sum=0u64
+    let peak=0u64
+    let best_start=0u64
+    for k in 0..power.len {
+        sum+=std.num.min(power[k],top/4+1)
+        if k>=300 {sum-=std.num.min(power[k-300],top/4+1)}
+        if k>=299 {
+            let penalty=(power[k-299]+power[k])*8
+            let weight=std.num.max(sum,penalty)-penalty
+            if weight>peak {best_start=k-299;peak=weight}
+        }
+    }
+    (best_start,best_start+300)
+}
+
+priv fn bounds(b:[u8])->Option<(u64,u64)> {
+    if b.len<15000 || std.bytes.load_u32_le(b,0)!=0x46464952 || std.bytes.load_u32_le(b,8)!=0x45564157 ||
+       std.bytes.load_u16_le(b,20)!=1 || std.bytes.load_u16_le(b,22)!=1 || std.bytes.load_u32_le(b,24)!=44100 ||
+       std.bytes.load_u16_le(b,34)!=16 { return .None }
+    let p=12u64
+    while p+8<b.len {
+        let size=std.bytes.load_u32_le(b,p+4).to_u64()
+        if p+size+8>b.len{return .None}
+        if std.bytes.load_u32_le(b,p)==0x61746164 {
+            let n=size/2
+            let peak=0u64
+            for j in 0..n {
+                let m=mag(b,p+8+2*j)
+                peak=std.num.max(peak,m)
+            }
+            if peak<220 || n<6615 {return .None}
+            let l=0u64
+            let r=n
+            let edge=std.num.max(3u64,peak/200)
+            while l<n && mag(b,p+8+2*l)<edge {l+=1}
+            while r>l && mag(b,p+6+2*r)<edge {r-=1}
+            l=std.num.max(l,2205u64)-2205
+            r=std.num.min(n,r+4410)
+            if r>l+260190 {
+                let power=Vec.filled<u64>((r-l+440)/441,0)
+                for j in l..r {
+                    let m=mag(b,p+8+2*j)
+                    power[(j-l)/441]+=m*m
+                }
+                let (a,z)=excerpt(power.view_of())
+                r=std.num.min(r,l+441*z)
+                l+=441*a
+            }
+            if r<=l+6615 {return .None}
+            return .Some((l,r))
+        }
+        p+=8+size+(size%2)
+    }
+    .None
+}
+
+priv fn unpack(item:Entry)->bool needs {std.sys.Fs,std.sys.Process} {
+    let id=item.id
+    let member=std.sys.Fs.read_regular_bounded_nofollow("zip/$id.zip",2650000) ?? return false
+    let m=member.view_of()
+    if m.len!=item.last-item.first+1 || m.len<60 || std.bytes.load_u32_le(m,0)!=0x04034b50 {return false}
+    if std.bytes.load_u32_le(m,14)!=item.crc || std.bytes.load_u32_le(m,22).to_u64()!=item.length {return false}
+    let n=std.bytes.load_u16_le(m,26).to_u64()
+    if n>40 || m.len<30+n || 30+n+std.bytes.load_u16_le(m,28).to_u64()+std.bytes.load_u32_le(m,18).to_u64()!=m.len {return false}
+    let path=std.text.from_utf8_slice(m[30..30+n]) ?? return false
+    if path!=item.path {return false}
+    // funzip verifies the member CRC. The only interpolation is a u64.
+    if !command("/bin/sh",["-c","/usr/bin/funzip < zip/$id.zip > raw/$id.wav"]) {return false}
+    true
+}
+
+priv fn convert(item:Entry)->Option<str> needs {std.sys.Fs,std.sys.Process} {
+    let id=item.id
+    let foley=item.url.is_empty()
+    let path=if foley {item.path.clone()} else {"raw/$id.wav"}
+    if !foley && !unpack(item) {return .None}
+    defer {if !foley {let _=try std.sys.Fs.remove(path)}}
+    let source=std.sys.Fs.read_regular_bounded_nofollow(path,2646200) ?? return .None
+    if (!foley && source.len()!=item.length) || (foley && source.len()>441078) {return .None}
+    let (l,r)=bounds(source.view_of()) ?? return .None
+    let hash=fingerprint(source.view_of()) ?? return .None
+    std.sys.write_text("source/$id","$hash\t$l\t$r") ?? return .None
+    let ramp=if r-l==132300 {1323u64} else {44u64}
+    let tail=if r-l==132300 {2646u64} else {440u64}
+    let fade=(r-l)-tail
+    let filters="atrim=start_sample=$l:end_sample=$r,asetpts=PTS-STARTPTS,afade=in:ss=0:ns=$ramp,afade=out:ss=$fade:ns=$tail,pan=stereo|c0=c0|c1=c0"
+    if !command("ffmpeg",["-nostdin","-v","error","-y","-i",path.clone(),"-af",filters,"-ar","48000","-acodec","pcm_s16le","wav/$id.wav"]) {return .None}
+    .Some("$l\t$r")
+}
+
+priv fn safe(row:str)->bool {
+    let clean=row.ascii_lower_str()
+    for bad in "imitat mimic simulat mouth pronounc speaker film movie voice steal stolen game created-with flstudio fruity splice garageband free-sound vocal acapella layering vimeo orchestral melody kit-sample converted-to remix sang rap-track drum chord brass string harmonica synthesizer impersonat uttered oscillator samplepack whistles whistle ableton backwards reversed slowed distorted reverb vocoder filtered synthes electro-sound instrument choir stretch".split(" ") {
+        if clean.contains(bad) {return false}
+    }
+    for bad in ["white noise","pink noise","brown noise","fl studio","sound design","produced on","made using","effect added","digital noise","sound library","sample pack","resemble","from another","digital effect","artificially","noise generator","side chain","voice over","soft ware","sampled from","from freesound","from a sample","archive.org","epic logo","dinosaur","mix deck","playback rate","edited to sound","cartoon dog","with daughter","vocalized","echo effect","processed sounds of","bass hit","dirty hit","amp simulator","human imitation","original by","speed change","sped up","speeded up","using samples","originally from","chopped up for","sample name:","using audiosauna","audiosauna","someone making","clipping","faked","through my teeth","bass thump","bell tower","added a echo","canción","música","paroles","stimme","niños","voces","voix","hablando","singer","humming voice","reuploaded","re-upload","extracted sound","previously created","slowing down","coursera","cpolcyn","dinosuar","freesound.org/people"] {
+        if clean.contains(bad) {return false}
+    }
+    true
+}
+
+priv fn token(txt:str,n:u64)->str {
+    let result=""
+    for word in words(txt,300).split(" ") {
+        if word.len()<3 || word.len()>18 || " aif aiff wav mp3 flac sound sounds home domestic the and with from for or animals real recording field original file clips clip sample zoom roland stereo recorded recorder sfx sounds audio effect effects editing foley sample roomtone vehicle vehic road mechanisms vocalization animal pet pets primate song working livestock wild chink farm ".contains(" $word ") || " $result ".contains(" $word ") {continue}
+        let digits=false
+        for b in std.bytes.of_str(word) {if b>=48 && b<=57 {digits=true}}
+        if digits {continue}
+        if result.len()+word.len()+1>n {break}
+        if !result.is_empty(){result.push(" ")}
+        result.push(word)
+    }
+    result
+}
+
+// A controlled vocabulary keeps user names, catalogue numbers, foreign
+// filename fragments and machine settings out of the search catalogue.
+priv fn label(clip:Clip,category:str)->(str,str) {
+    let core=token(category,80)
+    let allowed=" $core water door glass bird liquid thump wood tap car metal engine knock coin motor splash hit thud clink snap squeak tools drop finger wind cat dishes camera dropping dog pots pans cutlery footsteps paper fire silverware keys tape hands crackle walk wooden slam crack splatter pop noise snapping swish money drip zipper sink nature meow kick close washing rattle chirp tearing shatter open swoosh impact filling click kitchen rain machine whoosh bottle metallic hiss hand call bang typing break crushing bark coins crunch jangling writing microwave hammer crumpling knife tweet object pot crinkling knocking tear clothing storm scissors shutter tick bicycle raindrop duct concrete run knuckle ignition faucet keyboard breaking birds running printer plastic bathroom smack big pour mechanical air rustle quarter start creak clock short packing flame windy low industrial starting spoon ring computer tool cup boom walking zip steps insect drink stomp rip oven forest drill jingle crush crumple thunder can bathtub house photo fowl egg drops chicken opening ice drawer coffee wine squeaky saw ringing rat motorcycle floor fill warm wall shell scratch scrape ripping purr pneumatic pencil light fingers dime vroom trickle spinning rooster food bus revving metalwork cups cash barking train steel smash sliding sawing power pan match knocks fork cutting canary toilet plate growling ding wet small machinery friction fast electric dripping dribble drain accelerating tock skateboard ratchet hits high fall auto woosh river lighter flush automobile aluminum throw shake race pressure idling gas feet cut cricket cold buzz bone bike bag whip weather typewriter table stream pouring iron howl growl desk crinkle cloth thunderstorm key head frying falling crash clinking clank broken work toy tapping squeaking sports old ocean kitten forging crow creaky clang chair burn write tea shot scraping racing plop ping penny lid jar handle fly fan drawing "
+    allowed.push("shut open closed locking lock unlock opening closing chisel speed start idle passing traffic brakes brake handbrake gears clutch steering wheel gravel tire wheels dirt asphalt ceramic plates steel tray bells rolling boil bath bathtub shower bowl blades chopping chopping diesel exhaust acceleration nozzle saw wrench anvil vise engine truck highway airplane jet freight train seat trunk dock bows waves port beach pebbles stone stones rocks rock shore sea creek waterfall tap drain droplets hose fizz pouring beer soft crushing hammering gravel wood boots barefoot shoes grass sand frosty snow leather boots jacket denim coat bag jumping landing giant large tiny soft distant near inside outside quiet loud light heavy slow quick rapid shattering ringing echo dry damp snort snorts meowing growling barking barking pig pigs frogs croaking pigeon dog bark wasp fly mosquito insects bugs night cricket crickets cork bottle lid flap tape sheets page cans trash scissors writing pen note click clicks clicking bucket house room hall slam kettle pan spoons candle stove lit bonfire flare burning crackling wind falling rain hail downpour gust rolling thunder distant branch forest tree trees dryer hairdryer washer rubber duck clock watch shutter lens button switch lamp plug cable headphones computer mouse burning match bamboo glass bottle cork pop paper bag wind blinds curtain chain gate motorcycle scooter bike helicopter ferry landing run runner jog footsteps sprint falling walking running climbing stairs bone kick ball bench book pen splashing drain coffee iced rattling ")
+    let uploader=words(clip.uploader,120)
+    let extra=""
+    // A few single-take uploads carry a whole pack's conflicting tags.
+    // Keep overlaps the title or event labels expressly describe.
+    let direct=" $category ${words(clip.title,200)} "
+    let cat=direct.contains(" cat ") || direct.contains(" meow ")
+    let dog=direct.contains(" dog ") || direct.contains(" bark ")
+    for tag in clip.tags {
+        let key=words(tag,48)
+        if cat && !dog && " dog dogs puppy bark barking woof canine howl howling ".contains(" $key ") {continue}
+        if dog && !cat && " cat cats kitten meow meowing purr purring feline ".contains(" $key ") {continue}
+        extra.push("$tag ")
+    }
+    let title=""
+    let terms=""
+    for source in [clip.title.clone(),extra.clone()] {
+        for word in words(source,250).split(" ") {
+            if word.len()<3 || !allowed.contains(" $word ") || " $uploader ".contains(" $word ") {continue}
+            terms.push("$word ")
+        }
+        if title.is_empty() {title=token(terms,34)}
+    }
+    if title.is_empty() || !title.contains(" ") {
+        let concise=token(core,18)
+        title=token("$concise $terms $core",28)
+    }
+    // Resolve a few otherwise empty categories using object names.
+    if title.is_empty() {
+        for name in ["blender","sheep","goat","horse","cow","moo","lamb","cards","shuffle","roar","howl","whinny","bleat"] {
+            if words("${clip.title} $extra ${clip.description}",400).contains(name) {
+                terms.push("$name ")
+            }
+        }
+        title=token(terms,26)
+    }
+    let specifics=detail(clip.title,extra)
+    (title.clone(),token("$title $specifics $terms $core",95))
+}
+
+// A broad category like "bird" or "mechanism" is usually insufficient
+// for a brief. Keep the source's specific noun and physical gesture in
+// the search terms when the uploader actually named them. Avoid free
+// text in descriptions, which can refer to a whole pack or other takes.
+priv fn detail(title:str,tags:str)->str {
+    let kinds=" sparrow sparrows eagle hawk crows raven raven gulls geese goose swan goose duck ducks mallard heron nightingale owl owls robin wren blackbird hummingbird woodpecker parrot dove pigeons pigeon seagull seagulls chicken cockerel hawk jay magpie finch goose buzzard corvid wings wing flapping flight flap beak feathers hoot hooting cooing clucking squawk squawking caw cawing gobble honk howl wolves wolf howls howling growls howl growling snarling snarl pant pants panting paws canine puppy puppies dogs hound husky terrier yelp whine whining yowl screech crying whimper cat kitten cats feline purring hissing eating scratching tiger jaguar leopard lion roar growl growling pony donkey neigh neighing gallop galloping hoof hooves snorting horse horses whinny sheep cow cows cattle moo goat goats pig pigs boar lamb foal bleat bleating squealing frog frogs croak croaking toad cicada cicadas bee bees wasps mosquito buzzing beetle crickets chirping insect swarm buzzing "
+    kinds.push("sewing pin needle stitch stitching weaving printer scanner fax copier printing motorbike chainsaw rotor rotors blower grinder grinding blender shredder machine mower lawnmower vacuum cleaner compressor lathe hydraulic turbine generator drill pump compressor chains gears chain gearbox sprocket latch handle lever elevator lift escalator wheel wheels clutch race motorcycle moped bike scooter kart tractor diesel train freight subway tram locomotive railcar railway railroad passing departing approach approaching distant pass braking brakes skid tire engine start revving idle reverse carriage cockpit airport propeller takeoff landing airplane aeroplane jet passenger helicopter ferry boat sailboat motorboat harbor ship waves anchor thunderclap lightning rainfall thunderstorm storm drizzle downpour hail raindrops shower puddle gusts strong breeze gust trees leaves forest branch stream waterfall surf shore beach pebbles waves ocean pond sea wet slush snow ice grass gravel gravelly tiles concrete asphalt mud sand rocks raincoat leather sandals heels sneakers shoe shoes boots sneaker boot barefoot footsteps ")
+    kinds.push("doorbell keypad padlock latches locker bolt deadbolt knob closing locking unlocking hatch cupboard drawer cabinet hinge sliding rolling squeaky creaking rattling scratching scraping iron rust plate bucket mug fork knife knife steel ceramic crockery walnut carrot apple melon bottle box balloon bubble popping burst snap shatter breaking crunching crinkling tearing rustling elastic plastic rubber copper aluminium aluminum foil brass glass metal sheet cutting rope velcro fabric zipper scissors granite marble brick sticks timber hollow sharp dull distant clank clatter creak ticking watch clock pendulum alarm ventilation conditioning cooling ceramic flush faucet tap bathtub drain draining bubbling bubbles shower trickle drips drops pouring filling splashing splashes steam sizzling boiling burning flames crackling fireplace campfire bonfire crackle fuse sparks smoke firework explosion bang burst footsteps crawling jogging stairs stairway running jump jumps jumping landing ")
+    let extra=""
+    for w in words("$title $tags",480).split(" ") {
+        if w=="coudre" {extra.push("sewing ")}
+        if w=="grince" {extra.push("creak ")}
+        if w=="cigale" || w=="cigales" {extra.push("cicada ")}
+        if w=="owls" || w=="hooting" {extra.push("owl ")}
+        if w.len()>=3 && kinds.contains(" $w ") {extra.push("$w ")}
+    }
+    token(extra,48)
+}
+
+// Inspect the delivered PCM, including cached renders. Require a half-open
+// source interval, exact dual mono and at most one frame of rate rounding.
+priv fn inspect(pcm:[u8],take:str)->Option<str> {
+    if pcm.len<44 || std.bytes.load_u32_le(pcm,0)!=0x46464952 || std.bytes.load_u32_le(pcm,8)!=0x45564157 ||
+       std.bytes.load_u32_le(pcm,24)!=48000 || std.bytes.load_u16_le(pcm,20)!=1 ||
+       std.bytes.load_u16_le(pcm,22)!=2 || std.bytes.load_u16_le(pcm,34)!=16 {return .None}
+    let bounds=take.split("\t")
+    if bounds.len()!=2 {return .None}
+    let first=std.num.parse_u64(bounds[0]) ?? return .None
+    let last=std.num.parse_u64(bounds[1]) ?? return .None
+    if first>=last || last>1323100 || last-first>260190 {return .None}
+    let expected=(last-first)*160/147
+    let p=12u64
+    while p+8<pcm.len {
+        let size=std.bytes.load_u32_le(pcm,p+4).to_u64()
+        if p+size+8>pcm.len {return .None}
+        if std.bytes.load_u32_le(pcm,p)==0x61746164 {
+            let n=size/4
+            if size%4!=0 || n<7200 || n>283200 || n<expected || n>expected+1 {return .None}
+            let near_full=0u64
+            let peak=0u64
+            for j in 0..n {
+                let i=p+8+4*j
+                if std.bytes.load_u16_le(pcm,i)!=std.bytes.load_u16_le(pcm,i+2) {return .None}
+                let v=mag(pcm,i)
+                peak=std.num.max(peak,v)
+                if v>=32765 {near_full+=1}
+            }
+            // Reject persistently saturated sources before any normalization.
+            if peak<4 || near_full*100>n {return .None}
+            return .Some(std.enc.hex_32(std.hash.blake3(pcm)))
+        }
+        p+=8+size+(size%2)
+    }
+    .None
+}
+
+priv fn prepare(rows:Vec<Entry>,limit:u64)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError} {
+    let output=""
+    let credits=""
+    let published=""
+    let licenses=""
+    let quality=""
+    let frames=0u64
+    let count=0u64
+    let seen=Set.new<str>()
+    let rejected=std.sys.Fs.read_text("rejected.ids") ?? ""
+    let excluded=Set.new<str>()
+    for id in rejected.lines() {excluded.insert(id.clone())}
+    for item in rows {
+        if count>=limit {break}
+        let id=item.id
+        if excluded.contains("$id") {continue}
+        let retired=std.sys.Fs.exists("retired/$id")?
+        if retired && !retired_ok(item) {return 8}
+        if !retired && !item.url.is_empty() && !std.sys.Fs.exists("zip/$id.zip")? {continue}
+        let cache=std.sys.Fs.read_text("trim/$id") ?? ""
+        let parts=cache.split("\t")
+        let take=""
+        let digest=""
+        if parts.len()==3 {
+            let audio=std.sys.Fs.read_regular_bounded_nofollow("wav/$id.wav",1140000) ?? std.bytes.Bytes.new()
+            let interval="${parts[0]}\t${parts[1]}"
+            if audio.len()>0 {
+                let checked=inspect(audio.view_of(),interval) ?? continue
+                if checked==parts[2] {
+                    let (stats,flag)=measure(audio.view_of()) ?? continue
+                    if flag {quality.push("$id\t$stats\n");continue}
+                    take=interval.clone()
+                    digest=checked.clone()
+                }
+            }
+        }
+        if take.is_empty() {
+            if retired {return 8}
+            take=convert(item) ?? continue
+            let audio=std.sys.Fs.read_regular_bounded_nofollow("wav/$id.wav",1140000)?
+            digest=inspect(audio.view_of(),take) ?? continue
+            std.sys.write_text("trim/$id","$take\t$digest")?
+            let (stats,flag)=measure(audio.view_of()) ?? continue
+            if flag {quality.push("$id\t$stats\n");continue}
+        }
+        if !seen.insert(digest.clone()) {continue}
+        let url="https://freesound.org/s/$id/"
+        output.push("${item.slug}-$id\t${item.terms}\t$id.wav\t$url\n")
+        let key=if item.rights=="http://creativecommons.org/licenses/by/3.0/" {"by3"} else {"cc0"}
+        licenses.push("$id\t$key\t${item.author}\t${item.name}\n")
+        let pair=take.split("\t")
+        frames+=(std.num.parse_u64(pair[1]) ?? return 3)-(std.num.parse_u64(pair[0]) ?? return 3)
+        let proof=std.sys.Fs.read_text("source/$id") ?? return 9
+        let original=proof.split("\t")
+        if original.len()!=3 || original[0].len()!=64 || !proof.ends_with("\t$take") {return 9}
+        let credit="$id\t${item.author}\t${item.name}\t$url\t$take\t${item.rights}"
+        credits.push("$credit\n")
+        published.push("$credit\t${original[0]}\n")
+        count+=1
+    }
+    if count==0 {return 6}
+    std.sys.write_text("quality.tsv",quality)?
+    std.sys.write_text("licenses.tsv",licenses)?
+    std.sys.write_text("manifest.tsv",output)?
+    std.sys.write_text("credits.tsv",credits)?
+    let front=std.sys.Fs.read_text("header.md") ?? return 4
+    std.sys.write_text("Extended.md","${front}$count recordings\n\n```tsv\nID\tUploader\tTitle\tSource URL\tStart frame\tEnd frame (exclusive)\tLicense URL\tFull source PCM BLAKE3\n$published```\n")?
+    let span=frames/44100
+    let mean=frames*10/(441*count)
+    std.sys.Stdio.eprintln("Ready: $count, duration: ${span}s, mean: ${mean}ms")
+    return 0
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()==2 && args[0]=="prior" {return prior(args[1])?}
+        if args.len()==2 && args[0]=="retire" && check_inputs() {
+            let selected=catalogue() ?? return 2
+            return retire(selected,std.num.parse_u64(args[1]) ?? return 3)?
+        }
+        if args.len()!=1 || !check_inputs() {return 1}
+        let rows=catalogue() ?? return 2
+        if args[0]=="review" {
+            let dev=load("dev") ?? return 2
+            let evalDB=load("eval") ?? return 2
+            let notes=""
+            for row in rows {
+                if row.url.is_empty() {continue}
+                let id="${row.id}"
+                let clip=dev.get(id) ?? (evalDB.get(id) ?? return 2)
+                notes.push("$id\t${row.name}\t${cleaned(clip.description)}\n")
+            }
+            std.sys.write_text("descriptions.tsv",notes)?
+            return 0
+        }
+        if args[0]=="inventory" {
+            let bytes=0u64
+            let n=0u64
+            let small=0u64
+            for item in rows {
+                if item.url.is_empty() {continue}
+                bytes+=item.last-item.first+1
+                n+=1
+                if item.length<=520424 {small+=1}
+            }
+            std.sys.Stdio.eprintln("$n archive candidates ($small short), compressed $bytes bytes, ${rows.len()-n} FoleySet.")
+            return 0
+        }
+        if args[0]=="audit" || args[0]=="recheck" {return audit(rows,args[0]=="recheck")?}
+        if args[0]=="plan" {return plan(rows)?}
+        return prepare(rows,std.num.parse_u64(args[0]) ?? return 3)?
+    }
+}
+
+priv fn example(license:str,description:str)->Clip {
+    Clip {title:"Glass bottle 03.wav",uploader:"Example",description:description.clone(),license:license.clone(),tags:["glass","bottle","clink"]}
+}
+
+test "Archive checks exact recording license and screens unsuitable descriptions" {
+    let cc0="http://creativecommons.org/publicdomain/zero/1.0/"
+    assert approved(example(cc0,"Two glass bottles touching"))
+    assert approved(example("http://creativecommons.org/licenses/by/3.0/","Two glass bottles touching"))
+    for other in ["","CC0","http://creativecommons.org/licenses/by/4.0/","http://creativecommons.org/licenses/by-nc/3.0/","http://creativecommons.org/publicdomain/zero/1.0/?x"] {
+        assert !approved(example(other,"Two glass bottles touching"))
+    }
+    for text in ["","Glass bottles in a music track","Bottles and a child talking","Sampled from a recording on Freesound","Bottle percussion with speech","Artificial sound from a synthesizer","Meow performed by a human","Based on another uploaded recording","A bottle recorded by a different field recordist","A version of freesound.org/s/100/"] {
+        assert !approved(example(cc0,text))
+    }
+}
+
+test "Archive uses searchable labels without uploader or recording equipment" {
+    let c=example("http://creativecommons.org/publicdomain/zero/1.0/","Two glass bottles touching")
+    let (name,terms)=label(c,"chink clink glass")
+    assert name=="glass bottle" && terms.contains("clink")
+    assert !terms.contains("example") && !terms.contains("wav") && !terms.contains("03")
+    assert detail("Queneau machine à coudre 12.wav","industrial")=="machine sewing"
+    assert detail("Cicadas in the forest","Zoom H4n")=="cicadas forest"
+    assert detail("OWL HOOTING near the woods","")=="owl hooting"
+}
+
+test "Archive refuses truncated, silent or non-WAVE material" {
+    let bad=Vec.filled<u8>(17000,0)
+    assert bounds(bad.view_of()) is .None
+    assert bounds(bad.view_of()[0..3]) is .None
+    bad[0]=82;bad[1]=73;bad[2]=70;bad[3]=70
+    bad[8]=87;bad[9]=65;bad[10]=86;bad[11]=69
+    bad[16]=16;bad[20]=1;bad[22]=1;bad[24]=68;bad[25]=172;bad[34]=16
+    bad[36]=100;bad[37]=97;bad[38]=116;bad[39]=97
+    bad[40]=0;bad[41]=64
+    assert bounds(bad.view_of()) is .None
+    bad[6201]=90;bad[9301]=52
+    let .Some((l,r))=bounds(bad.view_of()) else {assert false;return}
+    assert l>0 && r-l>=6615
+    bad[43]=127
+    assert bounds(bad.view_of()) is .None
+}
+
+test "Archive checks resampling duration, mono duplication and persistent saturation" {
+    let v=Vec.filled<u8>(44+4*8000,0)
+    v[0]=82;v[1]=73;v[2]=70;v[3]=70
+    v[8]=87;v[9]=65;v[10]=86;v[11]=69
+    v[16]=16;v[20]=1;v[22]=2;v[24]=128;v[25]=187;v[34]=16
+    v[36]=100;v[37]=97;v[38]=116;v[39]=97
+    v[40]=0;v[41]=125
+    let take="0\t7350"
+    v[44]=110
+    assert inspect(v.view_of(),take) is .None
+    v[46]=110
+    assert inspect(v.view_of(),take) is .Some(_)
+    assert inspect(v.view_of(),"0\t7000") is .None
+    for i in 0..81 {
+        v[44+4*i]=255;v[45+4*i]=127;v[46+4*i]=255;v[47+4*i]=127
+    }
+    assert inspect(v.view_of(),take) is .None
+}
+
+test "Action selection prefers a sustained gesture to a click and keeps the release" {
+    let v=Vec.filled<u64>(900,0)
+    v[100]=8000
+    for j in 300..410 {v[j]=300}
+    for j in 430..480 {v[j]=16}
+    let (l,r)=excerpt(v.view_of())
+    assert l==293 && r==496
+    let bed=Vec.filled<u64>(1000,1000)
+    bed[0]=9000
+    let (a,z)=excerpt(bed.view_of())
+    assert a>0 && z-a==300 && z<=1000
+}

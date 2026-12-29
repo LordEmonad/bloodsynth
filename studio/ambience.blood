@@ -1,0 +1,102 @@
+/// The UI replenishes the consumed half of an eight-second ring. Each new
+/// section gets independent seeded events, a warm-up and a one-second
+/// equal-power overlap. The device reads only published stereo prints.
+namespace studio
+
+priv const AIR_SPAN: u64 = 192000
+priv const AIR_BLEND: u64 = 48000
+
+priv struct Ambience {
+    source: SpotSound
+    kind: u64
+    next: u64 = 0
+    previous: Vec<f32> = []
+    ring: Vec<f32> = []
+    recording: Vec<f32> = []
+}
+
+priv fn air_supported(c: SpotSound) -> bool {
+    let id = spot_type(c.sound) ?? return false
+    (id >= 55 && id <= 58 || id == 67 || id == 71 || id == 79 || id == 80) && c.edge.is_empty()
+}
+
+// Preview-only tape. Overlap independently chosen sections from the
+// original stereo take. The offline project still plays that take once.
+priv fn air_tape(src: [f32], seed: u64, frames: u64) -> Vec<f32> {
+    let count = src.len/2
+    let hop = std.num.min(19200u64,count/3)
+    if hop < 2 { return [] }
+    let rng = std.rand.seeded(std.rand.splitmix_word(seed,7509))
+    let tape = Vec.filled<f32>(2*frames,0.0)
+    let at = 0u64
+    while at < frames {
+        let start = rng.next() % (count-2*hop+1)
+        for k in 0..std.num.min(2*hop,frames-at) {
+            let x = if k < hop { k } else { 2*hop-k }
+            let gain = world_curve(x.to_f64()/hop.to_f64()).to_f32()
+            for ch in 0..2 { tape[2*(at+k)+ch] += src[2*(start+k)+ch]*gain }
+        }
+        at += hop
+    }
+    move tape
+}
+
+priv fn air_open(c: SpotSound, root: str) -> Option<Ambience> needs { std.sys.Fs } {
+    if !air_supported(c) { return .None }
+    if c.body.is_empty() { return air_start(c) }
+    let source = spot_file(root,c.body) ?? return .None
+    air_prime(c,move source.samples)
+}
+
+priv fn air_fill(mut a: Ambience) -> bool {
+    let c = a.source.clone()
+    c.seed = std.rand.splitmix_word(c.seed,a.next)
+    c.length = AIR_SPAN+AIR_BLEND+48000
+    let tape = air_tape(a.recording.view_of(),c.seed,c.length)
+    let b = world_render(c,a.kind,tape.view_of(),true)
+    world_finish(mut b.samples,c,a.kind,a.next*AIR_SPAN,a.source.seed,0,true)
+    if !b.all_finite() || b.frames() != c.length || a.ring.len() != 4*AIR_SPAN { return false }
+    let start = (a.next%2)*2*AIR_SPAN
+    let level = std.num.min(0.14f32,audio.db_to_lin(c.gain_db.to_f32())*0.22f32)
+    for i in 0..AIR_SPAN {
+        let up = 1.0f32
+        let down = 0.0f32
+        if i < AIR_BLEND {
+            let u = i.to_f64()/(AIR_BLEND-1).to_f64()
+            up = std.f64.sin(u*std.f64.TAU*0.25).to_f32()
+            down = std.f64.cos(u*std.f64.TAU*0.25).to_f32()
+        }
+        for side in 0..2 {
+            let j = i*2+side
+            let tail = if j < a.previous.len() { a.previous[j] } else { 0.0f32 }
+            let v = level*(b.samples[48000+j]*up+tail*down)
+            a.ring[start+j] = v/std.f32.sqrt(1.0f32+16.0f32*v*v)
+        }
+    }
+    a.previous = [x for x in b.samples[(48000+2*AIR_SPAN)..(48000+2*AIR_SPAN+2*AIR_BLEND)]]
+    a.next += 1
+    true
+}
+
+priv fn air_start(c: SpotSound) -> Option<Ambience> {
+    if !c.body.is_empty() { return .None }
+    air_prime(c,[])
+}
+
+priv fn air_prime(c: SpotSound, move tape: Vec<f32>) -> Option<Ambience> {
+    if !air_supported(c) || (!c.body.is_empty() && tape.len() < 12) { return .None }
+    let a = Ambience { source: c.clone(),kind: spot_type(c.sound) ?? return .None,
+        recording: move tape,ring: Vec.filled<f32>(4*AIR_SPAN,0.0) }
+    if !air_fill(mut a) || !air_fill(mut a) { return .None }
+    .Some(move a)
+}
+
+priv fn air_tick(mut a: Ambience,mut deck: device.Transport) -> bool needs { device.Output } {
+    if deck.pending() { return true }
+    let cursor = deck.progress().position
+    if cursor/AIR_SPAN == a.next%2 || cursor%AIR_SPAN >= AIR_SPAN/2 { return true }
+    if !air_fill(mut a) { return false }
+    let after = deck.progress().position
+    if after/AIR_SPAN != cursor/AIR_SPAN || after%AIR_SPAN >= AIR_SPAN-4800 { return false }
+    deck.replace_print(a.ring.view_of(),false)
+}

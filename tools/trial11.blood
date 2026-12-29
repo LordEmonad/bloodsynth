@@ -1,0 +1,180 @@
+/// Local-only Director exercise. The rows are data, never shell commands.
+/// Build as an isolated tool with pkg/audio and its Fs dependency.
+namespace tool
+
+priv const KNOWN:str="aea9b7c495e2c5365699bbca39106d790a6694e8f373f887f75543ee309c471f"
+priv const FRESH:str="350b8de36e4a206646706813d7fa72bd0272d6a24e2a79526a3a3ea3201ae265"
+priv const PAIRED:str="91654234870174d7a00fdabb8065ddd45b6d806268da1eb960fb4d2fb6420200"
+
+priv struct Request {
+    id:str
+    label:str
+    text:str
+    target:str
+}
+
+priv fn requests(data:[u8],reverse:bool)->Option<Vec<Request>> {
+    let digest=std.enc.hex_32(std.crypto.sha256(data))
+    let n=if digest==KNOWN {200u64} else if digest==FRESH {180u64} else if digest==PAIRED {60u64} else {return .None}
+    let text=std.text.from_utf8_slice(data) ?? return .None
+    let lines=text.trim().split("\n")
+    if lines.len()!=n {return .None}
+    let jobs=Vec.new<Request>()
+    for line in lines {
+        let x=line.split("\t")
+        if digest==PAIRED {
+            if x.len()!=5 {return .None}
+            for j in 0..2 {
+                let a=(j==0)!=reverse
+                let letter=if a {"A"} else {"B"}
+                jobs.push(Request {id:"${x[0]}$letter",label:x[1].clone(),text:x[if a {2u64} else {3u64}].clone(),target:x[4].clone()})
+            }
+        } else {
+            if x.len()!=4 {return .None}
+            jobs.push(Request {id:x[0].clone(),label:x[1].clone(),text:x[2].clone(),target:x[3].clone()})
+        }
+    }
+    .Some(move jobs)
+}
+
+priv struct Options {
+    exe:str
+    root:str
+    route:str
+    compare:str=""
+    other:str=""
+    seed:u64=41
+    score:bool=false
+}
+
+priv fn elapsed(file:str)->str needs {std.sys.Fs} {
+    let text=std.sys.Fs.read_text(file) ?? return ""
+    let seconds=std.num.parse_f64(text.trim()) ?? return ""
+    if seconds<0.0 || !seconds.is_finite() {return ""}
+    "$seconds"
+}
+
+priv fn launch(o:Options,r:Request,dir:str)->(bool,str) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.command(o.exe)
+    for x in ["director","new",r.text.clone(),dir.clone(),"--seed","${o.seed}","--passes","6"] {std.sys.arg(mut cmd,x)}
+    if o.route=="compose" {std.sys.arg(mut cmd,"--compose")}
+    std.sys.timeout(mut cmd,120000000000)
+    let start=std.perf.now_ns()
+    let result=std.sys.Process.run_status(cmd) ?? {
+        std.sys.write_text("${o.root}/Logs/${r.id}.log","Process failure or timeout.\n")?
+        return (false,"")
+    }
+    let time=(std.perf.now_ns()-start).to_f64()/1e9
+    let ok=result.status==(std.sys.Exit.Code {code:0u8})
+    std.sys.write_text("${o.root}/Logs/${r.id}.log","${result.status} · $time s\n${result.stderr}\n${result.stdout}")?
+    if ok && std.sys.Fs.exists(dir)? {std.sys.write_text("$dir/Seconds.txt","$time\n")?}
+    (ok,"$time")
+}
+
+priv fn checked_wav(file:str)->Option<std.bytes.Bytes> needs {std.sys.Fs} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,115201024) ?? return .None
+    if bytes.len()<24 || std.bytes.load_u16_le(bytes.view_of(),22)!=2u16 {return .None}
+    .Some(move bytes)
+}
+
+// Reuse storage only after the independent process already wrote identical
+// bytes. On APFS the standard library tries fclonefileat and publishes by
+// atomic rename. The old audit and read-only score inputs are never edited.
+priv fn match_file(o:Options,base:str,dir:str,name:str)->str needs {std.sys.Fs} fails {std.sys.IoError} {
+    if base.is_empty() {return "none"}
+    let to="$dir/$name.wav"
+    let from="$base/$name.wav"
+    let bytes=checked_wav(to) ?? return "missing"
+    let prior=checked_wav(from) ?? return "absent"
+    if bytes.view_of()!=prior.view_of() {return "different"}
+    if !o.score && std.sys.Fs.resolve(from)?!=std.sys.Fs.resolve(to)? {
+        let _=std.sys.Fs.copy_file(from,to)?
+        if std.sys.Fs.read_regular_bounded_nofollow(to,115201024)?.view_of()!=bytes.view_of() {return "copy-error"}
+    }
+    "same"
+}
+
+priv fn evaluate(o:Options,jobs:Vec<Request>,source:str)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let root=o.root
+    std.sys.Fs.create_dir_mode(root,448u32)?
+    let takes=if o.score {source.clone()} else {"$root/Takes"}
+    if !o.score {std.sys.Fs.create_dir_mode(takes,448u32)?;std.sys.Fs.create_dir_mode("$root/Logs",448u32)?}
+    let t=Tally {}
+    let metrics="id\tlabel\tstatus\tseconds\tbaseline_wav\tother_wav\t$COLUMNS\n"
+    let scenes="id\tevent\tactor\tfamily\tfirst_frame\tend_frame\trequested_count\tprimary_cues\tresolved\tlisted\troom\texcluded\trelation\tstate\tfirst_source\n"
+    let review="id\tlabel\tcriterion\tstatus\tplan\tsource\taudibility\tlistening\n"
+    let pairs="pair\tproperty\tstatus\twave_equal\tcontrols_equal\texpected_change\n"
+    let previous=Signature {}
+    let previous_id=""
+    for i in 0..jobs.len() {
+        let job=jobs[i]
+        let id=job.id
+        let dir="$takes/$id"
+        let (ran,time)=if o.score {(true,elapsed("$dir/Seconds.txt"))} else {launch(o,job,dir)?}
+        let first=if o.compare.is_empty() {""} else {"${o.compare}/$id"}
+        let second=if o.other.is_empty() {""} else {"${o.other}/$id"}
+        let old=match_file(o,first,dir,"Take")?
+        let peer=match_file(o,second,dir,"Take")?
+        if !o.score && ran {
+            let _=match_file(o,first,dir,"Original")?
+            let _=match_file(o,second,dir,"Original")?
+        }
+        if old=="copy-error" || peer=="copy-error" {return 3}
+        if old=="same" {t.identical+=1}
+        if peer=="same" {t.matched+=1}
+        if (try std.num.parse_f64(time)) is .Ok(v) {t.seconds.push(v)}
+        let result=if ran {measure(dir,job,o.seed,mut t,mut scenes)} else {Option<Signature>.None}
+        let sig=result ?? Signature {}
+        let status=if !ran {"failed"} else if sig.wave.is_empty() {"unavailable"} else {"measured"}
+        let values=if sig.row.is_empty() {std.text.repeat("\t",COLUMNS.split("\t").len()-1)} else {sig.row.clone()}
+        metrics.push("$id\t${job.label}\t$status\t$time\t$old\t$peer\t$values\n")
+        review.push("$id\t${job.label}\t${job.target}\t$status\t\t\t\t\n")
+        if id.starts_with("P") {
+            if i%2==0 {previous=sig.clone();previous_id=id.clone()}
+            else {
+                let pair=previous_id[0..previous_id.len()-1]
+                let stamp=if previous.wave.is_empty() || sig.wave.is_empty() {"incomplete\t\t"} else {
+                    t.pairs+=1
+                    if sig.controls==previous.controls {t.equal_controls+=1}
+                    if sig.wave==previous.wave {t.equal_wave+=1}
+                    "both\t${sig.wave==previous.wave}\t${sig.controls==previous.controls}"
+                }
+                pairs.push("$pair\t${job.label}\t$stamp\t${job.target}\n")
+            }
+        }
+        if (i+1)%10==0 || i+1==jobs.len() {
+            std.sys.write_text("$root/Metrics.tsv",metrics)?
+            std.sys.write_text("$root/Events.tsv",scenes)?
+            std.sys.write_text("$root/Review.tsv",review)?
+            if id.starts_with("P") {std.sys.write_text("$root/Pairs.tsv",pairs)?}
+            std.sys.Stdio.eprintln("${i+1}/${jobs.len()} · ${t.read} valid · ${t.safe} passed QA")
+        }
+    }
+    let report=summary(t,o,jobs)
+    std.sys.write_text("$root/Results.md",report)?
+    std.sys.Stdio.write_out(report)?
+    if t.read==jobs.len() {0u8} else {1u8}
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()<4 || args.len()>7 || (args[3]!="default" && args[3]!="compose") {
+            std.sys.Stdio.eprintln("trial11 EXE|--score:TAKES BRIEFS FRESH_OUT default|compose [REFERENCE_TAKES|-] [SEED] [OTHER_TAKES]")
+            return 2
+        }
+        let o=Options {exe:args[0].clone(),root:args[2].clone(),route:args[3].clone(),score:args[0].starts_with("--score:")}
+        if args.len()>4 && args[4]!="-" {o.compare=args[4].clone()}
+        if args.len()>5 {o.seed=std.num.parse_u64(args[5]) ?? return 2}
+        if args.len()>6 && args[6]!="-" {o.other=args[6].clone()}
+        if o.seed>1000000000 || o.root.is_empty() {return 2}
+        let source=if o.score {args[0][8..args[0].len()].clone()} else {""}
+        if o.score && source.is_empty() {return 2}
+        let input=std.sys.Fs.read_regular_bounded_nofollow(args[1],160000)?
+        let jobs=requests(input.view_of(),o.seed==109 || o.seed==877) ?? {
+            std.sys.Stdio.eprintln("Expected one of the three frozen test sets.")
+            return 2
+        }
+        evaluate(o,jobs,source)?
+    }
+}

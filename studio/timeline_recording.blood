@@ -1,0 +1,197 @@
+/// A long recording is a sibling WAV on the timeline's clock. Treat it
+/// as a recording, including any leading silence, rather than a Foley hit.
+namespace studio
+
+priv const TIMELINE_HEADER_MAX: u64 = 65536
+priv const TIMELINE_SHORT: u64 = 60 * 48000
+
+priv struct TimelineRecording {
+    path: str
+    data: u64
+    frames: u64
+}
+
+priv fn timeline_recording(root: str, leaf: str) -> Option<TimelineRecording> needs { std.sys.Fs } {
+    if !spot_leaf(leaf) { return .None }
+    let parent = std.sys.Fs.resolve(root) ?? return .None
+    let path = std.path.join(parent,leaf)
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.len <= 8*TIMELINE_SHORT || info.len > SPOT_CLIP*8+TIMELINE_HEADER_MAX { return .None }
+    let prefix = std.sys.Fs.read_exact_at(fd,0,TIMELINE_HEADER_MAX) ?? return .None
+    let (data,frames) = session.recording_range(prefix.view_of(),info.len) ?? return .None
+    if frames <= TIMELINE_SHORT || frames > SPOT_CLIP { return .None }
+    .Some(TimelineRecording { path:move path,data,frames })
+}
+
+priv fn timeline_valid_link(root: str, leaf: str, sample: bool) -> bool needs { std.sys.Fs } {
+    if sample && timeline_recording(root,leaf).is_some() { return true }
+    (try spot_file(root,leaf)).is_ok()
+}
+
+// Preserve a short kit or sample when switching to a World voice. Long
+// recordings can play on a separate layer, outside the hybrid input.
+priv fn cue_world_link(mut d: CueDesk) needs { std.sys.Fs } {
+    let n = d.selected
+    if world_voice(d.sheet.cues[n].sound) && timeline_recording(d.root,d.sheet.cues[n].body).is_some() {
+        d.sheet.cues[n].printed_from = .None
+        d.sheet.cues[n].body = ""
+        d.message = "World blends use WAVs up to 60 s. Undo to restore the full recording."
+    }
+}
+
+// A destination approved by a save panel can still be an input. Protect
+// aliases and case variants as well as the literal linked leaf.
+priv fn timeline_linked(sheet: FoleySheet, root: str, path: str) -> bool needs { std.sys.Fs } {
+    let dest = std.sys.Fs.resolve(path) ?? return false
+    let combined = dest.ascii_lower_str()
+    for c in sheet.cues {
+        for leaf in [c.body,c.edge] {
+            if leaf.is_empty() { continue }
+            if (try std.sys.Fs.resolve(std.path.join(root,leaf))) is .Ok(src) {
+                if combined == src.ascii_lower_str() { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn timeline_pick_repair(path: str) -> bool needs { Kit,std.sys.Fs } {
+    let .Some(panel) = Kit.open_panel(Kit.open_class()) else { return false }
+    Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("wav")))
+    if Kit.save_modal(panel) != 1 { return false }
+    let url = Kit.save_url(panel) ?? return false
+    if !Kit.is_file(url) { return false }
+    if Kit.host_of(url) is .Some(h) {
+        let host = native_text(h)
+        if !host.is_empty() && host != "localhost" { return false }
+    }
+    let original = Kit.path_of(url) ?? return false
+    timeline_relink(path,native_text(original))
+}
+
+priv fn cue_pick(mut d: CueDesk, edge: bool) -> bool needs { Kit,std.sys.Fs } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let .Some(panel) = Kit.open_panel(Kit.open_class()) else { return false }
+    Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("wav")))
+    if Kit.save_modal(panel) != 1 { return false }
+    let .Some(url) = Kit.save_url(panel) else { return false }
+    d.message = "Choose local stereo WAVs in the same folder. Over 60 s use 48 kHz float32 up to two hours."
+    if !Kit.is_file(url) { return false }
+    if Kit.host_of(url) is .Some(h) {
+        let host = native_text(h)
+        if !host.is_empty() && host != "localhost" { return false }
+    }
+    let p = Kit.path_of(url) ?? return false
+    let path = native_text(p)
+    let root = std.path.parent(path) ?? return false
+    let name = std.path.file_name(path) ?? return false
+    let selected = d.sheet.cues[d.selected]
+    if edge && timeline_recording(d.root,selected.body).is_some() {
+        d.message = "Kit body and edge must each be 60 seconds or shorter."
+        return false
+    }
+    if timeline_recording(root,name) is .Some(w) {
+        if edge { d.message = "Kit edges must be 60 seconds or shorter."; return false }
+        let before = selected.at.samples() ?? return false
+        if !cue_attach(mut d,path,false,w.frames) { return false }
+        let moved = before != (d.sheet.cues[d.selected].at.samples() ?? before)
+        let label = if moved { "Linked and shifted to fit." } else { "Linked full recording." }
+        d.message = if w.data+8*w.frames > session.PCM_MAX_BYTES {
+            "$label Timeline recovery can copy this WAV. Save JSON beside it. Too large for a studio project."
+        } else { "$label Save beside the WAV or in a studio project." }
+        return true
+    }
+    let s = source_read(url) ?? return false
+    if s.frames() > 60*s.rate().to_u64() { return false }
+    let frames = (s.length()*48000 + s.rate().to_u64()/2)/s.rate().to_u64()
+    if !cue_attach(mut d,path,edge,frames) { return false }
+    d.message = if world_voice(d.sheet.cues[d.selected].sound) {
+        "Linked to this World voice. Use Recording blend to mix the WAV with the generator."
+    } else { "Linked. Save the sheet beside its WAVs." }
+    true
+}
+
+// Reuse the full-source decoder for the bounded studio archive. It
+// verifies all samples before any restored media files are written.
+priv fn timeline_archive_source(s: session.Source, sample: bool) -> bool {
+    if s.frames() <= s.rate().to_u64()*60 { return true }
+    if !sample { return false }
+    let bytes = s.original_bytes()
+    session.recording_range(bytes[0..std.num.min(bytes.len,TIMELINE_HEADER_MAX)],bytes.len).is_some()
+}
+
+priv fn timeline_read_recording(w: TimelineRecording, first: u64, n: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if first >= w.frames || n == 0 || n > w.frames-first || n > 4*SPOT_DIRECT+512 { return .None }
+    let fd = std.sys.Fs.open(w.path,.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.len != w.data + 8*w.frames { return .None }
+    let bytes = std.sys.Fs.read_exact_at(fd,w.data+first*8,n*8) ?? return .None
+    timeline_decode_recording(bytes.view_of())
+}
+
+priv fn timeline_decode_recording(bytes: [u8]) -> Option<Vec<f32>> {
+    if bytes.len == 0 || bytes.len%8 != 0 || bytes.len/8 > 4*SPOT_DIRECT+512 { return .None }
+    let samples = Vec.with_capacity<f32>(bytes.len/4)
+    for j in 0..(bytes.len/4) {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes,j*4))
+        if !x.is_finite() { return .None }
+        samples.push(x)
+    }
+    .Some(move samples)
+}
+
+priv fn timeline_recording_page(w: TimelineRecording, c: SpotSound, at: u64, span: u64)
+    -> Option<Vec<f32>> needs { std.sys.Fs }
+{
+    timeline_recording_block(w,c,at,span,[])
+}
+
+priv fn timeline_recording_block(w: TimelineRecording,c: SpotSound,at: u64,span: u64,archive: [u8])
+    -> Option<Vec<f32>> needs { std.sys.Fs }
+{
+    if c.length > SPOT_DIRECT || at > span || span > SPOT_CLIP || c.length > span-at { return .None }
+    let data = Vec.filled<f32>(2*c.length,0.0)
+    let step = std.f64.pow(2.0,4.0*c.pitch-2.0)
+    if !step.is_finite() || step < 0.25 || step > 4.0 { return .None }
+    let origin = (at.to_f64()*step).to_u64()
+    if origin < w.frames {
+        // Include the entire filter radius at both ends of the request,
+        // so a pitch change reads the same samples at every seek point.
+        let radius = if step == 1.0 { 0u64 } else { 256u64 }
+        let start = origin-std.num.min(radius,origin)
+        let end = std.num.min(w.frames,((at+c.length).to_f64()*step).ceil().to_u64()+radius)
+        let raw = if archive.len > 0 {
+            if w.data+8*end > archive.len { return .None }
+            timeline_decode_recording(archive[w.data+start*8..w.data+end*8]) ?? return .None
+        } else { timeline_read_recording(w,start,end-start) ?? return .None }
+        if step == 1.0 {
+            for i in 0..raw.len() { data[i] = raw[i] }
+        } else {
+            for i in 0..c.length {
+                let x = (at+i).to_f64()*step-start.to_f64()
+                if x >= (end-start).to_f64() { break }
+                let (l,r) = audio.sinc_stereo_bandlimited(raw.view_of(),end-start,x,step)
+                data[2*i] = l
+                data[2*i+1] = r
+            }
+        }
+    }
+    if c.color < 1.0 {
+        let k = 0.025+0.975*c.color
+        let l = 0.0
+        let r = 0.0
+        for i in 0..c.length {
+            l += k*(data[2*i].to_f64()-l)
+            r += k*(data[2*i+1].to_f64()-r)
+            data[2*i] = l.to_f32()
+            data[2*i+1] = r.to_f32()
+        }
+    }
+    cinema.position(mut data[0..(2*c.length)],c.pan,0.3+c.force)
+    world_finish(mut data,c,41,at,c.seed,span)
+    .Some(move data)
+}

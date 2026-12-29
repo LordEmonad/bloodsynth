@@ -21,7 +21,7 @@ priv fn finish_hit(l: Layout,pos: Pair) -> u64 {
     0
 }
 
-priv fn finish_draw(panel: Id,l: Layout,f: Finish,d: DnaDesk,bypass: bool) needs { Kit } {
+priv fn finish_draw(panel: Id,l: Layout,f: Finish,d: DnaDesk,bypass: bool,total: u64 = 0) needs { Kit } {
     let area = row(0.0,0.0,l.w,l.h)
     let image = layer_at(area)
     let c = context()
@@ -41,15 +41,20 @@ priv fn finish_draw(panel: Id,l: Layout,f: Finish,d: DnaDesk,bypass: bool) needs
     tile(c,row(24.0,h-65.0,l.w-48.0,132.0),10.0,0x19191e)
     let n = std.num.min(d.trace.len(),(l.w-80.0).to_u64()/2)
     let ink = if bypass { WARM } else { MINT }
-    mono(if bypass { "DRY    /    AUDITION ONLY" } else { "OUTPUT    /    48 kHz" },40.0,h+46.0,11.0,ink,0)
+    let name = if bypass { "DRY" } else { "OUTPUT" }
+    mono(if total > 0 { "$name    /    FIRST 8 s    ·    TARGET ON EXPORT" }
+        else if bypass { "DRY    /    AUDITION ONLY" } else { "OUTPUT    /    48 kHz" },40.0,h+46.0,11.0,ink,0)
     let db = if d.peak > 0.0 { "${short_number(20.0*d.peak.log10())} dBFS" } else { "SILENT" }
-    mono("$db    ·    ${seconds_text(d.pcm.len().to_f64()/96000.0)}",l.w-40.0,h+46.0,11.0,SUB,2)
+    let clock = if total > 0 { "${seconds_text(d.cursor.to_f64()/48000.0)} / ${seconds_text(total.to_f64()/48000.0)}" }
+        else { seconds_text(d.pcm.len().to_f64()/96000.0) }
+    mono("$db    ·    $clock",l.w-40.0,h+46.0,11.0,SUB,2)
+    if total > 0 { box(c,row(40.0,h-59.0,(l.w-80.0)*std.num.min(total,d.cursor).to_f64()/total.to_f64(),2.0),WARM) }
     for j in 0..n {
         let a = 0.0
         for i in (j*d.trace.len()/n)..((j+1)*d.trace.len()/n) { a = std.num.max(a,d.trace[i]) }
         let size = 1.0+39.0*a/std.num.max(0.1,d.peak)
         box(c,row(40.0+(l.w-80.0)*j.to_f64()/n.to_f64(),h-11.0-size,1.5,size*2.0),
-            if d.playing && j*d.pcm.len() < d.cursor*n*2 { PAPER } else { ink })
+            if d.playing && total == 0 && j*d.pcm.len() < d.cursor*n*2 { PAPER } else { ink })
     }
     for i in 0..10 {
         let b = finish_box(l,19+i)
@@ -68,7 +73,8 @@ priv fn finish_draw(panel: Id,l: Layout,f: Finish,d: DnaDesk,bypass: bool) needs
     let target = if f.level > 0 { "Target   ${finish_target(f.level).to_i64()} LUFS" } else { "Target   Off" }
     words(target,middle(control).x,60.0,12.5,0.2,PAPER,false,1)
     type_in(if f.level == 0 { "Stereo linked  ·  160 Hz / 3 kHz" } else { "True peak ceiling  −1.5 dBTP" },191.0,60.0,12.5,SUB)
-    let hint = if d.hover == 29 { "Target loudness    ·    M cycles Off, −18, −23 and −14 LUFS    ·    Applied to preview, WAV and project bounce" }
+    let hint = if d.hover == 29 && total > 0 { "M cycles Off, −18, −23 and −14 LUFS. Playback is pre-target. Export and bounce preserve dynamics under the ceiling." }
+        else if d.hover == 29 { "Target loudness    ·    M cycles Off, −18, −23 and −14 LUFS    ·    Applied to preview, WAV and project bounce" }
         else if d.message.is_empty() { "Space plays    ·    L loops    ·    B compares dry    ·    Tab selects    ·    ← → adjust    ·    Drag WAV to export the processed take" } else { d.message.clone() }
     type_in(hint,24.0,18.0,12.0,SUB)
     complete(image,panel,area)
@@ -98,13 +104,16 @@ priv fn finish_remember(mut undo: Vec<Finish>,f: Finish) {
     undo.push(f.clone())
 }
 
-priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<session.Source>) -> bool needs { Kit, std.sys.Fs, device.Output } {
+priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<session.Source>,mut nav: DeskNav) -> bool needs { Kit, std.sys.Fs, device.Output } {
     let f = w.finish.clone() ?? Finish {}
-    let raw = finish_source(s,w,src,f.input) ?? []
-    let d = DnaDesk {}
-    let bypass = false
+    let long = finish_long(w,f)
+    let raw = if long { Vec.new<f32>() } else { finish_source(s,w,src,f.input) ?? [] }
+    let stream = Option<FinishCursor>.None
+    let d = DnaDesk { looped:nav.finish_cycle }
+    let bypass = nav.finish_bypass
     let undo = Vec.new<Finish>()
-    if !finish_refresh(mut d,raw.view_of(),f,false) { d.message = "Choose an available source." }
+    let ready = if long { finish_prepare(mut d,mut stream,w,f,bypass) } else { finish_refresh(mut d,raw.view_of(),f,bypass) }
+    if !ready { d.message = "Choose an available source." }
     let panel = export_plane(Kit.content(win),"Finish. Space plays, B bypasses, Escape returns.")
     defer Kit.detach(panel)
     defer Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
@@ -112,16 +121,47 @@ priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<ses
     let mode = text_id("kCFRunLoopDefaultMode")
     let watch = DeckWatch {}
     let deck = device.Transport.new()
-    defer deck.close()
+    d.playing = desk_resume(mut nav,mut deck,21)
+    if d.playing {
+        let parked = std.mem.replace(mut nav.finish_stream,Option<FinishCursor>.None)
+        if !ready || parked.is_some() != stream.is_some() { deck.close(); d.playing = false }
+        else {
+            d.pending = true
+            if parked is .Some(old) && stream is .Some(now) {
+                if old.desk.root == now.desk.root && std.json.encode(old.fx) == std.json.encode(now.fx) &&
+                    std.json.encode(old.desk.sheet) == std.json.encode(now.desk.sheet) &&
+                    std.json.encode(old.desk.timeline) == std.json.encode(now.desk.timeline) {
+                    stream = .Some(move old)
+                    d.pending = false
+                }
+            }
+        }
+    }
+    defer {
+        nav.finish_cycle = d.looped
+        nav.finish_bypass = bypass
+        desk_park(mut nav,mut deck,21)
+        if d.playing { nav.finish_stream = move stream }
+    }
     let dirty = true
     let width = -1.0
     let height = -1.0
     let start = f.clone()
+    let recovery = desk_draft("Finish","json",std.json.encode(f))
+    let sample_due = 0.0
     while Kit.visible(win) || Kit.minimized(win) {
+        if (d.held == 0) && Kit.uptime(clock) >= sample_due {
+            sample_due = Kit.uptime(clock)+0.25
+            if !desk_json(mut recovery,std.json.encode(f),Kit.uptime(clock)) {
+                d.message = "Recovery unavailable. Save this edit manually."
+                dirty = true
+            }
+        }
         let pool = Kit.pool()
         defer Kit.drain(pool)
         let l = geometry(win,false)
         let active = Kit.key_window(win)
+        desk_tick(mut nav,win,active,Kit.uptime(clock))
         if !active || width != l.w || height != l.h {
             if d.held >= 19 && d.held <= 28 { f = start.clone() }
             if width != l.w || height != l.h || d.held != 0 { dirty = true }
@@ -130,7 +170,12 @@ priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<ses
         if d.playing && active && d.pending && !deck.pending() {
             d.pending = false
             watch = DeckWatch {}
-            if !dna_submit(d,mut deck) { deck.close(); d.playing = false; d.message = "Preview unavailable." }
+            if !finish_play(mut stream,d,mut deck) { deck.close(); d.playing = false; d.message = "Preview unavailable." }
+        }
+        if d.playing && !d.pending && !finish_feed(mut stream,mut deck) {
+            deck.close()
+            d.playing = false
+            d.message = "Playback stopped. Check the source recordings."
         }
         if d.playing {
             let t = deck.progress()
@@ -139,7 +184,8 @@ priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<ses
             dirty = true
         }
         if dirty {
-            finish_draw(panel,l,f,d,bypass)
+            let total = if stream is .Some(cursor) { finish_total(cursor.desk.sheet.frames,cursor.fx) } else { 0u64 }
+            finish_draw(panel,l,f,d,bypass,total)
             Kit.update(app)
             dirty = false
             width = l.w
@@ -149,6 +195,7 @@ priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<ses
         let typ = Kit.event_type(e)
         if typ == 10 && (Kit.modifiers(e)&0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
         if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app,e); continue }
+        if desk_event(mut nav,win,e,d.held) { if nav.next != 0 { return true }; continue }
         let id = 0u64
         if typ == 10 {
             if !active || d.held != 0 { continue }
@@ -163,7 +210,8 @@ priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<ses
             if export_event(panel,e,typ,hit,d.held,4) is .Some(first) {
                 d.held = 0
                 dirty = true
-                d.message = drag_print(panel,first,"Finish",finish_wave(raw.view_of(),f))
+                d.message = if stream is .Some(cursor) { timeline_drag(panel,first,cursor.desk,false,.Some(f.clone())) }
+                    else { drag_print(panel,first,"Finish",finish_wave(raw.view_of(),f)) }
                 continue
             }
             if d.hover != hit {
@@ -195,6 +243,10 @@ priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<ses
         d.message = ""
         if id == 1 { return true }
         if id == 3 || id == 4 {
+            if id == 4 && stream is .Some(cursor) {
+                d.message = timeline_export(cursor.desk,false,false,.Some(f.clone()))
+                continue
+            }
             let result = if id == 3 { save_wav("Finish FX.json",std.json.encode(f)) } else {
                 let .Some(wave) = finish_wave(raw.view_of(),f) else { d.message = "Select a sound first."; continue }
                 save_wav("Finish.wav",wave.view_of())
@@ -206,7 +258,8 @@ priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<ses
             if d.playing { deck.close(); d.playing = false; d.pending = false }
             else {
                 watch = DeckWatch {}
-                d.playing = !d.pcm.is_empty() && dna_submit(d,mut deck)
+                desk_stop(mut nav)
+                d.playing = !d.pcm.is_empty() && finish_play(mut stream,d,mut deck)
                 if !d.playing { d.message = "Preview unavailable." }
             }
             continue
@@ -228,13 +281,19 @@ priv fn finish_window(app: Id,win: Id,s: Studio,mut w: Workspace,src: Option<ses
         else if id == 29 { f.level = (f.level+1)%4 }
         else if id == 51 || id == 52 { f.knobs[d.focus] = std.num.clamp(f.knobs[d.focus]+(if id == 51 { -0.01 } else { 0.01 }),0.0,1.0) }
         let dry = id == 5 && bypass
-        if f.input != start.input || raw.is_empty() {
+        if finish_long(w,f) {
+            let changed = stream.is_none()
+            if !finish_prepare(mut d,mut stream,w,f,dry) { f = start.clone(); d.message = "Cannot render these cues."; continue }
+            if changed { deck.close(); d.cursor = 0 }
+            raw.clear()
+        } else if f.input != start.input || raw.is_empty() {
             let .Some(samples) = finish_source(s,w,src,f.input) else {
                 f = start.clone()
                 d.message = "Open that tool and create a sound first. Source selections can be up to one minute."
                 continue
             }
             if !finish_refresh(mut d,samples.view_of(),f,dry) { f = start.clone(); d.message = "Cannot render that sound."; continue }
+            if stream.is_some() { deck.close(); stream = .None; d.cursor = 0 }
             raw = move samples
         } else if !finish_refresh(mut d,raw.view_of(),f,dry) { f = start.clone(); d.message = "Render failed."; continue }
         bypass = dry

@@ -37,6 +37,7 @@ priv fn lab_message(mut q: Lab, mut keys: device.Keyboard, e: device.MidiEvent, 
         if map_cc(mut q.p, if q.learn { q.select } else { 128 }, e.a, e.b) {
             q.learn = false
             q.frozen = .None
+            lab_changed(mut q)
             keys.patch(voice_patch(q.p.draft))
             return true
         }
@@ -73,30 +74,61 @@ priv fn lab_name(win: Id, field: Id, mut q: Lab, cancel: bool) needs { Kit } {
     q.editing = false
 }
 
-priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut last: ShapeMemory, mut desks: Desks, entry: u64 = 0) -> bool
+priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut last: ShapeMemory, mut desks: Desks, mut nav: DeskNav, source_backed: bool = false) -> bool
     needs { Kit, std.sys.Fs, std.sys.Env, device.Output, picture.Reader, picture.Media, picture.GuideMedia, std.Unsafe }
 {
     let p = patch(9)
     if load_patch(last.patch_json) is .Some(prior) { p = move prior } else { p.draft.residual = residual }
-    let .Some(q) = lab_model(s, move p) else {
+    let .Some(q) = lab_model(s, move p, source_backed) else {
         if Kit.object_init(Kit.alloc(Kit.alert_class())) is .Some(alert) {
             defer Kit.release(alert)
             Kit.alert_message(alert, text_id("Trim the source to 60 seconds or less to open Shape."))
             let _ = Kit.save_modal(alert)
         }
+        desk_advance(mut nav)
         return true
     }
     restore_lab(mut q, mut last, "${s.byte_version()} ${std.json.encode(s.state())}")
     q.desks = std.mem.replace(mut desks, Desks {})
+    q.nav = std.mem.replace(mut nav,DeskNav {})
     defer {
+        nav = std.mem.replace(mut q.nav,DeskNav {})
         if q.desks.performance.armed { perform_end(mut q.desks.performance, device.midi_stamp()) }
         park_lab(mut last, mut q)
         desks = std.mem.replace(mut q.desks, Desks {})
     }
     defer q.deck.close()
-    // A tool opened from the instrument returns directly to the instrument.
-    // Only a Shape entry owns the panel and the nested desk loop below.
-    if entry != 0 { return open_desk(app, win, mut q, entry) }
+    while local_tool(q.nav.current) {
+        let entry = lab_target(q.nav.current)
+        if entry == 0 {
+            if !shape_events(app,win,s,mut q) { return false }
+        } else if !open_desk(app, win, mut q, entry) { return false }
+        if q.desks.project_ai {
+            if !q.nav.external { return true }
+            q.desks.project_ai = false
+            q.nav.next = 23
+        }
+        desk_advance(mut q.nav)
+        let _ = Kit.responder(win,.None)
+    }
+    true
+}
+
+priv fn shape_events(app: Id, win: Id, s: session.Source,mut q: Lab) -> bool
+    needs { Kit,std.sys.Fs,std.sys.Env,device.Output }
+{
+    q.held = 0
+    q.hover = 0
+    if desk_resume(mut q.nav,mut q.deck,7) { q.mode = q.nav.shape_mode }
+    defer {
+        q.nav.shape_mode = q.mode
+        desk_park(mut q.nav,mut q.deck,7)
+        release_typing(mut q,device.midi_stamp())
+        if q.desks.performance.armed { perform_end(mut q.desks.performance,device.midi_stamp()) }
+        q.playing = false
+        q.learn = false
+        q.midi = false
+    }
     let panel = export_plane(Kit.content(win), "Shape. Space auditions B. 1 plays A, 3 plays the difference. Tab selects a control. Arrows adjust. Brackets choose a model. 4 to 6 select presets. 7 to 9 browse Core, Foley and Studio. Command 1 through 6 open Cues, Rack, Mix, Inspect, Director and Arrange. Slash opens shortcuts.")
     defer Kit.detach(panel)
     let field = name_field(Kit.content(win))
@@ -116,12 +148,22 @@ priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut la
     let refresh = 0.0
     let repaint = 0.0
     let focus = false
+    let recovery = desk_draft("Shape","json",std.json.encode(q.p))
+    let sample_due = 0.0
     while Kit.visible(win) || Kit.minimized(win) {
+        if (q.held == 0) && Kit.uptime(clock) >= sample_due {
+            sample_due = Kit.uptime(clock)+0.25
+            if !desk_json(mut recovery,std.json.encode(q.p),Kit.uptime(clock)) {
+                q.message = "Recovery unavailable. Save this edit manually."
+                dirty = true
+            }
+        }
         let pool = Kit.pool()
         defer Kit.drain(pool)
         let now = Kit.uptime(clock)
         let l = geometry(win, false)
         let active = Kit.key_window(win)
+        desk_tick(mut q.nav,win,active,now)
         if active && !focus { q.monitor_after = device.midi_stamp() }
         if !active && focus {
             perform_blur(mut q, device.midi_stamp())
@@ -139,9 +181,14 @@ priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut la
             if (!active && !clock_capture(q)) || q.editing { midi.discard() }
             else if lab_receive(mut q, mut keys, mut midi, active) { dirty = true }
         }
+        if active && q.preview_changed && q.held == 0 && q.deck.active() && !q.deck.pending() {
+            watch = DeckWatch {}
+            lab_submit(mut q)
+            dirty = true
+        }
         if q.deck.active() {
             let t = q.deck.progress()
-            q.listen.progress = t.position.to_f64() / std.num.max(1u64, t.length).to_f64()
+            if !q.deck.pending() { q.listen.progress = t.position.to_f64() / std.num.max(1u64, t.length).to_f64() }
             if !active || deck_done(mut watch, t, now) {
                 q.deck.close()
                 if active && (t.position < t.length || t.error != 0) { q.message = "Audio device stopped" }
@@ -181,6 +228,7 @@ priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut la
             dirty = true
         }
         let id = 0u64
+        if desk_event(mut q.nav,win,e,q.held) { if q.nav.next != 0 { return true }; continue }
         if typ == 10 || typ == 11 {
             let code = Kit.key(e)
             let offset = key_offset(code)
@@ -193,7 +241,7 @@ priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut la
                 }
                 continue
             }
-            if typ == 11 || q.held != 0 { continue }
+            if typ == 11 || (q.held != 0 && code != 53) { continue }
             id = shape_key(q, code, Kit.modifiers(e))
             if Kit.repeat_key(e) && id != 31 && id != 32 && (id < 73 || id > 80) { continue }
         } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
@@ -280,7 +328,12 @@ priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut la
         if q.desks.performance.armed && (id < 7 || id == 15 || id == 16 || id == 22 || id == 28 || id == 29 || (id >= 84 && id <= 88)) {
             perform_end(mut q.desks.performance, device.midi_stamp())
         }
-        if id >= 7 && id <= 9 { watch = DeckWatch {}; lab_listen(mut q, id); continue }
+        if id == 96 {
+            q.nav.shape_cycle = !q.nav.shape_cycle
+            if q.mode != 92 { q.deck.repeat(q.nav.shape_cycle) }
+            continue
+        }
+        if id >= 7 && id <= 9 { desk_stop(mut q.nav); watch = DeckWatch {}; lab_listen(mut q, id); continue }
         if id >= 81 && id < 84 {
             q.bank = id - 81
             continue
@@ -292,10 +345,14 @@ priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut la
             q.held = 0
             continue
         }
-        if id < 7 || (id >= 84 && id <= 88) || id == 15 || id == 16 || id == 22 || id == 27 || id == 33 || id == 34 || (id >= 70 && id <= 72) || id >= 100 {
-            q.deck.close()
+        if id == 15 || (id >= 84 && id <= 88) || id == 94 || id == 95 {
+            q.nav.next = lab_tool(id)
+            return true
+        }
+        if id < 7 || id == 16 || id == 22 || id == 27 || id == 33 || id == 34 || (id >= 70 && id <= 72) || id >= 100 {
             keys.panic()
         }
+        if id == 27 { desk_stop(mut q.nav); q.deck.close(); q.preview_changed = false }
         if id == 2 || id == 16 { lab_export(mut q, id == 16) }
         else if id == 3 { lab_save(mut q, s) }
         else if id == 4 { lab_revert(mut q) }
@@ -306,18 +363,7 @@ priv fn shape_window(app: Id, win: Id, s: session.Source, residual: bool, mut la
                 q.frozen = shape_wav(q.input.view_of(), q.p, .Draft)
                 q.message = if q.frozen.is_some() { "Frozen. Export and unmatched B now use cached audio." } else { "Render unavailable" }
             }
-        } else if id == 10 { q.matched = !q.matched }
-        else if id == 15 || (id >= 84 && id <= 88) {
-            midi.close()
-            q.midi = false
-            q.learn = false
-            keys.close()
-            q.playing = false
-            if !open_desk(app, win, mut q, id) { return false }
-            if q.desks.project_ai { return true }
-            q.hover = 0
-            q.held = 0
-        }
+        } else if id == 10 { q.matched = !q.matched; lab_changed(mut q) }
         else if id == 20 { q.paint = !q.paint }
         else if id == 22 || id == 29 {
             q.editing = true

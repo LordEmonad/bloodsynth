@@ -4,6 +4,10 @@ The same picker appears on **⌘5** for layer edits and **⌘0** for [project di
 
 Director starts in Local mode. You can ask a model for a sound design, a revision or a critique. Bloodsynth renders and measures each take on your Mac. A model can suggest changes to editable layers. You decide whether to keep the result.
 
+In the cue editor, a new model design can last up to 12 seconds, with up to 16 layers of six seconds each. The combined length including overlaps must fit 48 seconds. For an otherwise valid new design over budget, Director shortens long layers locally, keeping the last ending and contact times. The review explains when this happens. Existing edits and locks keep their normal protections. Project Director uses a separate set of [project operations](Director-operations.md).
+
+For local scenes with a specified contact, duration, protected layers or a span over 12 seconds, Director can instead send the numbered draft for control edits. This keeps the original clock, including the strike 12 seconds into an 18-second cathedral storm. Additional refinement passes use local rendering and measurements.
+
 ## Use your Fortytwo credits
 
 1. Open Bloodsynth and press **⌘5**. Click **AI models** near the lower right and choose **Fortytwo**.

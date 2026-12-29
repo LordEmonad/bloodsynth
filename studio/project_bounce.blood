@@ -88,6 +88,8 @@ priv fn project_sound(root: str, label: str, source: session.Source, memory: Sha
 }
 
 priv fn project_outputs(mut doc: LoadedStudio, root: str) -> bool needs { std.sys.Fs } {
+    let cue_frames = if doc.work.desks.session_cues is .Some(d) { d.sheet.frames } else { 0u64 }
+    let notes = ""
     let gesture = render_take(doc.s) ?? return false
     if !shot_save_file("$root/Gesture.wav",gesture.view_of()) { return false }
     let field = session.Source.take(move gesture) ?? return false
@@ -101,12 +103,19 @@ priv fn project_outputs(mut doc: LoadedStudio, root: str) -> bool needs { std.sy
         if !shot_save_file("$root/Sound DNA.wav",wave.view_of()) { return false }
     }
     if doc.work.finish is .Some(fx) {
-        let src = finish_source(doc.s,doc.work,doc.audio,fx.input) ?? return false
-        let pcm = finish_render(src.view_of(),fx) ?? return false
-        if !dir_audio(root,"Finish.wav",pcm) { return false }
-        let r = audio.measure_lufs(pcm.view_of(),48000)
-        let report = "Bloodsynth Finish\nIntegrated loudness  ${short_number(r.integrated_lufs.to_f64())} LUFS\nTrue peak  ${short_number(r.true_peak_dbtp.to_f64())} dBTP\nClipped samples  ${r.clipped_samples}\n"
-        if !dir_write(root,"Finish levels.txt",report) { return false }
+        if fx.input == 4 && cue_frames > 2880000 {
+            let .Some(c) = doc.work.desks.session_cues else { return false }
+            let r = finish_timeline(c,fx,"$root/Finish.wav") ?? return false
+            let report = "Bloodsynth Finish\nIntegrated loudness  ${short_number(r.lufs)} LUFS\nTrue peak  ${short_number(r.dbtp)} dBTP\nClipped samples  ${r.clipped}\n"
+            if !dir_write(root,"Finish levels.txt",report) || !dir_write(root,"Finish levels.json",std.json.encode_pretty(r)) { return false }
+        } else {
+            let src = finish_source(doc.s,doc.work,doc.audio,fx.input) ?? return false
+            let pcm = finish_render(src.view_of(),fx) ?? return false
+            if !dir_audio(root,"Finish.wav",pcm) { return false }
+            let r = audio.measure_lufs(pcm.view_of(),48000)
+            let report = "Bloodsynth Finish\nIntegrated loudness  ${short_number(r.integrated_lufs.to_f64())} LUFS\nTrue peak  ${short_number(r.true_peak_dbtp.to_f64())} dBTP\nClipped samples  ${r.clipped_samples}\n"
+            if !dir_write(root,"Finish levels.txt",report) { return false }
+        }
     }
     let desks = std.mem.replace(mut doc.work.desks,Desks {})
     if desks.forge is .Some(f) {
@@ -122,9 +131,14 @@ priv fn project_outputs(mut doc: LoadedStudio, root: str) -> bool needs { std.sy
         if rack_midi(r) is .Some(midi) { if !shot_save_file("$root/Rack.mid",midi.view_of()) { return false } }
     }
     if desks.session_cues is .Some(c) {
-        let wav = cue_wav(c) ?? return false
-        if !shot_save_file("$root/Cues.wav",wav.view_of()) || !export_shot(c.sheet,c.root,"$root/Bloodshot") { return false }
-        let _ = game_export(c.sheet,c.root,"$root/Game",c.layout) ?? return false
+        let _ = timeline_write(c,TimelinePrint { frames:c.sheet.frames },"$root/Cues.wav") ?? return false
+        if !export_tracks(c.sheet,c.root,"$root/Bloodshot",c.timeline) { return false }
+        let long = for cue in c.sheet.cues { if cue.length > SPOT_DIRECT { break true } } else { false }
+        if long || cue_frames > SPOT_BUFFER {
+            notes.push("Game and multichannel exports require a sheet up to 120 s and clips up to 30 s. Cues.wav and the Bloodshot layers preserve the entire timeline.\n")
+        } else {
+            let _ = game_tracks(c.sheet,c.root,"$root/Game",c.layout,c.timeline) ?? return false
+        }
     }
     if desks.direction is .Some(room) {
         for j in 0..room.takes.len() {
@@ -134,12 +148,17 @@ priv fn project_outputs(mut doc: LoadedStudio, root: str) -> bool needs { std.sy
     let mix = std.mem.replace(mut desks.session_mix,Option<MixDesk>.None)
     if mix is .Some(saved) {
         let d = move saved
-        let p = load_patch(doc.work.field.patch_json) ?? patch(9)
-        let q = lab_model(field,move p) ?? return false
-        q.desks = move desks
-        let which = d.source
-        if !desk_route(mut d,mut q,which) || !mixdesk_render(mut d) || !dir_audio(root,"Mix.wav",d.print) { return false }
+        if d.source == 1 && d.frozen_fx.is_empty() && cue_frames > SPOT_BUFFER {
+            notes.push("Mix was linked to Cues beyond its 120 s input capacity. Use the full-length Cues.wav. Mix bus effects were not applied.\n")
+        } else {
+            let p = load_patch(doc.work.field.patch_json) ?? patch(9)
+            let q = lab_model(field,move p) ?? return false
+            q.desks = move desks
+            let which = d.source
+            if !desk_route(mut d,mut q,which) || !mixdesk_render(mut d) || !dir_audio(root,"Mix.wav",d.print) { return false }
+        }
     }
+    if !notes.is_empty() && !dir_write(root,"Long timeline.txt",notes) { return false }
     true
 }
 

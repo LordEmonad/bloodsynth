@@ -1,0 +1,159 @@
+/// A family bank contains local targets, pins and pair fingerprints.
+/// No filenames, comments, account state or source audio.
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct FamilyTaste {
+    family: str
+    profile: TasteProfile = TasteProfile {}
+    seen: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TasteBank {
+    format: str
+    families: Vec<FamilyTaste>
+}
+
+@derive(std.Json)
+priv struct BankInspect {
+    family: str
+    profile: TasteProfile
+}
+
+priv fn bank_new() -> TasteBank {
+    let families = Vec.new<FamilyTaste>()
+    for family in PANEL_FAMILIES { families.push(FamilyTaste { family:family.clone() }) }
+    TasteBank { format:"Bloodsynth/FamilyTaste/1",families:move families }
+}
+
+priv fn bank_valid(bank: TasteBank) -> bool {
+    if bank.format != "Bloodsynth/FamilyTaste/1" || bank.families.len() != 5 { return false }
+    let seen = Set.new<str>()
+    for i in 0..5 {
+        let row = bank.families[i]
+        if row.family != PANEL_FAMILIES[i] || !taste_valid(row.profile) || row.seen.len() > 1024 ||
+            row.profile.votes != row.seen.len() { return false }
+        for hash in row.seen { if !panel_hex(hash) || !seen.insert(hash.clone()) { return false } }
+    }
+    true
+}
+
+priv fn bank_load(path: str) -> Option<TasteBank> needs { std.sys.Fs } {
+    if !panel_path(path) { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,524288) ?? return .None
+    let bank = std.json.decode<TasteBank>(bytes.to_str() ?? return .None) ?? return .None
+    if !bank_valid(bank) { return .None }
+    .Some(move bank)
+}
+
+pub fn family_profile(path: str,family: str) -> Option<TasteProfile> needs { std.sys.Fs } {
+    let i = panel_index(family) ?? return .None
+    let bank = bank_load(path) ?? return .None
+    let p = bank.families[i].profile
+    if !taste_any(p) { return .None }
+    .Some(p)
+}
+
+priv fn bank_inspect(bank: TasteBank) -> str {
+    let output = Vec.new<BankInspect>()
+    for row in bank.families { output.push(BankInspect { family:row.family.clone(),profile:row.profile }) }
+    std.json.encode_pretty(output)
+}
+
+// Refuse an existing sibling that changed during a training run.
+priv fn bank_publish(path: str,prior: Option<TasteBank>,bank: TasteBank) -> bool needs { std.sys.Fs } {
+    if !panel_path(path) || !bank_valid(bank) { return false }
+    let bytes = std.bytes.of_str(std.json.encode(bank))
+    if bytes.len() > 524288 { return false }
+    let .Some(old) = prior else { return shot_save_file(path,bytes.view_of()) }
+    let info = std.sys.Fs.lstat(path) ?? return false
+    if info.kind != .File { return false }
+    let current = bank_load(path) ?? return false
+    if std.json.encode(current) != std.json.encode(old) { return false }
+    let file = std.sys.AtomicFile.create(path,384u32) ?? return false
+    if (try file.write_all(bytes.view_of())).is_err() || (try std.sys.Fs.lstat(path)).ok() != .Some(info) {
+        std.sys.AtomicFile.abort(move file)
+        return false
+    }
+    (try std.sys.AtomicFile.commit_durable(move file,.Stable)).is_ok()
+}
+
+priv fn bank_axis(reason: str) -> u32 {
+    for i in 0..5 {
+        if reason == taste_axis(i) { return 1u32 << i.to_u32() }
+    }
+    31u32
+}
+
+// A specific reason is an instruction to learn only that dimension.
+// Preserve the user's explicit pins and every other family's targets.
+priv fn bank_learn(mut row: FamilyTaste,result: PanelResult,hash: str) -> bool {
+    if result.winner == "tie" || row.seen.contains(hash) || row.seen.len() >= 1024 { return false }
+    let profile = row.profile
+    let allowed = bank_axis(result.reason)
+    let a = result.baseline.clone()
+    let b = result.candidate.clone()
+    if allowed & 1 == 0 { a.weight = b.weight }
+    if allowed & 2 == 0 { a.brightness = b.brightness }
+    if allowed & 4 == 0 { a.width = b.width }
+    if allowed & 8 == 0 { a.punch = b.punch }
+    if allowed & 16 == 0 { a.tail = b.tail }
+    let next = taste_learn(profile,a,b,result.winner == "candidate") ?? return false
+    row.profile = next
+    row.seen.push(hash.clone())
+    true
+}
+
+priv fn bank_train(mut bank: TasteBank,root: str) -> Option<u64> needs { std.sys.Fs } {
+    let key = panel_key(root) ?? return .None
+    if key.practice { return .None }
+    let report = panel_review(root,key) ?? return .None
+    bank_apply(mut bank,key,report)
+}
+
+priv fn bank_apply(mut bank: TasteBank,key: PanelKey,report: PanelReport) -> Option<u64> {
+    if key.practice || report.results.len() != key.pairs.len() { return .None }
+    let count = 0u64
+    for j in 0..report.results.len() {
+        let result = report.results[j]
+        let index = panel_index(result.family) ?? return .None
+        let hash = panel_fingerprint(key.pairs[j])
+        let duplicate = for row in bank.families { if row.seen.contains(hash) { break true } } else { false }
+        if !duplicate && bank_learn(mut bank.families[index],result,hash) { count += 1 }
+    }
+    .Some(count)
+}
+
+priv fn bank_command(args: [str]) -> Option<str> needs { std.sys.Fs } {
+    if args.len < 3 { return .None }
+    let op = args[1]
+    let path = args[2]
+    if !panel_path(path) { return .None }
+    if op == "export" && args.len == 5 {
+        let p = family_profile(path,args[3]) ?? return .None
+        let export = TasteFile { format:"Bloodsynth/Taste/1",profile:p }
+        if !panel_path(args[4]) || !shot_save_file(args[4],std.bytes.of_str(std.json.encode_pretty(export)).view_of()) { return .None }
+        return .Some(std.json.encode_pretty(p))
+    }
+    let prior: Option<TasteBank> = if std.sys.Fs.exists(path) ?? return .None { .Some(bank_load(path) ?? return .None) } else { Option<TasteBank>.None }
+    if op == "inspect" && args.len == 3 { return .Some(bank_inspect(prior ?? return .None)) }
+    let bank = if prior is .Some(old) { old.clone() } else { bank_new() }
+    if op == "train" && args.len == 4 {
+        let learned = bank_train(mut bank,args[3]) ?? return .None
+        if learned == 0 { return .Some("No change. Ties, existing pairs, pinned controls and small differences teach no new targets.") }
+    } else {
+        if args.len < 4 { return .None }
+        let index = panel_index(args[3]) ?? return .None
+        if op == "set" && args.len == 6 {
+            let value = std.num.parse_f64(args[5]) ?? return .None
+            bank.families[index].profile = taste_adjust(bank.families[index].profile,args[4],value) ?? return .None
+        } else if op == "clear" && args.len == 4 && prior.is_some() {
+            bank.families[index] = FamilyTaste { family:args[3].clone() }
+        } else { return .None }
+    }
+    if !bank_publish(path,prior,bank) { return .None }
+    .Some(bank_inspect(bank))
+}

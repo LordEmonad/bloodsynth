@@ -51,7 +51,7 @@ The same configured endpoint supports two request formats. Choose the editor for
 - The brief as written, up to 3,000 bytes. Leave names, secrets and paths out of your brief.
 - A stereo 48 kHz PCM16 WAV excerpt encoded as base64. Short prints are sent in full. Longer prints use six seconds starting two seconds before the largest sample peak, shifted to fit. Peaks above unity are attenuated for the excerpt and the scale factor travels with it.
 - Measurements of the full render and the excerpt position. The model may miss events outside the excerpt.
-- In the cue editor, an existing sheet supplies up to 64 numbered layers with sound type, timing, numeric controls and lock state. Cue IDs and recording filenames are excluded. New designs use a seed render with no layer list. Plain WAV criticism sends an empty list.
+- In the cue editor, an existing sheet supplies up to 64 numbered layers with sound type, timing, numeric controls and lock state. Cue IDs and recording filenames are excluded. Free creation uses a seed render with no layer list. A timed, protected or long local scene can instead supply its numbered draft for refinement. Plain WAV criticism sends an empty list.
 
 The audio may contain recognizable voices, linked recordings or other private material. Only send material you can share. The client requests `store: false`. Review your provider's own retention terms. The model's note may appear in the local review file.
 
@@ -71,7 +71,8 @@ Return one assistant choice with `finish_reason` set to `stop`. Its `message.con
 
 - **Listen** returns only `ticket` and `analysis`. Keep the listening note short, at most 1,200 bytes. No edit is applied.
 - **Edit or refine** accepts up to eight distinct unlocked one-based layers. An empty edit list is allowed. Absolute controls are `pitch`, `color` and `force` in 0–1, `pan` in −1–1, and `gain_db` in −96–0 with a maximum 6 dB boost. Every change must be valid for the entire batch to apply. Edits preserve source links, timing and identity.
-- **Create** replaces `edits` with `frames` (12,000–576,000) and `layers` (1–16). Each layer requires an exact synthesizer `sound` from the supplied list, `offset` within the sheet and `length` of 128–288,000 frames. Optional controls use the ranges above with gain limited to −60–0 dB. Total layer length is capped at 2,304,000 frames. The Riser ends at its offset. Only the 53 synthetic sources are allowed.
+- **Create** replaces `edits` with `frames` (12,000–576,000) and `layers` (1–16). Each layer requires an exact synthesizer `sound` from the supplied list, `offset` within the sheet and `length` of 128–288,000 frames. Optional controls use the ranges above with gain limited to −60–0 dB. Total layer length is capped at 2,304,000 frames. The Riser ends at its offset. Only the 66 synthetic sources are allowed.
+- Both creation and editing support optional `distance_m` from 1 to 200, plus `room` and `obstruction` from 0 to 1. An existing linked hybrid also accepts `blend` from 0 to 1.
 
 The model cannot supply file links, call tools or run code. Listening notes are suggestions. Audition the resulting take and compare it with the original before accepting a change.
 

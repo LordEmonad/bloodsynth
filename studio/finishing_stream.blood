@@ -1,0 +1,140 @@
+/// The source and the ten controls share an absolute 48 kHz clock.
+namespace studio
+
+priv fn timeline_take(d: CueDesk,route: TimelinePrint,at: u64,count: u64,
+    mut pages: TimelinePages,mut memory: FinishMemory) -> Option<Vec<f32>> needs { std.sys.Fs }
+{
+    if route.finish is .Some(f) { return finish_take(d,f,at,count,mut pages,mut memory) }
+    timeline_segment(d,route.start+at,count,route.only,mut pages)
+}
+
+priv fn finish_take(d: CueDesk,f: Finish,at: u64,count: u64,mut pages: TimelinePages,mut memory: FinishMemory)
+    -> Option<Vec<f32>> needs { std.sys.Fs }
+{
+    let n = d.sheet.frames
+    let total = finish_total(n,f)
+    if at >= total || count == 0 || count > total-at || count > 2880000 { return .None }
+    let pad = if f.knobs[6] > 0.0 && at < n && !finish_dry(f) { 4800u64 } else { 0u64 }
+    let origin = std.num.min(n,at-std.num.min(at,pad))
+    let end = std.num.min(n,at+count+pad)
+    let pcm = if end > origin { timeline_segment(d,origin,end-origin,.None,mut pages) ?? return .None }
+        else { Vec.new<f32>() }
+    finish_block(pcm.view_of(),f,origin,n,at,count,mut memory)
+}
+
+priv fn finish_timeline(d: CueDesk,f: Finish,path: str,replace: bool = false) -> Option<TimelineProof> needs { std.sys.Fs } {
+    let frames = finish_total(d.sheet.frames,f)
+    if frames == 0 || !spot_valid(d.sheet) { return .None }
+    let route = TimelinePrint { frames,finish:.Some(f.clone()),meter:true,ceiling:-1.5,replace }
+    if f.level != 0 { return timeline_delivery(d,path,finish_target(f.level).to_f64(),route) }
+    // With target off, report peaks without changing the gain.
+    route.ceiling = 1.0
+    let result = timeline_write(d,route,path) ?? return .None
+    let (lufs,dbtp) = timeline_levels(result.meter)
+    .Some(TimelineProof { frames,target:0.0,ceiling:0.0,before_lufs:lufs,before_dbtp:dbtp,
+        gain_db:0.0,lufs,dbtp,clipped:result.meter.clipped,peak_limited:false })
+}
+
+pub fn spot_finish(sheet: FoleySheet,root: str,preset: str,path: str) -> Option<str> needs { std.sys.Fs } {
+    if !spot_valid(sheet) { return .None }
+    let f = finish_read(preset) ?? return .None
+    let d = CueDesk { sheet:sheet.clone(),root:root.clone() }
+    let result = finish_timeline(d,f,path) ?? return .None
+    .Some(std.json.encode_pretty(result))
+}
+
+priv struct FinishCursor {
+    desk: CueDesk
+    fx: Finish
+    pages: TimelinePages = TimelinePages {}
+    memory: FinishMemory = FinishMemory {}
+    next: u64 = 0
+}
+
+priv fn finish_cursor(d: CueDesk,f: Finish) -> FinishCursor {
+    let desk = CueDesk { sheet:d.sheet.clone(),root:d.root.clone(),timeline:d.timeline.clone() }
+    FinishCursor { desk:move desk,fx:f.clone() }
+}
+
+priv fn finish_span(mut stream: FinishCursor,at: u64,count: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if at != stream.next {
+        stream.memory = FinishMemory {}
+        let pre = std.num.min(96000u64,at)
+        if pre > 0 {
+            let _ = finish_take(stream.desk,stream.fx,at-pre,pre,mut stream.pages,mut stream.memory) ?? return .None
+        }
+    }
+    let pcm = finish_take(stream.desk,stream.fx,at,count,mut stream.pages,mut stream.memory) ?? return .None
+    stream.next = at+count
+    .Some(move pcm)
+}
+
+priv fn finish_excerpt(d: CueDesk,f: Finish,start: u64,count: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if !spot_valid(d.sheet) || !timeline_valid(d.sheet,d.timeline) || start >= finish_total(d.sheet.frames,f) { return .None }
+    let stream = finish_cursor(d,f)
+    finish_span(mut stream,start,count)
+}
+
+priv fn finish_monitor(mut pcm: Vec<f32>) {
+    for j in 0..(pcm.len()/2) {
+        let top = std.num.max(1.0f32,std.num.max(pcm[2*j].abs(),pcm[2*j+1].abs()))
+        let gain = 0.25f32/top
+        pcm[2*j] *= gain
+        pcm[2*j+1] *= gain
+    }
+}
+
+priv fn finish_pump(mut stream: FinishCursor,mut deck: device.Transport) -> bool needs { device.Output,std.sys.Fs } {
+    if !deck.window_needed() { return true }
+    let start = deck.window_offset()
+    let n = finish_total(stream.desk.sheet.frames,stream.fx)
+    let pcm = finish_span(mut stream,start,timeline_chunk(n,start)) ?? return false
+    finish_monitor(mut pcm)
+    deck.enqueue_window(pcm.view_of(),start)
+}
+
+priv fn finish_long(w: Workspace,f: Finish) -> bool {
+    if f.input == 4 && w.desks.session_cues is .Some(d) { return d.sheet.frames > 2880000 }
+    false
+}
+
+priv fn finish_prepare(mut d: DnaDesk,mut stream: Option<FinishCursor>,w: Workspace,f: Finish,dry: bool)
+    -> bool needs { std.sys.Fs }
+{
+    let .Some(c) = w.desks.session_cues else { return false }
+    let fx = if dry { Finish {} } else { f.clone() }
+    let cursor = finish_cursor(c,fx)
+    let samples = finish_span(mut cursor,0,TIMELINE_PAGE) ?? return false
+    d.pcm = move samples
+    dna_trace(mut d)
+    d.pending = d.playing
+    stream = .Some(move cursor)
+    true
+}
+
+priv fn finish_play(mut stream: Option<FinishCursor>,d: DnaDesk,mut deck: device.Transport)
+    -> bool needs { device.Output,std.sys.Fs }
+{
+    let prior = std.mem.replace(mut stream,Option<FinishCursor>.None)
+    let .Some(cursor) = move prior else { return dna_submit(d,mut deck) }
+    let n = finish_total(cursor.desk.sheet.frames,cursor.fx)
+    let pos = if deck.active() { deck.progress().position } else { 0u64 }
+    let offset = if pos < n { pos } else { 0u64 }
+    let pcm = if offset == 0 && cursor.next == TIMELINE_PAGE { d.pcm.clone() }
+        else { finish_span(mut cursor,offset,timeline_chunk(n,offset)) ?? [] }
+    stream = .Some(move cursor)
+    if pcm.is_empty() { return false }
+    finish_monitor(mut pcm)
+    deck.play_window(pcm.view_of(),n,offset,device.WindowMode { cycle:d.looped,restart:offset == 0 })
+}
+
+priv fn finish_feed(mut stream: Option<FinishCursor>,mut deck: device.Transport)
+    -> bool needs { device.Output,std.sys.Fs }
+{
+    if !deck.window_needed() { return true }
+    let prior = std.mem.replace(mut stream,Option<FinishCursor>.None)
+    let .Some(cursor) = move prior else { return false }
+    let ok = finish_pump(mut cursor,mut deck)
+    stream = .Some(move cursor)
+    ok
+}

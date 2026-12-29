@@ -1,0 +1,186 @@
+namespace studio
+
+priv fn timeline_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
+    cue_panel(app,win,mut q,true)
+}
+
+priv fn timeline_key(code: u16, shift: bool, cmd: bool) -> u64 {
+    if cmd && code == 1 { return 3 }
+    if cmd && code == 14 { return 78 }
+    if cmd && code == 2 { return 14 }
+    match code {
+        53 => 1
+        31 => 2
+        14 => if shift { 45 } else { 4 }
+        49 | 36 => 5
+        37 => 6
+        0 => if cmd { 26 } else { 8 }
+        51 => 9
+        33 => 10
+        30 => 11
+        123 => 12
+        124 => 13
+        6 => if shift { 18 } else { 15 }
+        126 => 16
+        125 => 17
+        13 => 19
+        18 => 20
+        19 => 21
+        20 => 22
+        5 => 27
+        24 => 28
+        27 => 29
+        46 => 70
+        1 => 71
+        16 => 72
+        3 => 73
+        9 => 74
+        4 => 75
+        38 => 76
+        17 => 77
+        _ => 0
+    }
+}
+
+priv fn timeline_events(app: Id, win: Id, mut d: CueDesk, mut deck: device.Transport,mut t: TimelineView,mut nav: DeskNav) -> bool
+    needs { Kit, std.sys.Fs, device.Output }
+{
+    let panel = export_plane(Kit.content(win), "Timeline. Space plays. L loops. Drag the ruler to audition a range. M mutes. S solos. Arrows move or select clips. 1, 2 and 3 edit gain, pan and spectrum. Escape returns.")
+    defer Kit.detach(panel)
+    let head = plane(panel,"")
+    let counter = plane(panel,"")
+    defer { let _ = timeline_autosave(mut d, 0.0, true) }
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let width = -1.0
+    let height = -1.0
+    let dirty = true
+    let watch = DeckWatch {}
+    d.message = ""
+    d.held = 0
+    d.hover = 0
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win, false)
+        let active = Kit.key_window(win)
+        desk_tick(mut nav,win,active,Kit.uptime(clock))
+        if !timeline_autosave(mut d, Kit.uptime(clock), false) { dirty = true }
+        if (!active && (d.held != 0 || deck.active())) || l.w != width || l.h != height {
+            if d.held != 0 { timeline_release(mut t, mut d, false) }
+            if !active { cue_stop(mut t,mut deck) }
+            dirty = true
+        }
+        if t.refresh {
+            timeline_refresh(mut t, d)
+            t.refresh = false
+            dirty = true
+        }
+        let page = d.head / TIMELINE_PAGE
+        if cue_progress(mut t,mut d,mut deck,mut watch,active,Kit.uptime(clock)) { dirty = true }
+        if page != d.head / TIMELINE_PAGE { t.refresh = true }
+        if dirty {
+            timeline_paint(panel, l, t, d)
+            Kit.hidden(head,!t.playing)
+            Kit.hidden(counter,!t.playing)
+            width = l.w
+            height = l.h
+        }
+        if t.playing { timeline_cursor(head,counter,l,d,dirty,t) }
+        if dirty || t.playing { Kit.update(app); dirty = false }
+        let delay = if deck.active() { 0.016 } else { 0.1 }
+        let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), delay), mode, true) else { continue }
+        let typ = Kit.event_type(e)
+        let cmd = (Kit.modifiers(e) & 0x100000) != 0
+        let shift = (Kit.modifiers(e) & 0x20000) != 0
+        if typ == 10 && cmd && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if desk_event(mut nav,win,e,d.held) { if nav.next != 0 { return true }; continue }
+        let id = 0u64
+        if typ == 10 {
+            if Kit.key(e) == 53 && !Kit.repeat_key(e) {
+                if d.held != 0 { timeline_release(mut t,mut d,false) }
+                return true
+            }
+            if !active || d.held != 0 { continue }
+            id = timeline_key(Kit.key(e), shift, cmd)
+            if Kit.repeat_key(e) && id != 12 && id != 13 && id != 16 && id != 17 { continue }
+        } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
+            let p = Kit.location(e)
+            if !p.x.is_finite() || !p.y.is_finite() { continue }
+            let hit = timeline_hit(l, t, d, p)
+            let export_id = if (typ == 1 && hit == 45) || (typ == 6 && d.held == 45) { 45u64 } else { 4u64 }
+            if export_event(panel, e, typ, hit, d.held, export_id) is .Some(first) {
+                let layer = export_id == 45
+                d.held = 0
+                d.hover = 0
+                dirty = true
+                d.message = timeline_drag(panel,first,d,layer)
+                continue
+            }
+            if d.hover != hit { d.hover = hit; dirty = true }
+            if typ == 5 { continue }
+            if typ == 1 {
+                if hit == 0 { Kit.dispatch(app, e); continue }
+                if hit == 25 && t.tab == 2 && (shift || Kit.modifiers(e)&0x80000 != 0) {
+                    timeline_retouch(mut t,mut d,l,p,shift)
+                    dirty = true
+                    continue
+                }
+                timeline_press(mut t, mut d, l, hit, p)
+            }
+            if d.held != 0 {
+                timeline_motion(mut t, mut d, l, p)
+                dirty = true
+            }
+            if typ == 2 {
+                if d.held == hit && !timeline_drag_id(hit) { id = hit }
+                timeline_release(mut t, mut d, true)
+            }
+        } else { Kit.dispatch(app, e) }
+        if id == 0 { continue }
+        if id == 1 { return true }
+        dirty = true
+        d.message = ""
+        if id == 5 || id == 6 {
+            if id == 5 { desk_stop(mut nav) }
+            timeline_toggle(mut t,mut d,id)
+            if id == 6 { deck.repeat(d.cycle) }
+            else if !t.pending { deck.close() }
+        } else if id == 78 { d.message = timeline_export(d,false,true) }
+        else if id == 4 || id == 45 {
+            d.message = timeline_export(d,id == 45)
+        } else if id == 3 {
+            d.message = timeline_save(mut d)
+        } else if id == 2 {
+            let .Some(path) = shot_path(false) else { continue }
+            if shift && !timeline_pick_repair(path) {
+                d.message = "No repair. Choose a Timeline recovery file and the original WAV for a missing clip."
+                continue
+            }
+            if !cue_load(mut d, path) { d.message = "Check JSON and WAVs. ⇧O repairs a missing recovery WAV using the original."; continue }
+            // An external editor may have replaced a WAV in place since
+            // the last render, even if all cue fields still match.
+            t.clips.clear()
+            t.pages = TimelinePages {}
+            t.heat_key = ""
+            t.view_frames = 0
+            t.first = 0
+            t.end = 0
+            t.restart = true
+            timeline_changed(mut t)
+        } else if id == 19 {
+            if cue_pick(mut d,false) {
+                t.clips.clear()
+                t.pages = TimelinePages {}
+                t.heat_key = ""
+                t.view_frames = 0
+                timeline_changed(mut t)
+            }
+        } else {
+            timeline_action(mut t, mut d, id, shift)
+            if id == 72 { cue_world_link(mut d) }
+        }
+    }
+    false
+}

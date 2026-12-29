@@ -1,0 +1,59 @@
+namespace studio
+
+test "Auto key selection uses sound alone and Project Director combines retrieval with bounded refinement" {
+    provide {std.sys.Host,Kit} {
+        let key="field.a.glass-bottle-clink-135039"
+        let original=sound.Cue {sound:key.clone(),length:sound.model_frames(key,41),gain_db: -18.0}
+        let .Some(wave)=sound.render(original) else {assert false;return}
+        let .Some(found)=match8_start(wave.samples,"auto",41) else {assert false;return}
+        assert found.sound==key && found.gain_db==0.0 && found.length==original.length
+        let raw=pilot_test_snapshot()
+        let .Some(doc)=project_decode(raw.view_of(),"") else {assert false;return}
+        doc.audio=.Some(session.Source.take(audio.encode_wav_f32(wave)?)?)
+        let .Some(snapshot)=project_bytes(doc.s,doc.work,doc.audio) else {assert false;return}
+        let search=PilotStep {op:"cue.fit",input:"source",name:"found",text:"auto",value:1024.0}
+        let adjust=PilotStep {op:"cue.match",input:"source",text:"found",value:6.0}
+        let log=Vec.new<str>()
+        let wrong=search.clone()
+        wrong.text="arbitrary path"
+        assert !pilot_step(mut doc,wrong,"")
+        assert !pilot_allowed(doc,search,["cues"],[])
+        assert pilot_execute(mut doc,search,"","",1,mut log)
+        assert log.len()==2 && log[0].contains(key)
+        let sheet=pilot_sheet(doc)
+        let v=sheet.cues[sheet.cues.len()-1]
+        assert v.id=="found" && v.sound==key && v.seed==41 && v.at.samples()?==1024
+        assert pilot_step(mut doc,adjust,"")
+        let final_sheet=pilot_sheet(doc)
+        let candidate=final_sheet.cues[final_sheet.cues.len()-1]
+        assert (candidate.gain_db+18.0).abs()<0.001 && candidate.sound==key
+        assert pilot_guard(doc,spot_example(),["landing"])
+        let plan=PilotOption {listen:"cues",steps:[search.clone(),adjust.clone()]}
+        let dir=std.r#test.TempDir.new_in("/private/tmp","bs-retrieve")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let report=pilot_test_run(snapshot.view_of(),dir.path(),std.json.encode(plan),[])
+        assert report.issue.is_empty() && report.choices.len()==1
+        let too_many=std.r#test.TempDir.new_in("/private/tmp","bs-retrieve-limit")?
+        defer std.r#test.TempDir.close_quiet(move too_many)
+        plan.steps.push(adjust.clone())
+        let blocked=pilot_test_run(snapshot.view_of(),too_many.path(),std.json.encode(plan),[])
+        assert blocked.choices.is_empty() && blocked.issue.contains("renders")
+    }
+}
+
+test "A selected layer can seed an automatic field search without reusing the cue key or editing the target" {
+    provide {std.sys.Host,Kit} {
+        let raw=pilot_test_snapshot()
+        let .Some(doc)=project_decode(raw.view_of(),"") else {assert false;return}
+        let key="field.a.knock-door-knocks-408590"
+        let n=sound.model_frames(key,41)
+        assert pilot_step(mut doc,PilotStep {op:"cue.add",name:"door",input:key.clone(),values:[0.0,n.to_f64(),-6.0]},"")
+        let before=pilot_sheet(doc)
+        let retrieve=PilotStep {op:"cue.fit",input:"layer",name:"retrieved",text:"auto"}
+        assert pilot_step(mut doc,retrieve,"")
+        let after=pilot_sheet(doc)
+        assert after.cues.len()==before.cues.len()+1
+        for i in 0..before.cues.len() {assert std.json.encode(before.cues[i])==std.json.encode(after.cues[i])}
+        assert after.cues[before.cues.len()].sound==key
+    }
+}

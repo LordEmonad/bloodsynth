@@ -1,0 +1,250 @@
+/// Offline duplicate review. Arguments are the two previous bank roots,
+/// then the current workspace. All manifests are opened read-only. A
+/// probe.ids file beside this tool can exercise additional known matches.
+namespace tool
+
+priv struct Anchor {
+    id:u64
+    file:str
+    sample:u64
+    next:u64
+}
+
+priv struct Sketch {
+    id:u64
+    power:Vec<f64>
+    next:u64
+}
+
+// Complement waveform alignment with a level trace for uploads by the
+// same contributor. Related edits sometimes preserve the action but
+// have different noise or phase. These hits require audition by ear.
+priv fn contour(v:[u8],n:u64)->Vec<f64> {
+    let axis=Vec.new<f64>()
+    for i in 0..n/480 {
+        let energy=0.0
+        for j in 0..120 {
+            let f=pcm(v,i*480+4*j).to_f64()
+            energy+=f*f
+        }
+        axis.push(std.f64.sqrt(energy/120.0))
+    }
+    move axis
+}
+
+priv fn similar(x:[f64],y:[f64])->f64 {
+    let shorter=std.num.min(x.len,y.len)
+    if shorter<60 {return 0.0}
+    let best=0.0
+    let radius=std.num.min(50u64,shorter/5)
+    for offset in 0..2*radius+1 {
+        let a=std.num.max(offset,radius)-radius
+        let b=std.num.max(offset,radius)-offset
+        let n=std.num.min(x.len-a,y.len-b).to_f64()
+        let xx=0.0
+        let yy=0.0
+        let xy=0.0
+        let sx=0.0
+        let sy=0.0
+        for i in 0..std.num.min(x.len-a,y.len-b) {
+            let u=x[a+i]
+            let v=y[b+i]
+            sx+=u
+            sy+=v
+            xx+=u*u
+            yy+=v*v
+            xy+=u*v
+        }
+        let vx=n*xx-sx*sx
+        let vy=n*yy-sy*sy
+        if vx>0.0 && vy>0.0 {
+            best=std.num.max(best,(n*xy-sx*sy)/std.f64.sqrt(vx*vy))
+        }
+    }
+    best
+}
+
+priv fn pcm(v:[u8],i:u64)->i64 {std.bytes.load_i16_le(v,78+i*4).to_i64()}
+priv fn frames(v:[u8])->Option<u64> {
+    if v.len<78+7200*4 || std.bytes.load_u32_le(v,20)!=131073 || std.bytes.load_u32_le(v,24)!=48000 ||
+       std.bytes.load_u16_le(v,34)!=16 || std.bytes.load_u32_le(v,70)!=0x61746164 {return .None}
+    let n=std.bytes.load_u32_le(v,74).to_u64()/4
+    if 78+n*4!=v.len {return .None}
+    .Some(n)
+}
+
+// Partition by signs of sparse samples relative to local peaks. Shifting
+// a crop or changing gain can preserve these signs. The fingerprint is
+// only a candidate generator. Score every proposed pair on actual PCM.
+priv fn key(v:[u8],p:u64,probe:u64)->u64 {
+    let h=probe+1
+    let positive=pcm(v,p)>=0
+    for i in 0..22 {
+        let j=p+((i*613+probe*163+79)%2819)-1409
+        h=h*2
+        if (pcm(v,j)>=0)==positive {h+=1}
+    }
+    h
+}
+
+priv fn correlate(x:[u8],a:u64,y:[u8],b:u64)->(f64,u64) {
+    let nx=(x.len-78)/4
+    let ny=(y.len-78)/4
+    let before=std.num.min(a,b)
+    let after=std.num.min(nx-a,ny-b)
+    let n=before+after
+    if n<6000 || n*10<7*std.num.min(nx,ny) {return (0.0,0)}
+    let start=a-before+240
+    let other=b-before+240
+    let best=0.0
+    for delta in 0..5 {
+        let xx=0.0
+        let yy=0.0
+        let xy=0.0
+        let count=0u64
+        let i=0u64
+        while i<n-480 {
+            let u=pcm(x,start+i).to_f64()
+            let v=pcm(y,other+i+delta-2).to_f64()
+            xx+=u*u
+            yy+=v*v
+            xy+=u*v
+            count+=1
+            if count==600 && xx>0.0 && yy>0.0 && xy*xy<0.25*xx*yy {break}
+            i+=3
+        }
+        if i>=n-480 && xx>0.0 && yy>0.0 {
+            best=std.num.max(best,(xy/std.f64.sqrt(xx*yy)).abs())
+        }
+    }
+    (best,n)
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=3 {return 1}
+        let links=Map.new<u64,u64>()
+        let nodes=Vec.new<Anchor>()
+        let candidates=Set.new<str>()
+        let evidence=""
+        let comparisons=0u64
+        let count=0u64
+        let ids=Set.new<u64>()
+        let sketches=Vec.new<Sketch>()
+        let recent=Map.new<str,u64>()
+        let names=Map.new<u64,str>()
+        let contours=""
+        let credits=std.sys.Fs.read_text("${args[2]}/licenses.tsv") ?? return 6
+        credits.push(std.sys.Fs.read_text("probe.tsv") ?? "")
+        for row in credits.lines() {
+            let c=row.split("\t")
+            if c.len()!=4 {return 6}
+            names.insert(std.num.parse_u64(c[0]) ?? return 6,c[2].clone())
+        }
+        for r in 0..3 {
+            let dir=args[r]
+            let bank=std.sys.Fs.read_text("$dir/manifest.tsv") ?? return 2
+            if r==2 {
+                let probe=std.sys.Fs.read_text("probe.ids") ?? ""
+                for id in probe.lines() {
+                    if (std.num.parse_u64(id) ?? 0)==0 {return 2}
+                    bank.push("probe\ttest\t$id.wav\thttps://freesound.org/s/$id/\n")
+                }
+            }
+            for line in bank.lines() {
+                let fields=line.split("\t")
+                if fields.len()!=4 {return 3}
+                let id=std.num.parse_u64(fields[3].replace("https://freesound.org/s/","").replace("/","")) ?? return 3
+                if !ids.insert(id) {continue}
+                let name=fields[2]
+                if !name.ends_with(".wav") || (std.num.parse_u64(name.replace(".wav","")) ?? 0)==0 {return 4}
+                let file="$dir/wav/$name"
+                let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,1200000)?
+                let v=bytes.view_of()
+                let n=frames(v) ?? return 5
+                if r==2 {
+                    let author=names.get(id) ?? return 6
+                    let axis=contour(v,n)
+                    let chain=recent.get(author) ?? 0
+                    let next=chain
+                    while next>0 {
+                        let other=sketches[next-1]
+                        next=other.next
+                        let score=similar(axis.view_of(),other.power.view_of())
+                        if score>0.965 {contours.push("${other.id}\t$id\t$score\n")}
+                    }
+                    sketches.push(Sketch {id:id,power:move axis,next:chain})
+                    recent.insert(author.clone(),sketches.len())
+                }
+                // Use one local peak in each of six temporal regions.
+                for zone in 0..6 {
+                    let start=1410+zone*(n-2820)/6
+                    let end=1410+(zone+1)*(n-2820)/6
+                    let high=0i64
+                    let sample=start
+                    for j in start..end {
+                        let f=pcm(v,j)
+                        let mag=if f<0 {-f} else {f}
+                        if mag>high {high=mag;sample=j}
+                    }
+                    if high<96 {continue}
+                    for trial in 0..2 {
+                        let k=key(v,sample,trial)
+                        let chain=links.get(k) ?? 0
+                        let next=chain
+                        let steps=0u64
+                        while r==2 && next>0 && steps<16 {
+                            let old=nodes[next-1]
+                            next=old.next
+                            steps+=1
+                            if old.id==id {continue}
+                            let pair="${old.id}\t$id"
+                            if candidates.contains(pair) {continue}
+                            let original=std.sys.Fs.read_regular_bounded_nofollow(old.file,1200000)?
+                            let (score,shared)=correlate(original.view_of(),old.sample,v,sample)
+                            comparisons+=1
+                            if score>0.975 {
+                                candidates.insert(pair.clone())
+                                evidence.push("$pair\t$score\t$shared\n")
+                                count+=1
+                            }
+                        }
+                        nodes.push(Anchor {id:id,file:file.clone(),sample:sample,next:chain})
+                        links.insert(k,nodes.len())
+                    }
+                }
+            }
+        }
+        std.sys.write_text("overlap.tsv",evidence)?
+        std.sys.write_text("contours.tsv",contours)?
+        std.sys.Stdio.eprintln("${ids.len()} sources, $comparisons candidate comparisons, $count high-correlation pairs")
+        return 0
+    }
+}
+
+test "An offset and level change can preserve a source match" {
+    let a=Vec.filled<u8>(78+4*9000,0)
+    let b=Vec.filled<u8>(78+4*9000,0)
+    for i in 0..8000 {
+        let level=(i*173+((i%13)*3937))%15000
+        a[78+4*i]=(level%256).to_u8()
+        a[79+4*i]=(level/256).to_u8()
+        b[78+4*(i+1000)]=((level*2)%256).to_u8()
+        b[79+4*(i+1000)]=(level*2/256).to_u8()
+    }
+    let (score,n)=correlate(a.view_of(),2500,b.view_of(),3500)
+    assert n==8000 && score>0.99999
+    let (bad,_)=correlate(a.view_of(),100,b.view_of(),8900)
+    assert bad==0.0
+}
+
+test "Related edits can have similar time contours at different levels" {
+    let x=Vec.new<f64>()
+    let y=Vec.new<f64>()
+    for i in 0..90 {
+        x.push((i*i%43).to_f64())
+        y.push(((i+3)*(i+3)%43).to_f64()*2.0)
+    }
+    assert similar(x.view_of(),y.view_of())>0.99999
+}

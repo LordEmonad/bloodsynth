@@ -1,0 +1,74 @@
+/// Recovery files for modal editors. Suppress the initial open, debounce
+/// changes for 900 ms and rotate three images per editing session. A failed
+/// commit backs off without advancing the durable fingerprint.
+namespace studio
+
+priv struct DeskDraft {
+    root: str
+    stem: str
+    ext: str
+    saved: str
+    key: str
+    due: f64 = 0.0
+    serial: u64 = 0
+}
+
+priv fn desk_draft(label: str,ext: str,key: str) -> DeskDraft needs { Kit,std.sys.Fs } {
+    let root = ""
+    if Kit.path_of(Kit.home_dir(Kit.files(Kit.files_class()))) is .Some(home) {
+        root = std.path.join(native_text(home),"Music/Bloodsynth/Recovery")
+    }
+    let (pid,token) = std.sys.Fs.temp_seed("desk")
+    DeskDraft { root,stem: "$label $pid-$token",ext: ext.clone(),saved: key.clone(),key: key.clone() }
+}
+
+priv fn desk_due(mut d: DeskDraft,key: str,now: f64) -> bool {
+    if key != d.key {
+        d.key = key.clone()
+        d.due = now+0.9
+        return false
+    }
+    if d.saved == d.key || now < d.due { return false }
+    d.due = now+10.0
+    true
+}
+
+priv fn desk_store(mut d: DeskDraft,bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if d.root.is_empty() || bytes.len == 0 || (try std.sys.Fs.make_dir_all(d.root)).is_err() { return false }
+    if d.ext == "bloodstudio" && project_decode(bytes,"").is_none() { return false }
+    let file = "${d.root}/${d.stem} v${d.serial%3+1}.${d.ext}"
+    if !project_durable(file,bytes) { return false }
+    d.saved = d.key.clone()
+    d.serial += 1
+    true
+}
+
+priv fn desk_json(mut d: DeskDraft,raw: str,now: f64) -> bool needs { std.sys.Fs } {
+    !desk_due(mut d,raw,now) || desk_store(mut d,std.bytes.of_str(raw).view_of())
+}
+
+priv fn desk_source_key(s: session.Source,ui: SourceUi) -> str {
+    "${ui.media_serial} ${s.frames()} ${s.rate()} ${std.json.encode(s.state())} ${ui.effect} ${ui.edge}"
+}
+
+priv fn draft_source(mut d: DeskDraft,s: session.Source,ui: SourceUi,now: f64) -> bool needs { std.sys.Fs } {
+    if !desk_due(mut d,desk_source_key(s,ui),now) { return true }
+    let w = Workspace { effect: ui.effect,edge: ui.edge }
+    let bytes = project_bytes(initial(),w,.Some(s.clone())) ?? return false
+    desk_store(mut d,bytes.view_of())
+}
+
+priv fn desk_cut_key(a: Cut,serial: u64) -> str {
+    "$serial ${a.total} ${a.cue} ${a.extra_cue} ${a.start} ${a.end} ${a.looping} ${a.extra.len()} ${std.json.encode(a.motion)}"
+}
+
+// A recovered Arrange opens under Source → Shape → Arrange with the
+// actual input PCM, including an arrangement started on the gesture surface.
+priv fn desk_cut(mut d: DeskDraft,q: Lab,a: Cut,serial: u64,now: f64) -> bool needs { std.sys.Fs } {
+    if !desk_due(mut d,desk_cut_key(a,serial),now) { return true }
+    let input = resonance.stereo_wave(q.input.view_of(),48000) ?? return false
+    let src = session.Source.take(move input) ?? return false
+    let w = Workspace { source: ShapeMemory { patch_json: std.json.encode(q.p),cut: .Some(a.clone()) } }
+    let bytes = project_bytes(initial(),w,.Some(move src)) ?? return false
+    desk_store(mut d,bytes.view_of())
+}

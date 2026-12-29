@@ -1,0 +1,65 @@
+/// Explicit QA command. Exercise real drawing, editing, undo and generation
+/// in a private window while a permanently muted instrument renders.
+namespace studio
+
+priv fn session_profile(rounds: u64) -> u8 needs { Kit,device.Output,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    if rounds == 0 || rounds > 100000 { return 2 }
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let app = Kit.app(Kit.app_class())
+    let _ = Kit.policy(app,1)
+    Kit.launch(app)
+    let .Some(win) = Kit.window(Kit.alloc(Kit.window_class()),row(0.0,0.0,1320.0,840.0),32783,2,false) else { return 3 }
+    Kit.release_on_close(win,false)
+    defer Kit.release(win)
+    defer Kit.close(win)
+    let panel = export_plane(Kit.content(win),"Private editing benchmark")
+    defer Kit.detach(panel)
+    let l = layout(1320.0,840.0,false)
+    let b = timeline_box(l,25)
+    let c = cue_model()
+    let t = TimelineView {}
+    let rack = rackdesk_model()
+    timeline_refresh(mut t,c)
+    let live = device.Live.new()
+    if !live.open_muted() { return 4 }
+    defer live.close()
+    let edits = Vec.with_capacity<u64>(rounds)
+    let patches = Vec.with_capacity<u64>(rounds)
+    let start = std.perf.now_ns()
+    std.sys.Stdio.write_out("round,elapsed_ms,edit_us,rack_us,pages,frames,${device.trace_header()}\n")?
+    for i in 0..rounds {
+        let frame = Kit.pool()
+        defer Kit.drain(frame)
+        if i%4 == 0 && !live.pulse(0.25,-0.4,0.2) { return 5 }
+        let at = std.perf.now_ns()
+        c.selected = (i/2)%c.sheet.cues.len()
+        t.tab = i%2
+        timeline_press(mut t,mut c,l,25,Pair { x:b.x,y:b.y+b.h*0.5 })
+        for k in 0..33 {
+            let value = 0.25+0.45*sounds_variant(i+1,k)
+            timeline_motion(mut t,mut c,l,Pair { x:b.x+b.w*k.to_f64()/32.0,y:b.y+b.h*value })
+        }
+        timeline_release(mut t,mut c,true)
+        if i%8 == 7 { cue_history(mut c,false); cue_history(mut c,true) }
+        timeline_refresh(mut t,c)
+        if t.clips[c.selected].peaks.is_empty() { return 6 }
+        timeline_paint(panel,l,t,c)
+        let split = std.perf.now_ns()
+        rackdesk_action(mut rack,20+i%23)
+        if rack.wav.is_empty() { return 7 }
+        rackdesk_paint(panel,l,rack)
+        let end = std.perf.now_ns()
+        edits.push((split-at)/1000)
+        patches.push((end-split)/1000)
+        if i%32==31 || i+1==rounds {
+            let trace = live.snapshot()
+            std.sys.Stdio.write_out("${i+1},${(end-start)/1000000},${edits[i]},${patches[i]},${t.pages.blocks.len()},${t.pages.frames},${trace.csv()}\n")?
+            if !valid_trace(trace,false) || trace.dropped != 0 { return 8 }
+        }
+    }
+    edits.sort()
+    patches.sort()
+    std.sys.Stdio.eprintln("microseconds median/p95/max  Timeline ${edits[rounds/2]}/${edits[rounds*95/100]}/${edits[rounds-1]}  Rack ${patches[rounds/2]}/${patches[rounds*95/100]}/${patches[rounds-1]}")
+    0
+}

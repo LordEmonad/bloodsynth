@@ -1,0 +1,27 @@
+namespace studio
+
+test "Cues opens a new timeline at frame zero only during preview, preserving playback on cancel or failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp", "cue-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/New.json"
+        let next = CueDesk { sheet: world_cathedral(41), cycle: false, head: 35111 }
+        std.sys.write_text(path, std.json.encode(project_cues(next)))?
+        let d = cue_model()
+        d.cycle = true
+        d.head = d.sheet.frames * 3 / 4
+        let prior = std.json.encode(project_cues(d))
+        let preview = TimelineView { clips: [TimelineCache { key: "prior" }] }
+        cue_open_sheet(mut d, mut preview, .None, true)
+        assert !preview.pending && !preview.restart && preview.clips[0].key == "prior"
+        assert std.json.encode(project_cues(d)) == prior
+        cue_open_sheet(mut d, mut preview, .Some("${tmp.path()}/Missing.json"), true)
+        assert !preview.pending && !preview.restart && preview.clips[0].key == "prior"
+        assert std.json.encode(project_cues(d)) == prior
+        cue_open_sheet(mut d, mut preview, .Some(path.clone()), true)
+        assert preview.pending && preview.restart && preview.clips.is_empty()
+        assert d.sheet.frames == 864000 && d.head == 0 && !d.cycle
+        cue_open_sheet(mut d, mut preview, .Some(move path), false)
+        assert !preview.pending && !preview.restart && d.head == next.head && !d.cycle
+    }
+}

@@ -1,0 +1,288 @@
+/// A local append-only journal. A sound revision is immutable. The small
+/// metadata records following it apply to the entire family. Atomic create
+/// refuses stale concurrent writers instead of replacing another window's edit.
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SoundEntry {
+    title: str
+    tags: str = ""
+    collection: str = ""
+    favorite: bool = false
+    revision: u64 = 0
+    digest: str = ""
+    meter: EarReport = EarReport {}
+    patch: Option<ForgePatch> = .None
+}
+
+priv struct SoundIndex {
+    root: str
+    next: u64 = 1
+    entries: Vec<SoundEntry> = []
+    latest: Vec<u64> = []
+}
+
+priv fn sounds_text(s: str, n: u64) -> bool {
+    if s.len() > n { return false }
+    for b in std.bytes.of_str(s) { if b < 32 || b == 127 { return false } }
+    true
+}
+
+priv fn sounds_last(db: SoundIndex, title: str) -> Option<u64> {
+    for i in db.latest { if db.entries[i].title == title { return .Some(i) } }
+    .None
+}
+
+priv fn sounds_valid(db: SoundIndex, e: SoundEntry) -> bool {
+    if db.next > 8192 || !sounds_text(e.title,96) || e.title.trim().is_empty() ||
+        !sounds_text(e.tags,192) || !sounds_text(e.collection,64) { return false }
+    let prev = sounds_last(db,e.title)
+    if e.revision == 0 { return prev.is_some() && e.digest.is_empty() && e.patch.is_none() }
+    let revision = if prev is .Some(i) { db.entries[i].revision + 1 } else { 1u64 }
+    if e.revision != revision || e.digest.len() != 64 || e.meter.frames == 0 || e.meter.frames > 5760000 { return false }
+    for b in std.bytes.of_str(e.digest) {
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    if e.patch is .Some(p) { if !p.valid() { return false } }
+    true
+}
+
+priv fn sounds_apply(mut db: SoundIndex, move e: SoundEntry) {
+    db.next += 1
+    if e.revision == 0 {
+        for item in mut db.entries {
+            if item.title == e.title {
+                item.tags = e.tags.clone()
+                item.collection = e.collection.clone()
+                item.favorite = e.favorite
+            }
+        }
+        return
+    }
+    if e.revision > 1 {
+        for j in 0..db.latest.len() {
+            if db.entries[db.latest[j]].title == e.title { let _ = db.latest.remove(j) ?? return; break }
+        }
+    }
+    db.latest.push(db.entries.len())
+    db.entries.push(move e)
+}
+
+priv fn sounds_open(root: str) -> Option<SoundIndex> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    let db = SoundIndex { root: root.clone() }
+    while db.next <= 8192 {
+        let path = "$root/${db.next}.json"
+        if !(std.sys.Fs.exists(path) ?? return .None) { break }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,65536) ?? return .None
+        let e = std.json.decode<SoundEntry>(bytes.to_str() ?? return .None) ?? return .None
+        if !sounds_valid(db,e) { return .None }
+        sounds_apply(mut db,move e)
+    }
+    .Some(move db)
+}
+
+priv fn sounds_log(mut db: SoundIndex,move e: SoundEntry) -> bool needs { std.sys.Fs } {
+    if !sounds_valid(db,e) { return false }
+    let bytes = std.bytes.of_str(std.json.encode(e))
+    if bytes.len() > 65536 || !shot_save_file("${db.root}/${db.next}.json",bytes.view_of()) { return false }
+    sounds_apply(mut db,move e)
+    true
+}
+
+priv fn sounds_add(mut db: SoundIndex,title: str,pcm: [f32],patch: Option<ForgePatch>) -> bool needs { std.sys.Fs } {
+    let m = ear_measure(pcm) ?? return false
+    let data = resonance.stereo_wave(pcm,48000) ?? return false
+    let digest = std.enc.hex_32(std.hash.blake3(data.view_of()))
+    let e = SoundEntry { title: title.trim(), revision: 1, meter: move m, digest: digest.clone(), patch: patch.clone() }
+    if sounds_last(db,e.title) is .Some(i) {
+        let prev = db.entries[i]
+        if prev.digest == digest && std.json.encode(prev.patch) == std.json.encode(patch) {
+            let path = "${db.root}/$digest.wav"
+            // A matching journal entry is insufficient if Finder moved or
+            // modified its audio. Only recreate the missing content.
+            return same_print(path,data.view_of()) || shot_save_file(path,data.view_of())
+        }
+        e.revision = prev.revision+1
+        e.tags = prev.tags.clone()
+        e.collection = prev.collection.clone()
+        e.favorite = prev.favorite
+    }
+    if !sounds_valid(db,e) || (try std.sys.Fs.make_dir_all(db.root)).is_err() { return false }
+    let path = "${db.root}/$digest.wav"
+    if !same_print(path,data.view_of()) && !shot_save_file(path,data.view_of()) { return false }
+    sounds_log(mut db,move e)
+}
+
+priv fn sounds_read(db: SoundIndex,i: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if i >= db.entries.len() { return .None }
+    let e = db.entries[i]
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("${db.root}/${e.digest}.wav",e.meter.frames*8+1024) ?? return .None
+    if std.enc.hex_32(std.hash.blake3(bytes.view_of())) != e.digest { return .None }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn sounds_words(e: SoundEntry) -> str {
+    let m = e.meter
+    let terms = if m.frames <= 36000 { "short" } else if m.frames >= 96000 { "long" } else { "medium" }
+    if m.weight >= 0.45 { terms.push(" bass heavy deep") }
+    if m.brightness >= 0.20 { terms.push(" bright crisp") } else { terms.push(" dark soft") }
+    if m.punch >= 0.5 { terms.push(" punchy attack") } else { terms.push(" smooth") }
+    if m.width >= 0.2 { terms.push(" wide stereo") } else { terms.push(" narrow") }
+    if m.tail >= 0.5 { terms.push(" sustained tail") }
+    if e.patch.is_some() { terms.push(" forge") }
+    if e.favorite { terms.push(" favorite") }
+    move terms
+}
+
+priv fn sounds_distance(a: EarReport,b: EarReport) -> f64 {
+    // Ignore loudness and channel polarity. Relative duration cannot dominate
+    // timbre, even between a short impact and a very long ambience.
+    let dt = 1.0 - std.num.min(a.frames,b.frames).to_f64()/std.num.max(1u64,std.num.max(a.frames,b.frames)).to_f64()
+    let x = a.weight-b.weight
+    let y = a.brightness-b.brightness
+    let z = a.width-b.width
+    let p = a.punch-b.punch
+    let t = a.tail-b.tail
+    x*x + y*y + z*z*0.5 + p*p + t*t*0.75 + dt*dt*0.2
+}
+
+priv fn sounds_find(db: SoundIndex,query: str,starred: bool,near: Option<u64>,history: bool) -> Vec<u64> {
+    let hits = Vec.new<u64>()
+    let terms = forge_fold(query.trim()).split(" ")
+    let n = if history { db.entries.len() } else { db.latest.len() }
+    for j in 0..n {
+        let i = if history { n-1-j } else { db.latest[n-1-j] }
+        let e = db.entries[i]
+        if starred && !e.favorite { continue }
+        let text = forge_fold("${e.title} ${e.tags} ${e.collection} ${sounds_words(e)}")
+        if !(for t in terms { if !t.is_empty() && !text.contains(t) { break false } } else { true }) { continue }
+        let k = hits.len()
+        if near is .Some(ref) {
+            if ref >= db.entries.len() || ref == i { continue }
+            let a = db.entries[ref].meter
+            let d = sounds_distance(a,e.meter)
+            let lo = 0u64
+            while lo < k {
+                let mid = (lo+k)/2
+                if sounds_distance(a,db.entries[hits[mid]].meter) <= d { lo = mid+1 } else { k = mid }
+            }
+        }
+        hits.push(i)
+        let last = hits.len()-1
+        while last > k { hits[last] = hits[last-1]; last -= 1 }
+        hits[k] = i
+    }
+    move hits
+}
+
+priv fn sounds_variant(seed: u64,n: u64) -> f64 {
+    (std.rand.splitmix_word(seed,n) % 10001).to_f64()/10000.0
+}
+
+priv fn sounds_stage(item: SoundEntry,raw: [f32],dir: str,count: u64) -> bool needs { std.sys.Fs } {
+    let hashes = Set.new<str>()
+    for j in 1..=count {
+        let pcm = Vec.new<f32>()
+        let recipe = ""
+        if item.patch is .Some(original) {
+            let p = original.clone()
+            for k in 0..8 {
+                p.macros[k] = forge_unit(p.macros[k]*0.70 + sounds_variant(j,k)*0.30)
+            }
+            pcm = forge_render(p) ?? return false
+            recipe = std.json.encode(p)
+        } else {
+            let f = sounds_finish(j,0.28)
+            pcm = finish_render(raw,f) ?? return false
+            recipe = std.json.encode(f)
+        }
+        let wav = resonance.stereo_wave(pcm.view_of(),48000) ?? return false
+        let report = ear_measure(pcm.view_of()) ?? return false
+        let digest = std.enc.hex_32(std.hash.blake3(wav.view_of()))
+        if report.clipped != 0 || report.peak <= -119.0 || digest == item.digest || !hashes.insert(digest) { return false }
+        if !shot_save_file("$dir/Take $j.wav",wav.view_of()) ||
+            !shot_save_file("$dir/Take $j.json",std.bytes.of_str(recipe).view_of()) ||
+            !shot_save_file("$dir/Meter $j.json",std.bytes.of_str(std.json.encode(report)).view_of()) { return false }
+    }
+    true
+}
+
+priv fn sounds_batch(db: SoundIndex,i: u64,dest: str,count: u64) -> bool needs { std.sys.Fs } {
+    if i >= db.entries.len() || count == 0 || count > 32 || dest.is_empty() || dest.ends_with("/") ||
+        dest.contains("\0") || (std.sys.Fs.exists(dest) ?? return false) { return false }
+    let bytes = sounds_read(db,i) ?? return false
+    let raw = audio.decode_wav(bytes.view_of()) ?? return false
+    let (pid,key) = std.sys.Fs.temp_seed("variations")
+    let tmp = std.path.join(std.path.parent(dest) ?? ".",".takes-$pid-$key")
+    std.sys.Fs.create_dir_mode(tmp,448u32) ?? return false
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let out = "$tmp/Out"
+    std.sys.Fs.create_dir_mode(out,448u32) ?? return false
+    if !sounds_stage(db.entries[i],raw.samples.view_of(),out,count) { return false }
+    std.sys.Fs.create_dir_mode(dest,448u32) ?? return false
+    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(out),std.path.OsPath.from_str(dest))).is_err() {
+        std.sys.Fs.remove(dest) ?? return false
+        return false
+    }
+    true
+}
+
+priv fn sounds_patch(mut db: SoundIndex,p: ForgePatch,title: str) -> bool needs { std.sys.Fs } {
+    let pcm = forge_render(p) ?? return false
+    sounds_add(mut db,title,pcm.view_of(),.Some(p.clone()))
+}
+
+pub fn sounds_command(args: Vec<str>,index: u64,count: u64) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 3 { return 2 }
+    let op = args[1]
+    let db = sounds_open(args[2]) ?? return 1
+    if op == "add" && args.len() == 5 {
+        let wav = std.sys.Fs.read_regular_bounded_nofollow(args[3],session.PCM_MAX_BYTES) ?? return 1
+        let src = session.Source.take(std.bytes.Bytes.into_vec(move wav)) ?? return 1
+        let pcm = lab_input(src) ?? return 1
+        if !sounds_add(mut db,args[4],pcm.view_of(),.None) { return 1 }
+    } else if op == "forge" && (args.len() == 4 || args.len() == 5) && index > 0 {
+        let p = forge_preset(index-1) ?? return 2
+        let title = if args.len() == 5 { args[4].clone() } else { forge_name(index-1) }
+        if !sounds_patch(mut db,p,title) { return 1 }
+    } else if (op == "find" || op == "history" || op == "favorites") && args.len() <= 4 || op == "near" && args.len() == 4 {
+        let near = Option<u64>.None
+        if op == "near" {
+            if index == 0 || index > db.entries.len() { return 2 }
+            near = .Some(index-1)
+        }
+        let q = if args.len() == 4 && op != "near" { args[3].clone() } else { "" }
+        for i in sounds_find(db,q,op == "favorites",near,op == "history") {
+            let e = db.entries[i]
+            let star = if e.favorite { "★" } else { "·" }
+            std.sys.Stdio.write_out("${i+1}\t$star ${e.title}\tv${e.revision}\t${e.collection}\t${e.tags}\t${sounds_words(e)}\n")?
+        }
+    } else if index > 0 && index <= db.entries.len() {
+        let i = index-1
+        if op == "recipe" && args.len() == 4 {
+            let recipe = sounds_recipe(db,i) ?? return 1
+            std.sys.Stdio.write_out("${std.json.encode_pretty(recipe)}\n")?
+        } else if op == "replay" && args.len() == 5 {
+            let take = sounds_replay(db,i) ?? return 1
+            let bytes = resonance.stereo_wave(take.pcm.view_of(),48000) ?? return 1
+            if !shot_save_file(args[4],bytes.view_of()) { return 1 }
+        } else if op == "vary" && (args.len() == 5 || args.len() == 6) {
+            let amount = if args.len()==6 { std.num.parse_f64(args[5]) ?? return 2 } else { 0.30 }
+            if !sounds_branch(mut db,i,count,amount) { return 1 }
+        } else if op == "apply" && args.len() == 5 && count > 0 {
+            if !sounds_branch(mut db,i,1,0.3,.Some(count-1)) { return 1 }
+        } else if op == "batch" && args.len() == 6 {
+            if !sounds_batch(db,i,args[5],count) { return 1 }
+        } else if op == "export" && args.len() == 5 {
+            let bytes = sounds_read(db,i) ?? return 1
+            if !shot_save_file(args[4],bytes.view_of()) { return 1 }
+        } else if op == "label" && args.len() == 7 && (args[4] == "0" || args[4] == "1") {
+            let e = SoundEntry { title: db.entries[i].title.clone(), favorite: args[4]=="1",
+                collection: args[5].clone(), tags: args[6].clone() }
+            if !sounds_log(mut db,move e) { return 1 }
+        } else { return 2 }
+    } else { return 2 }
+    0
+}

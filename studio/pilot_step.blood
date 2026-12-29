@@ -11,5 +11,63 @@ priv struct PilotStep {
     index: u64 = 0
     value: f64 = 0.0
     values: Vec<f64> = []
+    setup: Option<CreativeSetup> = .None
     text: str = ""
+}
+
+// The strict plan decoder already checked every field. This second, narrow
+// view preserves the distinction between an absent index and explicit zero.
+// Resolve selectors before locks, logging, execution, history or export.
+@derive(Copy, std.Json)
+priv struct PilotIndex {
+    index: Option<u64> = .None
+    value: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct PilotGroup {
+    steps: Vec<PilotIndex>
+}
+
+@derive(std.Json)
+priv struct PilotIndices {
+    steps: Vec<PilotIndex>
+    alternatives: Vec<PilotGroup> = []
+}
+
+priv fn pilot_resolve(mut steps: Vec<PilotStep>,refs: Vec<PilotIndex>) -> bool {
+    if refs.len() != steps.len() { return false }
+    let chosen = Option<u64>.None
+    let label = ""
+    for i in 0..steps.len() {
+        let op = steps[i].op
+        if pilot_event_op(op) || op=="inspect.event" {
+            if refs[i].index.is_none() || pilot_event_op(op) && refs[i].value.is_none() {return false}
+            chosen=.None
+            continue
+        }
+        if op == "cue.select" {
+            chosen = .Some(steps[i].index)
+            label = steps[i].text.clone()
+            continue
+        }
+        if op == "cue.new" || op == "cue.start_print" || op == "director.scene" || op == "director.compose" || op == "director.explore" || op == "take.apply" {
+            chosen = .None
+            continue
+        }
+        if op == "director.contrast" && refs[i].index.is_none() && chosen.is_none() { return false }
+        if op == "director.unmask" {
+            if refs[i].value.is_none() { steps[i].value = -1.0 }
+            if refs[i].index.is_none() && chosen.is_none() { return false }
+        }
+        let layer = op == "director.unmask" || op == "director.contrast" || op == "cue.set" || op == "cue.copy" || op == "cue.link" || op == "cue.sync" || op == "cue.remove" ||
+            op == "inspect.layer" || op == "deliver.layer" || op.starts_with("space.") ||
+            op.starts_with("timeline.") && op != "timeline.seek" && op != "timeline.loop"
+        if layer && refs[i].index.is_none() && steps[i].text.is_empty() && chosen is .Some(n) {
+            steps[i].index = n
+            steps[i].text = label.clone()
+        }
+        if op == "cue.remove" { chosen = .None }
+    }
+    true
 }

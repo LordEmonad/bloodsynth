@@ -1,0 +1,241 @@
+/// A second body receives contact energy from the source. Resonant decay,
+/// restitution, friction and loose grains use independent material data.
+/// Parameters are instrument tunings rather than measurements of specimens.
+namespace sound
+
+priv struct ContactBody {
+    hz: f64
+    decay: f64
+    hardness: f64
+    rebound: f64
+    grains: f64
+    modes: [f64; 5]
+}
+
+priv fn contact_surface(c: Cue, id: u64) -> u64 {
+    if c.surface != 0 { return c.surface }
+    match id {
+        55 | 45 => 2
+        58 | 49 => 12
+        56 | 62 => 3
+        63 | 65 => 4
+        64 => 5
+        43 => 7
+        59 | 61 | 66 | 48 => 2
+        _ => if c.sound == "Glass" { 3 } else if c.sound == "Metal" { 4 } else { 1 }
+    }
+}
+
+priv fn contact_body(material: u64) -> ContactBody {
+    let k = material-1
+    let modes: [f64;5] = match material {
+        1 => [1.0,1.79,2.73,4.85,7.24]
+        2 => [1.0,1.46,2.28,3.69,6.71]
+        3 => [1.0,1.028,2.62,4.88,5.14]
+        4 => [1.0,1.51,2.38,3.67,6.88]
+        5 => [1.0,2.16,3.50,5.10,7.90]
+        6 => [1.0,1.63,2.33,3.19,5.74]
+        7 => [1.0,2.04,3.25,4.41,7.72]
+        8 => [1.0,1.58,2.21,3.30,5.09]
+        9 => [1.0,1.31,2.56,4.94,8.30]
+        10 => [1.0,1.74,2.36,3.08,6.47]
+        11 => [1.0,1.21,1.88,2.56,6.75]
+        _ => [1.0,1.39,2.06,3.75,5.28]
+    }
+    ContactBody {
+        hz: [284.0f64,124.0,782.0,329.0,206.0,614.0,476.0,153.0,86.0,354.0,196.0,519.0][k],
+        decay: [0.28f64,0.19,1.44,2.24,0.046,0.59,0.48,0.11,0.062,0.099,0.036,0.073][k],
+        hardness: [0.57f64,0.74,0.98,0.93,0.08,0.86,0.83,0.30,0.22,0.71,0.16,0.33][k],
+        rebound: [0.53f64,0.42,0.64,0.76,0.09,0.50,0.60,0.29,0.13,0.34,0.07,0.06][k],
+        grains: [0.29f64,0.66,0.13,0.12,0.38,0.34,0.73,0.25,0.67,1.0,0.93,0.39][k], modes
+    }
+}
+
+@derive(Copy)
+priv struct ContactMode {
+    a: f64 = 0.0
+    b: f64 = 0.0
+    gain: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+priv fn contact_modes(c: Cue, body: ContactBody, drops: bool) -> [ContactMode; 5] {
+    let out = [ContactMode {}; 5]
+    let hz = body.hz * std.f64.pow(2.0, (0.5-c.scale)*2.65 + (c.pitch-0.5)*1.2)
+    let depth = body.decay * (0.57 + 0.86*c.scale) * (1.0-0.67*c.wetness)
+    for j in 0..5 {
+        let f = hz * body.modes[j]
+        if f >= 18500.0 { continue }
+        let k = j.to_f64()
+        // A film of water damps a droplet almost immediately. Sustaining
+        // every contact like a hammer strike makes panes ring continuously.
+        let time = std.num.min(if drops { 0.024 } else { 4.0 },depth) / (1.0 + k*(0.19+0.24*c.wetness))
+        let r = std.f64.exp(-6.907755279 / (48000.0*time))
+        let angle = TAU*f/48000.0
+        let weight = (0.055 + 0.17*body.hardness)/(1.0 + k*(0.29+0.81*(1.0-c.color)))
+        out[j] = ContactMode { a: 2.0*r*std.f64.cos(angle), b: r*r, gain: weight*std.f64.sin(angle) }
+    }
+    out
+}
+
+// Alternating heel/toe strikes and decelerating rotations keep a common
+// origin across long-form pages. The other streams use local particle time.
+priv fn world_contact(mut data: Vec<f32>, c: Cue, id: u64, phase: u64, seed: u64) {
+    let m = contact_surface(c,id)
+    // Panels share the bulk material's friction and restitution. Their
+    // bending response is spatially excited instead of a fixed point hit.
+    let panel = m >= 13
+    let substrate = if panel { [4u64,3,1][m-13] } else { m }
+    let body = contact_body(substrate)
+    let act = c.interaction
+    let drops = act == 0 && (id == 55 || id == 45 || id == 58)
+    let flow = act == 0 && (id == 56 || id == 57 || id == 67)
+    let burst = act == 5
+    let steps = act == 6
+    if panel && steps { panel_walk(mut data,c,id,phase,seed); return }
+    let scrape = act == 4
+    let roll = act == 3
+    let modes = contact_modes(c,body,drops || flow)
+    let plate = Panel {}
+    if panel { panel_prepare(mut plate,c,drops || flow) }
+    let rng = std.rand.seeded(std.rand.splitmix_word(c.seed,741+m*9+act))
+    let hardness = body.hardness*(1.0-0.51*c.wetness)
+    let speed = 0.57+0.78*c.force+0.19*c.pitch
+    let cadence = (28100.0/speed).to_u64()
+    let offset = (cadence-phase%cadence)%cadence
+    let heel = if steps { offset } else { 0u64 }
+    let foot = (phase+offset)/cadence
+    let next = if steps && offset > cadence*4/5 { offset-cadence*4/5 } else { heel }
+    let bounce = 1.0
+    let period = 14400.0 * (0.4+c.force) * (0.8+0.49*c.scale)
+    let spin = (0.5+1.5*c.scale)*880.0/speed
+    let wet = if m == 12 { 0.32+0.68*c.wetness } else { c.wetness }
+    let grit = body.grains*(0.25+1.5*c.roughness)
+    let fall = std.f64.exp(-4.3/(270.0+wet*1750.0+grit*2480.0))
+    let gain = (0.29 + 0.71*c.force) * (if id >= 55 && !c.body.is_empty() { 1.0-c.blend } else { 1.0 })
+    if gain == 0.0 { return }
+    let energy = 0.0f64
+    let noise = 0.0
+    let previous = 0.0
+    let lateral = 0.0
+    let place = 0.0f64
+    let grains = 0.0f64
+    let jet = 0.0f64
+    let bubble = 0.0f64
+    let slip = 0.0f64
+    let stick = 0.0
+    let drag = 0.0
+    let flat = if steps || burst || roll || scrape { 0.16 } else if drops { 0.94 } else if flow { 0.76 } else { 0.52 }
+    let trim = 1.0-(1.0-flat)*gain
+    if panel && drops { trim = 1.0-0.56*gain }
+    let follow = 0u64
+    let run = 0.0f64
+    for i in 0..c.length {
+        let x = rng.range_f64(-1.0,1.0)
+        let at = i+phase
+        let hit = 0.0f64
+        if i == next {
+            let satellite = follow > 0
+            hit = 0.86 + 0.14*x
+            place = 0.19*x
+            if drops || flow {
+                let gap = -std.f64.ln(rng.range_f64(0.0001,1.0))
+                let dense = if drops { 12.0+35.0*c.force } else { 2.0+3.0*c.force }
+                next += 140+(48000.0*gap/dense).to_u64()
+                hit = (0.055 + 0.38*x*x) * (if flow { 0.45 } else { 0.34 })
+                place = rng.range_f64(-0.84,0.84)
+                if panel && drops {
+                    // Drainage gathers beads at seams. A large drop can
+                    // shed one or two smaller neighbours in its wake.
+                    if satellite {
+                        follow -= 1
+                        place = std.num.clamp(run+0.08*x,-0.94,0.94)
+                        hit *= 0.54
+                    } else {
+                        run = place
+                        if x*x > 0.81-0.27*wet { follow = if x > 0.0 { 2 } else { 1 } }
+                    }
+                    if follow > 0 { next = i+240+(x*x*1070.0).to_u64() }
+                    hit *= 1.42
+                }
+            } else if steps {
+                if i == heel {
+                    place = if foot%2 == 0 { -0.22 } else { 0.22 }
+                    next = heel+cadence/5
+                    heel += cadence
+                    foot += 1
+                } else {
+                    hit *= 0.49
+                    place = if foot%2 == 0 { 0.16 } else { -0.16 }
+                    next = heel
+                }
+            } else if act == 2 {
+                hit *= bounce
+                bounce *= body.rebound*(1.0-0.40*c.wetness)
+                period *= 0.28+0.62*body.rebound
+                next += if bounce < 0.015 { c.length } else { period.to_u64()+42 }
+            } else if roll {
+                hit *= 0.29+0.19*c.roughness
+                next += (spin*(1.0+0.18*x*c.roughness+0.17*std.f64.sin(at.to_f64()/19275.0))).to_u64()
+            } else if burst {
+                hit *= if at == 0 { 1.0 } else { std.f64.exp(-at.to_f64()/19800.0)*rng.range_f64(0.20,0.8) }
+                next += 140+rng.range_f64(0.0,3600.0).to_u64()
+                place = rng.range_f64(-0.74,0.74)
+            } else {
+                next = c.length
+                if scrape || act == 0 && (id == 41 || id == 42) { hit = 0.0 }
+            }
+            jet = (0.061 + 0.14*rng.range_f64(0.0,1.0))*(1.45-c.scale)
+            bubble = 0.0
+            energy = hit
+            if panel { panel_place(mut plate,place,x,hit) }
+        }
+        let sample = (data[2*i].to_f64()+data[2*i+1].to_f64())*0.5
+        let transient = std.num.clamp(sample-previous,-0.79,0.79)
+        previous = sample
+        if act == 0 && !c.body.is_empty() {
+            hit += 0.38*transient
+        }
+        if scrape || roll {
+            stick += (if scrape { 0.034f64 } else { 0.011 })*speed*(1.0+0.52*x)
+            if stick > 1.0+0.26*x*c.roughness {
+                slip = 0.32+0.43*c.roughness
+                hit += x*slip*0.087
+                stick *= 0.35
+            }
+            drag += 0.005*(x-drag)
+            energy = (0.06+slip)*(0.84+drag) * (if scrape { 0.73 } else { 0.3 })
+            slip *= 0.936
+        }
+        let tone = 0.0
+        if panel {
+            tone = panel_step(mut plate,hit)
+        } else {
+            for j in 0..5 {
+                let mode = modes[j]
+                let y = mode.a*mode.x-mode.b*mode.y+mode.gain*hit
+                modes[j].y = mode.x
+                modes[j].x = y
+                tone += y
+            }
+        }
+        noise += (0.12+0.75*hardness)*(x-noise)
+        if x > 0.995-0.051*grit { grains = grit }
+        let texture = noise*(0.19+0.32*hardness+grains*0.59)
+        if panel { texture *= 0.32+0.38*c.roughness }
+        let splash = if wet > 0.0 && energy > 0.00001 { (if m == 12 { 0.18f64 } else { 0.075f64 })*wet*std.f64.sin(bubble) } else { 0.0 }
+        bubble += jet*(1.2-0.2*energy)
+        let motion = if scrape { 0.72*world_curve(i.to_f64()/4800.0) } else { 1.0 }
+        let modal = if drops { tone*(if panel { 0.83 } else { 0.08+0.12*hardness }) } else { tone }
+        let raw = (modal + energy*(texture+splash))*gain*motion
+        let edge = world_curve(i.to_f64()/16.0)*world_curve((c.length-1-i).to_f64()/768.0)
+        let v = raw*edge/std.f64.sqrt(1.0+3.1*raw*raw)
+        lateral += 0.025*(place-lateral)
+        let pan = std.num.clamp(c.pan+lateral,-1.0,1.0)
+        data[2*i] = (trim*data[2*i].to_f64()+v*std.f64.sqrt(1.0-pan)).to_f32()
+        data[2*i+1] = (trim*data[2*i+1].to_f64()+v*std.f64.sqrt(1.0+pan)).to_f32()
+        energy *= fall
+        grains *= 0.957
+    }
+}

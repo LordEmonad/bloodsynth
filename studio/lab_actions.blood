@@ -20,15 +20,20 @@ priv fn lab_output(q: Lab) -> Option<Vec<u8>> {
     shape_wav(q.input.view_of(), q.p, .Draft)
 }
 
-priv fn play_print(mut deck: device.Transport, move wav: Vec<u8>, looped: bool) -> bool needs { device.Output } {
-    let .Ok(s) = try session.Source.take(move wav) else { return false }
-    if s.rate() != 48000 { return false }
+priv fn monitor_print(move wav: Vec<u8>) -> Option<Vec<f32>> {
+    let .Ok(s) = try session.Source.take(move wav) else { return .None }
+    if s.rate() != 48000 { return .None }
     let pcm = stereo_selection(s)
     let peak = 1.0f32
     for v in pcm.view_of() { peak = std.num.max(peak, v.abs()) }
     let gain = 0.25f32 / peak
     for v in mut pcm { v *= gain }
-    deck.play(pcm.view_of(), looped)
+    .Some(move pcm)
+}
+
+priv fn play_print(mut deck: device.Transport, move wav: Vec<u8>, looped: bool) -> bool needs { device.Output } {
+    let pcm = monitor_print(move wav) ?? return false
+    deck.play(pcm.view_of(),looped)
 }
 
 /// A submitted final buffer may still be sounding. Wait for two more
@@ -51,17 +56,41 @@ priv fn deck_done(mut w: DeckWatch, t: device.Progress, now: f64) -> bool {
     now >= w.until || (w.drain > 0 && t.callbacks >= w.drain)
 }
 
-priv fn lab_listen(mut q: Lab, id: u64) needs { device.Output } {
-    let was = q.deck.active()
-    q.deck.close()
-    if was && (id == 8 || id == q.mode) { return }
-    q.mode = id
+priv fn lab_changed(mut q: Lab) {
+    q.preview_changed = q.deck.active() && q.mode >= 7 && q.mode <= 9
+}
+
+priv fn lab_audition(q: Lab,id: u64) -> Option<Vec<f32>> {
     let mode: Listen = if id == 9 { .Difference }
         else if id == 7 { if q.matched { .MatchedPin } else { .Pin } }
         else if q.matched { .MatchedDraft } else { .Draft }
     let bytes = if mode is .Draft { lab_output(q) } else { shape_wav(q.input.view_of(), q.p, mode) }
-    let .Some(wave) = move bytes else { q.message = "Render unavailable for this selection"; return }
-    q.message = if play_print(mut q.deck, move wave, false) { "" } else { "Unable to start preview" }
+    let wave = move bytes ?? return .None
+    monitor_print(move wave)
+}
+
+priv fn lab_submit(mut q: Lab) needs { device.Output } {
+    q.preview_changed = false
+    let .Some(pcm) = lab_audition(q,q.mode) else {
+        q.deck.close()
+        q.message = "Render unavailable for this selection."
+        return
+    }
+    let ok = if q.deck.active() { q.deck.replace_print(pcm.view_of(),false) }
+        else { q.deck.play_editable(pcm.view_of(),q.nav.shape_cycle) }
+    if !ok { q.deck.close(); q.message = "Unable to update the preview." }
+}
+
+priv fn lab_listen(mut q: Lab,id: u64) needs { device.Output } {
+    if q.deck.active() && (id == 8 || id == q.mode) {
+        q.deck.close()
+        q.preview_changed = false
+        return
+    }
+    if q.mode == 92 { q.deck.close() }
+    q.mode = id
+    if q.deck.pending() { q.preview_changed = true }
+    else { lab_submit(mut q) }
 }
 
 priv fn lab_save(mut q: Lab, s: session.Source) needs { Kit, std.sys.Fs, std.sys.Env } {
@@ -157,7 +186,7 @@ priv fn shape_key(q: Lab, code: u16, mods: u64) -> u64 {
         return match code { 15 => 89, 46 => 91, 123 => 77, 124 => 78, 125 => 79, 126 => 80, 6 => 4, 1 => 16, 31 => 5, 14 => 2, 40 => 3, _ => 0 }
     }
     if (mods & 0x80000) != 0 {
-        return match code { 46 => 92, 18 => 60, 19 => 61, 20 => 62, 21 => 63, 23 => 64, 125 => 37, 126 => 38, _ => 0 }
+        return match code { 46 => 92, 37 => 96, 18 => 60, 19 => 61, 20 => 62, 21 => 63, 23 => 64, 125 => 37, 126 => 38, _ => 0 }
     }
     if (mods & 0x20000) != 0 {
         let key = match code { 123 => 73u64, 124 => 74, 125 => 75, 126 => 76, 48 => 36, 15 => 14, 37 => 24, _ => 0 }

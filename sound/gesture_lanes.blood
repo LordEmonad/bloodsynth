@@ -1,0 +1,130 @@
+/// Longer gestures retain their own sample clock. The rotor and the
+/// excitation of a storm have separate slow and fast time scales.
+namespace sound
+
+priv fn gesture_motor(mut g:Gesture) {
+    let k=g.id-10
+    let shaft=[13.4f64,47.8,6.12,12.8,23.0][k]*g.pitch
+    let cylinders=[3.0f64,2.0,4.0,9.0,2.0][k]
+    let phase=0.5+0.5*gesture_noise(g.seed,99)
+    let suction=0.0
+    let whirr=0.0
+    let wall=0.0
+    let run=g.total.to_f64()/48000.0
+    for i in g.start..g.end {
+        let t=i.to_f64()/48000.0
+        let u=t/run
+        let load=if k==3 {world_curve((u-0.16)*5.0)*world_curve((0.86-u)*7.0)} else {0.0}
+        let speed=if k==4 {1.0-world_curve((u-0.08)/0.78)} else {1.0}
+        let f=std.num.clamp((u-0.08)/0.78,0.0,1.0)
+        let drive=if k==4 {std.num.min(t,0.08*run)+run*0.78*(f-f*f*f+0.5*f*f*f*f)}
+            else if k==3 {t-0.13*std.num.clamp(t-0.2*run,0.0,0.58*run)} else {t}
+        let jitter=0.015*std.f64.sin(13.3*t+phase)+0.01*std.f64.sin(25.11*t)
+        let turn=TAU*(phase+shaft*drive+jitter)
+        let fire=turn*cylinders
+        let push=std.num.max(0.0,std.f64.cos(fire))
+        let pulse=push*push*push*push
+        let noise=gesture_noise(g.seed,i)
+        suction+=0.055*(noise-suction)
+        whirr+=0.43*(noise-whirr)
+        let rumble=std.f64.sin(fire)+0.47*std.f64.sin(fire*2.0+0.17)+0.26*std.f64.sin(fire*3.0)
+        let x=if k==2 {
+            (0.22+0.76*pulse)*(suction*1.38+0.29*(whirr-suction))+0.125*rumble+0.051*std.f64.sin(4.27*fire)
+        } else if k==1 {
+            0.19*std.f64.sin(turn)+0.11*rumble+0.06*std.f64.sin(turn*11.0+0.6*std.f64.sin(turn))+0.25*suction
+        } else if k==3 {
+            0.12*rumble+0.091*std.f64.sin(3.0*fire)+0.076*std.f64.sin(7.0*fire)+
+                (0.24+0.55*load)*(whirr-suction)*(0.26+pulse)
+        } else {
+            0.18*rumble+0.079*std.f64.sin(turn*2.0)+0.091*std.f64.sin(fire*4.0+0.55*std.f64.sin(turn))+
+                (0.12+0.92*pulse)*suction+(0.09+g.grit*0.22)*pulse*whirr
+        }
+        wall+=(0.17+0.79*g.color)*(x-wall)
+        let spread=if k==2 {0.26} else {0.075}
+        gesture_put(mut g,i,wall*speed,spread*std.f64.sin(turn))
+    }
+}
+
+// Drops arrive with independent position and energy. An impact excites a
+// pair of panel modes. Hailstones add one delayed, weaker contact.
+priv fn gesture_rain(mut g:Gesture) {
+    let k=g.id-15
+    let base=[924.0f64,273.0,1670.0,787.0,688.0][k]*g.pitch
+    let life=[0.115f64,0.045,0.067,0.029,0.146][k]*g.damp
+    let interval=[287u64,224,381,824,1160][k]
+    let sharp=[0.33f64,0.15,0.29,0.23,0.51][k]
+    let level=[0.061f64,0.054,0.063,0.079,0.114][k]
+    let seed=g.seed
+    let grit=g.grit
+    let wind=[0.0f64;2]
+    for i in g.start..g.end {
+        for ch in 0..2 {
+            let dry=gesture_noise(seed^ch,i)
+            wind[ch]+=(0.13+sharp)*(dry-wind[ch])
+            let wet=if k==3 {0.032} else if k==4 {0.058} else {0.095}
+            g.pcm[2*(i-g.start)+ch]=(wet*wind[ch]).to_f32()
+        }
+    }
+    let first=g.start.saturating_sub(19200)/interval
+    let end=(g.end+interval-1)/interval
+    for j in first..end {
+        let drop=std.rand.splitmix_word(seed,j)
+        let at=j*interval+drop%interval
+        if at>=g.end {continue}
+        let t=at.to_f64()/48000.0
+        let intensity=0.69+0.17*std.f64.sin(2.12*t)+0.11*std.f64.sin(5.6*t+2.0)
+        let force=0.5+0.5*gesture_noise(drop,1)
+        if force>0.56+0.52*intensity {continue}
+        let pan=0.76*gesture_noise(drop,2)
+        let power=level*intensity*(0.38+2.31*force*force)
+        let bend=gesture_noise(drop,3)
+        let hz=base*(1.0+bend*(if k==3 {0.56} else {0.112}))
+        gesture_ring(mut g,at,hz,life,power,pan)
+        gesture_ring(mut g,at+3,hz*(2.37+0.19*bend),life*0.53,power*0.62,pan)
+        gesture_scuff(mut g,at,if k==1 {32u64} else {14u64},power*(1.8+grit),sharp)
+        if k==4 {gesture_ring(mut g,at+1260+drop%3000,hz*1.15,life*0.7,power*0.39,pan*0.82)}
+    }
+}
+
+// A short call has one breath-pressure curve. Different pulses excite
+// the throat, a resonating sac, or the two beating wings of an insect.
+priv fn gesture_animal(mut g:Gesture) {
+    let k=g.id-20
+    let pitch=[429.0f64,93.0,173.0,393.0,3380.0][k]*g.pitch
+    let duration=std.num.min(g.total,gesture_frames(g.id))
+    let offset=gesture_noise(g.seed,41)
+    let phase=offset
+    let breath=0.0
+    let last=0.0
+    for i in g.start..std.num.min(duration,g.end) {
+        let u=i.to_f64()/duration.to_f64()
+        let t=i.to_f64()/48000.0
+        let tremor=std.f64.sin(TAU*5.14*t+offset)
+        let rate=if k==0 {0.89+0.36*u-0.38*u*u} else if k==1 {1.17-0.26*u+0.054*tremor}
+            else if k==2 {0.96+0.42*world_curve(9.0*u)-0.64*u}
+            else if k==3 {1.03+0.11*std.f64.sin(4.2*u)+0.047*tremor} else {1.0+0.012*tremor}
+        phase+=TAU*pitch*rate/48000.0
+        let noise=gesture_noise(g.seed,i)
+        breath+=0.19*(noise-breath)
+        let envelope=world_curve((1.0-u)*3.1)*world_curve(u*(if k==0 {6.0} else if k==2 {32.0} else {11.0}))
+        let carrier=std.f64.sin(phase)
+        let x=if k==0 {
+            0.37*carrier+0.059*std.f64.sin(2.0*phase)+0.024*breath
+        } else if k==1 {
+            let gate=0.63+0.37*std.f64.sin(137.0*t+0.7*tremor)
+            gate*(0.25*carrier+0.19*std.f64.sin(2.0*phase)+0.14*std.f64.sin(6.0*phase)+0.17*breath)
+        } else if k==2 {
+            let push=(1.0-u)*(1.0-u)
+            push*(0.29*carrier+0.22*std.f64.sin(3.0*phase)+0.13*std.f64.sin(6.0*phase)+0.83*breath)
+        } else if k==3 {
+            let throat=0.72+0.28*tremor
+            throat*(0.19*carrier+0.23*std.f64.sin(2.0*phase)+0.14*std.f64.sin(4.0*phase)+0.091*std.f64.sin(7.0*phase)+0.11*breath)
+        } else {
+            let call=world_curve(1.2*std.f64.sin(15.4*t+0.28*tremor))
+            let chirp=world_curve(std.f64.sin(116.0*t))
+            call*chirp*(0.24*carrier+0.082*std.f64.sin(1.043*phase)+0.061*noise)
+        }
+        last+=(0.18+0.77*g.color)*(x-last)
+        gesture_put(mut g,i,last*envelope,0.039*tremor)
+    }
+}

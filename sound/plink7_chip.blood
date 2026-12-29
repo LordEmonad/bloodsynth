@@ -1,0 +1,216 @@
+// Blood port of selected game SFX generators and the quantized voice path
+// in cportka/8bit-sfx (MIT, Copyright 2026 Chris Portka), af109165560c.
+// Only effects are included. No song, score, instrument or game port data.
+namespace sound
+
+priv fn chip7_names() -> Vec<str> {
+    ["chip.jump","chip.laser","chip.explosion","chip.hit","chip.blip","chip.alarm","chip.zap","chip.footstep","chip.whoosh","chip.mech","chip.water","chip.dog","chip.monster"]
+}
+
+/// Report the procedural variant before rendering. The style draw is
+/// the first random word of each compound effect's original stream.
+pub fn plink7_chip_style(key:str,seed:u64) -> str {
+    if chip7_frames(key) == 0 { return "" }
+    let r = chip7_seed(key,seed)
+    match key {
+        "chip.zap" => ["pew","pew","pew","needle","pulse","pulse","plasma","plasma","arc","chirp","scatter","thunk"][chip7_index(mut r,12)]
+        "chip.footstep" => ["grass","gravel","stone","wood","snow","mud","puddle"][chip7_index(mut r,7)]
+        "chip.whoosh" => ["flyby","flyby","flyby","gate","gate","jet","arrow","arrow","swish","swish","swing","swing","dash","spin","swipe"][chip7_index(mut r,15)]
+        "chip.mech" => ["creak","slam","latch","lever","switch","rattle","ratchet","keys"][chip7_index(mut r,8)]
+        "chip.water" => ["drip","small_splash","big_splash","pour","stream","dive","blub"][chip7_index(mut r,7)]
+        "chip.dog" => ["bark_small","bark_big","yip","whine","whimper","growl","pant","howl"][chip7_index(mut r,8)]
+        "chip.monster" => ["roar","screech","snarl","chitter","stomp","flap","squelch"][chip7_index(mut r,7)]
+        _ => key[5..key.len()].clone()
+    }
+}
+
+priv fn chip7_frames(key:str) -> u64 {
+    match key {
+        "chip.jump" => 16800
+        "chip.laser" => 19200
+        "chip.explosion" => 57600
+        "chip.hit" => 9600
+        "chip.blip" => 5760
+        "chip.alarm" => 48000
+        "chip.zap" => 4800
+        "chip.monster" => 85440
+        "chip.dog" => 42240
+        "chip.water" => 93120
+        "chip.mech" => 57600
+        "chip.whoosh" => 81600
+        "chip.footstep" => 14400
+        _ => 0
+    }
+}
+
+priv fn chip7_seed(key:str,seed:u64) -> u32 {
+    let i = seed%202
+    let ix = if i < 10 { "00$i" } else if i < 100 { "0$i" } else { "$i" }
+    let bytes = Vec.new<u8>()
+    for j in 5..key.len() { bytes.push(key.byte(j)) }
+    bytes.push(95)
+    for j in 0..ix.len() { bytes.push(ix.byte(j)) }
+    let state = std.hash.crc32(bytes)
+    if state == 0 { 0x9e3779b9 } else { state }
+}
+
+@overflow(wrap)
+priv fn chip7_word(mut state:u32) -> u32 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 17)
+    state = state ^ (state << 5)
+    state
+}
+
+priv fn chip7_index(mut state:u32,n:u64) -> u64 {
+    chip7_word(mut state).to_u64()%n
+}
+
+priv fn chip7_uniform(mut state:u32,a:f64,b:f64) -> f64 {
+    a+(b-a)*(chip7_word(mut state).to_f64()/4294967296.0)
+}
+
+priv fn chip7_count(s:f64) -> u64 { std.num.max(1u64,(s*22050.0).round().to_u64()) }
+priv fn chip7_midi(note:f64) -> f64 { 440.0*std.f64.pow(2.0,(note-69.0)/12.0) }
+priv fn chip7_fraction(x:f64) -> f64 { x-std.f64.floor(x) }
+priv fn chip7_triangle(p:f64) -> f64 { 4.0*(chip7_fraction(p)-0.5).abs()-1.0 }
+priv fn chip7_square(p:f64,d:f64) -> f64 { if chip7_fraction(p) < d { 1.0 } else { -1.0 } }
+priv fn chip7_pulse(p:f64,d:f64) -> f64 { chip7_square(p,d)+1.0-2.0*d }
+
+@derive(Copy)
+priv struct Chip7Noise {
+    state:u64 = 1
+    period:u64 = 1
+    pos:u64 = 0
+    value:f64 = 1.0
+}
+
+priv fn chip7_noise(mut state:u32,period:u64) -> Chip7Noise {
+    Chip7Noise { state:1+chip7_index(mut state,32767),period:period }
+}
+
+priv fn chip7_next(mut n:Chip7Noise) -> f64 {
+    if n.pos == 0 {
+        let bit = (n.state ^ (n.state >> 1)) & 1
+        n.state = (n.state >> 1) | (bit << 14)
+        n.value = if (n.state & 1) == 1 { 1.0 } else { -1.0 }
+    }
+    n.pos = (n.pos+1)%n.period
+    n.value
+}
+
+@derive(Copy)
+priv struct Chip7Filter {
+    s1:f64 = 0.0
+    s2:f64 = 0.0
+    high:f64 = 0.0
+    band:f64 = 0.0
+    low:f64 = 0.0
+}
+
+priv fn chip7_filter(mut f:Chip7Filter,x:f64,hz:f64,q:f64) {
+    let g = std.f64.tan(std.f64.PI*std.num.clamp(hz,10.0,10363.5)/22050.0)
+    let k = 1.0/q
+    let a1 = 1.0/(1.0+g*(g+k))
+    let a2 = g*a1
+    let v3 = x-f.s2
+    let v1 = a1*f.s1+a2*v3
+    f.low = f.s2+a2*f.s1+g*a2*v3
+    f.s1 = 2.0*v1-f.s1
+    f.s2 = 2.0*f.low-f.s2
+    f.band = k*v1
+    f.high = x-f.band-f.low
+}
+
+priv fn chip7_scale(mut y:Vec<f64>,target:f64) {
+    let peak = 1e-9f64
+    for v in y { peak = std.num.max(peak,v.abs()) }
+    let factor = target/peak
+    for v in mut y { v *= factor }
+}
+
+priv fn chip7_block(mut y:Vec<f64>,coefficient:f64) {
+    let prev = 0.0f64
+    let dc = 0.0f64
+    for v in mut y {
+        let x = v
+        dc = x-prev+coefficient*dc
+        v = dc
+        prev = x
+    }
+}
+
+priv fn chip7_finish(mut y:Vec<f64>,target:f64,attack:f64,tail:f64) {
+    chip7_scale(mut y,target)
+    let a = std.num.min(y.len()/2,(22.05*attack).round().to_u64())
+    let b = std.num.min(y.len()/2,(22.05*tail).round().to_u64())
+    let n = y.len()
+    for i in 0..a { y[i] *= i.to_f64()/a.to_f64() }
+    for i in 0..b { y[n-1-i] *= i.to_f64()/b.to_f64() }
+}
+
+priv fn chip7_master(mut y:Vec<f64>,attack:f64,tail:f64) -> Vec<f64> {
+    chip7_block(mut y,0.997)
+    chip7_finish(mut y,1.0,attack,tail)
+    chip7_scale(mut y,0.90)
+    let first = 0u64
+    let last = y.len()
+    while first+1 < last && y[first].abs() <= 1.0/12.0 { first += 1 }
+    while first+1 < last && y[last-1].abs() <= 1.0/12.0 { last -= 1 }
+    let out = Vec.new<f64>()
+    for i in first..std.num.min(y.len(),last+1) { out.push(y[i]) }
+    move out
+}
+
+// The original DAC rounds both its 16-level crush and its unsigned
+// 8-bit mapping to nearest even. A half-step shows up on every sample.
+priv fn chip7_even(x:f64) -> f64 {
+    let v = std.f64.floor(x)
+    let d = x-v
+    if d < 0.5 || (d == 0.5 && (v.abs().to_u64()%2) == 0) { v } else { v+1.0 }
+}
+
+priv fn chip7_render(key:str,c:Cue,start:u64,total:u64) -> audio.Buffer {
+    let seed = chip7_seed(key,c.seed)
+    let wave = match key {
+        "chip.zap" => chip7_zap(mut seed)
+        "chip.monster" => chip7_monster(mut seed)
+        "chip.dog" => chip7_dog(mut seed)
+        "chip.water" => chip7_water(mut seed)
+        "chip.mech" => chip7_mech(mut seed)
+        "chip.whoosh" => chip7_whoosh(mut seed)
+        "chip.footstep" => chip7_step(mut seed)
+        _ => chip7_basic(key,mut seed)
+    }
+    let speed = 22050.0/48000.0*std.f64.pow(2.0,(c.pitch-0.5)*1.5+(0.5-c.scale)*0.5)
+    let output = Vec.filled<f32>(2*c.length,0.0)
+    let low = 0.0f64
+    let brightness = std.num.min(1.0,0.14+1.18*c.color)
+    for sample in mut wave {
+        let v = chip7_even(std.num.clamp(sample*0.8,-1.0,1.0)*7.5)/7.5
+        let pcm = std.num.clamp(chip7_even((v+1.0)*127.5),0.0,255.0)
+        low += brightness*((pcm-128.0)/128.0-low)
+        sample = low
+    }
+    // Narrow pulses and hard square starts can create a large DC offset.
+    // Remove it before resampling into the Bloodsynth project.
+    chip7_block(mut wave,0.995)
+    let peak = 0.94f64
+    for v in wave { peak = std.num.max(peak,v.abs()) }
+    let level = c.force*0.94/peak
+    let n = std.num.min(total,std.f64.ceil(wave.len().to_f64()/speed).to_u64())
+    for i in 0..c.length {
+        let t = start+i
+        if t >= n { break }
+        let x = t.to_f64()*speed
+        let j = x.to_u64()
+        let v = wave[j]
+        let next = wave.get(j+1) ?? 0.0
+        let edge = std.num.min(1.0,std.num.min(t.to_f64()/16.0,(n-t-1).to_f64()/96.0))
+        let y = ((v+(next-v)*(x-j.to_f64()))*edge*level).to_f32()
+        output[2*i] = y
+        output[2*i+1] = y
+    }
+    cinema.position(mut output[0..(2*c.length)],c.pan,1.0)
+    audio.Buffer { sample_rate:48000,samples:move output }
+}

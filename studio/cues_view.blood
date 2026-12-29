@@ -12,6 +12,8 @@ priv fn cue_rect(l: Layout, id: u64) -> Rect {
         return row(x + 23.0, l.h - 185.0 - h * (id - 39).to_f64(), 218.0, h - 3.0)
     }
     match id {
+        28 => row(l.w - 642.0, l.h - 58.0, 87.0, 32.0)
+        29 => row(l.w - 98.0, l.h - 126.0, 75.0, 28.0)
         1 => row(l.w - 90.0, l.h - 58.0, 66.0, 32.0)
         2 => row(l.w - 394.0, l.h - 58.0, 80.0, 32.0)
         3 => row(l.w - 307.0, l.h - 58.0, 100.0, 32.0)
@@ -65,6 +67,8 @@ priv fn cue_label(id: u64, playing: bool) -> str {
         21 => "+ 1 sec"
         22 => "− 1 sec"
         27 => "3D"
+        28 => "Timeline"
+        29 => "World"
         25 => "Game · 5.1"
         26 => "Bloodshot"
         _ => ""
@@ -84,10 +88,10 @@ priv fn cue_paint(panel: Id, l: Layout, d: CueDesk, playing: bool) needs { Kit }
     box(c, row(x, 90.0, 264.0, l.h - 169.0), 0x17171c)
     for y in [90.0f64, l.h - 80.0] { box(c, row(0.0, y, l.w, 1.0), EDGE) }
     editorial("Cues", 80.0, l.h - 43.0, 36.0)
-    mono("FOLEY   /   ${sheet.cues.len()} LAYERS   /   48 kHz", 163.0, l.h - 33.0, 11.0, WARM, 0)
-    type_in("Origin ${sheet.start}     ·     ${sheet.frames} frames", 163.0, l.h - 54.0, 12.0, SUB)
-    for id in 1..28 {
-        let name = cue_label(id, playing)
+    mono("${sheet.cues.len()} LAYERS   /   48 kHz", 163.0, l.h - 33.0, 11.0, WARM, 0)
+    type_in("${sheet.frames} frames", 163.0, l.h - 54.0, 12.0, SUB)
+    for id in 1..30 {
+        let name = if id == 29 && d.world_mode { if d.focus < 12 { "Material" } else { "Source" } } else { cue_label(id, playing) }
         if name.is_empty() { continue }
         let b = cue_rect(l, id)
         let hot = id == 4 || id == 5
@@ -112,7 +116,7 @@ priv fn cue_paint(panel: Id, l: Layout, d: CueDesk, playing: bool) needs { Kit }
         let first = spot_first(cue) ?? sheet.start
         let tag = if selected { WARM } else { MINT }
         tile(c, row(b.x, b.y, 139.0, b.h), 6.0, if selected { 0x472922 } else { 0x1c1c22 })
-        words(cue.sound, b.x + 12.0, mid + 8.0, 13.0, 0.33, if selected { WARM } else { PAPER }, false, 0)
+        words(model7_display(cue.sound,15), b.x + 12.0, mid + 8.0, 13.0, 0.33, if selected { WARM } else { PAPER }, false, 0)
         mono("${short_number(cue.gain_db)} dB", b.x + 12.0, mid - 9.0, 10.0, SUB, 0)
         let a = ruler.x + scale * std.num.max(0i64, first - sheet.start).to_f64()
         let z = ruler.x + scale * std.num.min(sheet.frames.to_i64(), first - sheet.start + cue.length.to_i64()).to_f64()
@@ -130,14 +134,19 @@ priv fn cue_paint(panel: Id, l: Layout, d: CueDesk, playing: bool) needs { Kit }
     box(c, row(head, 107.0, 1.0, ruler.y - 107.0), PAPER)
     dot(c, head, ruler.y, 3.0, PAPER)
     let hit = sheet.cues[d.selected]
-    title(hit.sound, x + 24.0, l.h - 112.0, 20.0, PAPER)
-    mono("${d.selected + 1}", l.w - 24.0, l.h - 112.0, 11.0, WARM, 2)
-    let labels = ["Gain", "Pan", "Pitch", "Brightness", "Force", "Length"]
-    for i in 0..6 {
-        let b = cue_rect(l, 40 + i)
+    title(model7_display(hit.sound), x + 24.0, l.h - 112.0, 16.0, PAPER)
+    let labels = ["Gain", "Pan", "Pitch", "Brightness", "Force", "Length", "Distance", "Obstruction", "Room", "Recording blend",
+        "Environment","Travel","Surface","Interaction","Object size","Roughness","Wetness","Evolution"]
+    for j in 0..6 {
+        let i = world_bank(d) + j
+        let b = cue_rect(l, 40 + j)
         let u = cue_param(hit, i)
         let value = if i == 0 { "${short_number(hit.gain_db)} dB" }
             else if i == 1 { "${short_number(hit.pan * 100.0)}" }
+            else if i == 6 { "${short_number(hit.distance_m)} m" }
+            else if i == 9 && hit.body.is_empty() { "No WAV" }
+            else if i == 11 { short_number(hit.travel) }
+            else if world_choices(i) > 0.0 { world_item(i,std.f64.round(u*world_choices(i)).to_u64()) }
             else if i == 5 { "${short_number(hit.length.to_f64() / 48.0)} ms" } else { pct(u) }
         let tint = if d.focus == i { WARM } else { MINT }
         let y = b.y + 9.0
@@ -148,10 +157,15 @@ priv fn cue_paint(panel: Id, l: Layout, d: CueDesk, playing: bool) needs { Kit }
         dot(c, b.x + b.w * u, y + 1.0, 3.4, tint)
     }
     let hint = if d.hover == 4 { "Drag WAV to a DAW or Finder    ·    Click to save the full stereo mix" }
+        else if d.hover == 28 { "T    Edit waveforms, mute and solo layers, draw automation and apply effects" }
+        else if d.hover == 29 { "M    Switch Source, World and Material controls    ·    Y selects a World voice    ·    + WAV blends a recording" }
+        else if d.hover == 3 && !d.timeline.strips.is_empty() { "Cues JSON stores source settings only. Save in Timeline to keep effects and automation." }
+        else if (d.hover == 26 || d.hover == 25) && !d.timeline.strips.is_empty() { "Spatial and Bloodshot exports include Timeline processing." }
         else if d.hover == 27 { "3    Place layers in space and draw their movement from start to finish" }
         else if d.hover == 25 { "G    Export mono emitters, stereo, surround, AmbiX and MIDI contacts to a new folder" }
         else if d.hover == 26 { "B    Send every layer and impact marker to a new 60 fps Bloodshot project" }
         else if !d.message.is_empty() { d.message.clone() }
+        else if air_supported(hit) { "⇧L    Evolve this generator continuously    ·    Space stops    ·    L loops the printed mix" }
         else if !hit.body.is_empty() && hit.body.len() + hit.edge.len() < 70 {
             if hit.edge.is_empty() { "Body    /    ${hit.body}     ·     + Edge layers a second WAV from this folder" }
             else { "Body    /    ${hit.body}         Edge    /    ${hit.edge}" }
@@ -159,5 +173,5 @@ priv fn cue_paint(panel: Id, l: Layout, d: CueDesk, playing: bool) needs { Kit }
         else { "Drag a cue    ·    Click ruler to set insertion point    ·    A adds    ·    [ ] sound    ·    ← → move    ·    Shift for one sample    ·    Tab then − / + adjusts" }
     type_in(hint, 25.0, 15.0, 11.5, SUB)
     complete(image, panel, area)
-    Kit.accessible_value(panel, text_id("Cues. ${hit.sound}. Layer ${d.selected + 1} of ${sheet.cues.len()}. ${labels[d.focus]}. $hint"))
+    Kit.accessible_value(panel, text_id("Cues. ${model7_display(hit.sound)}. Layer ${d.selected + 1} of ${sheet.cues.len()}. ${labels[d.focus]}. $hint"))
 }

@@ -1,0 +1,92 @@
+/// Only numerical, replayable controls cross the boundary. The account
+/// can request work. It never supplies code, profile paths or a ballot.
+namespace studio
+
+priv fn creative_guide() -> str {
+    "director.explore replaces Cues with one of three ranked local designs, only for a NEW sound. Use once per plan. text=short sound brief with duration and hit time. input=impact|steps|machine|weather|creature, name=realistic|cinematic|horror|sci-fi|game|minimal, index=0 best, 1 second or 2 third. value=1..32 trials per finalist, default 6. Supplied taste targets are applied locally. The observations give all pick indices and tradeoffs for take.select and take.apply. inspect.critic input=signal optional text=family and name=style, optional values=[start,length] frames. Use it to check dynamics, repetitions, context and fatigue risk. director.contrast index=bed values=[other layer index] tries creating a short dip BEFORE a contact on Cues. No change to the actual contact or its layer. Keep the scene if a trial does not help. Inspect candidate evidence in review. No model may open ballot files or cast votes.\n"
+}
+
+priv fn pilot_explore_plan(r: PilotRequest) -> str {
+    let (f,t) = design_request(Direction { sheet:spot_example(),brief:r.brief.clone() })
+    let s = PilotStep { op:"director.explore",input:f,name:t,text:r.brief.clone(),value:6.0 }
+    let p = PilotPlan { note:"Audition three local designs and keep the first ranked proposal.",listen:"cues",steps:[move s] }
+    if r.variants {
+        for i in 1..3 {
+            let step = p.steps[0].clone()
+            step.index = i
+            p.alternatives.push(PilotOption { note:"Alternative arrangement ${i+1}",listen:"cues",steps:[move step] })
+        }
+    }
+    std.json.encode(p)
+}
+
+priv fn pilot_explore(mut doc: LoadedStudio,s: PilotStep,mut notes: Vec<str>) -> bool needs { std.sys.Fs } {
+    if s.index >= 3 || !timbre_integer(s.value,0.0,32.0) || s.text.trim().is_empty() ||
+        !s.values.is_empty() && s.values.len() != 5 { return false }
+    if doc.work.desks.direction is .Some(held) && !held.locks.is_empty() { return false }
+    let c = std.mem.replace(mut doc.work.desks.session_cues,Option<CueDesk>.None) ?? cue_model()
+    let d = std.mem.replace(mut doc.work.desks.direction,Option<DirectorRoom>.None) ?? DirectorRoom {}
+    let r = Direction { mode:"explore",sheet:c.sheet.clone(),root:c.root.clone(),seed:d.seed,brief:s.text.clone(),
+        family:s.input.clone(),intent:s.name.clone(),reference:d.reference,reference_print:d.reference_print.clone(),
+        passes:if s.value == 0.0 { 6u64 } else { s.value.to_u64() },timeline:director_settings(c.sheet,c.timeline) }
+    if !s.values.is_empty() {
+        r.taste = .Some(TasteProfile { weight:s.values[0],brightness:s.values[1],width:s.values[2],punch:s.values[3],tail:s.values[4] })
+    }
+    if s.setup is .Some(q) {
+        if !q.match_signal.is_empty() || !setup_valid(q) { return false }
+        if !q.depth.is_empty() { r.budget = explore_budget(q.depth) }
+        r.space = q.space.clone()
+        r.capture = q.fingerprint.clone()
+        r.memory = q.memory.clone()
+    }
+    if r.space.is_none() { r.space = d.acoustics.clone() }
+    if d.preference is .Some(m) && memory_valid(m,r.family,r.intent) { r.memory = .Some(m.clone()) }
+    let takes = director_explore(r) ?? return false
+    if takes.len() != 3 { return false }
+    d.source = director_source(c)
+    d.root = c.root.clone()
+    d.request = s.text.clone()
+    d.prompt = s.text.clone()
+    let selected = takes[s.index].info.clone()
+    if selected.dissent { return false }
+    d.acoustics = r.space.clone()
+    if r.memory.is_some() { d.preference = r.memory.clone() }
+    for phase in selected.phases { notes.push(phase.clone()) }
+    if selected.council is .Some(c) { for observation in c.notes { notes.push(observation.clone()) } }
+    notes.push("Local ${selected.intent} ${selected.family} comparison. Chose pick ${s.index+1} from three distinct arrangements. Lower combined error is closer to the brief.")
+    for take in move takes {
+        let a = take.info
+        let warning = if a.critical is .Some(crit) && !crit.notes.is_empty() { crit.notes[crit.notes.len()-1].clone() } else { "" }
+        notes.push("Pick ${a.rank} · ${a.title} · error ${short_number(a.design_loss)} · ${a.design} $warning")
+        review_receive(mut d,move take)
+    }
+    if d.takes.len() < 3 { return false }
+    let start = d.takes.len()-3
+    notes.push("Retained take indices $start, ${start+1}, ${start+2}.")
+    review_pick(mut d,start+s.index)
+    d.layer = brief_first(d.takes[d.selected].print.sheet)
+    for line in selected.judgment { notes.push(line.clone()) }
+    if !review_commit(mut d,mut c) { return false }
+    doc.work.desks.session_cues = .Some(move c)
+    doc.work.desks.direction = .Some(move d)
+    true
+}
+
+priv fn pilot_critic(doc: LoadedStudio,input: str,pcm: [f32],family: str,intent: str) -> Option<CriticalReview> {
+    let sheet = Option<FoleySheet>.None
+    let f = if family.is_empty() { "general" } else { family.clone() }
+    if input == "cues" && doc.work.desks.session_cues is .Some(c) && c.sheet.frames*2 == pcm.len {
+        let clean = !timeline_solo(c)
+        for strip in c.timeline.strips { if strip.mute { clean = false } }
+        if clean {
+            sheet = .Some(c.sheet.clone())
+            if family.is_empty() { f = design_class(c.sheet) }
+        }
+    }
+    critical_review(pcm,sheet,f,if intent.is_empty() { "neutral" } else { intent })
+}
+
+priv fn pilot_critic_notes(crit: CriticalReview,mut notes: Vec<str>) {
+    notes.push("${crit.family} · ${crit.intent} · relief ${short_number(crit.relief_db)} dB · upper edge risk ${pct(crit.fatigue)} · repetition ${pct(crit.repetition)} · motion ${pct(crit.motion)}")
+    for note in crit.notes { notes.push(note.clone()) }
+}

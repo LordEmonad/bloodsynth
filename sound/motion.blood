@@ -1,0 +1,88 @@
+/// A straight path across the listener's field. The cue marks the first
+/// audible arrival. offset_m is the signed along-track position at that
+/// instant, distance_m is the perpendicular distance at closest approach,
+/// and travel selects the amount and direction of stereo movement.
+namespace sound
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Motion {
+    pub speed_mps:f64
+    pub offset_m:f64
+    pub doppler:bool=true
+    @std.Json(omit_empty: true) pub obstruction_end:Option<f64> = .None
+}
+
+priv fn motion_valid(m:Motion)->bool {
+    if !m.speed_mps.is_finite() || m.speed_mps<0.0 || m.speed_mps>120.0 ||
+        !m.offset_m.is_finite() || m.offset_m.abs()>1000000.0 {return false}
+    if m.obstruction_end is .Some(v) {if !v.is_finite() || v<0.0 || v>1.0 {return false}}
+    true
+}
+
+// Invert t_receive=t_emit+r(t_emit)/343. The retarded time controls
+// read position, bearing and distance together. An approaching source is
+// higher in pitch, a receding source lower, with no discontinuity at zero.
+priv fn motion_time(m:Motion,near:f64,elapsed:f64)->f64 {
+    let b=m.speed_mps/343.0
+    let x=m.offset_m/343.0
+    let y=near/343.0
+    let t=elapsed+std.f64.sqrt(x*x+y*y)
+    let q=b*t+x
+    std.num.max(0.0,(t+b*x-std.f64.sqrt(q*q+(1.0-b*b)*y*y))/(1.0-b*b))
+}
+
+/// Continue the same straight path after a specified arrival interval.
+pub fn motion_advance(m:Motion,near:f64,frames:u64)->Option<Motion> {
+    if !motion_valid(m) || !near.is_finite() || near<1.0 || near>200.0 {return .None}
+    let next=m
+    next.offset_m+=motion_time(m,near,frames.to_f64()/48000.0)*m.speed_mps
+    if !motion_valid(next) {return .None}
+    .Some(next)
+}
+
+priv fn motion_space(m:Motion,c:Cue,frame:u64,span:u64)->(f64,f64) {
+    let t=motion_time(m,c.distance_m,frame.to_f64()/48000.0)
+    let x=m.offset_m+m.speed_mps*t
+    let stop=c.obstruction
+    if m.obstruction_end is .Some(v) {
+        let u=frame.to_f64()/std.num.max(span.saturating_sub(1),1u64).to_f64()
+        stop+=(v-stop)*world_curve(u)
+    }
+    (std.f64.sqrt(x*x+c.distance_m*c.distance_m)-1.0,stop)
+}
+
+// Cubic fractional read with a short edge window. Use sample-accurate
+// arrival positions instead of restarting the path at each page.
+priv fn motion_read(pcm:[f32],pos:f64,k:u64)->f64 {
+    let n=pcm.len/2
+    if pos<0.0 || pos>=(n-1).to_f64() {return 0.0}
+    let i=pos.to_u64()
+    let frac=pos-i.to_f64()
+    let a=pcm[2*i.saturating_sub(1)+k].to_f64()
+    let b=pcm[2*i+k].to_f64()
+    let c=pcm[2*(i+1)+k].to_f64()
+    let d=pcm[2*std.num.min(i+2,n-1)+k].to_f64()
+    let bend=2.0*a-5.0*b+4.0*c-d+frac*(3.0*(b-c)+d-a)
+    b+0.5*frac*(c-a+frac*bend)
+}
+
+priv fn motion_pass(mut data:Vec<f32>,c:Cue,m:Motion,phase:u64) {
+    if m.speed_mps==0.0 {return}
+    let input=data.clone()
+    let low=[0.0f64;2]
+    let origin=motion_time(m,c.distance_m,phase.to_f64()/48000.0)
+    for i in 0..c.length {
+        let t=motion_time(m,c.distance_m,(phase+i).to_f64()/48000.0)
+        let x=m.offset_m+m.speed_mps*t
+        let bearing=c.travel*x/std.f64.sqrt(x*x+c.distance_m*c.distance_m)
+        let at=if m.doppler {(t-origin)*48000.0} else {i.to_f64()}
+        let fade=world_curve(((c.length-1).to_f64()-at)/144.0)
+        for k in 0..2 {
+            let far=std.num.max(0.0,if k==0 {bearing} else {-bearing})
+            let s=motion_read(input.view_of(),at-27.0*far,k)
+            low[k]+=(1.0-0.74*far)*(s-low[k])
+            data[2*i+k]=(low[k]*(1.0-0.62*far)*fade).to_f32()
+        }
+    }
+}

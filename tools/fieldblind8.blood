@@ -1,0 +1,49 @@
+/// Compare anonymous audio with the compiled library. The expected key
+/// and source name only enter the evaluation after selection finishes.
+namespace tool
+
+priv fn capture(pcm:[f32])->Vec<f32> {
+    // A small clock difference, a shorter tail, a natural bandwidth loss
+    // and another level. Keep these changes identical for every subject.
+    let n=pcm.len/2
+    let frames=n*89/100
+    let data=Vec.filled<f32>(frames*2,0.0)
+    let last=0.0f32
+    for i in 0..frames {
+        let f=i.to_f64()*1.02
+        let j=f.to_u64()
+        let a=pcm[2*j]
+        let x=a+(pcm[2*j+2]-a)*(f-j.to_f64()).to_f32()
+        last=0.23f32*last+0.77f32*x
+        data[2*i]=0.4f32*last
+        data[2*i+1]=0.4f32*last
+    }
+    data
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=3 {return 2}
+        let index=std.num.parse_u64(args[0]) ?? return 2
+        let stride=std.num.parse_u64(args[1]) ?? return 2
+        let total=std.num.parse_u64(args[2]) ?? return 2
+        let table=std.sys.Fs.read_text("bank.tsv") ?? return 1
+        let list=table.trim().split("\n")
+        if stride==0 || index>=stride || total==0 || total>list.len() {return 2}
+        for i in 0..total {
+            if i%stride!=index {continue}
+            let cols=list[i*list.len()/total].split("\t")
+            let bytes=std.sys.Fs.read_regular_bounded_nofollow(cols[1],3200000)?
+            if std.enc.hex_32(std.hash.blake3(bytes.view_of()))!=cols[5] {return 1}
+            let raw=audio.decode_wav(bytes.view_of()) ?? return 1
+            let altered=capture(raw.samples.view_of())
+            let a=sound.nearest8_find(raw.samples.view_of()) ?? return 1
+            let b=sound.nearest8_find(altered.view_of()) ?? return 1
+            let key=cols[0]
+            if a.searched!=list.len() || b.searched!=list.len() || a.rendered!=6 || b.rendered!=6 {return 1}
+            std.sys.Stdio.write_out("$i\t$key\t${a.cue.sound}\t${b.cue.sound}\t${a.cue.sound==key}\t${b.cue.sound==key}\t${a.report.shape}\t${b.report.shape}\n")?
+        }
+        0u8
+    }
+}

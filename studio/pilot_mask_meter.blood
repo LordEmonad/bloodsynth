@@ -1,0 +1,140 @@
+/// Local comparison on the mix bus. Subtract the same render without the
+/// foreground, after shared processing. This captures interactions in
+/// dynamics and reverbs that an isolated level measurement would miss.
+namespace studio
+
+priv const MASK_HOP: u64 = 512
+priv const MASK_BINS: [u64;9] = [1,4,8,16,32,64,128,256,512]
+
+priv struct PilotMaskPair {
+    target: Vec<f64>
+    background: Vec<f64>
+    meter: EarReport
+}
+
+// Use the Timeline transform. Positive and mirror bins together preserve
+// energy in both channels, including a fully out-of-phase stereo image.
+priv fn pilot_mask_bands(pcm: [f32]) -> Vec<f64> {
+    let win = audio.hann_window(TL_FFT)
+    let re = Vec.filled<f32>(TL_FFT,0.0)
+    let im = Vec.filled<f32>(TL_FFT,0.0)
+    let rows = (pcm.len/2+MASK_HOP-1)/MASK_HOP
+    let power = Vec.filled<f64>(8*rows,0.0)
+    for j in 0..rows {
+        timeline_fft(pcm,j*MASK_HOP+MASK_HOP/2,win,mut re,mut im)
+        for b in 0..8 {
+            let sum = 0.0
+            for k in MASK_BINS[b]..MASK_BINS[b+1] {
+                let z = TL_FFT-k
+                sum += (re[k]*re[k]+im[k]*im[k]+re[z]*re[z]+im[z]*im[z]).to_f64()
+            }
+            power[8*j+b] = sum
+        }
+    }
+    power
+}
+
+priv fn pilot_mask_bus(d: CueDesk,f: Option<Finish>,span: PilotMaskSpan,mut pages: TimelinePages) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let .Some(chain) = f else { return timeline_segment(d,span.at,span.frames,.None,mut pages) }
+    let memory = FinishMemory {}
+    let pre = std.num.min(span.at,96000u64)
+    if pre > 0 { let _ = finish_take(d,chain,span.at-pre,pre,mut pages,mut memory) ?? return .None }
+    finish_take(d,chain,span.at,span.frames,mut pages,mut memory)
+}
+
+priv fn pilot_mask_pair(d: CueDesk,f: Option<Finish>,span: PilotMaskSpan,mut pages: TimelinePages) -> Option<PilotMaskPair> needs { std.sys.Fs } {
+    let mix = pilot_mask_bus(d,f,span,mut pages) ?? return .None
+    let minus = CueDesk { root:d.root.clone(),sheet:d.sheet.clone(),timeline:d.timeline.clone() }
+    let strip = timeline_get(minus,span.target)
+    strip.mute = true
+    timeline_put(mut minus,move strip)
+    let rest = pilot_mask_bus(minus,f,span,mut pages) ?? return .None
+    if mix.len() != rest.len() || mix.len() != 2*span.frames { return .None }
+    let meter = ear_measure(mix.view_of()) ?? return .None
+    for i in 0..mix.len() { mix[i] -= rest[i] }
+    .Some(PilotMaskPair { target:pilot_mask_bands(mix.view_of()),background:pilot_mask_bands(rest.view_of()),meter })
+}
+
+priv struct PilotMaskMap {
+    weights: Vec<f64>
+    activity: Vec<f64>
+    conflict: Vec<f64>
+    first: u64
+    last: u64
+}
+
+// Weight by foreground amplitude with a floor to suppress tails and
+// noise. A frequency band is worth carving only where the foreground
+// exists, the mix competes and this particular bed contributes to it.
+priv fn pilot_mask_map(pair: PilotMaskPair,bed: Vec<f64>) -> Option<PilotMaskMap> {
+    let n = bed.len()
+    if n != pair.target.len() || n == 0 { return .None }
+    let peak = 0.0
+    for p in pair.target { peak = std.num.max(p,peak) }
+    if peak < 0.0001 { return .None }
+    let weights = Vec.filled<f64>(n,0.0)
+    let activity = Vec.filled<f64>(n/8,0.0)
+    let conflict = Vec.filled<f64>(8,0.0)
+    let importance = [0.45f64,0.85,1.0,1.0,1.2,1.1,0.65,0.22]
+    let total = 0.0
+    let masked = 0.0
+    for i in 0..n {
+        let t = pair.target[i]
+        if t < peak*0.0005 { continue }
+        let w = std.f64.sqrt(t/peak)*importance[i%8]
+        let b = pair.background[i]
+        let competition = w*std.num.min(1.0,b/t)*std.num.min(1.0,bed[i]/(b+1e-14))
+        conflict[i%8] += competition
+        weights[i] = w
+        activity[i/8] += w
+        masked += competition
+        total += w
+    }
+    if total <= 0.0 || masked < 0.07*total { return .None }
+    let max_activity = 0.0
+    for v in activity { max_activity = std.num.max(max_activity,v) }
+    let first = activity.len()
+    let last = 0u64
+    for i in 0..activity.len() {
+        if activity[i] > 0.055*max_activity {
+            first = std.num.min(first,i)
+            last = i+1
+        }
+    }
+    if last <= first { return .None }
+    .Some(PilotMaskMap { weights,activity,conflict,first,last })
+}
+
+// This is a local spectral contrast estimate in dB. Cap the contribution
+// of bins where the target is already clearly on top. Use identical time
+// and frequency weights for every candidate so removing detail cannot win.
+priv fn pilot_mask_score(pair: PilotMaskPair,map: PilotMaskMap) -> f64 {
+    let total = 0.0
+    let score = 0.0
+    for i in 0..map.weights.len() {
+        let w = map.weights[i]
+        if w == 0.0 { continue }
+        let db = 4.342944819*((pair.target[i]+1e-14)/(pair.background[i]+1e-14)).ln()
+        score += w*std.num.clamp(db,-36.0,4.0)
+        total += w
+    }
+    score/total
+}
+
+priv fn pilot_mask_range(map: PilotMaskMap,portion: f64) -> (u64,u64) {
+    let total = 0.0
+    let peak = 0u64
+    for i in 0..8 {
+        total += map.conflict[i]
+        if map.conflict[i] > map.conflict[peak] { peak = i }
+    }
+    let low = peak
+    let high = peak
+    let sum = map.conflict[peak]
+    while sum < portion*total {
+        if low > 0 && (high == 7 || map.conflict[low-1] > map.conflict[high+1]) { low -= 1; sum += map.conflict[low] }
+        else if high < 7 { high += 1; sum += map.conflict[high] }
+        else { break }
+    }
+    (low,high)
+}

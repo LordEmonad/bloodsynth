@@ -1,0 +1,38 @@
+/// Estimate local playback level on each side of an overlap. A rain bed
+/// recorded near a roof can have a very different crest factor from its
+/// continuation, even after the field packer levelled both sample peaks.
+namespace studio
+
+priv fn join10_level(layer:Judge9Layer,cue:SpotSound,head:bool)->f64 {
+    let n=layer.bands.len()
+    let lo=std.num.min(n,(cue.fade_in+239)/240)
+    let hi=n.saturating_sub((cue.fade_out+239)/240)
+    if hi<=lo+3 {return layer.level+cue.gain_db}
+    let start=if head {lo} else {std.num.max(lo,hi.saturating_sub(65))}
+    let stop=if head {std.num.min(hi,lo+65)} else {hi}
+    let sum=0.0
+    for i in start..stop {
+        let p=layer.bands[i].power
+        sum+=0.58*p[0]+p[1]+1.30*p[2]
+    }
+    let energy=sum/((stop-start)*480).to_f64()
+    4.342944819*std.f64.ln(std.num.max(1.0e-13,energy))+cue.gain_db
+}
+
+priv fn join10_difference(sheet:FoleySheet,bank:Vec<Judge9Layer>,previous:u64,i:u64)->f64 {
+    let a=join10_level(bank[previous],sheet.cues[previous],false)
+    let b=join10_level(bank[i],sheet.cues[i],true)
+    if a< -74.0 || b< -74.0 {return 0.0}
+    a-b
+}
+
+priv fn join10_balance(mut sheet:FoleySheet,bank:Vec<Judge9Layer>,roles:Vec<Role10>) {
+    if roles.len()!=sheet.cues.len() {return}
+    for i in 0..roles.len() {
+        let prev=roles[i].joined
+        if prev>=i {continue}
+        let difference=join10_difference(sheet,bank,prev,i)
+        let level=sheet.cues[i].gain_db+std.num.clamp(difference,-7.0,7.0)
+        sheet.cues[i].gain_db=std.num.clamp(level,-60.0,1.0)
+    }
+}

@@ -1,14 +1,33 @@
 namespace studio
 
+// Separate the requested finish from the scene so its preset name cannot
+// change the Foley performance. A finish on its own uses the current focus.
+priv fn pilot_scene_before_finish(words: str) -> str {
+    for effect in ["cassette", "rewind", "punch"] {
+        for ending in [" with a $effect finish ", " with $effect finish ", " with $effect ", " then $effect finish "] {
+            if words.ends_with(ending) {
+                let scene = words[0..words.len()-ending.len()].trim()
+                if !scene.is_empty() && brief_scene(brief_words(scene)).is_some() { return scene }
+            }
+        }
+    }
+    ""
+}
+
 priv fn pilot_local(r: PilotRequest) -> str {
     let text = r.brief.trim()
     if text.starts_with("{") { return text }
     let words = brief_words(text)
     let p = PilotPlan { note: "Local project edit", listen: r.focus.clone(), steps: [] }
-    if brief_has(words,"inspect|listen|critique|review|measure|analyze|analyse") {
+    if pilot_readonly(words,text) {
         p.note = "Local measurements"
         return std.json.encode(p)
+    } else if brief_has(words,"fit the source|fit source|analyze the source strike|model the source") {
+        p.note="Fit the local source and add its resonances to Cues."
+        p.listen="cues"
+        p.steps.push(PilotStep {op:"cue.fit",name:"captured-object",input:"source"})
     } else if brief_has(words,"forge|wavetable|glass pulse|forge pulse") {
+        p.note = "Shape the Forge tone with a moving filter and a restrained stereo width."
         p.listen = "forge"
         if brief_has(words,"dna|source|recording") {
             if brief_has(words,"source|recording") {
@@ -22,6 +41,7 @@ priv fn pilot_local(r: PilotRequest) -> str {
         p.steps.push(PilotStep { op: "forge.draw", name: "filter", values: [0.1,0.72,0.31,0.85,0.12] })
         p.steps.push(PilotStep { op: "forge.set", name: "width", value: 0.28 })
     } else if brief_has(words,"morph|dna") {
+        p.note = "Fit a Sound DNA blend, favouring the second profile."
         p.listen = "dna"
         if brief_has(words,"source|recording") {
             p.steps.push(PilotStep { op: "dna.analyze", name: "a", input: "source" })
@@ -29,66 +49,127 @@ priv fn pilot_local(r: PilotRequest) -> str {
         } else { p.steps.push(PilotStep { op: "dna.demo" }) }
         p.steps.push(PilotStep { op: "dna.set", name: "morph", value: 0.62 })
     } else if brief_has(words,"refine") {
+        p.note = "Measure and rebalance the current unlocked layers."
         p.listen = "cues"
         p.steps.push(PilotStep { op: "director.refine" })
     } else if !brief_has(words,"finish|master|cassette|rewind|punch") {
+        p.note = "Build or revise the cue layers and keep a replayable Director take."
         p.listen = "cues"
         p.steps.push(PilotStep { op: "director.scene", text })
+    } else {
+        let scene = pilot_scene_before_finish(words)
+        if !scene.is_empty() {
+            p.listen = "cues"
+            p.steps.push(PilotStep { op: "director.scene", text: scene })
+        }
     }
     if brief_has(words,"finish|master|cassette|rewind|punch") {
         if p.listen != "finish" { p.steps.push(PilotStep { op: "finish.input", input: p.listen.clone() }) }
         p.listen = "finish"
         let preset = if brief_has(words,"cassette") { "cassette" } else if brief_has(words,"rewind") { "rewind" } else { "punch" }
+        p.note = "Apply the $preset chain and target −18 LUFS in Finish."
         p.steps.push(PilotStep { op: "finish.preset", name: preset })
         p.steps.push(PilotStep { op: "finish.set", name: "target", value: -18.0 })
     }
-    if r.variants && !p.steps.is_empty() {
-        for v in [0.22f64,0.76] {
-            let ops = p.steps.clone()
-            if p.listen == "forge" { ops.push(PilotStep { op: "forge.set", name: "tone", value: v }) }
-            else if p.listen == "dna" { ops.push(PilotStep { op: "dna.set", name: "morph", value: v }) }
-            else if p.listen == "finish" { ops.push(PilotStep { op: "finish.set", name: "wet", value: v }) }
-            else { ops.push(PilotStep { op: "cue.set", name: "color", value: v }) }
-            p.alternatives.push(PilotOption { note: "Alternative   ·   ${pct(v)}", listen: p.listen.clone(), steps: move ops })
+    if r.variants { pilot_contrast(mut p,[0]) }
+    std.json.encode(p)
+}
+
+priv fn pilot_local_project(doc: LoadedStudio, r: PilotRequest, mut report: PilotReport) -> str {
+    if !pilot_generated(r) { return r.brief.trim() }
+    if pilot_pause_intent(r) { return pilot_pause_plan(doc,r) }
+    if pilot_mask_intent(r) { return pilot_mask_plan(doc,r) }
+    if r.only is .Some(index) { return pilot_local_layer(doc,r,index) }
+    if compose9_trigger(brief_words(r.brief)) && !pilot_readonly(brief_words(r.brief),r.brief) { return pilot_compose9_plan(r) }
+    if brief_has(brief_words(r.brief),"explore|three designs|three interpretations") && !pilot_readonly(brief_words(r.brief),r.brief) {
+        return pilot_explore_plan(r)
+    }
+    if pilot_deep_request(r) { return pilot_search_plan(r) }
+    let revision = pilot_revision(doc,r)
+    let local = r.clone()
+    local.variants = false
+    let p = if revision is .Some(rev) { rev.clone() } else { pilot_plan(pilot_local(local),0) ?? return "" }
+    if revision.is_none() { pilot_personalize(mut p,doc,r,mut report) }
+    if !r.variants || p.steps.is_empty() { return std.json.encode(p) }
+    let indices = Vec.new<u64>()
+    if p.listen == "cues" {
+        let sheet = pilot_sheet(doc)
+        let selected = if doc.work.desks.session_cues is .Some(c) { c.selected } else { 0u64 }
+        let seed = if doc.work.desks.direction is .Some(d) { d.seed } else { 41u64 }
+        let locked = if doc.work.desks.direction is .Some(d) { d.locks.clone() } else { [] }
+        if p.steps[0].op == "director.scene" {
+            let plan = director_plan(sheet,selected,p.steps[0].text,seed)
+            for id in plan.locked { if !locked.contains(id) { locked.push(id.clone()) } }
+            sheet = move plan.sheet
+        }
+        for i in 0..sheet.cues.len() {
+            if !locked.contains(sheet.cues[i].id) { indices.push(i) }
+            if indices.len() == 6 { break }
         }
     }
+    pilot_contrast(mut p,indices)
     std.json.encode(p)
 }
 
 priv fn pilot_plan(raw: str, ticket: u64) -> Option<PilotPlan> {
     if raw.len() > MODEL_REPLY_LIMIT { return .None }
     let p = std.json.decode<PilotPlan>(raw) ?? return .None
-    if p.ticket != ticket || p.alternatives.len() > 2 { return .None }
+    if p.ticket != ticket || p.alternatives.len() > PROJECT_VARIANTS_MAX { return .None }
+    let refs = std.json.decode<PilotIndices>(raw) ?? return .None
+    if !pilot_resolve(mut p.steps,refs.steps) || refs.alternatives.len() != p.alternatives.len() { return .None }
+    for i in 0..p.alternatives.len() {
+        if !pilot_resolve(mut p.alternatives[i].steps,refs.alternatives[i].steps) { return .None }
+    }
     .Some(move p)
 }
 
 priv fn pilot_unfrozen(s: PilotStep, freeze: Vec<str>) -> bool {
+    if !director_operation(s.op) { return false }
     let desk = pilot_desk(s.op)
     if desk.is_empty() || freeze.contains(desk) { return false }
+    if s.op == "take.apply" && freeze.contains("cues") { return false }
+    if pilot_replaces_source(s.op) && (freeze.contains("shape") || freeze.contains("arrange")) { return false }
     if s.op == "dna.to_forge" && freeze.contains("forge") { return false }
     if s.op.starts_with("director.") && freeze.contains("take") { return false }
     true
 }
 
+// PCM snapshots in these desks have no field-key ledger. Keep a credit
+// obligation attached to a printable cue or a live route instead.
+priv fn pilot_snapshot_ok(doc:LoadedStudio,step:PilotStep)->bool {
+    let op=step.op
+    let copy=op=="source.load" || op=="source.sampler" || op=="source.world" ||
+        op=="source.graph" || op=="arrange.load" || op=="mix.impulse" ||
+        op=="mix.route" && step.index!=0 || op=="forge.cycle"
+    if !copy {return true}
+    let list=Credits10 {}
+    pilot_print_sources(doc,step.input,mut list) && !list.by3
+}
+
 priv fn pilot_allowed(doc: LoadedStudio, s: PilotStep, freeze: Vec<str>, locks: Vec<str>) -> bool {
     if !pilot_unfrozen(s,freeze) { return false }
+    if (s.op == "take.apply" || s.op == "director.compose") && !locks.is_empty() { return false }
     if !locks.is_empty() && (s.op == "cue.new" || s.op == "cue.start_print") { return false }
-    if s.op.starts_with("space.") && !locks.is_empty() {
+    if s.op == "timeline.seek" || s.op == "timeline.loop" { return true }
+    if (s.op.starts_with("space.") || s.op.starts_with("timeline.") || s.op == "director.unmask" || s.op == "director.contrast" || s.op == "cue.remove" || s.op == "cue.set" || s.op == "cue.link" || s.op == "cue.sync" || s.op == "cue.match") && !locks.is_empty() {
         let sheet = pilot_sheet(doc)
         let i = pilot_scene_index(sheet,s) ?? return false
         if locks.contains(sheet.cues[i].id) { return false }
+        if s.op == "timeline.solo" { return false }
+        if (s.op == "timeline.clear" || s.op == "cue.remove") && doc.work.desks.session_cues is .Some(c) {
+            if timeline_get(c,i).solo { return false }
+        }
     }
     true
 }
 
-priv fn pilot_try(raw: [u8], dir: str, r: PilotRequest, p: PilotOption, mut report: PilotReport) -> str
+priv fn pilot_evaluate(raw: [u8], dir: str, r: PilotRequest, p: PilotOption, mut report: PilotReport) -> str
     needs { std.sys.Fs,std.sys.Process,std.sys.Env,Kit }
 {
-    if !pilot_track(p.listen) || p.note.len() > 1024 || p.note.contains("\0") || !pilot_steps_ok(p.steps) {
+    if !pilot_track(p.listen) || p.note.len() > PROJECT_NOTE_MAX || p.note.contains("\0") || !pilot_steps_ok(p.steps) {
         return "Invalid output, note or operation count."
     }
-    let plan = std.json.encode(p)
-    if plan.len() > MODEL_REPLY_LIMIT { return "Split the plan into smaller reusable edits." }
+    if std.json.encode(p).len() > MODEL_REPLY_LIMIT { return "Split the plan into smaller reusable edits." }
     let n = report.choices.len()+1
     let folder = "$dir/$n"
     if (try std.sys.Fs.create_dir_mode(folder,448u32)).is_err() { return "Cannot create proposal folder." }
@@ -96,57 +177,198 @@ priv fn pilot_try(raw: [u8], dir: str, r: PilotRequest, p: PilotOption, mut repo
     defer { if !keep { let _ = try std.sys.Fs.remove_tree(folder) } }
     let .Some(doc) = project_decode(raw,"$folder/Assets") else { return "Cannot restore the working copy." }
     let before = pilot_sheet(doc)
+    let masked = for action in p.steps { if action.op == "director.unmask" || action.op == "director.contrast" { break true } } else { false }
+    let resolved = Vec.new<PilotStep>()
+    if pilot_mask_intent(r) && !pilot_mask_requested(doc,r,p.steps) {
+        return "Use director.unmask once on the selected bed with the footsteps as foreground. No other edits."
+    }
+    if r.only is .Some(index) {
+        if p.listen != r.focus { return "Keep the same signal for the layer comparison." }
+        for s in p.steps {
+            if !pilot_in_scope(before,s,index) { return "Only layer $index is editable. ${s.op} changes another control or timing." }
+        }
+    }
     let locks = Vec.new<str>()
     if doc.work.desks.direction is .Some(d) { locks = d.locks.clone() }
     let complex = 0u64
+    let notes = Vec.new<str>()
+    let matched = false
+    let delivery = false
+    let seconds = 0u64
     for i in 0..p.steps.len() {
-        let step = p.steps[i]
+        let step = p.steps[i].clone()
+        if step.op == "director.explore" { complex += 7 }
+        if step.op == "director.compose" || step.op == "cue.match" || (step.op=="cue.fit" && step.text=="auto") { matched = true; complex += 7 }
         let name = "Step ${i+1}   ·   ${step.op}"
+        if step.op=="director.pin" && i+1!=p.steps.len() {return "Pin the actor in the final step."}
+        if pilot_event_op(step.op) {
+            let .Some(current)=doc.work.desks.session_cues else {return "Compose an editable scene first."}
+            if pilot_event_revision(current)!=step.name {return "Scene revision changed. Inspect this scene again."}
+            if step.index>=current.scene.len() {return "Select an existing event in this scene."}
+        }
         if !pilot_allowed(doc,step,r.locks,locks) { return "$name is locked or unavailable." }
+        if !resolve_capture(doc,mut step) { return "Choose a valid audible match signal before replacing it." }
+        if !pilot_snapshot_ok(doc,step) {
+            return "$name cannot preserve recording credits in that snapshot. Use cue.print or keep a live Cues route."
+        }
         if pilot_heavy(step.op) { complex += 1 }
-        if complex > 16 { return "Split this direction into smaller sets of renders." }
+        if complex > PROJECT_RENDER_MAX { return "Split this direction into smaller sets of renders." }
         if step.op == "finish.input" && timbre_index(step.input,["gesture","rack","forge","dna","cues","source"]).is_none() {
             return "Finish accepts gesture, rack, forge, DNA, cues or source. Print other signals to cues first."
         }
-        if !pilot_step(mut doc,step,folder) { return "$name failed. Check the controls and input." }
+        if delivery && pilot_material(step.op) { return "$name edits the sound after delivery. Put deliveries last." }
+        if step.op.starts_with("deliver.") {
+            delivery = true
+            if doc.work.desks.session_cues is .Some(c) {
+                if step.op == "deliver.master" || step.op == "deliver.layer" || step.input == "cues" || step.input == "finish" || step.op == "deliver.game" || step.op == "deliver.bloodshot" {
+                    seconds += c.sheet.frames/48000
+                }
+            }
+            if seconds > 14400 { return "Split large deliveries into separate requests." }
+        }
+        if step.op == "director.contrast" {
+            complex += 4
+            if complex > PROJECT_RENDER_MAX { return "Split the direction into fewer contrast comparisons." }
+            let issue = pilot_pause_run(mut doc,step,p.listen,mut notes,mut resolved)
+            if !issue.is_empty() { return "$name · $issue" }
+        } else if step.op == "director.unmask" {
+            complex += 7
+            if complex > PROJECT_RENDER_MAX { return "Split the direction into fewer mix comparisons." }
+            let issue = pilot_mask_run(mut doc,step,p.listen,mut notes,mut resolved)
+            if !issue.is_empty() { return "$name · $issue" }
+        } else {
+            if !pilot_execute(mut doc,step,r.library,folder,i+1,mut notes) { return "$name failed. Check the controls and input." }
+            resolved.push(step.clone())
+        }
         if !pilot_guard(doc,before,locks) { return "$name would alter a locked layer or create an invalid cue." }
+    }
+    let attached = for step in resolved { if step.setup.is_some() { break true } } else { false }
+    if (masked || attached) && (!pilot_steps_ok(resolved) || std.json.encode(PilotOption { note:p.note.clone(),listen:p.listen.clone(),steps:resolved.clone() }).len() > MODEL_REPLY_LIMIT) {
+        return "Split the edits to keep the resolved comparison replayable."
     }
     let .Some(pcm) = pilot_audio(doc,p.listen) else { return "Cannot render ${p.listen}. Check the routing." }
     let .Some(after) = ear_measure(pcm.view_of()) else { return "Cannot measure the proposed result." }
-    let note = if p.note.is_empty() || p.steps.is_empty() && p.note == "Local measurements" { ear_critique(after) } else { p.note.clone() }
-    if !p.steps.is_empty() {
+    let choice = PilotChoice { note: p.note.clone(), listen: p.listen.clone(), steps: move resolved, draft: after.clone(), after }
+    choice.observations = move notes
+    if doc.work.desks.session_cues is .Some(c) { choice.layers = pilot_layer_names(c.sheet) }
+    if report.isolated is .Some(prior) {
+        let .Some(current) = pilot_isolate(doc,r,prior.index) else { return "Could not verify the edited layer." }
+        if prior.start != current.start || prior.meter.frames != current.meter.frames { return "Layer timing changed. Proposal rejected." }
+        choice.observations.push(pilot_layer_note(prior,current,choice.layers.len()))
+        pilot_balance_notes(prior,current,report.before,mut choice)
+        choice.isolated = .Some(move current)
+    }
+    if pilot_excerpt(doc,p.listen) && doc.work.desks.session_cues is .Some(c) {
+        choice.preview_start = pilot_offset(doc,p.listen)
+        choice.timeline_frames = c.sheet.frames
+        if choice.isolated is .Some(layer) && (layer.start < choice.preview_start || layer.start >= choice.preview_start+choice.after.frames) {
+            choice.observations.push("Layer outside the mix preview. Move the Timeline playhead to frame ${layer.start} for comparison.")
+        }
+        if p.listen == "finish" { choice.observations.push("Long Finish preview is before loudness targeting. Full delivery includes any selected target.") }
+        choice.observations.push("Preview from frame ${choice.preview_start} for $PILOT_WINDOW frames of ${c.sheet.frames}. Only this range was monitored.")
+    }
+    if raw.len <= 67108864 && r.only.is_none() && !masked && !matched {
+        pilot_improve(mut doc,mut pcm,mut choice,r,before,locks,report.before,complex)
+    }
+    if pilot_generated(r) {
+        for other in report.choices {
+            if other.after == choice.after && other.timeline_frames == 0 && choice.timeline_frames == 0 && !pilot_outputs(choice.steps) { return "Another proposal already has the same measured result." }
+        }
+    }
+    if choice.note.is_empty() || choice.steps.is_empty() && choice.note == "Local measurements" { choice.note = ear_critique(choice.after) }
+    choice.flags = pilot_range_flags(doc,p.listen,choice.after)
+    choice.explanation = pilot_summary(report.before,r.focus,choice)
+    if pilot_critic(doc,p.listen,pcm.view_of(),"",design_intent(r.brief)) is .Some(critical) {
+        pilot_critic_notes(critical,mut choice.observations)
+        choice.critical = .Some(move critical)
+    }
+    if listening_print(pcm.view_of()) is .Some(heard) {
+        for line in pilot_hearing(doc,p.listen,heard) { choice.observations.push(line.clone()) }
+        choice.heard = .Some(heard.clone())
+    }
+    let plan = std.json.encode(PilotOption { note: p.note.clone(), listen: p.listen.clone(), steps: choice.steps.clone() })
+    if pilot_edits(p.steps) {
         if doc.work.pilot.len() == 8 { let _ = doc.work.pilot.remove(0) ?? return "Cannot update history." }
-        doc.work.pilot.push(PilotMemo { brief: r.brief.clone(), note: note.clone(), listen: p.listen.clone(), steps: p.steps.clone(), level: after.lufs })
+        doc.work.pilot.push(PilotMemo { brief: r.brief.clone(), note: choice.note.clone(), listen: p.listen.clone(), steps: choice.steps.clone(), level: choice.after.lufs })
+        let decision = if r.recipe.is_empty() && !r.brief.trim().starts_with("{") { r.brief.clone() } else { "Local plan" }
+        choice.decisions.push("$decision → ${choice.listen} · ${choice.note}")
     }
     let .Some(bytes) = project_bytes(doc.s,doc.work,doc.audio) else { return "The proposal exceeds the project or media limits." }
     if project_decode(bytes.view_of(),"").is_none() { return "Reopening the proposal failed. Session preserved." }
     if !shot_save_file("$folder/Project.bloodstudio",bytes.view_of()) || !dir_audio(folder,"Preview.wav",pcm) ||
         !dir_write(folder,"Plan.json",plan) { return "Cannot save the proposal." }
-    report.choices.push(PilotChoice { note, listen: p.listen.clone(), steps: p.steps.clone(), after })
+    if r.focus == choice.listen && report.before_start == choice.preview_start && report.before.frames == choice.after.frames &&
+        pilot_edits(choice.steps) {
+        if job_audio("$dir/Before.wav",report.before.frames) is .Some(delta) {
+            for i in 0..delta.len() { delta[i] = pcm[i]-delta[i] }
+            if ear_measure(delta.view_of()) is .Some(m) && dir_audio(folder,"Difference.wav",delta) {
+                choice.difference = .Some(move m)
+            }
+        }
+    }
+    choice.project_bytes = bytes.len()
+    report.choices.push(move choice)
     keep = true
     ""
 }
 
-priv fn pilot_make(raw: [u8], dir: str, r: PilotRequest, mut report: PilotReport) -> str
+priv fn pilot_make(raw: [u8], dir: str, request: PilotRequest, mut report: PilotReport) -> str
     needs { Kit,std.sys.Fs,std.sys.Env,std.sys.Process }
 {
+    let r = request.clone()
     if r.brief.trim().is_empty() || r.brief.len() > 3000 || r.brief.contains("\0") || !pilot_track(r.focus) ||
         r.locks.len() > 12 || r.recipe.len() > MODEL_REPLY_LIMIT || !r.provider.is_empty() && !r.recipe.is_empty() ||
+        r.reviews < 1 || r.reviews > 3 || r.reviews > 1 && (!director_provider(r.provider) || r.variants) ||
+        r.passes > 3 || r.pending > 8 || r.learn && (!pilot_generated(r) || !r.provider.is_empty()) ||
         !r.model.is_empty() && !director_provider(r.provider) { return "Check the brief, provider and project input." }
     for name in r.locks { if !pilot_track(name) { return "Unknown lock." } }
     let .Some(doc) = project_decode(raw,"$dir/Read") else { return "The input project did not validate." }
+    if pilot_pause_intent(r) {
+        if r.only.is_none() { r.only = pilot_rain_index(doc) }
+        if r.only.is_none() { return "Choose the background layer first." }
+        if r.focus == "gesture" { r.focus = "cues" }
+    }
+    if pilot_mask_intent(r) {
+        let issue = pilot_mask_scope(doc,mut r)
+        if !issue.is_empty() { return issue }
+    }
+    if r.only.is_none() && pilot_auto_rain(r) {
+        r.only = pilot_rain_index(doc)
+        if r.only.is_none() { return "Select one rain layer with the arrows before revising." }
+    }
+    if r.only is .Some(index) {
+        let issue = pilot_scope_issue(doc,r,index)
+        if !issue.is_empty() { return issue }
+        report.isolated = pilot_isolate(doc,r,index)
+        if report.isolated.is_none() { return "Could not measure this layer. Check the media and range." }
+    }
     let .Some(pcm) = pilot_audio(doc,r.focus) else { return "Choose an available focus or create that sound first." }
+    report.before_start = pilot_offset(doc,r.focus)
     report.before = ear_measure(pcm.view_of()) ?? return "The current signal cannot be measured."
     if !dir_audio(dir,"Before.wav",pcm) { return "Cannot save comparison." }
     let answer = r.recipe.clone()
     let ticket = 0u64
     if !r.provider.is_empty() {
         ticket = 100000u64 + Kit.draw_seed().to_u64()%900000
-        let (ok,response) = pilot_online(doc,r,report.before,pcm.view_of(),ticket)
+        let (ok,response) = pilot_online(doc,r,report.before,pcm.view_of(),ticket,report.isolated)
         if !ok { return response }
         answer = move response
-    } else if answer.is_empty() { answer = pilot_local(r) }
-    let .Some(plan) = pilot_plan(answer,ticket) else { return "Expected a complete project plan with the correct ticket. No changes made." }
+    } else if answer.is_empty() {
+        answer = pilot_local_project(doc,r,mut report)
+        if answer.is_empty() && r.only.is_some() { return "Try softer, brighter, quieter, louder, drier or more room, or use a connected model." }
+    }
+    let .Some(plan) = pilot_plan(answer,ticket) else {
+        let issue = "Expected a complete project plan with the correct ticket. No changes made."
+        report.rejected.push(issue.clone())
+        pilot_iterate(raw,dir,r,mut report)
+        if report.choices.is_empty() { return issue }
+        return ""
+    }
+    if !r.provider.is_empty() && brief_has(brief_words(r.brief),"read only|no edits|no changes|do not edit|do not change|dont change|listen only|measure only|critique only") {
+        if !plan.steps.is_empty() || !plan.alternatives.is_empty() || plan.listen != r.focus {
+            return "This request is read-only. The model returned edits or changed focus."
+        }
+    }
     let primary = PilotOption { note: plan.note.clone(), listen: plan.listen.clone(), steps: plan.steps.clone() }
     let problem = pilot_try(raw,dir,r,primary,mut report)
     if !problem.is_empty() { report.rejected.push(problem) }
@@ -156,6 +378,7 @@ priv fn pilot_make(raw: [u8], dir: str, r: PilotRequest, mut report: PilotReport
             if !failed.is_empty() { report.rejected.push(failed) }
         }
     }
+    pilot_iterate(raw,dir,r,mut report)
     if report.choices.is_empty() { return report.rejected[0].clone() }
     ""
 }

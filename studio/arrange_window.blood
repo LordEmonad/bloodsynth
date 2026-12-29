@@ -90,7 +90,8 @@ priv fn shot_play(mut a: Cut, mut deck: device.Transport, delivered: bool) needs
     a.at = a.start
     a.clock.begin(a.guide, a.start.to_i64())
     a.delivered = delivered
-    a.playing = play_print(mut deck, move bytes, a.looping)
+    let .Some(pcm) = monitor_print(move bytes) else { a.message = "Unable to decode this mix"; return }
+    a.playing = deck.play_editable(pcm.view_of(), a.looping)
     a.message = if !a.playing { "Unable to play" } else if delivered { "Playing verified master" } else { "Playing selected range" }
     shot_update(mut a)
 }
@@ -139,26 +140,56 @@ priv fn shot_window(app: Id, win: Id, mut q: Lab, mut a: Cut) -> bool
     let panel = export_plane(Kit.content(win), "Arrange. G opens a guide. M marks a contact. A adds a sound. Space plays. I and O set the range. L loops. E exports. Escape goes back.")
     defer Kit.detach(panel)
     let watch = DeckWatch {}
-    let wraps = 0u64
-    defer q.deck.close()
+    a.playing = desk_resume(mut q.nav,mut q.deck,6)
+    let pending = a.playing && !a.delivered
+    let wraps = if a.playing { q.nav.arrange_wraps } else { 0u64 }
+    defer {
+        q.nav.arrange_wraps = wraps
+        desk_park(mut q.nav,mut q.deck,6)
+        a.playing = false
+    }
     let clock = Kit.process(Kit.process_class())
     let mode = text_id("kCFRunLoopDefaultMode")
     let width = -1.0
     let height = -1.0
     let dirty = true
+    let media_serial = 0u64
+    let recovery = desk_draft("Arrange","bloodstudio",desk_cut_key(a,0))
+    let sample_due = 0.0
     while Kit.visible(win) || Kit.minimized(win) {
+        if (a.held == 0) && Kit.uptime(clock) >= sample_due {
+            sample_due = Kit.uptime(clock)+0.25
+            if !desk_cut(mut recovery,q,a,media_serial,Kit.uptime(clock)) {
+                a.message = "Recovery unavailable. Save this edit manually."
+                dirty = true
+            }
+        }
         let pool = Kit.pool()
         defer Kit.drain(pool)
         let l = geometry(win, false)
         let active = Kit.key_window(win)
+        desk_tick(mut q.nav,win,active,Kit.uptime(clock))
         if !active || width != l.w || height != l.h { a.held = 0 }
+        if active && pending && a.playing && a.held == 0 && !q.deck.pending() {
+            pending = false
+            watch = DeckWatch {}
+            let print = shot_print(a,a.start,a.end)
+            let pcm = if print is .Some(wav) { monitor_print(move wav) } else { Option<Vec<f32>>.None }
+            let ok = if pcm is .Some(data) { q.deck.replace_print(data.view_of(),false) } else { false }
+            if !ok {
+                q.deck.close()
+                a.playing = false
+                a.message = "Could not update this mix."
+                dirty = true
+            }
+        }
         if a.playing {
             let t = q.deck.progress()
             if t.wraps > wraps {
                 a.clock.wrap(a.guide, a.start.to_i64(), a.end.to_i64(), t.wraps - wraps)
                 wraps = t.wraps
             }
-            a.at = a.start + std.num.min(a.end - a.start - 1, t.position)
+            if !q.deck.pending() { a.at = a.start + std.num.min(a.end - a.start - 1, t.position) }
             if !active || deck_done(mut watch, t, Kit.uptime(clock)) {
                 q.deck.close()
                 a.playing = false
@@ -179,6 +210,7 @@ priv fn shot_window(app: Id, win: Id, mut q: Lab, mut a: Cut) -> bool
         let typ = Kit.event_type(e)
         if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
         if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if desk_event(mut q.nav,win,e,a.held) { if q.nav.next != 0 { return true }; continue }
         let id = 0u64
         if typ == 10 {
             id = shot_key(Kit.key(e))
@@ -202,8 +234,11 @@ priv fn shot_window(app: Id, win: Id, mut q: Lab, mut a: Cut) -> bool
             }
             let drag = a.held >= 14 && a.held <= 17
             if drag {
-                q.deck.close()
-                a.playing = false
+                if a.held == 14 || a.delivered {
+                    q.deck.close()
+                    a.playing = false
+                    pending = false
+                } else { pending = a.playing }
                 a.message = ""
                 shot_drag(mut a, l, pt, typ == 1)
                 dirty = true
@@ -218,27 +253,32 @@ priv fn shot_window(app: Id, win: Id, mut q: Lab, mut a: Cut) -> bool
         dirty = true
         a.message = ""
         let was = a.playing
-        if id != 5 && id != 9 {
+        let audio_edit = id == 2 || id == 9 || id == 12 || id == 13 || id == 25
+        if a.playing && audio_edit && !a.delivered { pending = true }
+        else if id != 5 && id != 11 && id != 18 {
             q.deck.close()
             a.playing = false
+            pending = false
         }
         if id == 4 || id == 19 {
             if !was {
                 watch = DeckWatch {}
                 wraps = 0
+                desk_stop(mut q.nav)
                 shot_play(mut a, mut q.deck, id == 19)
             }
         } else if id == 2 {
             if source_pick() is .Some(s) {
                 if lab_input(s) is .Some(data) {
                     a.extra = move data
+                    media_serial += 1
                     a.extra_cue = a.at
                     a.saved = ""
                     a.rights = false
                 } else { a.message = "Offscreen source must be at most 60 seconds" }
             }
         } else if id == 3 {
-            if shot_path(false) is .Some(path) { shot_guide(mut a, path) }
+            if shot_path(false) is .Some(path) { shot_guide(mut a, path); media_serial += 1 }
         } else if id == 10 {
             if !a.rights { a.message = "Confirm media rights before collecting"; continue }
             if shot_path(true) is .Some(path) {

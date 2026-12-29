@@ -1,0 +1,68 @@
+/// The table stores only numerical natural frequencies. See
+/// docs/licenses/library/ImpactMat.md for attribution and changes.
+namespace sound
+
+priv fn modal7_substrates() -> [str;8] {
+    ["plastic","ceramic","glass","wood","iron","polycarbonate","steel","tin"]
+}
+
+// Keep source IDs stable even where a shape was omitted by the filter.
+priv fn modal7_impact_id(key:str) -> Option<u64> {
+    if !key.starts_with("object.impact-") || key.len()>37 {return .None}
+    let items=key.split("-")
+    if items.len()<2 || items.len()>3 {return .None}
+    let number=modal7_word(items[1],1100) ?? return .None
+    if number==0 {return .None}
+    if items.len()==2 {return .Some(number)}
+    if number>100 {return .None}
+    let names=modal7_substrates()
+    for i in 1..8 {if names[i]==items[2] {return .Some(1100+(i-1)*100+number)}}
+    .None
+}
+
+priv fn modal7_impact_labels(mut keys:Vec<str>) {
+    let names=modal7_substrates()
+    for i in 1..=1800 {
+        if modal7_numbers(i).is_empty() {continue}
+        if i<=1100 {keys.push("object.impact-$i")}
+        else {
+            let slot=i-1101
+            keys.push("object.impact-${1+slot%100}-${names[1+slot/100]}")
+        }
+    }
+}
+
+/// Show a useful acoustic fingerprint in the browser while keeping
+/// source identifiers stable in the project.
+pub fn modal7_caption(key:str) -> str {
+    let code=modal7_impact_id(key) ?? return key.clone()
+    let fields=modal7_numbers(code)
+    if fields.is_empty() {return key.clone()}
+    let hz=modal7_word(fields.split(".")[0],199999) ?? return key.clone()
+    let index=if code<=1100 {0u64} else {1+(code-1101)/100}
+    let object=if code<=1100 {code} else {1+(code-1101)%100}
+    let stock=["Plastic","Ceramic","Glass","Wood","Iron","Polycarbonate","Steel","Tin"][index]
+    "${stock} · ${(hz+5)/10} Hz · #${object}"
+}
+
+priv fn modal7_impact(key:str) -> Option<ModalBody> {
+    let code=modal7_impact_id(key) ?? return .None
+    let fields=modal7_numbers(code)
+    if fields.is_empty() {return .None}
+    let index=if code<=1100 {0u64} else {1+(code-1101)/100}
+    let surface=[22u64,6,3,1,29,25,4,27][index]
+    let stock=modal7_stock(surface)
+    let b=ModalBody {surface,brightness:stock.edge,noise:0.09+0.3*(1.0-stock.edge),
+        duration:0.002+0.009*(1.0-stock.edge)}
+    // Damping grows quadratically with frequency. Shape-dependent pickup
+    // weights are deterministic approximations, not recovered mode shapes.
+    let object=if code<=1100 {code} else {1+(code-1101)%100}
+    let rng=std.rand.seeded(std.rand.splitmix_word(7011,object))
+    for word in fields.split(".") {
+        let hz=(modal7_word(word,199999) ?? return .None).to_f64()*0.1
+        let loss=1.0+hz*hz*(0.000000034+0.00000008*(1.0-stock.edge))
+        let level=rng.range_f64(0.47,1.0)/(1.0+0.12*b.modes.len().to_f64())
+        b.modes.push(ModalPeak {hz,level,seconds:std.num.max(0.0017,stock.ring/loss)})
+    }
+    .Some(move b)
+}

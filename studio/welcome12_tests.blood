@@ -1,0 +1,126 @@
+namespace studio
+
+test "Welcome cards, keyboard focus and local navigation agree at every supported width" {
+    for l in [layout(MIN_W,MIN_H,false),layout(1059.0,704.0,true),layout(1060.0,780.0,false),
+        layout(WIDTH,HEIGHT,false),layout(1440.0,640.0,false),layout(2560.0,1440.0,false)] {
+        for home in [true,false] {
+            let n=15u64
+            let visited=Vec.new<u64>()
+            for _ in 0..15 {
+                let next=welcome12_step(n,false,home)
+                assert welcome12_step(next,true,home)==n
+                n=next
+                assert welcome12_available(n,home) && !visited.contains(n)
+                visited.push(n)
+                let b=welcome12_box(l,n,home)
+                assert b.x>=0.0 && b.y>=0.0 && b.x+b.w<=l.w && b.y+b.h<=l.h
+                assert b.w>0.0 && b.h>=25.0
+                assert welcome12_hit(l,middle(b),home)==n
+                for k in 1..=15 {
+                    if k==n || !welcome12_available(k,home) {continue}
+                    let a=welcome12_box(l,k,home)
+                    assert b.x+b.w<=a.x || a.x+a.w<=b.x || b.y+b.h<=a.y || a.y+a.h<=b.y
+                }
+                if n==15 {break}
+            }
+            assert n==15 && visited.len()==if home {15u64} else {12u64}
+        }
+        for n in 60..=64 {
+            let b=room_box(l,n)
+            assert b.x>=0.0 && b.y>=0.0 && b.x+b.w<=l.w && b.y+b.h<=l.h && b.w>0.0
+            assert room_hit(l,middle(b))==n
+            for k in 1..=64 {
+                let a=room_box(l,k)
+                if k==n || a.w<=0.0 {continue}
+                assert b.x+b.w<=a.x || a.x+a.w<=b.x || b.y+b.h<=a.y || a.y+a.h<=b.y
+            }
+        }
+    }
+}
+
+test "Welcome preserves Studio, the instrument, project and take shortcuts without creating a session" {
+    assert welcome12_key(23,0x100000,15,true)==10
+    assert welcome12_key(31,0x120000,15,true)==112
+    assert welcome12_key(31,0x100000,15,true)==99
+    assert welcome12_key(40,0x100000,15,true)==13
+    assert welcome12_key(53,0,15,true)==12
+    assert welcome12_key(36,0,15,true)==9
+    assert welcome12_key(36,0,6,true)==6
+    assert welcome12_key(36,0x100000,15,true)==0
+    assert welcome12_key(31,0x120000,15,false)==0
+    assert room_key(11,false)==60 && room_key(4,false)==61 && room_key(16,false)==63
+    assert room_key(45,false)==64 && room_key(46,false)==19
+    for id in [12u64,13,14,99,112,124,125] {
+        let s=initial()
+        let w=Workspace {}
+        welcome12_route(id,"",mut s,mut w,1.0)
+        assert !s.armed && !s.sound && !s.take.recording && !s.take.playing
+        assert !s.directing && w.desks.direction.is_none() && w.desks.session_cues.is_none()
+        if id==13 {assert s.launcher}
+        if id==14 || id==112 {assert s.document==12}
+        if id==99 {assert s.document==2}
+        if id==124 {assert s.shaping && s.destination==95}
+        if id==125 {assert s.document==25}
+    }
+}
+
+test "Welcome prompts cover five families and three scenes and wait for an explicit local submission" {
+    for i in 0..WELCOME12_PROMPTS.len {
+        let text=WELCOME12_PROMPTS[i]
+        if i<5 {assert design_family(text)==DESIGN_FAMILIES[i]}
+        let r=scene11_read(text)
+        assert r.issue.is_empty() && !r.events.is_empty()
+        if i>=5 {assert r.events.len()>=2}
+        let s=initial()
+        let w=Workspace {}
+        welcome12_route(9,text,mut s,mut w,1.0)
+        let .Some(d)=w.desks.direction else {assert false;return}
+        assert !d.remote && !d.playing && !d.busy && d.job.is_none() && d.takes.is_empty()
+        assert d.prompt==text && d.guide && d.entrance==9 && !d.picker.open
+        assert s.directing && !s.sound && !s.armed && w.desks.session_cues.is_none()
+    }
+}
+
+test "Guide follows layer IDs, orders actionable details, and edits only the native brief" {
+    let c=cue_model()
+    let first=SceneEvent {id:"bed",words:"rain",cues:[c.sheet.cues[0].id.clone()],
+        coverage:[SceneDetail {status:"mapped",text:"Rain",evidence:"Layer 1"}]}
+    let last=SceneEvent {id:"barks",words:"two barks",cues:[c.sheet.cues[1].id.clone()],
+        coverage:[SceneDetail {status:"estimated",text:"Barrier",evidence:"Filter"},
+            SceneDetail {status:"unresolved",text:"Distance",advice:"Try metres."}]}
+    let info=DirectionReport {title:"Guide",action:"create",message:"",scene:[first.clone(),last.clone()]}
+    let d=DirectorRoom {request:WELCOME12_PROMPTS[5].clone()}
+    review_receive(mut d,Directed {info:move info,sheet:c.sheet.clone(),samples:[],original:[]})
+    d.groups=false
+    d.layer=1
+    let t=d.takes[0].print
+    assert welcome12_event_index(d,t)==1
+    assert welcome12_next(t.info.scene,0)==.Some(1u64)
+    let notes=welcome12_evidence(last)
+    assert notes[0].contains("Distance") && notes.contains("Filter")
+    assert welcome12_status(d,t).contains("unresolved")
+    let old=std.json.encode(t.sheet)
+    welcome12_issue(mut d)
+    assert d.groups && d.event==1 && d.guide
+    d.remote=true
+    assert !welcome12_edit(mut d)
+    d.remote=false
+    assert welcome12_edit(mut d) && d.route==0 && d.prompt==WELCOME12_EDIT
+    d.takes[0].brief="Changed scene"
+    assert welcome12_edit(mut d) && d.route==23 && d.prompt=="3 dB quieter"
+    assert d.takes.len()==1 && std.json.encode(d.takes[0].print.sheet)==old
+    assert !d.playing && !d.busy && d.job.is_none() && c.undo.is_empty()
+    assert welcome12_next([first.clone()],0).is_none()
+    assert welcome12_next([],0).is_none()
+}
+
+test "Welcome recording banks and guide pages preserve details at minimum width" {
+    assert welcome12_edition(0).contains("Core")
+    assert welcome12_edition(12587).contains("Studio")
+    assert welcome12_edition(246)=="246 recordings"
+    let lines=welcome12_flow(["Head","Advice","","Next","Proof","Tip","","Last"],4)
+    assert lines.len()==9 && lines[0]=="Head" && lines[4]=="Next" && lines[8]=="Last"
+    let tall=welcome12_flow(["Head","Proof","Tip","","Last"],2)
+    assert tall.len()==5 && tall[2]=="Tip" && tall[4]=="Last"
+    assert welcome12_source("Lead · field.a.glass-break")=="Lead · Glass break"
+}

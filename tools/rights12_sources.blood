@@ -1,0 +1,184 @@
+/// Join the archival tables, evidence and generated bank. No recording
+/// models are compiled into the audit executable. Source files stay inert.
+namespace tool
+
+priv fn inputs(root:str)->Option<Vec<str>> needs {std.sys.Fs,std.sys.Stdio} {
+    let files=["docs/licenses/field/Archive.md","docs/licenses/field/Extended.md","docs/licenses/field/Record.md",
+        "docs/licenses/field/Evidence.csv","docs/licenses/field/Evidence10.csv","sound/field8_index.blood",
+        "sound/field10_index.blood","sound/cut9_index.blood","sound/cut10_index.blood"]
+    let pins=[
+        "46fdaea3bde99dd0ef9ad0f8fe7c2f8643c924ed4c1a778801ab3c509fb1d676",
+        "8681a1a0b590f367fa474d56c0feb23ec35fee16101a0a7784c5e004fef190cc",
+        "b88c6eecc7f94040b96503bda2b2510fa706ea185152e1b90e10481c79e6f363",
+        "806a2d8cb494afafdda22460fef40d8fa1c33c47a5080aef16aa042f2712bc4f",
+        "523424cbdbc775ffaa109177b0ac25fb73cef23ce31f9c77430f9c17778f2177",
+        "d72d5672f4747cd0e7d0af45cdb6130c9ef042b8f4380d499ae836f16e02d016",
+        "481f057624e58f05cc639837a0fe9053ddeb4c913be0d5d056da2e42e717caa6",
+        "7fe84e6c2c5a7c8e9857f0222fb3a48db830d092c7689e53737876cae3dbc7b3",
+        "f95e3be970a3007d456d7caa57bf7fc08145292bb5c3241846d1f39921f4ffeb"
+    ]
+    let data=Vec.new<str>()
+    for i in 0..files.len() {
+        let file=files[i]
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("$root/$file",8388608) ?? {
+            std.sys.Stdio.eprintln("Missing or unreadable archive file $file")
+            return .None
+        }
+        if std.enc.hex_32(std.hash.blake3(bytes.view_of()))!=pins[i] {
+            std.sys.Stdio.eprintln("Archive pin mismatch $file")
+            return .None
+        }
+        data.push(bytes.to_str() ?? return .None)
+    }
+    .Some(move data)
+}
+
+priv fn credits(data:Vec<str>)->Option<Map<str,Credit>> {
+    let result=Map.new<str,Credit>()
+    let used=Set.new<str>()
+    for i in 0..2 {
+        let file=if i==0 {"Archive.md"} else {"Extended.md"}
+        for row in data[i].lines() {
+            let cols=row.split("\t")
+            if cols.len()==1 || (std.num.parse_u64(cols[0]) ?? 0u64)==0 {continue}
+            if cols.len()!=6+2*i {return .None}
+            let id=cols[0]
+            let c=Credit {owner:cols[1].clone(),title:cols[2].clone(),url:cols[3].clone(),file:file.clone(),
+                first:std.num.parse_u64(cols[4]) ?? return .None,end:std.num.parse_u64(cols[5]) ?? return .None,
+                license:if i==0 {archive_cc0()} else {cols[6].clone()},raw:if i==0 {"-"} else {cols[7].clone()},
+                curator:cols[2].starts_with("FoleySet ")}
+            if !credit_ok(id,c) || !used.insert(id.clone()) {return .None}
+            result.insert(id.clone(),move c)
+        }
+    }
+    for row in data[2].lines() {
+        if !row.starts_with("| `") {continue}
+        let cols=row.split(" | ")
+        if cols.len()!=5 {return .None}
+        let model=cols[0].replace("| ","").replace("`","")
+        let words=model.split("-")
+        let id=words[words.len()-1]
+        let url="https://freesound.org/s/$id/"
+        let span=cols[4].replace(" |","").split("–")
+        if cols[3]!="[$id]($url)" || span.len()!=2 {return .None}
+        let c=Credit {owner:cols[2].replace("`",""),title:"FoleySet ${cols[1].replace("`","")} ($model)",url,
+            file:"Record.md",license:archive_cc0(),curator:true,raw:"-",recorded_key:"field.r.$model",
+            first:std.num.parse_u64(span[0]) ?? return .None,end:std.num.parse_u64(span[1]) ?? return .None}
+        if !credit_ok(id,c) || !used.insert(id.clone()) {return .None}
+        result.insert(id.clone(),move c)
+    }
+    if result.len()!=12587 {return .None}
+    .Some(move result)
+}
+
+priv fn groups(code:str,section:str)->Vec<str> {
+    let entries=Vec.new<str>()
+    let active=false
+    for line in code.lines() {
+        if line.starts_with("priv fn ") {
+            if active {break}
+            active=line.starts_with("priv fn $section(")
+            continue
+        }
+        if !active {continue}
+        let pair=line.split("\"")
+        if pair.len()!=3 {continue}
+        for item in pair[1].split("|") {
+            if !item.is_empty() {entries.push(item.clone())}
+        }
+    }
+    move entries
+}
+
+priv struct Parent {
+    key:str
+    id:str
+    frames:u64
+    bytes:u64
+    tags:str
+    wav:str
+    code:str
+    evidence:str
+}
+
+priv struct Catalog {
+    keys:Vec<str> = []
+    rows:Map<str,Parent> = Map.new()
+    ids:Set<str> = Set.new()
+    codes:Set<str> = Set.new()
+    wavs:Set<str> = Set.new()
+    size:u64=0
+}
+
+priv fn caption(c:Credit)->str {
+    let label=if c.license==archive_cc0() {"CC0"} else {"CC BY 3.0 https://creativecommons.org/licenses/by/3.0/"}
+    let bytes=std.bytes.of_str("${c.title} by ${c.owner} ($label)")
+    std.enc.base64_str(bytes.view_of(),.Standard)
+}
+
+priv fn catalog(mut bank:Catalog,table:Map<str,Credit>,proof:str,index:str,bank_name:str)->bool needs {std.sys.Stdio} {
+    let lookup=Map.new<str,str>()
+    let rows=groups(index,"${bank_name}_group")
+    let labels=groups(index,"field10_credit")
+    let extra=bank_name=="field10"
+    let file=if extra {"Evidence10.csv"} else {"Evidence.csv"}
+    if rows.len()!=(if extra {6733u64} else {5854u64}) || (extra && labels.len()!=rows.len()) {return false}
+    for row in rows {
+        let f=row.split(":")
+        if f.len()!=5 {return false}
+        lookup.insert(f[0].clone(),row.clone())
+    }
+    let i=0u64
+    for line in proof.lines() {
+        if !line.starts_with("field.") {continue}
+        let cols=line.split(",")
+        if cols.len()<6 {return false}
+        let key=cols[0]
+        let row=lookup.get(key) ?? return false
+        let f=row.split(":")
+        let id=f[4]
+        let c=table.get(id) ?? return false
+        if !matching(key,id,f[3],c) || c.url!=cols[1] || f[2]!=cols[2] || f[1]!="${i+1}" || !digest_ok(cols[3]) || !digest_ok(cols[4]) ||
+            (extra && (i>=labels.len() || labels[i]!=caption(c))) {
+            std.sys.Stdio.eprintln("Unmatched source, attribution or evidence $key")
+            return false
+        }
+        let frames=std.num.parse_u64(f[2]) ?? return false
+        let bytes=std.num.parse_u64(cols[5]) ?? return false
+        if frames==0 || bytes==0 || !bank.ids.insert(id.clone()) || !bank.codes.insert(cols[4].clone()) || !bank.wavs.insert(cols[3].clone()) {return false}
+        let p=Parent {key:key.clone(),id:id.clone(),frames,bytes,tags:f[3].clone(),wav:cols[3].clone(),code:cols[4].clone(),evidence:file.clone()}
+        bank.keys.push(key.clone())
+        bank.rows.insert(key.clone(),move p)
+        bank.size+=bytes
+        i+=1
+    }
+    i==rows.len()
+}
+
+priv fn model_ok(body:str,n:u64,hash:str)->bool {
+    body.len()==n && digest(body)==hash
+}
+
+// The original packer writes 24 numbered strings at a time. Read one
+// group at a time and hash the literal coefficient bytes in evidence order.
+priv fn models(root:str,bank:Catalog,bank_name:str,base:u64,n:u64)->bool needs {std.sys.Fs,std.sys.Stdio} {
+    let seen=0u64
+    for i in 0..((n+23)/24) {
+        let path="$root/sound/${bank_name}_set_$i.blood"
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,16777216) ?? {std.sys.Stdio.eprintln("Missing bank group $path");return false}
+        let code=bytes.to_str() ?? return false
+        for row in code.lines() {
+            if !row.starts_with("        ") || row.starts_with("        _") {continue}
+            let f=row.split("\"")
+            if f.len()!=3 || seen>=n || f[0]!="        $seen => " || seen/24!=i {return false}
+            let key=bank.keys[base+seen]
+            let p=bank.rows.get(key) ?? return false
+            if !model_ok(f[1],p.bytes,p.code) {
+                std.sys.Stdio.eprintln("Coefficient mismatch $key")
+                return false
+            }
+            seen+=1
+        }
+    }
+    seen==n
+}

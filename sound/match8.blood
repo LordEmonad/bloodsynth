@@ -1,0 +1,251 @@
+/// Offline reference matching. Inputs are interleaved stereo at 48 kHz.
+/// No media, file names or sample-to-sample residuals enter the report.
+namespace sound
+
+@derive(std.Json)
+pub struct Match8Report {
+    pub error:f64
+    pub shape:f64
+    pub validation:f64
+    pub spectrum:f64
+    pub envelope:f64
+    pub attack:f64
+    pub tail:f64
+    pub duration:f64
+    pub level_db:f64
+    pub brightness:f64
+    pub peak_db:f64
+    pub target_peak_db:f64
+    pub offset_ms:f64
+    pub note:str
+}
+
+priv const MATCH8_BANDS:u64 = 44
+priv const MATCH8_HOP:u64 = 256
+
+priv struct Match8Features {
+    frames:u64
+    energy:f64=0.0
+    peak_db:f64=0.0
+    brightness:f64=0.0
+    activity:f64=0.0
+    balance:f64=0.0
+    width:f64=0.0
+    lags:Vec<f64>=[]
+    env:Vec<f64>=[]
+    attack:Vec<f64>=[]
+    decay:Vec<f64>=[]
+    bands:Vec<f64>=[]
+    scene:Vec<f64>=[]
+}
+
+// One complex FFT for both channels. Adding conjugate-pair powers cancels
+// the L/R cross term even when a stereo sum would be silent. Half-overlap
+// sine windows include both edges, including any late partial window.
+priv fn match8_bands(pcm:[f32],mut f:Match8Features) {
+    let n=1024u64
+    let hop=n/2
+    let win=Vec.filled<f32>(n,0.0)
+    let re=Vec.filled<f32>(n,0.0)
+    let im=Vec.filled<f32>(n,0.0)
+    let bins=Vec.filled<u64>(hop+1,0)
+    let bands=Vec.filled<f64>(MATCH8_BANDS,0.0)
+    for i in 0..n {win[i]=(0.5*TAU*(i.to_f64()+0.5)/n.to_f64()).sin().to_f32()}
+    // Approximately one ERB per band above the lowest resolvable bins.
+    for k in 0..=hop {
+        let rate=9.2645*std.f64.ln(1.0+0.00437*k.to_f64()*46.875)
+        bins[k]=std.num.min(MATCH8_BANDS-1,rate.to_u64())
+    }
+    let windows=(f.frames+hop-1)/hop+1
+    let scene=Vec.filled<f64>(windows*MATCH8_BANDS,0.0)
+    let sum=0.0f64
+    for j in 0..windows {
+        let base=j*hop
+        for i in 0..n {
+            let pos=base+i
+            if pos>=hop && pos-hop<f.frames {
+                let ix=2*(pos-hop)
+                re[i]=pcm[ix]*win[i]
+                im[i]=pcm[ix+1]*win[i]
+            } else {re[i]=0.0;im[i]=0.0}
+        }
+        audio.fft_radix2_inplace(mut re,mut im,n)
+        for i in 0..n {
+            let band=bins[std.num.min(i,n-i)]
+            let a=re[i].to_f64()
+            let b=im[i].to_f64()
+            let p=a*a+b*b
+            scene[j*MATCH8_BANDS+band]+=p
+            bands[band]+=p
+            sum+=p
+        }
+    }
+    for i in 0..bands.len() {
+        f.brightness+=bands[i]*i.to_f64()/(sum*(MATCH8_BANDS-1).to_f64())
+        bands[i]=std.f64.sqrt(bands[i]/sum)
+    }
+    for p in mut scene {p=std.f64.sqrt(p/sum)}
+    f.bands=move bands
+    f.scene=move scene
+}
+
+// Independent guard. Use neither the FFT nor the onset alignment. Measure
+// within-signal correlations, never the raw target-to-candidate waveform.
+priv fn match8_lags(pcm:[f32],mut f:Match8Features) {
+    for lag in [1u64,7,19,43,107,241,503,997] {
+        let s=0.0f64
+        let delay=2*lag
+        if delay<pcm.len {
+            for i in delay..pcm.len {s+=pcm[i].to_f64()*pcm[i-delay].to_f64()}
+        }
+        f.lags.push(s/f.energy)
+    }
+}
+
+priv fn match8_features(pcm:[f32])->Option<Match8Features> {
+    if pcm.len<256 || pcm.len>MAX_LENGTH*2 || pcm.len%2!=0 {return .None}
+    let f=Match8Features {frames:pcm.len/2}
+    let peak=0.0f64
+    let sl=0.0f64
+    let sr=0.0f64
+    let l2=0.0f64
+    let r2=0.0f64
+    let lr=0.0f64
+    let mass=0.0f64
+    let hops=(f.frames+MATCH8_HOP-1)/MATCH8_HOP
+    for h in 0..hops {
+        let e=0.0f64
+        let start=h*MATCH8_HOP
+        for j in start..std.num.min(f.frames,start+MATCH8_HOP) {
+            let l=pcm[2*j].to_f64()
+            let r=pcm[2*j+1].to_f64()
+            if !l.is_finite() || !r.is_finite() {return .None}
+            sl+=l
+            sr+=r
+            l2+=l*l
+            r2+=r*r
+            lr+=l*r
+            e+=l*l+r*r
+            mass+=l.abs()+r.abs()
+            peak=std.num.max(peak,std.num.max(l.abs(),r.abs()))
+        }
+        f.env.push(e)
+    }
+    f.energy=l2+r2
+    let dc=(sl*sl+sr*sr)/f.frames.to_f64()
+    if peak<1e-7 || peak>64.0 || f.energy-dc<1e-5*f.energy {return .None}
+    f.peak_db=8.685889638*std.f64.ln(peak)
+    f.activity=mass/std.f64.sqrt(f.energy*pcm.len.to_f64())
+    f.balance=(l2-r2)/f.energy
+    f.width=0.5-lr/f.energy
+    // Reverse-integrated energy retains late decay. Positive envelope
+    // changes capture subsequent events as well as the initial contact.
+    let rise=0.0f64
+    let previous=0.0f64
+    let remaining=f.energy
+    for h in 0..hops {
+        let power=f.env[h]
+        f.decay.push(std.f64.sqrt(std.num.max(remaining,0.0)/f.energy))
+        remaining-=power
+        let rms=std.f64.sqrt(power/f.energy)
+        let delta=std.num.max(0.0,rms-previous)
+        f.attack.push(delta)
+        rise+=delta*delta
+        f.env[h]=rms
+        previous=rms
+    }
+    let scale=1.0/std.f64.sqrt(rise)
+    for a in mut f.attack {a*=scale}
+    match8_lags(pcm,mut f)
+    match8_bands(pcm,mut f)
+    .Some(move f)
+}
+
+// Hellinger distance between power distributions, including the unmatched
+// ends. The vectors already contain square roots of normalised energies.
+priv fn match8_distance(a:[f64],b:[f64],shift:i64)->f64 {
+    let total=0.0f64
+    let start=std.num.min(0i64,-shift)
+    let stop=std.num.max(a.len.to_i64(),b.len.to_i64()-shift)
+    for i in start..stop {
+        let j=i+shift
+        let x=if i<0 || i>=a.len.to_i64() {0.0} else {a[i.to_u64()]}
+        let y=if j<0 || j>=b.len.to_i64() {0.0} else {b[j.to_u64()]}
+        total+=(x-y)*(x-y)
+    }
+    std.f64.sqrt(0.5*total)
+}
+
+priv fn match8_tail(a:[f64],b:[f64],shift:i64)->f64 {
+    let total=0.0f64
+    let span=0.0f64
+    let stop=std.num.max(a.len.to_i64(),b.len.to_i64()-shift)
+    for i in std.num.min(0i64,-shift)..stop {
+        let j=i+shift
+        let x=if i<0 {1.0} else if i>=a.len.to_i64() {0.0} else {a[i.to_u64()]}
+        let y=if j<0 {1.0} else if j>=b.len.to_i64() {0.0} else {b[j.to_u64()]}
+        total+=(x-y).abs()
+        span+=std.num.max(x,y)
+    }
+    total/span
+}
+
+priv fn match8_guard(a:Match8Features,b:Match8Features)->f64 {
+    let delta=0.0f64
+    for i in 0..a.lags.len() {delta+=(a.lags[i]-b.lags[i]).abs()}
+    0.46*delta/a.lags.len().to_f64()+0.18*(a.activity-b.activity).abs()+
+        0.11*(a.balance-b.balance).abs()+0.10*(a.width-b.width).abs()+
+        0.15*std.num.min(1.0,(a.peak_db-b.peak_db).abs()/18.0)
+}
+
+priv fn match8_note(r:Match8Report)->str {
+    if r.peak_db>0.0 {return "Peak over full scale"}
+    if r.duration>0.1 {return "Check the clip length"}
+    if r.level_db.abs()>2.0 {return if r.level_db>0.0 {"Too loud"} else {"Too quiet"}}
+    if r.error<0.01 && r.validation<0.01 {return "Small measured differences"}
+    if r.brightness.abs()>0.035 {return if r.brightness>0.0 {"Too bright"} else {"Too dark"}}
+    if r.tail>r.envelope && r.tail>r.spectrum {return "Decay differs"}
+    if r.attack>r.envelope && r.attack>r.spectrum {return "Transient pattern differs"}
+    if r.spectrum>r.envelope {return "Tone changes differently over time"}
+    "Envelope differs"
+}
+
+priv fn match8_score(a:Match8Features,b:Match8Features)->Match8Report {
+    let offset=0i64
+    let env=match8_distance(a.env,b.env,0)
+    for s in -4i64..5i64 {
+        if s==0 {continue}
+        let error=match8_distance(a.env,b.env,s)
+        if error+0.004*s.to_f64().abs()<env+0.004*offset.to_f64().abs() {
+            offset=s
+            env=error
+        }
+    }
+    let bin=offset/2
+    let spectral_shift=bin*MATCH8_BANDS.to_i64()
+    let scene=match8_distance(a.scene,b.scene,spectral_shift)
+    if offset!=2*bin {
+        let alt=(offset-bin)*MATCH8_BANDS.to_i64()
+        scene=0.5*(scene+match8_distance(a.scene,b.scene,alt))
+    }
+    let spectrum=0.42*match8_distance(a.bands,b.bands,0)+0.58*scene
+    let level=4.342944819*std.f64.ln(b.energy/a.energy)
+    let attack=match8_distance(a.attack,b.attack,offset)
+    let tail=match8_tail(a.decay,b.decay,offset)
+    let duration=1.0-std.num.min(a.frames,b.frames).to_f64()/std.num.max(a.frames,b.frames).to_f64()
+    let shape=0.40*spectrum+0.18*env+0.12*attack+0.10*tail
+    let error=shape+0.10*duration+0.10*std.num.min(1.0,level.abs()/24.0)+0.003*offset.to_f64().abs()
+    let report=Match8Report {error,shape,validation:match8_guard(a,b),spectrum,envelope:env,
+        attack,tail,duration,level_db:level,brightness:b.brightness-a.brightness,
+        target_peak_db:a.peak_db,peak_db:b.peak_db,offset_ms:offset.to_f64()*256.0/48.0,note:""}
+    report.note=match8_note(report)
+    report
+}
+
+/// Lower errors mean closer measured features, not perceived realism.
+/// Positive level_db, brightness and offset_ms mean louder, brighter, later.
+pub fn match8_compare(target:[f32],candidate:[f32])->Option<Match8Report> {
+    let a=match8_features(target) ?? return .None
+    let b=match8_features(candidate) ?? return .None
+    .Some(match8_score(a,b))
+}

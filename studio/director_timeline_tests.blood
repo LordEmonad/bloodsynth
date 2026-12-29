@@ -1,0 +1,92 @@
+namespace studio
+
+test "Director input analysis, selected solo, revisions and project bounces all use audible Timeline processing" {
+    provide { std.sys.Host, Kit } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-director-timeline")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let c = cue_model()
+        let s = timeline_get(c,1)
+        s.solo = true
+        s.gain = [0.11,0.28,0.4]
+        s.fx[0] = TimelineFx { kind: 1, amount: 0.82 }
+        timeline_put(mut c,move s)
+        let .Some(wet) = timeline_mix(c) else { assert false; return }
+        let dry = spot_mix(c.sheet,c.root)?
+        assert wet != dry
+        let d = DirectorRoom { source: director_source(c), root: c.root.clone(), layer: 1 }
+        let critique = direct(review_request(d,c,"Listen",false))
+        assert critique.info.action == "critique" && critique.original == wet
+        let .Some(solo) = director_solo(c.sheet,1,c) else { assert false; return }
+        let .Some(unprocessed) = solo_layer(c.sheet,1,c.root) else { assert false; return }
+        assert solo.samples != unprocessed.samples && solo.start == unprocessed.start
+        let edit = direct(review_request(d,c,"Make the selected layer 3 dB quieter",false))
+        assert edit.original == wet && edit.samples != wet
+        let w = Workspace {}
+        w.desks.session_cues = .Some(c.clone())
+        let .Some(raw) = project_bytes(initial(),w,.None) else { assert false; return }
+        assert shot_save_file("$root/Base.bloodstudio",raw.view_of())
+        let p = PilotOption { listen: "finish", steps: [
+            PilotStep { op: "mix.route", input: "cues" },
+            PilotStep { op: "finish.input", input: "cues" }
+        ] }
+        let r = PilotRequest { brief: "Local plan", focus: "cues", recipe: std.json.encode(p) }
+        let report = PilotReport {}
+        assert pilot_output("$root/Base.bloodstudio","$root/Result",r,true,mut report).is_empty()
+        let out = "$root/Result/1"
+        for name in ["$root/Result/Before.wav","$out/Preview.wav","$out/Prints/Cues.wav","$out/Prints/Finish.wav"] {
+            assert job_audio(name,c.sheet.frames) == .Some(wet.clone())
+        }
+        let .Some(doc) = project_read("$out/Project.bloodstudio","") else { assert false; return }
+        let .Some(mix) = pilot_audio(doc,"mix") else { assert false; return }
+        assert job_audio("$out/Prints/Mix.wav",mix.len()/2) == .Some(mix.clone())
+        let ref = edit.samples.clone()
+        review_receive(mut d,move edit)
+        assert review_commit(mut d,mut c)
+        assert timeline_mix(c) == .Some(move ref) && d.source == director_source(c)
+        c.timeline = TimelineMix {}
+        assert !review_commit(mut d,mut c)
+    }
+}
+
+test "Director preserves timed and long local scenes when inviting model refinements" {
+    let req = Direction { sheet: spot_example(), brief: "Cathedral thunderstorm with lightning hitting the bell tower at exactly 12 seconds" }
+    let p = director_plan(req.sheet,0,req.brief,req.seed)
+    assert p.action == "create" && p.sheet.frames == 864000 && !director_generate(req,p,false)
+    let edit = ModelEdit { layer: 2,color: .Some(0.21), room: .Some(0.37) }
+    let .Some(result) = model_change(p.sheet,[edit],[]) else { assert false; return }
+    assert result.frames == p.sheet.frames
+    for i in 0..result.cues.len() { assert result.cues[i].at == p.sheet.cues[i].at }
+    assert !model_validate(r#"{"ticket":12,"analysis":"Replace the whole scene","frames":96000,"layers":[{"offset":0,"sound":"Rainfall","length":96000}]}"#,p.sheet,[],false,false,12).ok
+    req.brief = "Make a bright laser"
+    let short = director_plan(req.sheet,0,req.brief,req.seed)
+    assert director_generate(req,short,false)
+}
+
+test "Director can restore a selected ambience boundary without moving manual contacts or overriding protected fades" {
+    provide { std.sys.Host } {
+        let c = SpotSound { id: "wind", sound: "Gale", at: session.Time { ticks: 0,scale: 48000 }, length: 96000, force: 1.0, gain_db: 0.0 }
+        let meter = EarReport { frames: 96000,start_peak: -36.0,end_peak: -34.0 }
+        let contact = c.at
+        ear_boundary(mut c,0,96000,meter,0.0)
+        assert c.fade_in == 5760 && c.fade_out == 5760 && c.at == contact && c.length == 96000
+        c.fade_in = 21
+        ear_boundary(mut c,0,96000,meter,0.0)
+        assert c.fade_in == 21
+        c.sound = "Lightning"
+        c.fade_in = 0
+        c.fade_out = 0
+        ear_boundary(mut c,0,96000,meter,0.0)
+        assert c.fade_in == 0 && c.fade_out == 0
+        c.sound = "Gale"
+        c.gain_db = 6.0
+        let sheet = FoleySheet { frames: 96000, cues: [c.clone()] }
+        let .Some(kept) = ear_refine(sheet,".",EarGoal {},["wind"],5) else { assert false; return }
+        assert kept.sheet.cues[0].fade_in == 0 && kept.samples == spot_mix(sheet,".")?
+        let .Some(fixed) = ear_refine(sheet,".",EarGoal {},[],5) else { assert false; return }
+        assert fixed.sheet.cues[0].at == contact && fixed.samples == spot_mix(fixed.sheet,".")?
+        assert !ear_exposed(fixed.after)
+        sheet.cues[0].fade_in = 96001
+        assert !spot_valid(sheet)
+    }
+}

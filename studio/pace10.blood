@@ -1,0 +1,51 @@
+/// A file tagged as a walk can be a shifting chair or just one step.
+/// Estimate the dominant spacing of independent attacks. A double strike
+/// can be a heel and toe. Ignore the second when tracking the next step.
+namespace studio
+
+priv fn pace10_fit(times:Vec<u64>,run:bool)->f64 {
+    if times.len()<3 {return 0.0}
+    let target=if run {291.0} else {574.0}
+    let low=if run {173.0} else {308.0}
+    let high=if run {532.0} else {988.0}
+    let best=0.0
+    for i in 1..times.len() {
+        let dt=times[i].saturating_sub(times[i-1]).to_f64()/48.0
+        if dt<low || dt>high {continue}
+        let score=0.0
+        let count=0u64
+        for j in 1..times.len() {
+            let delta=times[j].saturating_sub(times[j-1]).to_f64()/48.0
+            let diff=(delta-dt).abs()/dt
+            if diff<=0.31 {count+=1;score+=1.0-diff}
+        }
+        if count>=2 {
+            let trust=std.num.min(1.0,count.to_f64()/3.0)
+            let rate=1.0-0.45*std.num.min(1.0,(dt-target).abs()/target)
+            best=std.num.max(best,score*trust*rate/(times.len()-1).to_f64())
+        }
+    }
+    43.0*best-12.0
+}
+
+priv fn pace10_evidence(key:str,run:bool)->f64 {
+    let times=Vec.new<u64>()
+    for k in sound.cut9_for(key) {
+        let c=sound.cut9_info(k)
+        if c.kind=="tail" || c.kind=="texture" {continue}
+        let t=c.first+c.peak
+        if !times.is_empty() && times[times.len()-1]+(if run {5904u64} else {9024u64})>t {continue}
+        times.push(t)
+    }
+    pace10_fit(times,run)
+}
+
+test "Performance10 steady recorded pacing outweighs a cluster and a long pause" {
+    let walk:Vec<u64>=[1440,30240,60480,86880,116160]
+    let run:Vec<u64>=[480,15360,30240,44160,59520]
+    let noise:Vec<u64>=[1213,17891,99812,106564,162100]
+    assert pace10_fit(walk,false)>19.0 && pace10_fit(run,true)>18.0
+    assert pace10_fit(noise,false)<0.0
+    assert pace10_fit([5000,15232],true)==0.0
+    assert pace10_fit(walk,false)>pace10_fit(walk,true)
+}

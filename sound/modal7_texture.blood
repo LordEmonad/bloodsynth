@@ -1,0 +1,189 @@
+/// For noisy contacts, derive an evolving, quantized spectrum. No phases,
+/// waveform samples or filenames survive this path.
+namespace sound
+
+priv const MODAL7_SCALE:str="0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+priv fn modal7_texture_bins() -> [u64;9] {
+    [1u64,4,8,16,32,64,128,256,425]
+}
+
+priv fn modal7_unpack_texture(key:str) -> Option<ModalBody> {
+    if key.len()>992 {return .None}
+    let fields=key.split(".")
+    if fields.len()!=6 {return .None}
+    let score=modal7_word(fields[2],100) ?? return .None
+    let stride=modal7_word(fields[3],5) ?? return .None
+    let width=modal7_word(fields[4],12) ?? return .None
+    if width!=8 && width!=12 {return .None}
+    let text=fields[5]
+    if score==0 || stride==0 || text.len()<2*width || text.len()>976 || text.len()%width!=0 {return .None}
+    let steps=text.len()/width
+    if (stride>1 && steps*stride<=(976/width)*(stride-1)) || steps*stride>330 {return .None}
+    let b=ModalBody {surface:3,noise:0.0,stride,confidence:score}
+    let heard=false
+    let packed=0u64
+    for i in 0..text.len() {
+        let x=text.byte(i)
+        let code=if x>=48 && x<=57 {x-48}
+            else if x>=97 && x<=122 {10+(x-97)}
+            else if x>=65 && x<=90 {36+(x-65)} else {return .None}
+        if i%width<8 {
+            if code!=0 {heard=true}
+            b.spectrum.push(if code==0 {0.0} else {((code.to_f64()-61.0)*0.13815510558).exp()})
+        } else if i%2==0 {packed=code.to_u64()*62}
+        else {
+            packed+=code.to_u64()
+            if packed>0 && (packed%425<8 || packed>=3825) {return .None}
+            b.ridges.push(packed)
+        }
+    }
+    if !heard {return .None}
+    .Some(move b)
+}
+
+priv fn modal7_capture_texture(pcm:[f32],channel:u64,mean:f64,peak:f64,score:u64) -> Option<str> {
+    let count=std.num.min(pcm.len/2,168000u64)
+    // Remove trailing near-silence before deciding how densely to sample.
+    let frames=count
+    while frames>768 && (pcm[2*(frames-1)+channel].to_f64()-mean).abs()<0.003*peak {frames-=1}
+    let ticks=1+(frames+511)/512
+    let width=if ticks<=81 || score>=15 {12u64} else {8u64}
+    let maxrows=976/width
+    let stride=(ticks+maxrows-1)/maxrows
+    let bands=modal7_texture_bins()
+    let re=Vec.filled<f32>(1024,0.0)
+    let im=Vec.filled<f32>(1024,0.0)
+    let win=Vec.filled<f64>(1024,0.0)
+    for i in 0..1024 {win[i]=(TAU*i.to_f64()/2048.0).sin()}
+    let levels=std.bytes.Bytes.new()
+    let sums=[0.0f64;8]
+    let details=Vec.filled<f64>(425,0.0)
+    let drive=std.num.clamp(peak,0.16,0.65)/peak
+    let energy=0.0f64
+    for n in 0..ticks {
+        for i in 0..1024 {
+            let j=n*512+i
+            re[i]=if j<512 || j>=512+frames {0.0f32}
+                else {((pcm[(j-512)*2+channel].to_f64()-mean)*win[i]*drive).to_f32()}
+            im[i]=0.0
+        }
+        audio.fft_radix2_inplace(mut re,mut im,1024)
+        for k in 0..8 {
+            for i in bands[k]..bands[k+1] {
+                let power=re[i].to_f64()*re[i].to_f64()+im[i].to_f64()*im[i].to_f64()
+                sums[k]+=power
+                details[i]+=power
+            }
+        }
+        if n%stride==stride-1 || n+1==ticks {
+            let ridge=[0u64;2]
+            let rank=[0.0f64;2]
+            // A short clink or sliding chirp can have a narrow moving
+            // peak even when a fixed decaying mode was a poor fit.
+            if width==12 {
+                for k in 2..8 {
+                    let best=bands[k]
+                    for i in bands[k]+1..bands[k+1] {if details[i]>details[best] {best=i}}
+                    let mass=details[best]
+                    if best>bands[k] {mass+=details[best-1]}
+                    if best<bands[k+1]-1 {mass+=details[best+1]}
+                    let ratio=mass/(sums[k]+1e-12)
+                    if mass<0.01 || ratio<[1.0f64,1.0,0.76,0.54,0.34,0.22,0.15,0.13][k] {continue}
+                    let gain=if k>=4 {std.num.min(1.0,1.72*ratio)} else {ratio}
+                    let pack=best+(8.0*gain).round().to_u64()*425
+                    if mass>rank[0] {ridge[1]=ridge[0];rank[1]=rank[0];ridge[0]=pack;rank[0]=mass}
+                    else if mass>rank[1] {ridge[1]=pack;rank[1]=mass}
+                }
+                for i in 0..425 {details[i]=0.0}
+            }
+            for k in 0..8 {
+                // Parseval's identity, half-spectrum and sine window. Quantize
+                // amplitude in 1.2 dB intervals down to a silence floor.
+                let v=sums[k]/(262144.0*(n%stride+1).to_f64())
+                energy+=v
+                let code=std.num.clamp((61.0+(v+1e-24).ln()/0.27631021116).round(),0.0,61.0).to_u64()
+                levels.push_byte(MODAL7_SCALE.byte(code))
+                sums[k]=0.0
+            }
+            if width==12 {
+                for p in ridge {
+                    levels.push_byte(MODAL7_SCALE.byte(p/62))
+                    levels.push_byte(MODAL7_SCALE.byte(p%62))
+                }
+            }
+        }
+    }
+    if energy<1e-6 {return .None}
+    let packet=levels.to_str() ?? return .None
+    let key="fit.2.$score.$stride.$width.$packet"
+    if modal7_unpack_texture(key).is_none() {return .None}
+    .Some(move key)
+}
+
+// Build a new random phase for every spectral cell using its absolute
+// time address. A sine crossfade keeps the expected power constant.
+priv fn modal7_play_texture(mut pcm:Vec<f32>,b:ModalBody,h:ModalStrike,offset:u64,first:u64,end:u64) {
+    let frames=b.spectrum.len()/8
+    let scale=std.num.min(1.0,h.life)
+    let last=std.num.min(end,(h.limit*48000.0).to_u64())
+    if first>=last || first/512>frames*b.stride+2 {return}
+    let bins=modal7_texture_bins()
+    let edges=[0u64;9]
+    for i in 0..9 {
+        edges[i]=std.num.clamp((bins[i].to_f64()*b.shift*h.pitch).round(),1.0,443.0).to_u64()
+    }
+    let re=Vec.filled<f32>(1024,0.0)
+    let im=Vec.filled<f32>(1024,0.0)
+    for n in first/512..=(last+511)/512 {
+        let pos=std.num.max(0.0,(n.to_f64()/scale-0.5*(b.stride-1).to_f64())/b.stride.to_f64())
+        let row=pos.to_u64()
+        if row>=frames {break}
+        let next=std.num.min(row+1,frames-1)
+        let mix=pos-row.to_f64()
+        let seed=std.rand.splitmix_word(h.seed,n)
+        for j in 0..1024 {re[j]=0.0;im[j]=0.0}
+        for k in 0..8 {
+            if edges[k]>=edges[k+1] {continue}
+            let power=b.spectrum[row*8+k]*(1.0-mix)+b.spectrum[next*8+k]*mix
+            if power==0.0 {continue}
+            let focus=0u64
+            let share=0.0f64
+            if !b.ridges.is_empty() {
+                let spot=if mix<0.5 {row} else {next}
+                for i in 0..2 {
+                    let packed=b.ridges[spot*2+i]
+                    let index=packed%425
+                    if index>=bins[k] && index<bins[k+1] {
+                        focus=std.num.clamp((index.to_f64()*b.shift*h.pitch).round(),edges[k].to_f64(),(edges[k+1]-1).to_f64()).to_u64()
+                        share=(packed/425).to_f64()*0.12
+                    }
+                }
+            }
+            let gain=power*1024.0*std.f64.sqrt((1.0-share)/(2.0*(edges[k+1]-edges[k]).to_f64()))
+            for bin in edges[k]..edges[k+1] {
+                let phase=TAU*modal7_random(seed,bin)
+                if bin==focus {
+                    let amp=power*1024.0*std.f64.sqrt(share*0.31)
+                    let angle=TAU*(0.5*((bin*n)%2).to_f64()+modal7_random(h.seed,bin))
+                    re[bin]=(amp*angle.cos()).to_f32()
+                    im[bin]=(amp*angle.sin()).to_f32()
+                } else {
+                    re[bin]=(gain*phase.cos()).to_f32()
+                    im[bin]=(gain*phase.sin()).to_f32()
+                }
+                re[1024-bin]=re[bin]
+                im[1024-bin]= -im[bin]
+            }
+        }
+        audio.ifft_radix2_inplace(mut re,mut im,1024)
+        let from=std.num.max(n*512,first+512)
+        let until=std.num.min(n*512+1024,last+512)
+        for j in from..until {
+            let i=j-n*512
+            let window=(TAU*i.to_f64()/2048.0).sin()
+            let fade=std.num.clamp(((h.limit*48000.0)+512.0-j.to_f64())/128.0,0.0,1.0)
+            pcm[j-512-first+offset]+=(re[i].to_f64()*window*h.level*fade).to_f32()
+        }
+    }
+}

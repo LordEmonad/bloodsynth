@@ -1,0 +1,150 @@
+namespace studio
+
+test "Mix edit history coalesces drags and restores same-length audio changes, solo, removal and impulse" {
+    let d = MixDesk {}
+    mixdesk_set(mut d, 1, [0.1f32, 0.2, 0.25, 0.3])
+    let edits = MixEdits { key: mixdesk_key(d, 0) }
+    let old = d.lanes[1].audio.clone()
+    d.held = 11
+    for level in [0.2f64, 0.6, 0.75] {
+        mixdesk_begin(mut edits, d)
+        desk_adjust(mut d, 11, level)
+        mixdesk_commit(mut edits, d)
+    }
+    assert edits.undo.is_empty()
+    d.held = 0
+    mixdesk_commit(mut edits, d)
+    assert edits.undo.len() == 1 && edits.undo[0].pcm.is_empty()
+    assert d.lanes[1].gain == -3.0 && d.selected == 1
+    mixdesk_begin(mut edits, d, 1)
+    mixdesk_set(mut d, 1, [0.5f32, -0.5, 0.1, 0.36])
+    mixdesk_commit(mut edits, d)
+    let recent = d.lanes[1].audio.clone()
+    assert edits.undo.len() == 2 && edits.undo[1].pcm == old
+    mixdesk_begin(mut edits, d)
+    desk_switch(mut d, 27)
+    mixdesk_commit(mut edits, d)
+    mixdesk_begin(mut edits, d, 1)
+    desk_switch(mut d, 29)
+    mixdesk_commit(mut edits, d)
+    assert d.lanes[1].audio.is_empty() && !d.lanes[1].solo
+    assert mixdesk_history(mut d, mut edits, false) && d.lanes[1].solo && d.lanes[1].audio == recent
+    assert mixdesk_history(mut d, mut edits, false) && !d.lanes[1].solo
+    assert mixdesk_history(mut d, mut edits, false) && d.lanes[1].audio == old && d.lanes[1].right_peak > 0.29
+    assert mixdesk_history(mut d, mut edits, false) && d.lanes[1].gain == 0.0
+    assert mixdesk_history(mut d, mut edits, true) && d.lanes[1].gain == -3.0
+    assert mixdesk_history(mut d, mut edits, true) && d.lanes[1].audio == recent
+    mixdesk_begin(mut edits, d)
+    let _ = desk_key(mut d, 20)
+    mixdesk_commit(mut edits, d)
+    assert edits.redo.len() == 2
+    mixdesk_begin(mut edits, d, 3)
+    d.impulse = [1.0, 1.0]
+    d.lanes[0].send = 0.18
+    mixdesk_commit(mut edits, d)
+    assert edits.redo.is_empty()
+    assert mixdesk_history(mut d, mut edits, false) && d.impulse.is_empty() && d.lanes[0].send == 0.0
+    assert mixdesk_history(mut d, mut edits, true) && d.impulse.len() == 2 && d.lanes[0].send == 0.18
+    for i in 0..40 {
+        mixdesk_begin(mut edits, d)
+        desk_adjust(mut d, 10, i.to_f64() / 60.0)
+        mixdesk_commit(mut edits, d)
+    }
+    assert edits.undo.len() == 32 && edits.undo[0].controls.gain[0] == -41.0
+    for _ in 0..32 { assert mixdesk_history(mut d, mut edits, false) }
+    assert d.lanes[0].gain == -41.0 && edits.undo.is_empty()
+}
+
+test "Mix recovery prints the exact pre-fader FX only in standalone drafts and explicit routing unfreezes it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "mix-recovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let src = session.Source.take(recipe_input())?
+        let .Some(q) = lab_model(src, patch(0)) else { assert false; return }
+        let d = MixDesk {}
+        mixdesk_set(mut d, 0, move cinema.synthesize_sine_stereo(48000, 0.61, 310.0, 0.5).samples)
+        mixdesk_set(mut d, 1, move cinema.synthesize_sine_stereo(48000, 0.32, 1090.0, 0.2).samples)
+        mixdesk_set(mut d, 2, move cinema.synthesize_sine_stereo(48000, 0.24, 644.0, 0.12).samples)
+        d.impulse = [0.65, 0.55, 0.0, 0.0, 0.2, 0.3]
+        let edits = MixEdits { key: mixdesk_key(d, 0) }
+        let draft = DeskDraft { root: temp.path().clone(), stem: "Mix", ext: "bloodstudio",
+            key: edits.key.clone(), saved: edits.key.clone() }
+        assert mixdesk_recover(mut draft, mut edits, d, 0.0) && draft.serial == 0
+        mixdesk_begin(mut edits, d)
+        desk_adjust(mut d, 16, 0.3)
+        assert mixdesk_render(mut d)
+        assert mixdesk_recover(mut draft, mut edits, d, 1.0) && draft.serial == 0
+        assert mixdesk_recover(mut draft, mut edits, d, 2.0) && draft.serial == 1
+        assert mixdesk_recover(mut draft, mut edits, d, 4.0) && draft.serial == 1
+        assert d.frozen_fx.is_empty() && !d.print.is_empty()
+        let .Some(doc) = project_read("${temp.path()}/Mix v1.bloodstudio", "") else { assert false; return }
+        let .Some(next) = doc.work.desks.session_mix else { assert false; return }
+        assert next.frozen_fx == d.lanes[0].audio && next.lanes[0].audio.is_empty()
+        assert next.lanes[1].audio == d.lanes[1].audio && next.lanes[2].audio == d.lanes[2].audio
+        assert next.impulse == d.impulse && !next.playing && next.print.is_empty()
+        assert doc.work.desks.rack_state.is_none() && doc.audio.is_none()
+        assert desk_route(mut next, mut q, 0) && mixdesk_render(mut next) && next.print == d.print
+        let journal = MixEdits { key: mixdesk_key(next, 0) }
+        mixdesk_begin(mut journal, next, 0)
+        assert desk_route_live(mut next, mut q, 0) && next.frozen_fx.is_empty()
+        mixdesk_commit(mut journal, next)
+        assert next.lanes[0].audio != d.lanes[0].audio
+        assert mixdesk_history(mut next, mut journal, false) && !next.frozen_fx.is_empty()
+        assert mixdesk_render(mut next) && next.print == d.print
+        assert mixdesk_history(mut next, mut journal, true) && next.frozen_fx.is_empty()
+        let w = Workspace {}
+        w.desks.session_mix = .Some(move next)
+        let bytes = project_bytes(initial(), w, .None) ?? []
+        let .Some(normal) = project_decode(bytes.view_of(), "") else { assert false; return }
+        let .Some(live) = normal.work.desks.session_mix else { assert false; return }
+        assert live.frozen_fx.is_empty() && live.lanes[0].audio.is_empty()
+        assert desk_route(mut live, mut q, 0) && live.lanes[0].audio != d.lanes[0].audio
+    }
+}
+
+test "Mix keeps the auditioned Source Shape through studio save, Project Director and bounced Mix WAV" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "mix-source-route")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let src = session.Source.take(recipe_input())?
+        // Embedded sources have no link_path. Exercise a non-default region
+        // and patch so a gesture rebuild cannot accidentally match.
+        src.trim(611, 12017)?
+        src.reverse()?
+        let .Some(q) = lab_model(src, patch(2), true) else { assert false; return }
+        assert q.source_backed && q.label.starts_with("SOURCE")
+        let d = MixDesk {}
+        assert desk_route(mut d, mut q, 0)
+        desk_adjust(mut d, 10, 0.67)
+        desk_adjust(mut d, 13, 0.35)
+        assert mixdesk_render(mut d)
+        let master = d.print.clone()
+        let wav = resonance.stereo_wave(master.view_of(), 48000)?
+        let fx = d.lanes[0].audio.clone()
+        mixdesk_park(mut q, move d)
+        let w = Workspace {}
+        w.source.patch_json = std.json.encode(q.p)
+        w.field.patch_json = std.json.encode(patch(9))
+        w.desks = std.mem.replace(mut q.desks, Desks {})
+        let .Some(data) = project_bytes(initial(), w, .Some(src.clone())) else { assert false; return }
+        let .Some(doc) = project_decode(data.view_of(), "") else { assert false; return }
+        let .Some(m) = doc.work.desks.session_mix else { assert false; return }
+        assert m.frozen_fx == fx && m.lanes[0].audio.is_empty()
+        let .Some(pilot) = pilot_mix_render(doc) else { assert false; return }
+        assert pilot == master
+        let path = "${temp.path()}/Source.bloodstudio"
+        assert shot_save_file(path, data.view_of()) && studio_bounce(path, "${temp.path()}/Bounce")
+        assert same_print("${temp.path()}/Bounce/Mix.wav", wav.view_of())
+        let .Some(field) = lab_model(src, patch(9)) else { assert false; return }
+        let normal = MixDesk {}
+        assert desk_route(mut normal, mut field, 0)
+        mixdesk_park(mut field, move normal)
+        let .Some(live) = field.desks.session_mix else { assert false; return }
+        assert live.frozen_fx.is_empty()
+        let change = m.clone()
+        assert desk_route_live(mut change, mut q, 1)
+        mixdesk_park(mut q, move change)
+        let .Some(cues) = q.desks.session_mix else { assert false; return }
+        assert cues.frozen_fx.is_empty() && cues.source == 1
+    }
+}

@@ -1,0 +1,93 @@
+namespace studio
+
+priv fn capture_gap(a: f64,b: f64,pad: f64) -> f64 {
+    std.num.min(1.0,((a+pad)/(b+pad)).ln().abs()/1.38629436112)
+}
+
+/// Relative dissimilarity on 0..10. Ignore leading silence when fitting
+/// so a reference cannot drag a picture anchor away from the brief.
+pub fn capture_distance(a: AcousticFingerprint,b: AcousticFingerprint) -> f64 {
+    if !capture_valid(a) || !capture_valid(b) { return 10.0 }
+    let periodic = std.f64.sqrt(std.num.max(a.strength,b.strength))
+    let mode = (1.50*capture_gap(a.mode_hz,b.mode_hz,15.0)+0.55*capture_gap(a.second_hz,b.second_hz,15.0))*periodic
+    let texture = 1.45*capture_gap(a.centroid_hz,b.centroid_hz,70.0)+0.95*(a.noise-b.noise).abs()+0.9*(a.strength-b.strength).abs()
+    let articulation = 0.95*capture_gap(a.attack_ms,b.attack_ms,7.0)+1.35*capture_gap(a.decay_ms,b.decay_ms,18.0)
+    let sequence = 0.72*capture_gap(a.events,b.events,0.3)+0.86*capture_gap(a.gap_ms,b.gap_ms,35.0)
+    std.num.min(10.0,mode+texture+articulation+sequence+0.77*(a.width-b.width).abs())
+}
+
+pub fn capture_loss(pcm: [f32],target: AcousticFingerprint) -> f64 {
+    if !capture_valid(target) { return 10.0 }
+    let p = capture_room(pcm) ?? return 10.0
+    capture_distance(p,target)
+}
+
+// Estimate the pitch setting for a dominant ridge. A ridge could instead
+// be an overtone or a room mode, so this is only a bounded initial guess.
+priv fn capture_pitch(c: SpotSound,p: AcousticFingerprint) -> f64 {
+    let name = brief_words(c.sound)
+    if brief_has(name,"footfall|footsteps|walk|run|stride|tread") {
+        if p.gap_ms < 210.0 || p.gap_ms > 950.0 { return c.pitch }
+        let step = 0.001*p.gap_ms/(0.92+0.16*c.scale)
+        if c.sound == "Run" { return ear_unit((0.416-step)/0.173) }
+        if c.sound == "Walk" { return ear_unit((0.741-step)/0.314) }
+        return ear_unit((0.79-step)/0.48)
+    }
+    if p.mode_hz <= 0.0 || p.strength < 0.02 { return c.pitch }
+    let hz = p.mode_hz
+    if c.sound == "Throat growl" || c.sound == "Roar" || c.sound == "Howl" {
+        if hz < 32.0 || hz > 920.0 { return c.pitch }
+        let natural = if c.sound == "Throat growl" { 73.0f64 } else if c.sound == "Roar" { 147.0 } else { 381.0 }
+        return ear_unit(0.5+((hz/natural).ln()/0.69314718056-0.78*(0.52-c.scale))/1.76)
+    }
+    if brief_has(name,"vocal tract|growl|roar|howl|snarl") {
+        if hz < 45.0 || hz > 740.0 { return c.pitch }
+        return ear_unit(0.5+(((hz-38.0)/104.0).ln()/0.69314718056-0.48*(0.44-c.scale))/2.81)
+    }
+    let roots = [224.0f64,284.0,124.0,782.0,329.0,206.0,614.0,476.0,153.0,86.0,354.0,196.0,519.0,119.0,246.0,151.0]
+    let root = roots[std.num.min(c.surface,15u64)]
+    if c.sound == "Stress crack" || c.sound == "Shatter" {
+        let glass = c.surface == 3 || c.surface == 14 || (c.sound == "Shatter" && c.surface == 0)
+        let body = if glass { 846.0f64 } else if c.surface == 0 { roots[1] } else { root }
+        let base = body/std.f64.sqrt(0.46+1.8*c.scale)
+        return ear_unit(0.46+(hz/base).ln()/(1.35*0.69314718056))
+    }
+    if c.sound == "Gate open" || c.sound == "Gate close" {
+        let body = if c.surface == 0 { roots[4] } else { root }
+        let base = body/(1.98+2.42*c.scale)
+        return ear_unit(0.5+(hz/base).ln()/(1.4*0.69314718056))
+    }
+    if brief_has(name,"mechanism|gate|door|latch|machine") {
+        let base = root/(0.71+1.41*(0.63+2.7*c.scale))
+        return ear_unit(0.5+(hz/base).ln()/(1.42*0.69314718056))
+    }
+    if brief_has(name,"fracture|crack|shatter|impact|strike") {
+        let base = root/(0.36+1.9*c.scale)
+        return ear_unit(0.5+(hz/base).ln()/(1.53*0.69314718056))
+    }
+    ear_unit(0.5+(hz/320.0).ln()/4.15888308336)
+}
+
+priv fn capture_shape(mut draft: FoleySheet,p: AcousticFingerprint) {
+    let anchor = brief_first(draft)
+    let brightness = ear_unit((p.centroid_hz/220.0+1.0).ln()/3.55)
+    let tail = ear_unit((p.decay_ms/70.0+1.0).ln()/3.6)
+    let edge = 1.0/(1.0+p.attack_ms/26.0)
+    for i in 0..draft.cues.len() {
+        let root = i == anchor
+        let c = draft.cues[i].clone()
+        let weight = (0.21+0.53*p.confidence)*if root { 1.0f64 } else { 0.51 }
+        let pitch = capture_pitch(c,p)
+        let grip = ear_unit(0.17+0.73*p.noise+0.13*(1.0-p.strength))
+        draft.cues[i].color = ear_unit(c.color+weight*(brightness-c.color))
+        draft.cues[i].roughness = ear_unit(c.roughness+weight*(grip-c.roughness))
+        draft.cues[i].room = ear_unit(c.room+0.55*weight*(tail-c.room))
+        draft.cues[i].force = ear_unit(c.force+0.5*weight*(edge-c.force))
+        draft.cues[i].pitch = ear_unit(c.pitch+weight*std.num.clamp(pitch-c.pitch,-0.38,0.38))
+        draft.cues[i].pan = std.num.clamp(c.pan*(1.0+weight*(p.width-0.25)),-1.0,1.0)
+        if root && p.attack_ms > 20.0 && p.attack_ms < 350.0 {
+            let rise = std.num.min(c.length/4,(p.attack_ms*48.0*weight).to_u64())
+            draft.cues[i].fade_in = std.num.max(c.fade_in,rise)
+        }
+    }
+}

@@ -1,0 +1,168 @@
+/// Group stable choices by the performer, not by the window number in the
+/// whole scene. Adding another performer cannot renumber this source.
+namespace studio
+
+priv fn scene11_seed(p:Phrase10,seed:u64,window:u64)->u64 {
+    let key=seed
+    for i in 0..p.actor.len() {key=(key*131+p.actor.byte(i).to_u64())%1000000001}
+    (key+104729*window+3593*p.repeat)%1000000001
+}
+
+priv fn scene11_articulation(w:str)->str {
+    for choices in ["bark|barks|barking|yaps","growl|growls|growling|snarls","howl|howls|howling","hoots|hoot|hooting",
+        "chirps|chirping|chirp","flaps|flies|flying","snorts|snort","whinnies|neighs","meows|meow|meowing",
+        "moo|moos|mooing","rings|ring|ringing","slams|slammed|shuts|closes","opens|opening","knocks|knock",
+        "steps|walks|boots|footsteps","starts|starting|restarts","idling|idle|idles","stops|stalls|cuts out","falls|drops|dropped"] {
+        if brief_has(w,choices) {return choices.clone()}
+    }
+    ""
+}
+
+priv fn scene11_return(prior:Vec<SceneEvent>,p:Phrase10,restricted:bool)->str {
+    if p.repeat==0 || p.kind=="spacecraft" {return ""}
+    let gesture=scene11_articulation(p.words)
+    for j in 0..prior.len() {
+        let e=prior[prior.len()-1-j]
+        if e.actor!=p.actor || e.family!=p.family {continue}
+        if !e.source.starts_with("field.") && !e.source.starts_with("cut.") {continue}
+        if !scene11_source_allowed(e.source,p.exclude,restricted) {continue}
+        let last=scene11_articulation(" ${e.words} ")
+        if gesture==last && (!gesture.is_empty() || brief_has(p.words,"same|again|return|returns")) {
+            if p.family=="steps" && e.material!=compose9_material(p.words) {continue}
+            return e.source.clone()
+        }
+    }
+    ""
+}
+
+// Repeated subjects share their original lead take, with a small pitch and
+// level variation. Additional actors get an independent timbre and position.
+priv fn scene11_shape(mut score:Score9,p:Phrase10,plan:Vec<Phrase10>,index:u64,window:u64,windows:u64,origin:u64) {
+    let repeat=p.repeat>0
+    let second=p.actor.ends_with(" 2") || brief_has(p.words,"another|other ${p.kind}|second ${p.kind}")
+    let varied=if second {0.041} else if repeat {0.011*(compose9_number(score.seed,27)-0.5)} else {0.0}
+    let sign:f64=if second {-1.0} else {1.0}
+    let hold=false
+    if index+1<plan.len() {
+        for i in index+1..plan.len() {
+            if p.actor==plan[i].actor && p.family==plan[i].family {hold=true;break}
+        }
+    }
+    if hold {score.roles[0].pinned=true}
+    for i in 0..score.sheet.cues.len() {
+        let c=score.sheet.cues[i].clone()
+        if varied!=0.0 && (p.family=="creature" || p.family=="impact") {
+            c.pitch=std.num.clamp(c.pitch+varied,0.16,0.89)
+            c.gain_db=std.num.clamp(c.gain_db-0.75*compose9_number(score.seed,i),-72.0,3.0)
+        }
+        if p.family=="creature" && !brief_has(p.words,"left|right") && second {c.pan=sign*0.33}
+        if !p.pair.is_empty() && p.family=="steps" {
+            let phase=std.num.clamp((origin+c.at.ticks.to_u64()-p.first).to_f64()/(p.end-p.first).to_f64(),0.0,1.0)
+            let offset=if p.pair=="crossing" {1.6*phase-0.8} else {0.34}
+            c.pan=std.num.clamp(offset*sign+0.14*c.pan,-0.95,0.95)
+            c.pitch=std.num.clamp(c.pitch+0.024*sign,0.16,0.89)
+            if p.pair=="crossing" {c.gain_db=std.num.clamp(c.gain_db-6.0*offset*offset,-72.0,3.0)}
+        }
+        if windows>1 {physics11_window(mut c,p,origin)}
+        if p.blocked {
+            let at=origin+c.at.ticks.to_u64()
+            for opening in plan {
+                if opening.kind!=p.portal || opening.room!=p.room || opening.first<p.first || opening.first>=p.end ||
+                    opening.first>=at+c.length || (opening.state!="open" && opening.state!="closed") {continue}
+                let span=std.num.min(67200u64,(opening.end-opening.first)*3/4)
+                let a=std.num.min(1.0,at.saturating_sub(opening.first).to_f64()/span.to_f64())
+                let b=std.num.min(1.0,(at+c.length).saturating_sub(opening.first).to_f64()/span.to_f64())
+                let close=opening.state=="closed"
+                c.obstruction=if close {0.04+0.67*a} else {0.71-0.67*a}
+                let path=c.motion ?? sound.Motion {speed_mps:0.0,offset_m:0.0}
+                path.obstruction_end=.Some(if close {0.04+0.67*b} else {0.71-0.67*b})
+                c.motion=.Some(path)
+            }
+        }
+        if windows>1 && p.bed {
+            let at=c.at.ticks.to_u64()
+            if window>0 && at<12000 {c.fade_in=std.num.min(c.length/2,std.num.max(c.fade_in,12000-at))}
+            if window+1<windows && at+c.length+12000>score.sheet.frames {
+                let n=at+c.length+12000-score.sheet.frames
+                c.fade_out=std.num.min(c.length/2,std.num.max(c.fade_out,n))
+            }
+        }
+        score.sheet.cues[i]=move c
+    }
+    if p.blocked {
+        for opening in plan {
+            if opening.kind==p.portal && opening.room==p.room && opening.first>=p.first && opening.first<p.end &&
+                (opening.state=="open" || opening.state=="closed") {
+                score.notes.push("Door ${opening.state} · ${opening.first/48} ms · obstruction follows ${p.actor}")
+            }
+        }
+    }
+}
+
+// Measure and place every block of a sustained sound at the same level.
+// A sparse search budget may improve one block and leave the next alone.
+// Keep the motion and phase-dependent changes already in the raw signal.
+priv fn scene11_level(mut take:Judge9,p:Phrase10,window:u64,windows:u64,prior:f64)->f64 {
+    let offset=prior
+    if windows>1 && (p.bed || p.family=="weather" || p.family=="machine") && p.kind!="spacecraft" {
+        let trim=take.last.lufs-take.first.lufs
+        if window==0 {offset=trim}
+        else if (offset-trim).abs()>0.35 {
+            let target=take.goal
+            target.lufs=take.first.lufs+offset
+            let change=judge9_trim(take.sheet,take.last,target,false)
+            if change.abs()>0.25 {judge9_faders(mut take.sheet,change)}
+        }
+    }
+    if p.support {
+        judge9_faders(mut take.draft,-5.0)
+        judge9_faders(mut take.sheet,-5.0)
+    }
+    offset
+}
+
+// The load belongs to the carrier only from pickup through release. Its
+// call or landing is a separate cue, not a second copy of the motor.
+priv fn scene11_response(mut score:Score9,b:Vec<Stock9>,p:Phrase10,span:u64) {
+    let passenger=p.passenger
+    if passenger.is_empty() || span<500 || p.stage=="stationary" || p.stage=="cruise" || p.stage=="instruments" {return}
+    let craft=p.kind=="spacecraft"
+    let pickup=p.state=="carrying" && !brief_has(p.words,"carries|carrying|transports")
+    let release=p.state=="released" || p.state=="lowering"
+    let probe=p.stage=="laboratory"
+    if !pickup && !release && !probe {return}
+    let time=if release {span*56/100} else if probe {span*39/100} else {span*46/100}
+    let start=score.sheet.cues.len()
+    if scene11_animal(passenger) {
+        if p.vocal {return}
+        if passenger=="cow" && craft {return}
+        if brief_has(p.words,"silently|silent|stays quiet|quiet passenger") {return}
+        let query=match passenger {
+            "sheep"=>"sheep bleat baa animal !dog !goat !voice"
+            "goat"=>"goat bleat animal !dog !sheep !voice"
+            "dog"|"hound"|"puppy"=>"dog bark single !growling !howl !cat !meow"
+            _=>compose9_animal(" $passenger ")
+        }
+        let at=time+std.num.min(span/18,132u64)
+        let low=if release {-11.5} else {-9.0}
+        let ms=if passenger=="dog" || passenger=="puppy" {486u64} else {1450u64}
+        voice9(mut score,b,"passenger",query,"hit",at,std.num.min(ms,span-at),low,0.51,0.11)
+        if start<score.sheet.cues.len() {
+            score.sheet.cues[start].travel=if pickup {0.23} else {-0.12}
+            score.roles[start].pinned=true
+            score.notes.push("$passenger · response at $at ms")
+        } else {score.notes.push("Missing $passenger response · no eligible recording or free layer")}
+    } else if !craft && release {
+        let floor=compose9_material(p.words)
+        let query=if passenger=="can" {"can metal drop !door !bottle !soda !opening"} else if passenger=="coin" {"coin drop bounce"}
+            else if passenger=="bottle" || passenger=="cup" {"bottle|cup glass clink !break !shatter"}
+            else if brief_has(" $passenger ","bag|packet|carton|box|parcel|package") {"box|bag soft thud floor !door !steps"}
+            else if floor=="metal" {"metal thud heavy impact !door !slap !bullet"} else {"wood thud floor drop box !door !steps"}
+        voice9(mut score,b,"load",query,"hit",time,std.num.min(850u64,span-time),-10.0,0.41,0.12,"Thunk")
+        kinetic10_surface(mut score,start,floor,p.words,1,0.71,0.6)
+        if start<score.sheet.cues.len() {score.notes.push("$passenger · load touches down at $time ms")}
+    } else if !craft && pickup {
+        voice9(mut score,b,"load","chain metal tension !door !voice","gesture",span/6,span/3,-16.0,0.44,-0.13,"Clatter")
+        if start<score.sheet.cues.len() {score.notes.push("$passenger · load takes tension before lift")}
+    }
+}

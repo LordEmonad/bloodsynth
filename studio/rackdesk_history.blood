@@ -1,0 +1,73 @@
+/// Local Rack edits own the score controls, never a preview, device or WAV.
+/// Capture once on press, then close the transaction on release or blur.
+namespace studio
+
+priv struct RackEdits {
+    key: str
+    before: str = ""
+    undo: Vec<str> = []
+    redo: Vec<str> = []
+}
+
+priv fn desk_history_key(k: u16, mods: u64, held: u64, repeated: bool) -> u64 {
+    if k != 6 || held != 0 || repeated || (mods & 0x1c0000) != 0x100000 { return 0 }
+    if (mods & 0x20000) == 0 { 90 } else { 91 }
+}
+
+priv fn rackdesk_begin(mut edits: RackEdits, d: RackDesk) {
+    if edits.before.is_empty() { edits.before = std.json.encode(project_rack(d)) }
+}
+
+priv fn rackdesk_shelve(mut stack: Vec<str>, raw: str) {
+    if stack.len() >= 32 { let _ = stack.remove(0) ?? return }
+    stack.push(raw.clone())
+}
+
+priv fn rackdesk_commit(mut edits: RackEdits, d: RackDesk) {
+    if d.held != 0 || edits.before.is_empty() { return }
+    let previous = std.mem.replace(mut edits.before, "")
+    let now = std.json.encode(project_rack(d))
+    if previous == now { return }
+    rackdesk_shelve(mut edits.undo, previous)
+    edits.redo.clear()
+    edits.key = move now
+}
+
+priv fn rackdesk_history(mut d: RackDesk, mut edits: RackEdits, redo: bool) -> bool {
+    if d.held != 0 { return false }
+    rackdesk_commit(mut edits, d)
+    let raw = if redo { edits.redo.pop() ?? return false } else { edits.undo.pop() ?? return false }
+    let saved = std.json.decode<ProjectRack>(raw) ?? return false
+    let .Some(next) = project_unrack(saved) else { return false }
+    let current = std.json.encode(project_rack(d))
+    if redo { rackdesk_shelve(mut edits.undo, current) }
+    else { rackdesk_shelve(mut edits.redo, current) }
+    // Keep an active transport attached. The normal pending-print path
+    // switches at the audio boundary and respects the restored loop state.
+    next.bank_hidden = d.bank_hidden
+    next.playing = d.playing
+    if d.playing && d.frames > 0 && !rackdesk_retrigger(next) {
+        next.cursor = std.num.min(d.cursor,d.frames) * next.frames / d.frames
+    }
+    next.replace_pending = next.playing
+    if next.message.is_empty() { next.message = if redo { "Redone" } else { "Undone" } }
+    d = move next
+    edits.key = move raw
+    true
+}
+
+priv fn rackdesk_checkpoint(d: RackDesk) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let w = Workspace {}
+    w.desks.rack_state = .Some(RackDesk { voice: d.voice, pitch: d.pitch, intensity: d.intensity,
+        length_ms: d.length_ms, tempo: d.tempo, pan: d.pan, room: d.room, steps: d.steps.clone(),
+        loaded: d.loaded, score: d.score.clone(), track: d.track, looped: d.looped })
+    project_bytes(initial(), w, .None)
+}
+
+priv fn rackdesk_recover(mut draft: DeskDraft, mut edits: RackEdits, d: RackDesk, now: f64) -> bool needs { std.sys.Fs } {
+    if d.held != 0 { return true }
+    rackdesk_commit(mut edits, d)
+    if !desk_due(mut draft, edits.key, now) { return true }
+    let bytes = rackdesk_checkpoint(d) ?? return false
+    desk_store(mut draft, bytes.view_of())
+}

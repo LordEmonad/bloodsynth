@@ -1,0 +1,132 @@
+/// A staged flyby is built from separately editable craft, beam, passenger
+/// and ground layers. All scheduling uses the active phrase's clock.
+namespace studio
+
+priv fn sky10_match(s:str)->bool {
+    brief_has(s,"ufo|ufos|u f o|flying saucer|flying saucers|alien craft|alien ship|alien spacecraft|spaceship|spaceships|space ship|spacecraft|starship|mothership|tractor beam|tractor beams|abduction beam|alien abduction|alien abductions|abducted by aliens") ||
+        brief_has(s,"aliens|extraterrestrial|alien") && brief_has(s,"abduct|abducts|abducting|beam|beaming|levitating")
+}
+
+priv fn sky10_lift(s:str)->bool {
+    !brief_has(s,"no beam|without a beam|without beam|no tractor beam|without a tractor beam") &&
+        brief_has(s,"beam|beams|beaming|beamed|picks up|pick up|picking up|picking|sucks up|sucking up|sucked up|lifting|lifts|lift|levitate|levitating|levitates|abduct|abducted|abduction|abducts|abducting|snatches|captures|capturing|vacuuming|taking a cow|pulling|pulls")
+}
+
+priv fn sky10_duration(s:str)->u64 {
+    if sky10_lift(s) {return if brief_has(s,"cow|cows|night|crickets|cattle") {8800u64} else {7060u64}}
+    if brief_has(s,"fast|rapid|quick|zoom|zips|zipping|supersonic") {return 3160}
+    if brief_has(s,"slow|slowly|night|crickets|hovers|hovering") {return 6800}
+    5240
+}
+
+// Whitelist a recording by its full stable key, inside the caller's
+// rights-filtered stock. Never resolve a missing key to a similar tag.
+// Linking the source preserves its identity through listening passes.
+priv fn sky10_layer(mut a:Score9,b:Vec<Stock9>,role:str,name:str,key:str,ms:u64,len:u64,
+    db:f64,pitch:f64,pan:f64,travel:f64,rise:u64,fall:u64,tint:f64=0.0) {
+    let n=a.sheet.cues.len()
+    if n>=a.limit || len<16 {return}
+    if key.starts_with("field.") {
+        let found=for i in 0..b.len() {if b[i].key==key {break i}} else {b.len()}
+        if found==b.len() {return}
+        let words=b[found].title.trim().split(" ")
+        if words.is_empty() {return}
+        let only:Vec<Stock9>=[b[found].clone()]
+        voice9(mut a,only,role,words[0],"whole",ms,len,db,pitch,pan,"",tint)
+    } else {
+        voice9(mut a,b,role,"","texture",ms,len,db,pitch,pan,key,tint)
+    }
+    if n>=a.sheet.cues.len() {return}
+    let c=a.sheet.cues[n].clone()
+    if n>0 {c.id="$role-$name-${n+1}"}
+    c.travel=travel
+    c.fade_in=std.num.min(c.length/2,rise*48)
+    c.fade_out=std.num.min(c.length/2,fall*48)
+    if !key.starts_with("field.") && !(n==0 && !a.key.is_empty()) {
+        c.evolution=0.21
+        if key=="Glide" {c.force=0.54}
+    }
+    a.roles[n].pinned=true
+    a.sheet.cues[n]=move c
+}
+
+// Alternate two insect perspectives. Their overlapping tails belong to
+// the ground, with no Doppler motion from the departing craft.
+priv fn sky10_night(mut a:Score9,b:Vec<Stock9>,span:u64,lift:bool) {
+    let t=0u64
+    for i in 0..4 {
+        if t+110>=span || a.sheet.cues.len()>=a.limit {break}
+        let song=if i%2==0 {"field.a.cricket-insect-nature-chirp-263865"} else {"field.a.cricket-insect-crickets-192432"}
+        let prior=a.sheet.cues.len()
+        let level:f64=if lift && i==1 {-23.0} else {-18.0}
+        sky10_layer(mut a,b,"bed","crickets",song,t,span-t,level,0.47,if i%2==0 {-0.24} else {0.21},0.0,if i==0 {80u64} else {301u64},304)
+        if prior==a.sheet.cues.len() {break}
+        let length=a.sheet.cues[prior].length/48
+        if t+length+105>=span || length<780 {break}
+        t+=length-452
+    }
+}
+
+priv fn sky10_score(mut a:Score9,b:Vec<Stock9>,s:str,span:u64,hold:bool=false) {
+    if span<160 {return}
+    let lift=sky10_lift(s)
+    let cow=brief_has(s,"cow|cows|calf|cattle|bull|moo|mooing|bovine") && !brief_has(s,"no cow|without a cow")
+    let rural=brief_has(s,"field|pasture|meadow|farm|grass|countryside|prairie|forest|woods")
+    let night=brief_has(s,"night|midnight|evening|dusk|nighttime|nocturnal|nightfall|at dark")
+    let insects=(brief_has(s,"cricket|crickets|insects|cicadas") || rural && night) && !brief_has(s,"without crickets|no crickets|without insects")
+    let hover=brief_has(s,"hovers|hover|hovering|stationary|floating|idling|idle")
+    let leave=brief_has(s,"leaves|takes off|takeoff|take off|departs|departure|launch|launches|flies away|vanishes|vanishing|disappears|speeds away")
+    let landing=brief_has(s,"lands|landing|descends|descending|touchdown")
+    let flight=!landing && (!hover || leave || lift)
+    let side:f64=if a.move_by<0.0 {-1.0} else {1.0}
+    let lead=if night || rural {span/11} else {24u64}
+    let ignite=span*31/100
+    let capture=span*46/100
+    let release=span*78/100
+    let exit=if lift {release} else if leave {span/4} else {span*49/100}
+    let size:f64=if brief_has(s,"small|tiny|scout|miniature") {0.067} else if brief_has(s,"huge|mothership|massive") {-0.055} else {0.0}
+    let tune=0.41+size+0.024*(compose9_number(a.seed,120)-0.5)
+    let under="field.a.mechanical-fan-air-235609"
+    // Reserve the first five slots for the central story even in a
+    // three-phrase score. Further slots add pressure, depth and release.
+    sky10_layer(mut a,b,"lead","craft",under,lead,span-lead,-12.5,0.277+size,-0.14*side,0.38*side,span/5,span/7,-0.035)
+    sky10_layer(mut a,b,"lead","arrival","plink.portal",lead,std.num.min(2780u64,span-lead),-10.0,tune,-0.19*side,0.39*side,122,290)
+    if lift {
+        sky10_layer(mut a,b,"lead","lift","Glide",ignite,release-ignite,-6.5,tune,0.03,0.19*side,span/12,span/14,-0.14)
+    }
+    if cow {
+        let moo=if span>=5200 && compose9_number(a.seed,561)>0.5 {"field.a.cow-moo-233134"} else {"field.a.cow-moo-233129"}
+        let at=if lift {capture} else {span*37/100}
+        sky10_layer(mut a,b,"lead","cow",moo,at,span-at,-6.5,0.502,0.12*side,-0.25*side,28,if lift {395u64} else {103u64})
+        a.notes.push("Cattle call · $at ms")
+    }
+    if insects {sky10_night(mut a,b,span,lift)}
+    let field=if lift {span/5} else {lead}
+    let cutoff=if lift {release} else if flight {span*84/100} else {span}
+    sky10_layer(mut a,b,"body","hover","plink.forceField",field,cutoff-field,-14.0,tune-0.036,0.055,0.15*side,span/7,span/8,-0.12)
+    if lift {
+        let charge=ignite.saturating_sub(std.num.min(span/12,640u64))
+        sky10_layer(mut a,b,"motion","lock","plink.chargeUp",charge,std.num.min(1020u64,span-charge),-14.0,tune-0.033,-0.04,0.18*side,47,137,-0.15)
+        sky10_layer(mut a,b,"body","harmonic","Glide",ignite+span/16,release-ignite-span/16,-13.0,tune+0.15,-0.07,0.16*side,span/9,span/18,-0.28)
+        a.notes.push("Tractor beam · charge $charge ms · lift $ignite–$release ms")
+    }
+    if flight && !hold {
+        let at=exit.saturating_sub(std.num.min(span/32,226u64))
+        sky10_layer(mut a,b,"lead","departure","field.a.whoosh-swoosh-fly-woosh-423792",at,span-at,-11.0,0.401+size,0.18*side,0.82*side,97,239)
+    }
+    if night && (rural || brief_has(s,"other night sounds|owls|owl|hoot|wildlife")) && !brief_has(s,"no owl|without owls") {
+        sky10_layer(mut a,b,"bed","owl","field.x.cricket-bird-crickets-night-159727",0,std.num.min(span/4,1840u64),-22.0,0.40,0.38,0.0,113,350)
+    }
+    if span>4400 {
+        let at=if lift {ignite} else {span/3}
+        sky10_layer(mut a,b,"body","pressure","plink.dreadDrone",at,std.num.min(3100u64,span-at),-14.0,tune-0.042,-0.055,0.16*side,98,281)
+        if span>6400 {
+            let drift=span*48/100
+            sky10_layer(mut a,b,"body","wake",under,drift,span-drift,-16.0,tune-0.052,0.14*side,0.37*side,713,span/6)
+        }
+    }
+    if landing {
+        sky10_layer(mut a,b,"motion","touchdown","plink.portal",release,span-release,-9.0,tune-0.10,0.0,0.08,26,156)
+    }
+    a.notes.push("Craft · approach $lead ms · hover through $cutoff ms · layered air and pitched field")
+}

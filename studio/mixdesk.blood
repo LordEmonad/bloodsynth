@@ -14,6 +14,9 @@ priv struct MixLane {
 
 priv struct MixDesk {
     lanes: Vec<MixLane> = [MixLane {}, MixLane {}, MixLane {}]
+    // A standalone recovery document can carry a printed FX source.
+    // Ordinary studio projects continue to derive this lane from its desk.
+    frozen_fx: Vec<f32> = []
     impulse: Vec<f32> = []
     duck: f64 = 8.0
     target: f64 = -16.5
@@ -29,6 +32,7 @@ priv struct MixDesk {
     envelope: Vec<f32> = []
     message: str = ""
     playing: bool = false
+    looped: bool = false
     position: u64 = 0
 }
 
@@ -36,7 +40,7 @@ priv fn desk_invalidate(mut d: MixDesk) {
     d.report = .None
     d.print = []
     d.envelope = []
-    d.position = 0
+    if !d.playing { d.position = 0 }
     d.message = ""
 }
 
@@ -120,16 +124,28 @@ priv fn desk_source(q: Lab, which: u64) -> Option<Vec<f32>> needs { std.sys.Fs }
     if which == 0 { return shape_render(q.input.view_of(), q.p, .Draft) }
     if which == 1 {
         let .Some(c) = q.desks.session_cues else { return .None }
-        return (try spot_mix(c.sheet, c.root)).ok()
+        return timeline_mix(c)
     }
     let .Some(r) = q.desks.rack_state else { return .None }
     if r.frames == 0 || r.frames > 5856000 { return .None }
-    let .Some(b) = if r.loaded { rackdesk_print(r.score) } else { rackdesk_print(rackdesk_sketch(r)) } else { return .None }
+    // Every Rack edit already materializes a float WAV. Route those exact
+    // samples, without the monitor trim or another pass through the synth.
+    let b = audio.decode_wav(r.wav.view_of()) ?? return .None
+    if b.sample_rate != 48000 || b.frames() != r.frames { return .None }
     .Some(move b.samples)
 }
 
 // Replace only after a successful render. Keep both imported lanes intact.
 priv fn desk_route(mut d: MixDesk, mut q: Lab, which: u64) -> bool needs { std.sys.Fs } {
+    if d.source == which && !d.frozen_fx.is_empty() {
+        let pcm = d.frozen_fx.clone()
+        mixdesk_set(mut d, 0, move pcm)
+        return true
+    }
+    desk_route_live(mut d, mut q, which)
+}
+
+priv fn desk_route_live(mut d: MixDesk, mut q: Lab, which: u64) -> bool needs { std.sys.Fs } {
     if which == 1 && q.desks.session_cues.is_none() { q.desks.session_cues = .Some(cue_model()) }
     if which == 2 && q.desks.rack_state.is_none() { q.desks.rack_state = .Some(rackdesk_model()) }
     let .Some(samples) = desk_source(q, which) else {
@@ -141,6 +157,7 @@ priv fn desk_route(mut d: MixDesk, mut q: Lab, which: u64) -> bool needs { std.s
         return false
     }
     d.source = which
+    d.frozen_fx = []
     mixdesk_set(mut d, 0, move samples)
     true
 }

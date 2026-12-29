@@ -1,0 +1,221 @@
+namespace tool
+
+priv const COLUMNS:str="chosen_family\tdesign\tframes\tcues\tevents\tlinked_events\tmissing_cue_ids\tcount_differences\trepaired\topen_findings\tattempts\taccepted\tpassed\tclipped_samples\tclick_flags\tlufs\ttrue_peak\trms_dbfs\tdc\tcorrelation\twave_sha256\tcontrols_sha256\tdraft_passed\tdraft_same"
+
+@derive(Copy,std.Json)
+priv struct Position {
+    ticks:i64
+    scale:u64
+}
+
+@derive(std.Json)
+priv struct Layer {
+    id:str
+    at:Position
+    sound:str
+    length:u64
+}
+
+@derive(std.Json)
+priv struct Sheet {
+    frames:u64
+    schema:u64
+    cues:Vec<Layer>
+}
+
+@derive(std.Json)
+priv struct Event {
+    id:str
+    actor:str
+    family:str
+    first:u64
+    end:u64
+    count:u64
+    room:str
+    exclude:Vec<str>
+    relation:str
+    state:str
+    cues:Vec<str>
+}
+
+@derive(Copy,std.Json)
+priv struct Finding {
+    repaired:bool
+}
+
+@derive(Copy,std.Json)
+priv struct Print {
+    frames:u64
+}
+
+@derive(std.Json)
+priv struct Log {
+    model:str
+    design:str
+    family:str
+    original:Print
+    after:Print
+    revision:u64
+    attempts:u64
+    accepted:u64
+    scene:Vec<Event>=[]
+    findings:Vec<Finding>=[]
+}
+
+priv struct Signature {
+    row:str=""
+    wave:str=""
+    controls:str=""
+}
+
+priv struct Tally {
+    read:u64=0
+    safe:u64=0
+    family:u64=0
+    clips:u64=0
+    clicks:u64=0
+    cues:u64=0
+    events:u64=0
+    linked:u64=0
+    unresolved:u64=0
+    primary:u64=0
+    open:u64=0
+    repaired:u64=0
+    counts:u64=0
+    miscounts:u64=0
+    exact:u64=0
+    draft_safe:u64=0
+    lost:u64=0
+    identical:u64=0
+    matched:u64=0
+    pairs:u64=0
+    equal_controls:u64=0
+    equal_wave:u64=0
+    hashes:Vec<str>=[]
+    seconds:Vec<f64>=[]
+    labels:[u64;5]=[0u64;5]
+}
+
+@derive(Copy)
+priv struct Coverage {
+    real:u64=0
+    unresolved:u64=0
+    mismatches:u64=0
+    counts:u64=0
+}
+
+priv fn inspect(id:str,s:Sheet,log:Log,mut rows:str)->Coverage {
+    let stats=Coverage {}
+    for e in log.scene {
+        let primary=0u64
+        let linked=0u64
+        let source=""
+        for key in e.cues {
+            for c in s.cues {
+                if c.id!=key {continue}
+                linked+=1
+                if source.is_empty() {source=c.sound.clone()}
+                if key=="lead" || key.starts_with("lead-") || key.starts_with("strike-") || key.starts_with("step-") || key.starts_with("call-") {
+                    primary+=1
+                }
+                break
+            }
+        }
+        if linked==e.cues.len() && (linked>0 || e.family=="rest") && e.first<e.end && e.end<=s.frames {stats.real+=1}
+        stats.unresolved+=e.cues.len()-linked
+        if e.count>0 && (e.family=="steps" || e.family=="impact" || e.family=="creature") {
+            stats.counts+=1
+            if primary!=e.count {stats.mismatches+=1}
+        }
+        let excluded=std.text.join(e.exclude,"|")
+        rows.push("$id\t${e.id}\t${e.actor}\t${e.family}\t${e.first}\t${e.end}\t${e.count}\t$primary\t$linked\t${e.cues.len()}\t${e.room}\t$excluded\t${e.relation}\t${e.state}\t$source\n")
+    }
+    stats
+}
+
+priv fn wave(bytes:[u8],frames:u64)->Option<audio.Buffer> {
+    let decoded=audio.decode_wav(bytes) ?? return .None
+    if !decoded.all_finite() || decoded.sample_rate!=48000 || decoded.frames()!=frames || frames<128 || frames>14400000 {return .None}
+    .Some(move decoded)
+}
+
+priv fn measure(dir:str,r:Request,seed:u64,mut t:Tally,mut rows:str)->Option<Signature> needs {std.sys.Fs} {
+    let text=std.sys.Fs.read_regular_bounded_nofollow("$dir/Review.json",8388608) ?? return .None
+    let info=std.json.decode<Log>(text.to_str() ?? return .None) ?? return .None
+    let cue_data=std.sys.Fs.read_regular_bounded_nofollow("$dir/Cues.json",2097152) ?? return .None
+    let sheet=std.json.decode<Sheet>(cue_data.to_str() ?? return .None) ?? return .None
+    if sheet.schema!=1 || sheet.frames!=info.after.frames || sheet.cues.len()>512 || sheet.cues.is_empty() ||
+        !info.model.is_empty() || info.revision!=seed || info.attempts>6 || info.accepted>info.attempts {return .None}
+    let bytes=checked_wav("$dir/Take.wav") ?? return .None
+    let original=checked_wav("$dir/Original.wav") ?? return .None
+    let final=wave(bytes.view_of(),sheet.frames) ?? return .None
+    let hash=std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    let controls=std.enc.hex_32(std.crypto.sha256(cue_data.view_of()))
+    let qa=audio.analyze_qa(final,-20.0,6.0,-1.0)
+    let same=original.view_of()==bytes.view_of()
+    let draft=if same && info.original.frames==sheet.frames {qa.passed} else {
+        let base=wave(original.view_of(),info.original.frames) ?? return .None
+        audio.analyze_qa(base,-20.0,6.0,-1.0).passed
+    }
+    if !qa.integrated_lufs.is_finite() || !qa.true_peak_dbtp.is_finite() || !qa.rms_dbfs.is_finite() {return .None}
+    let fixes=0u64
+    for finding in info.findings {if finding.repaired {fixes+=1}}
+    let open=info.findings.len()-fixes
+    let plan=inspect(r.id,sheet,info,mut rows)
+    if qa.passed {t.safe+=1}
+    if qa.clipped_samples>0 {t.clips+=1}
+    if qa.click_count>0 {t.clicks+=1}
+    if same {t.exact+=1}
+    if draft {t.draft_safe+=1;if !qa.passed {t.lost+=1}}
+    if !t.hashes.contains(hash) {t.hashes.push(hash.clone())}
+    if info.family==r.label {
+        t.family+=1
+        let names=["impact","steps","machine","weather","creature"]
+        for i in 0..5 {if r.label==names[i] {t.labels[i]+=1}}
+    }
+    if sheet.cues.len()==1 {t.primary+=1}
+    t.cues+=sheet.cues.len()
+    t.events+=info.scene.len()
+    t.linked+=plan.real
+    t.unresolved+=plan.unresolved
+    t.miscounts+=plan.mismatches
+    t.counts+=plan.counts
+    t.open+=open
+    t.repaired+=fixes
+    t.read+=1
+    let row="${info.family}\t${info.design}\t${sheet.frames}\t${sheet.cues.len()}\t${info.scene.len()}\t${plan.real}\t${plan.unresolved}\t${plan.mismatches}\t$fixes\t$open\t${info.attempts}\t${info.accepted}"
+    row.push("\t${qa.passed}\t${qa.clipped_samples}\t${qa.click_count}\t${qa.integrated_lufs}\t${qa.true_peak_dbtp}\t${qa.rms_dbfs}\t${qa.dc_offset}\t${qa.stereo_correlation}\t$hash\t$controls\t$draft\t$same")
+    .Some(Signature {row:move row,wave:move hash,controls:move controls})
+}
+
+priv fn summary(t:Tally,o:Options,jobs:Vec<Request>)->str {
+    let n=jobs.len()
+    let s="# Director · ${o.route} · seed ${o.seed} · six passes\n\n"
+    if o.score {s.push("Existing prints rescored without rendering.\n\n")}
+    s.push("| Observation | Count |\n| --- | ---: |\n")
+    s.push("| Valid print pairs | ${t.read} / $n |\n| Unavailable or invalid | ${n-t.read} |\n| Distinct final WAVs | ${t.hashes.len()} |\n")
+    if n!=120 {
+        let names=["impact","steps","machine","weather","creature"]
+        let each=if n==180 {30u64} else {40u64}
+        s.push("| Report family matched single-family label | ${t.family} / ${each*5} |\n")
+        for i in 0..5 {s.push("| ${names[i]} | ${t.labels[i]} / $each |\n")}
+    }
+    s.push("| Final technical passes | ${t.safe} / $n |\n| Draft technical passes | ${t.draft_safe} / $n |\n| Draft passed but final failed | ${t.lost} |\n| Unchanged from draft | ${t.exact} |\n")
+    s.push("| Prints with clipped samples | ${t.clips} |\n| Prints with edge flags | ${t.clicks} |\n| Total cues | ${t.cues} |\n| One-cue prints | ${t.primary} |\n")
+    s.push("| Valid intervals with linked cues or rest | ${t.linked} / ${t.events} |\n| Missing cue references | ${t.unresolved} |\n| Primary layer count differs from parsed count | ${t.miscounts} / ${t.counts} |\n| Open scene findings | ${t.open} |\n| Repaired scene findings | ${t.repaired} |\n")
+    if !o.compare.is_empty() {s.push("| Exact matches to reference WAVs | ${t.identical} / $n |\n")}
+    if !o.other.is_empty() {s.push("| Exact matches to other route | ${t.matched} / $n |\n")}
+    if n==120 {
+        s.push("| Complete pairs | ${t.pairs} / 60 |\n| Same WAV in both halves | ${t.equal_wave} |\n| Same cue JSON in both halves | ${t.equal_controls} |\n")
+    }
+    if !t.seconds.is_empty() {
+        let times=t.seconds.clone()
+        times.sort()
+        let k=times.len()
+        let median=0.5*(times[(k-1)/2]+times[k/2])
+        s.push("| Timed invocations, including refusals | $k |\n| Median seconds | $median |\n| p95 seconds | ${times[(95*k+99)/100-1]} |\n| Maximum seconds | ${times[k-1]} |\n")
+    }
+    s.push("\nMeasurements use decoded 48 kHz stereo and native QA at −20 ± 6 LUFS and −1 dBTP with channel, DC, clip and edge tests. An edge can be an intended transient. CLI times include process startup, rendering, writing and completion. GUI latency and combined physical memory require separate measurement.\n\n")
+    s.push("[Metrics](Metrics.tsv) retain failures. [Event links](Events.tsv) check references, intervals and scheduled layers, not sound identity. Count checks use lead, step, strike and call IDs on counted impacts, steps and creatures. One clip may contain several attacks or a quiet layer. A family match does not establish action recognition. Byte changes do not establish a correct contrast. [Manual assessment](Review.tsv) leaves plan, source, audibility and listening ungraded for separate review.\n")
+    s
+}

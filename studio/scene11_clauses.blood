@@ -1,0 +1,89 @@
+/// Coordinate distinct performances, keeping a modifier or an impact's
+/// target attached. A cause precedes its effect. An explicit start or
+/// duration still outranks a suggested ordering.
+namespace studio
+
+priv fn scene11_active(s:str)->bool {
+    brief_has(s,"barks|bark|barking|howls|growls|growling|meows|mews|chirps|squawks|hoots|whinnies|yaps|caws|croaks|snorts|neighs|answers|calls|calls back|replies|flaps|flies|sings") ||
+        brief_has(s,"rings|chimes|clicks|honks|beeps|rattles|slides|slams|swings|shuts|creaks|opens|closes|latches|snaps|ticks|stalls|idles|runs|starts|stops|restarts|accelerates|approaches|approach|recede|recedes|drives|shuts down|takes off|lands|revs|whirs|hums|passes|returns|skids|brakes") ||
+        brief_has(s,"splashes|rolls|drips|lands|drops|falls|falls over|strikes|taps|pounds|slaps|knocks|falls|walks|runs|walk|walks|footfalls|footsteps|hooves|gallops|trots|paces|rushes|crosses|clatters|rumbles|roars|blows|swells|sweeps|builds|continues|rolls in|thunders|breaks|explodes")
+}
+
+priv fn scene11_own_beat(w:str)->bool {
+    if w.trim().is_empty() || scene11_negation(w) {return false}
+    let label=phrase10_actor(w)
+    if label.is_empty() {return false}
+    if scene11_active(w) {return true}
+    if brief_has(w,"knocking|knock|knocks|taps|claps|horn|honking|barks|barking|rolling|bells|thunder|thunderclap|footsteps|footfalls|steps|snarling|hooves|whistling") {return true}
+    brief_has(w,"continuous|distant|steady|foreground|background|soft|loud|faint|gentle|loudly|throughout|close by|nearby|constant|heavy|quiet|faraway|far off") &&
+        (compose9_family(w)=="weather" || scene11_animal(label) || scene11_vehicle(label))
+}
+
+priv fn scene11_sequence(left:str,right:str)->bool {
+    if brief_has(right,"after|afterwards|in response|finally|last|later|in return") {return true}
+    if brief_has(right,"opens|swings|flips|unlocks|springs|latches|closes|clicks|snaps|shuts|ejects|releases") &&
+        brief_has(left,"knocks|turns|knock|knocking|strikes|taps|pushes|hits|falls|drops|pressed|presses|lands|press|rings") {return true}
+    if brief_has(left,"starts|opens|approaches|drives|idles|goes|speeds|runs|takes off") &&
+        brief_has(right,"shuts down|dies|stalls|stops|brakes|lands|closes|slams shut") {return true}
+    if brief_has(left,"walks|footsteps|takes|paces|runs|knocks|climbs") &&
+        brief_has(right,"knocks|opens|latches|turns the key|rattles the handle|rings the bell") {return true}
+    false
+}
+
+priv fn scene11_join(left:str,right:str)->str {
+    if left.trim().is_empty() || right.trim().is_empty() || sky10_match(left) || scene11_negation(left) && !right.starts_with(" a ") && !right.starts_with(" the ") {return ""}
+    let subject=phrase10_actor(left)
+    let other=phrase10_actor(right)
+    if subject.is_empty() && !compose9_ok(left) {return ""}
+    if scene11_sequence(left,right) && (scene11_active(right) || phrase10_continuation(compose9_family(left),right)) {return "then"}
+    if other.is_empty() || brief_has(right,"the same time|other night sounds|the other side|both sides|left to right|right to left") {return ""}
+    let front=right.starts_with(" a ") || right.starts_with(" an ") || right.starts_with(" the ") || right.starts_with(" another ") || right.starts_with(" it ")
+    if front || subject!=other && scene11_own_beat(right) {return "while"}
+    ""
+}
+
+// An explicit end of a recurring ambience changes its existing interval.
+// Avoid scheduling a second burst of that sound at its requested cutoff.
+priv fn scene11_endpoints(mut r:SceneReading) {
+    let sequence=Vec.new<Phrase10>()
+    let resume=0u64
+    for source in r.events {
+        let p=source.clone()
+        let w=p.words.clone()
+        let stop=brief_has(w,"ends|stops|ceases|cuts out|falls silent|dies away|fades out")
+        let actor=phrase10_actor(w)
+        if p.marked && p.first>0 && stop && !actor.is_empty() && p.stop==0 && p.span==0 &&
+            compose9_family(w)=="weather" && !brief_has(w,"starts|begins|resumes|returns|builds|gets louder") {
+            let found=false
+            for k in 0..sequence.len() {
+                let j=sequence.len()-1-k
+                let older=sequence[j].clone()
+                if phrase10_actor(older.words)!=actor {continue}
+                if older.span!=0 || older.stop!=0 || older.first>=p.first || !p.exclude.is_empty() {break}
+                older.stop=p.first
+                older.notes.push("End $actor at ${p.first/48} ms")
+                older.original.push(" ${p.original}")
+                older.words.push("throughout ")
+                if brief_has(w,"fades out|dies away") {older.words.push("fades out ")}
+                sequence[j]=move older
+                resume=p.first
+                found=true
+                break
+            }
+            if found {continue}
+            if sequence.is_empty() {
+                p.stop=p.first
+                p.marked=false
+                p.first=0
+                p.words.push("throughout ")
+            }
+        }
+        if resume>0 && !p.marked && !p.fixed_delay {
+            p.first=resume
+            p.marked=true
+        }
+        resume=0
+        sequence.push(move p)
+    }
+    r.events=move sequence
+}

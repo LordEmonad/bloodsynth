@@ -38,11 +38,20 @@ priv struct PilotRequest {
     brief: str
     focus: str = "gesture"
     locks: Vec<str> = []
+    only: Option<u64> = .None
     provider: str = ""
     model: str = ""
     recipe: str = ""
     share_history: bool = false
     variants: bool = false
+    learn: bool = false
+    pending: u64 = 0
+    passes: u64 = 2
+    reviews: u64 = 1
+    library: str = ""
+    targets: Option<EarGoal> = .None
+    panel_summary: str = ""
+    setup: Option<CreativeSetup> = .None
 }
 
 @derive(std.Json)
@@ -51,6 +60,20 @@ priv struct PilotChoice {
     listen: str
     steps: Vec<PilotStep>
     after: EarReport
+    draft: EarReport = EarReport {}
+    trials: Vec<EarTrial> = []
+    flags: Vec<str> = []
+    explanation: str = ""
+    decisions: Vec<str> = []
+    observations: Vec<str> = []
+    heard: Option<ListeningPrint> = .None
+    critical: Option<CriticalReview> = .None
+    preview_start: u64 = 0
+    timeline_frames: u64 = 0
+    project_bytes: u64 = 0
+    layers: Vec<str> = []
+    isolated: Option<PilotIsolate> = .None
+    difference: Option<EarReport> = .None
 }
 
 @derive(std.Json)
@@ -59,6 +82,11 @@ priv struct PilotReport {
     before: EarReport = EarReport {}
     choices: Vec<PilotChoice> = []
     rejected: Vec<str> = []
+    learned: Vec<str> = []
+    reviews: Vec<str> = []
+    recommended: u64 = 0
+    before_start: u64 = 0
+    isolated: Option<PilotIsolate> = .None
 }
 
 priv fn pilot_track(name: str) -> bool {
@@ -67,15 +95,17 @@ priv fn pilot_track(name: str) -> bool {
 }
 
 priv fn pilot_heavy(op: str) -> bool {
-    op.starts_with("director.") || op == "cue.print" || op == "cue.start_print" || op == "forge.cycle" ||
+    pilot_tool(op) || pilot_replaces_source(op) || op=="cue.fit" || op=="cue.match" ||
+        op.starts_with("director.") || op == "cue.print" || op == "cue.start_print" || op == "forge.cycle" ||
         op == "dna.analyze" || op == "mix.route" || op == "mix.impulse" || op == "arrange.load" || op == "finish.input"
 }
 
 priv fn pilot_steps_ok(steps: Vec<PilotStep>) -> bool {
-    if steps.len() > 96 { return false }
+    if steps.len() > PROJECT_STEP_MAX { return false }
     for s in steps {
+        if s.setup is .Some(q) && (s.op != "director.explore" || !setup_valid(q)) { return false }
         if s.op.is_empty() || s.op.len() > 40 || s.input.len() > 128 || s.name.len() > 128 || s.text.len() > 3000 ||
-            s.index > 1000000000 || !s.value.is_finite() || s.value.abs() > 1.0e10 || s.values.len() > 512 ||
+            s.index > 1000000000 || !s.value.is_finite() || s.value.abs() > 1.0e10 || s.values.len() > PROJECT_VALUES_MAX ||
             s.op.contains("\0") || s.input.contains("\0") || s.name.contains("\0") || s.text.contains("\0") { return false }
         for v in s.values { if !v.is_finite() || v.abs() > 1.0e10 { return false } }
     }
@@ -85,14 +115,17 @@ priv fn pilot_steps_ok(steps: Vec<PilotStep>) -> bool {
 priv fn pilot_history_ok(history: Vec<PilotMemo>) -> bool {
     if history.len() > 8 { return false }
     for h in history {
-        if h.brief.len() > 3000 || h.note.len() > 1024 || !pilot_track(h.listen) || !h.level.is_finite() ||
+        if h.brief.len() > 3000 || h.note.len() > PROJECT_NOTE_MAX || !pilot_track(h.listen) || !h.level.is_finite() ||
             !pilot_steps_ok(h.steps) || h.brief.contains("\0") || h.note.contains("\0") { return false }
     }
     true
 }
 
 priv fn pilot_desk(op: str) -> str {
-    if op.starts_with("director.") || op.starts_with("cue.") || op.starts_with("space.") { return "cues" }
+    if op.starts_with("director.") || op.starts_with("cue.") || op.starts_with("space.") || op.starts_with("timeline.") { return "cues" }
+    if op == "library.source" || op == "library.similar" { return "source" }
+    if op == "library.forge" { return "forge" }
+    if pilot_tool(op) { return "tools" }
     if op.starts_with("rig.") { return "gesture" }
     if op.starts_with("score.") { return "rack" }
     for t in PILOT_TRACKS { if op.starts_with("$t.") { return t.clone() } }
@@ -115,6 +148,12 @@ priv fn pilot_shaped(pcm: Vec<f32>, memory: ShapeMemory, input: str) -> Option<V
 }
 
 priv fn pilot_audio(doc: LoadedStudio, input: str) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if pilot_excerpt(doc,input) {
+        let .Some(c) = doc.work.desks.session_cues else { return .None }
+        if input == "cues" { return spot_segment(c,pilot_offset(doc,input),PILOT_WINDOW) }
+        let .Some(f) = doc.work.finish else { return .None }
+        return finish_excerpt(c,f,pilot_offset(doc,input),PILOT_WINDOW)
+    }
     if input == "source" && doc.work.effect != 0 {
         let .Some(src) = doc.audio else { return .None }
         let wave = effect_render(src,doc.work.effect) ?? return .None
@@ -153,16 +192,34 @@ priv fn pilot_sheet(doc: LoadedStudio) -> FoleySheet {
 priv fn pilot_guard(doc: LoadedStudio, before: FoleySheet, locks: Vec<str>) -> bool {
     if !direct_protected(before,pilot_sheet(doc),locks) { return false }
     if doc.work.desks.session_cues is .Some(c) {
-        if !spot_valid(c.sheet) || c.selected >= c.sheet.cues.len() { return false }
+        if !spot_valid(c.sheet) || !timeline_valid(c.sheet,c.timeline) || c.selected >= c.sheet.cues.len() { return false }
     }
     true
 }
 
 // A print becomes a content-addressed attachment in worker scratch storage.
+// Carry the union of potential contributors, including muted layers, so
+// a later edit or another print cannot remove an attribution by accident.
+priv fn pilot_print_sources(doc:LoadedStudio,input:str,mut list:Credits10)->bool {
+    if input=="take" {
+        let .Some(d)=doc.work.desks.direction else {return false}
+        if d.selected>=d.takes.len() {return false}
+        return credits10_collect(mut list,d.takes[d.selected].print.sheet)
+    }
+    let uses=input=="cues"
+    if input=="finish" && doc.work.finish is .Some(f) {uses=f.input==4}
+    if input=="mix" && doc.work.desks.session_mix is .Some(m) {uses=m.source==1 && m.frozen_fx.is_empty()}
+    if !uses {return true}
+    let .Some(c)=doc.work.desks.session_cues else {return false}
+    credits10_collect(mut list,c.sheet)
+}
+
 // Never derive an OS path from a model reply, title, or layer ID.
 priv fn pilot_print(mut doc: LoadedStudio, s: PilotStep, dir: str) -> bool needs { std.sys.Fs } {
-    if !timbre_args(s,"niva") { return false }
-    if s.value < 0.0 || s.value > 5759872.0 || s.value.floor() != s.value || s.values.len() > 2 || dir.is_empty() { return false }
+    if !timbre_args(s,"niva") || pilot_excerpt(doc,s.input) { return false }
+    if s.value < 0.0 || s.value > (SPOT_FRAMES-128).to_f64() || s.value.floor() != s.value || s.values.len() > 2 || dir.is_empty() { return false }
+    let parents=Credits10 {}
+    if !pilot_print_sources(doc,s.input,mut parents) || parents.keys.len()>sound.MAX_CUES {return false}
     let pcm = pilot_audio(doc,s.input) ?? return false
     let n = pcm.len()/2
     if n < 128 || n > 1440000 { return false }
@@ -186,7 +243,16 @@ priv fn pilot_print(mut doc: LoadedStudio, s: PilotStep, dir: str) -> bool needs
         sound: "Sample", body: name, color: 1.0, pitch: 0.5, force: 0.7, length: n,
         gain_db: if s.values.is_empty() { -6.0 } else { s.values[0] },
         pan: if s.values.len() > 1 { s.values[1] } else { 0.0 } }
-    if s.op == "cue.start_print" { desk.sheet.cues = []; desk.sheet.frames = 0; desk.layout = GameLayout {}; desk.head = 0 }
+    if !parents.keys.is_empty() {c.printed_from=.Some(move parents.keys)}
+    if s.op == "cue.start_print" {
+        desk.sheet.cues = []
+        desk.sheet.frames = 0
+        desk.layout = GameLayout {}
+        desk.scene = []
+        desk.scene_key = ""
+        desk.timeline = TimelineMix {}
+        desk.head = 0
+    }
     desk.sheet.frames = std.num.max(desk.sheet.frames,start+n)
     desk.selected = desk.sheet.cues.len()
     desk.sheet.cues.push(move c)
@@ -197,16 +263,29 @@ priv fn pilot_print(mut doc: LoadedStudio, s: PilotStep, dir: str) -> bool needs
 }
 
 priv fn pilot_direct(mut doc: LoadedStudio, s: PilotStep) -> bool needs { Kit, std.sys.Env, std.sys.Process, std.sys.Fs } {
-    if !timbre_args(s,if s.op == "director.refine" { "" } else { "t" }) { return false }
+    let search = s.op == "director.search"
+    let refine = search || s.op == "director.refine"
+    if !search && !timbre_args(s,if refine { "" } else { "t" }) { return false }
+    let target = Direction { brief: "", sheet: pilot_sheet(doc) }
+    if search && !pilot_search_target(doc,s,mut target) { return false }
     let c = std.mem.replace(mut doc.work.desks.session_cues,Option<CueDesk>.None) ?? cue_model()
     let d = std.mem.replace(mut doc.work.desks.direction,Option<DirectorRoom>.None) ?? DirectorRoom {}
-    let words = if s.op == "director.refine" { "Refine" } else { s.text.clone() }
-    if words.is_empty() || (s.op != "director.refine" && s.op != "director.scene") { return false }
+    let words = if search { target.brief.clone() } else if refine { "Refine" } else { s.text.clone() }
+    if words.is_empty() || (!refine && s.op != "director.scene") { return false }
     let r = Direction { brief: words.clone(), sheet: c.sheet.clone(), root: c.root.clone(), selected: c.selected,
-        seed: d.seed, locks: d.locks.clone(), reference: d.reference, mode: if s.op == "director.refine" { "refine" } else { "auto" } }
+        timeline: director_settings(c.sheet,c.timeline), scene: scene_relink(c.scene,c.sheet), scene_key:c.scene_key.clone(), layout:c.layout.clone(),
+        seed: d.seed, locks: d.locks.clone(), reference: d.reference, reference_print: d.reference_print.clone(),
+        mode: if refine { "refine" } else { "auto" } }
+    if search {
+        r.passes = target.passes
+        if target.reference.is_some() {
+            r.reference = target.reference
+            r.reference_print = move target.reference_print
+        }
+    }
     let result = direct(r)
-    if result.samples.is_empty() || result.info.action == "critique" { return false }
-    d.source = std.json.encode(c.sheet)
+    if result.info.dissent || result.samples.is_empty() || result.info.action == "critique" { return false }
+    d.source = director_source(c)
     d.root = c.root.clone()
     d.request = words.clone()
     d.prompt = words.clone()
@@ -219,6 +298,9 @@ priv fn pilot_direct(mut doc: LoadedStudio, s: PilotStep) -> bool needs { Kit, s
 
 priv fn pilot_step(mut doc: LoadedStudio, s: PilotStep, dir: str) -> bool needs { Kit, std.sys.Env, std.sys.Process, std.sys.Fs } {
     if s.op == "cue.print" || s.op == "cue.start_print" { return pilot_print(mut doc,s,dir) }
+    if s.op == "source.load" || s.op == "source.sampler" { return pilot_source(mut doc,s) }
+    if s.op == "forge.favorite" { return pilot_star(mut doc,s) }
+    if s.op == "director.match" || s.op.starts_with("take.") { return pilot_take(mut doc,s) }
     if s.op.starts_with("director.") { return pilot_direct(mut doc,s) }
     match pilot_desk(s.op) {
         "forge" | "dna" | "finish" | "shape" => pilot_timbre(mut doc,s)

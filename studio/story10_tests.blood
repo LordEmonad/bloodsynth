@@ -1,0 +1,68 @@
+namespace studio
+
+test "Story10 separates an implied return and handoff on one natural clock" {
+    let w=brief_words("a ufo picking up a cow. then taking off into space. then experimenting on the cow. then coming back to earth and dropping it back off")
+    let parts=story10_parts(w)
+    assert parts.len()==5
+    let plan=phrase10_plan(parts,"machine",0,true) ?? {assert false;return}
+    assert plan[0].stage.is_empty() && sky10_lift(plan[0].words)
+    assert plan[1].stage=="launch" && plan[2].stage=="laboratory"
+    assert plan[3].stage=="return" && plan[4].stage=="release" && plan[4].words.contains(" cow ")
+    assert plan[4].end==34000*48
+    for i in 1..plan.len() {assert plan[i].first==plan[i-1].end && plan[i].family=="machine"}
+    assert story10_stage(brief_words("A UFO hovering")).is_empty()
+    let other=story10_parts(brief_words("an alien ship abducts cattle in a field at night followed by examining it then returns to earth and releases it"))
+    let second=phrase10_plan(other,"machine",1440000) ?? {assert false;return}
+    assert second.len()==4 && second[1].stage=="laboratory" && second[3].words.contains(" night ")
+    assert !second[1].words.contains(" night ") && second[3].words.contains(" cow ")
+    let flight=phrase10_plan(parts,"machine",5760000) ?? {assert false;return}
+    let actions=[0u64;5]
+    for i in 0..flight.len() {
+        let windows=story10_windows(flight[i])
+        assert windows>1
+        for k in 0..windows {
+            let part=flight[i].clone()
+            story10_flight(mut part,k,windows)
+            if part.stage==flight[i].stage {actions[i]+=1}
+        }
+        assert actions[i]==1
+    }
+}
+
+test "Story10 two minute clock separates the overall time from picture marks" {
+    let s=brief_words("rain then at 20 seconds a door shuts then at 30 seconds a bell then a dog barks in 2 minutes")
+    let timing=story10_time(s)
+    assert timing.error.is_empty() && timing.frames==5760000 && timing.latest==1440000
+    let plan=phrase10_plan(story10_parts(s),"weather",timing.frames) ?? {assert false;return}
+    assert plan.len()==4 && plan[1].first==960000 && plan[2].first==1440000 && plan[3].end==5760000
+    assert story10_windows(plan[0])==2 && story10_windows(plan[2])==1
+    let v=Vec.filled<str>(48,"a bell rings")
+    assert phrase10_plan(v,"impact",5760000).is_some()
+    v.push("a gate")
+    assert phrase10_plan(v,"impact",5760000).is_none()
+    assert !story10_time(brief_words("a storm in 5.1 minutes")).error.is_empty()
+    assert !story10_time(brief_words("rain in 3s then wind in 4s")).error.is_empty()
+    assert story10_time(brief_words("a gate in 14 seconds")).frames==672000
+    assert story10_problem(brief_words("rain in 301 seconds")).contains("300 seconds")
+}
+
+test "Story10 unrelated actions stay editable, metered and sample accurate after replay" {
+    provide {std.sys.Host} {
+        let text="Boots crunch on gravel then a door shuts then at 12 seconds a dog barks then rain on a roof in 22 seconds"
+        let r=compose9_run(text,"",41,3) ?? {assert false;return}
+        assert r.sheet.frames==1056000 && r.info.attempts<=3 && r.info.after.clipped==0
+        assert r.samples==spot_mix(r.sheet,".")? && r.original.len()==r.samples.len()
+        let seen=[false,false,false,false]
+        for c in r.sheet.cues {
+            for i in 0..4 {
+                if c.id.contains("-p${i+1}-") {seen[i]=true}
+            }
+            if c.id.contains("-p3-") {assert c.at.ticks>=576000}
+        }
+        for v in seen {assert v}
+        let bed=compose9_run("Continuous rain for 18 seconds","",41,0) ?? {assert false;return}
+        assert bed.sheet.frames==864000 && bed.samples==spot_mix(bed.sheet,".")?
+        let tail=for i in 1632000..1728000 {if bed.samples[i].abs()>0.0001 {break true}} else {false}
+        assert tail
+    }
+}

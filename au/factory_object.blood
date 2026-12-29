@@ -1,0 +1,87 @@
+namespace au
+
+// NSBundle.classNamed requires the class in the loaded image. Emit the
+// arm64 Mach-O metadata for one NSObject subclass. The initializer points
+// at a Blood function which installs the Cocoa methods when the bundle is
+// loaded, even if the AU runs elsewhere. No executable bytes are emitted.
+priv fn au_padded(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(s)
+    for _ in s.len()..16 { b.push_byte(0) }
+}
+
+priv fn au_section(mut b: std.bytes.Bytes, name: str, address: u32, size: u32, rel: u32, count: u32, flags: u32) {
+    au_padded(mut b, name)
+    au_padded(mut b, "__DATA")
+    b.push_u64_le(address.to_u64())
+    b.push_u64_le(size.to_u64())
+    for x in [632u32 + address, 3, rel, count, flags, 0, 0, 0] { b.push_u32_le(x) }
+}
+
+priv fn au_reloc(mut b: std.bytes.Bytes, offset: u32, index: u32) {
+    b.push_u32_le(offset)
+    b.push_u32_le(0x0E000000 + index)
+}
+
+priv fn factory_object() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let strings = std.bytes.Bytes.new()
+    strings.push_byte(0)
+    let labels = ["_OBJC_CLASS_$$_BloodsynthAUViewFactory11", "_OBJC_METACLASS_$$_BloodsynthAUViewFactory11",
+        "_bsau_class_ro", "_bsau_meta_ro", "_bsau_class_name", "_OBJC_CLASS_$$_NSObject", "_OBJC_METACLASS_$$_NSObject", "__objc_empty_cache", "_bsau_class_load"]
+    for name in labels { strings.push_str(name); strings.push_byte(0) }
+    while strings.len() % 8 != 0 { strings.push_byte(0) }
+    let size = 280u32
+    let rel = 632u32 + size
+    let sym = rel + 96
+    for x in [0xFEEDFACFu32, 0x100000C, 0, 1, 4, 600, 0x2000, 0, 0x19, 472] { b.push_u32_le(x) }
+    au_padded(mut b, "")
+    for x in [0u64, size.to_u64(), 632, size.to_u64()] { b.push_u64_le(x) }
+    for x in [7u32, 3, 5, 0] { b.push_u32_le(x) }
+    au_section(mut b, "__objc_data", 0, 80, rel, 8, 0)
+    au_section(mut b, "__objc_const", 80, 176, rel + 64, 2, 0)
+    au_section(mut b, "__objc_classlist", 256, 8, rel + 80, 1, 0x10000000)
+    au_section(mut b, "__objc_imageinfo", 264, 8, 0, 0, 0x10000000)
+    au_section(mut b, "__mod_init_func", 272, 8, rel + 88, 1, 9)
+    for x in [0x32u32, 24, 1, 0xF0000, 0xF0000, 0] { b.push_u32_le(x) }
+    for x in [2u32, 24, sym, 9, sym + 144, strings.len().to_u32()] { b.push_u32_le(x) }
+    for x in [11u32, 80, 0, 0, 0, 5, 5, 4] { b.push_u32_le(x) }
+    for _ in 0..12 { b.push_u32_le(0) }
+    assert b.len() == 632
+    // Two objc_class records, then the class_ro_t for each. The factory
+    // has no ivars. Its instance and metaclass use NSObject's layout.
+    for _ in 0..10 { b.push_u64_le(0) }
+    for meta in [0u32, 1] {
+        let bytes = if meta == 0 { 8u32 } else { 40u32 }
+        for x in [meta, bytes, bytes, 0] { b.push_u32_le(x) }
+        for _ in 0..7 { b.push_u64_le(0) }
+    }
+    b.push_str("BloodsynthAUViewFactory11")
+    while b.len() < rel.to_u64() - 12 { b.push_byte(0) }
+    b.push_u32_le(64)
+    b.push_u64_le(0)
+    // Class and metaclass links, empty cache and read-only metadata, then
+    // the two names, the class-list entry and the initializer pointer.
+    au_reloc(mut b, 72, 3)
+    au_reloc(mut b, 56, 7)
+    au_reloc(mut b, 48, 6)
+    au_reloc(mut b, 40, 6)
+    au_reloc(mut b, 32, 2)
+    au_reloc(mut b, 16, 7)
+    au_reloc(mut b, 8, 5)
+    au_reloc(mut b, 0, 1)
+    au_reloc(mut b, 96, 4)
+    au_reloc(mut b, 24, 4)
+    au_reloc(mut b, 0, 0)
+    au_reloc(mut b, 0, 8)
+    assert b.len() == sym.to_u64()
+    let index = 1u32
+    let values = [0u64, 40, 80, 152, 224, 0, 0, 0, 0]
+    for i in 0..9 {
+        b.push_u32_le(index)
+        b.push_u32_le(if i < 2 { 0x10F } else if i < 5 { 0x21F } else { 1 })
+        b.push_u64_le(values[i])
+        index += labels[i].len().to_u32() + 1
+    }
+    b.push_bytes(strings.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}

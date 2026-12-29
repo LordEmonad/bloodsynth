@@ -1,0 +1,124 @@
+namespace studio
+
+test "Physics11 water beside an impact is distinct from water receiving it" {
+    let b=compose9_stock()
+    let .Some(near)=physics11_draft("A wooden branch snaps beside a lake",b) else {assert false;return}
+    let .Some(into)=physics11_draft("A wooden branch falls into a lake",b) else {assert false;return}
+    for r in near.roles {assert !r.query.contains("splash")}
+    let found=false
+    for r in into.roles {if r.query.contains("splash") {found=true}}
+    assert found
+}
+
+test "Physics11 automatic source selection omits audible slates and keeps legacy access" {
+    let slate="field.a.auto-engine-electric-car-329610"
+    assert sound.model_valid(slate)
+    assert !bank11_eligible(slate,sound.field8_meta(slate).tags)
+    for v in compose9_stock() {assert v.key!=slate}
+    assert !field_rank(brief_words("an automatic electric car engine"),false).contains(slate)
+    let text=brief_words("a pair of boots walking through mud")
+    assert compose9_count(text)==0
+}
+
+priv fn physics11_draft(text:str,bank:Vec<Stock9>,slots:u64=16)->Option<Score9> {
+    let words=brief_words(text)
+    let p=Phrase10 {family:compose9_family(words),words,end:240000}
+    compose9_score(bank,[p.clone()],p.end,41,"",1.0,1.0,false,slots)
+}
+
+test "Physics11 unambiguous material recipes retain the actual contact and no extra trigger" {
+    let b=compose9_stock()
+    let cases=[
+        "A bicycle helmet tumbles down stone steps","He knocks twice on an iron gate","A bell rings",
+        "A cat walking over a rug","Five heel clicks on marble","A van engine shuts down",
+        "A helicopter passes overhead","Rain on a canvas tent","An owl hoots in a barn"
+    ]
+    let families=["impact","impact","impact","creature","steps","machine","machine","weather","creature"]
+    let bodies=["Concrete strike","gesture.steel-shell","gesture.bronze-bell","gesture.paw-pad",
+        "gesture.heel-click","gesture.engine-rundown","gesture.rotor-wash","gesture.rain-on-canvas","gesture.owl-hoot"]
+    for i in 0..cases.len() {
+        let words=brief_words(cases[i])
+        assert compose9_family(words)==families[i]
+        let .Some(a)=physics11_draft(cases[i],b) else {assert false;return}
+        assert spot_valid(a.sheet) && !a.used.is_empty()
+        let found=false
+        for c in a.sheet.cues {
+            if c.sound==bodies[i] {found=true}
+            if i==6 || i==7 {assert !c.id.starts_with("strike-") && !c.id.starts_with("detail-")}
+        }
+        assert found
+    }
+}
+
+test "Physics11 explicit counts take priority over secondary layers in a tight budget" {
+    let b=compose9_stock(true)
+    for text in ["Twelve heel clicks on concrete","Twelve water drips land in a tin bucket","A dog barks twelve times",
+        "Twelve taps on oak","The camera shutter clicks twelve times"] {
+        let .Some(a)=physics11_draft(text,b,12) else {assert false;return}
+        assert a.sheet.cues.len()==12 && a.roles.len()==12
+        for j in 0..12 {
+            assert j==0 || a.roles[j].target>a.roles[j-1].target
+            assert !sound.field8_meta(review10_parent(a.sheet.cues[j].sound)).tags.contains(" by3")
+        }
+    }
+}
+
+test "Physics11 local search and code export preserve a moving procedural voice" {
+    let entry=model7_entry("gesture.rotor-wash")
+    assert entry.frames>0 && entry.terms.contains("helicopter") && entry.section=="generators"
+    let .Some(sheet)=model7_sheet(entry.key,182) else {assert false;return}
+    let c=sheet.cues[0].clone()
+    c.motion=.Some(sound.Motion {speed_mps:12.0,offset_m: -4.0,obstruction_end:.Some(0.14)})
+    c.distance_m=6.0
+    c.travel=0.9
+    c.environment=3
+    let src=model7_export(c) ?? {assert false;return}
+    assert src.contains("motion:.Some(sound.Motion") && src.contains("speed_mps:12.") && src.contains("distance_m:6.")
+    assert src.contains("travel:0.9") && src.contains("environment:3") && src.contains("obstruction_end:.Some(")
+}
+
+test "Physics11 applies one meaning per unit and distinguishes speeds from counts and distance" {
+    for description in ["at 5m/s","at 5 metres per second","at 18 km/h","at 18 kph"] {
+        let s=brief_words("A scooter passes $description in 7 seconds")
+        assert velocity11(s)==5.0 && range10(s)==0.0 && kinetic10_unit(s,"m")==0.0
+        assert compose9_count(s)==0 && physics11_issue(s).is_empty()
+    }
+    let mixed=brief_words("Nine boots approach at 2 m/s from 4 metres at 110 bpm in 8 seconds")
+    assert range10(mixed)==4.0 && velocity11(mixed)==2.0 && compose9_count(mixed)==9
+    assert (velocity11(brief_words("20 mph"))-8.9408).abs()<0.0000001
+    assert compose9_count(brief_words("One animal calls twelve times"))==12
+    assert compose9_count(brief_words("Eleven heel clicks"))==11
+    assert compose9_count(brief_words("A dog barks twice in 0.8 seconds"))==2
+    assert compose9_count(brief_words("Ten bells ring at 6 seconds"))==10
+    for text in ["13 steps","fifteen taps","a motorcycle at 121 m/s","press cycles five times","2 gram ball dropped 31 m",
+        "a 1001 kg plate","a car 201 m away","a 40000 rpm machine","four heels at 10 bpm"] {
+        assert !physics11_issue(brief_words(text)).is_empty()
+    }
+}
+
+test "Physics11 maximum supported height and mass reach the physical clock" {
+    let a=kinetic10_pair(brief_words("A 140 kg steel ball dropped from 12m bounces on tile"))
+    let b=kinetic10_pair(brief_words("A 1000 kg steel ball dropped from 30m bounces on tile"))
+    assert b.kg==1000.0 && b.height==30.0
+    let low=kinetic10_flight(a,0,11000,4,0.0)
+    let high=kinetic10_flight(b,0,11000,4,0.0)
+    assert high[1].at>low[1].at
+    assert (high[1].at.to_f64()/low[1].at.to_f64()-std.f64.sqrt(2.5)).abs()<0.002
+}
+
+test "Physics11 motion survives events, Timeline caching and out of order range reads" {
+    provide {std.sys.Host} {
+        let c=sound.Cue {sound:"Turbine",length:480000,travel:0.86,room:0.15,environment:6,dc_filter:.Some(true),
+            motion:.Some(sound.Motion {speed_mps:8.0,offset_m: -40.0})}
+        let .Some(sheet)=sound_sheet([c.clone()],480000) else {assert false;return}
+        let .Some(v)=sound_events(sheet) else {assert false;return}
+        assert std.json.encode(v[0])==std.json.encode(c)
+        let .Some(full)=sound.render(c) else {assert false;return}
+        let d=CueDesk {sheet:sheet.clone(),root:"."}
+        let pages=TimelinePages {}
+        for frame in [408000u64,369000,0,368999] {
+            let .Some(piece)=timeline_segment(d,frame,24000,.None,mut pages) else {assert false;return}
+            assert piece==full.samples.slice(2*frame,2*(frame+24000))
+        }
+    }
+}

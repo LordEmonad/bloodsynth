@@ -1,0 +1,129 @@
+/// Credit only canonical parent keys. Filenames, cue IDs, project paths,
+/// and the free text in a review never supply attribution text.
+namespace studio
+
+priv struct Credits10 {
+    keys:Vec<str>=[]
+    rows:Vec<str>=[]
+    archive:bool=false
+    foley:bool=false
+    by3:bool=false
+    cc0:bool=false
+    linked:bool=false
+}
+
+priv fn credits10_clean(text:str)->bool {
+    if text.is_empty() {return false}
+    for c in text.chars() {
+        if c<32 || c>=127 && c<=159 || c>=0x2028 && c<=0x202e ||
+            c>=0x2066 && c<=0x2069 || c==0x061c || c==0x200e || c==0x200f {return false}
+    }
+    true
+}
+
+priv fn credits10_add(mut list:Credits10,key:str)->bool {
+    if !key.starts_with("field.") && !key.starts_with("cut.") {return true}
+    let parent=review10_parent(key)
+    if list.keys.contains(parent) {return true}
+    if !credits10_clean(parent) || parent.len()>90 {return false}
+    for c in parent.chars() {
+        if c!='.' && c!='-' && !(c>='0' && c<='9') && !(c>='a' && c<='z') {return false}
+    }
+    let meta=sound.field8_meta(parent)
+    if meta.id==0 || meta.frames==0 || !meta.source.starts_with("https://freesound.org/s/") {return false}
+    let credit=sound.field10_attribution(parent).replace("\t"," ").replace("\n"," ").replace("\r"," ")
+    if !credits10_clean(credit) || !credit.contains(meta.source) {return false}
+    if parent.starts_with("field.r.") || meta.tags.contains("foleyset") {list.foley=true}
+    else if parent.starts_with("field.a.") || parent.starts_with("field.x.") {list.archive=true}
+    else {return false}
+    if meta.tags.contains(" by3") {
+        if !credit.contains("CC BY 3.0 https://creativecommons.org/licenses/by/3.0/") {return false}
+        list.by3=true
+    } else {
+        if !credit.contains("CC0") {return false}
+        list.cc0=true
+    }
+    list.keys.push(parent.clone())
+    list.rows.push("Credit · $parent · $credit")
+    true
+}
+
+priv fn credits10_collect(mut list:Credits10,sheet:FoleySheet)->bool {
+    if !spot_valid(sheet) {return false}
+    for cue in sheet.cues {
+        if !cue.body.is_empty() || !cue.edge.is_empty() {list.linked=true}
+        if !credits10_add(mut list,cue.sound) {return false}
+        if cue.printed_from is .Some(keys) {
+            for key in keys {if !credits10_add(mut list,key) {return false}}
+        }
+    }
+    true
+}
+
+priv fn credits10_text(list:Credits10,draft:bool)->str {
+    let scope=if draft {"draft and final take"} else {"current cue sheet"}
+    let text="Bloodsynth · Recording credits for the $scope\n\n"
+    if list.foley {
+        text.push("FoleySet · Sunshiyu Wang and Alexander Lerch (2026) · https://doi.org/10.5281/zenodo.20735877\n")
+        text.push("FoleySet records use the authors' reported CC0 selection. Individual file licenses were not all independently checked.\n")
+    }
+    if list.archive {
+        text.push("FSD50K · Eduardo Fonseca, Xavier Favory, Jordi Pons, Frederic Font and Xavier Serra · https://doi.org/10.5281/zenodo.4060432\n")
+        text.push("Curation by Mercedes Collado, Ceren Can, Rachit Gupta, Javier Arredondo, Gary Avendano and Sara Fernandez.\n")
+    }
+    if list.rows.is_empty() {
+        text.push("No built-in field recordings were identified in these cues.\n")
+    } else {
+        text.push("Collection and annotations · CC BY 4.0 https://creativecommons.org/licenses/by/4.0/\n")
+        text.push("License and disclaimer · https://creativecommons.org/licenses/by/4.0/legalcode\n")
+        text.push("Bloodsynth selected and deduplicated excerpts, adapted labels, and converted recordings to 48 kHz mono coefficient models for editing, performance and mixing. No endorsement is implied.\n")
+        if list.cc0 {text.push("CC0 recordings · https://creativecommons.org/publicdomain/zero/1.0/\n")}
+        if list.by3 {text.push("CC BY 3.0 recordings · https://creativecommons.org/licenses/by/3.0/legalcode\n")}
+        for line in list.rows {text.push("\n$line\n")}
+    }
+    if list.linked {text.push("\nLinked audio can include user-provided recordings and earlier prints. Verify its source credits separately. Linked names are omitted.\n")}
+    text.push("\nCheck user-provided WAVs, other models, third-party material and any additional rights separately. This list covers built-in field recordings only.\n")
+    text
+}
+
+// Keep the winning draft's source list when a rebuild replaced a layer.
+// Director's automatic sidecar still triggers only for BY recordings.
+priv fn credits10_lines(first:FoleySheet,last:FoleySheet)->Vec<str> {
+    let list=Credits10 {}
+    if !credits10_collect(mut list,first) || !credits10_collect(mut list,last) {return []}
+    list.rows
+}
+
+priv fn credits10_file(take:Directed)->str {
+    let list=Credits10 {}
+    if !credits10_collect(mut list,take.sheet) {return ""}
+    for row in take.info.phases {
+        if !row.starts_with("Credit · field.") {continue}
+        let parts=row.split(" · ")
+        if parts.len()<3 {continue}
+        // Rebuild from the trusted catalog. Never echo the report itself.
+        let _=credits10_add(mut list,parts[1])
+    }
+    if list.by3 {credits10_text(list,true)} else {""}
+}
+
+priv fn credits10_read(path:str)->Option<str> needs {std.sys.Fs} {
+    if path.is_empty() || path.contains("\0") {return .None}
+    let list=Credits10 {}
+    if path.ascii_lower_str().ends_with(".bloodstudio") {
+        let doc=render_open(path) ?? return .None
+        let .Some(desk)=doc.work.desks.session_cues else {return .None}
+        if !credits10_collect(mut list,desk.sheet) {return .None}
+    } else {
+        let desk=render_read_sheet(path) ?? return .None
+        if !credits10_collect(mut list,desk.sheet) {return .None}
+    }
+    .Some(credits10_text(list,false))
+}
+
+priv fn credits10_stage(sheet:FoleySheet,folder:str)->bool needs {std.sys.Fs} {
+    let list=Credits10 {}
+    if !credits10_collect(mut list,sheet) {return false}
+    if list.rows.is_empty() && !list.linked {return true}
+    dir_write(folder,"Credits.txt",credits10_text(list,false))
+}

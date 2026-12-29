@@ -1,0 +1,39 @@
+/// Offline audit. One line per native model and each reference take, plus
+/// a summary. Deliberately render through the same public API as a cue.
+namespace studio
+
+priv fn model7_verify()->u8 needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let index=model7_list()
+    let count=0u64
+    let faults=0u64
+    let clips=0u64
+    let total=0u64
+    let seen=Set.new<str>()
+    for i in 0..index.len() {
+        let v=index[i]
+        let credits=Credits10 {}
+        if !credits10_add(mut credits,v.key) {std.sys.Stdio.eprintln("Invalid credits ${v.key}");return 1}
+        if !seen.insert(v.key.clone()) {std.sys.Stdio.eprintln("Duplicate ${v.key}");return 1}
+        for n in 0..std.num.max(1u64,v.takes) {
+            let seed=41+n
+            let sheet=model7_sheet(v.key,seed) ?? {std.sys.Stdio.eprintln("Invalid length ${v.key} $seed");return 1}
+            if !spot_valid(sheet) || model7_export(sheet.cues[0]).is_none() {std.sys.Stdio.eprintln("Invalid key ${v.key}");return 1}
+            let wave=sound.render(spot_cue(sheet.cues[0])) ?? {std.sys.Stdio.eprintln("Failed render ${v.key} $seed");return 1}
+            if wave.frames()!=sheet.frames || !wave.all_finite() {std.sys.Stdio.eprintln("Invalid PCM ${v.key} $seed");return 1}
+            let peak=0.0f32
+            let sum=0.0
+            for sample in wave.samples {
+                peak=std.num.max(peak,sample.abs())
+                sum+=sample.to_f64()*sample.to_f64()
+            }
+            let rms=std.f64.sqrt(sum/wave.samples.len().to_f64())
+            count+=1
+            total+=sheet.frames
+            if peak>1.0 {clips+=1}
+            if peak<0.00001 {faults+=1}
+            std.sys.Stdio.write_out("${v.key}\t$seed\t${sheet.frames}\t$peak\t$rms\n")?
+        }
+    }
+    std.sys.Stdio.write_out("${index.len()} keys, $count renders, $total frames, $faults near-silent, $clips over full scale\n")?
+    if faults+clips==0 {0u8} else {1u8}
+}

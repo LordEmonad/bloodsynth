@@ -1,0 +1,97 @@
+namespace studio
+
+priv fn judge9_fixture()->FoleySheet {
+    let c=SpotSound {id:"lead",sound:"Metal",gain_db:-25.0,length:18000,at:session.Time {ticks:8,scale:100}}
+    let d=c.clone()
+    d.id="detail-2"
+    d.gain_db= -4.0
+    let e=SpotSound {id:"step-3",sound:"Tap",gain_db:-20.0,length:7200,at:session.Time {ticks:5,scale:12}}
+    FoleySheet {frames:36000,cues:[c,move d,move e]}
+}
+
+test "Scene audit reveals a buried main contact, guards sync, and matches the reopened timeline" {
+    let input=judge9_fixture()
+    let base=std.json.encode(input)
+    let .Some(a)=judge9_search(input,"a small sharp cabinet latch in a tiled hall","machine",6) else {assert false;return}
+    let .Some(b)=judge9_search(input,"a small sharp cabinet latch in a tiled hall","machine",6) else {assert false;return}
+    assert a.before>a.after && a.accepted>0 && a.attempts==6 && a.trials.len()==6
+    assert a.samples==b.samples && a.original==b.original && a.after==b.after && a.note==b.note
+    assert std.json.encode(input)==base && a.sheet.frames==input.frames
+    assert a.last.true_peak<=a.goal.ceiling && a.last.clipped==0
+    assert a.sheet.cues[1].gain_db-a.sheet.cues[0].gain_db<21.0
+    assert a.sheet.cues[0].at==input.cues[0].at && a.sheet.cues[2].at==input.cues[2].at
+    let restored=std.json.decode<FoleySheet>(std.json.encode(a.sheet))?
+    let kept=0u64
+    let loss=a.before
+    for t in a.trials {
+        if t.accepted {assert t.score<loss && t.reason.is_empty();kept+=1;loss=t.score}
+        else {assert !t.reason.is_empty()}
+    }
+    assert loss==a.after && kept==a.accepted
+    provide {std.sys.Host} {
+        assert spot_mix(restored,"")?==a.samples
+        assert spot_mix(a.draft,"")?==a.original
+    }
+}
+
+test "Scene audit bounds time shifts relative to the original anchor and preserves deliberate separations" {
+    let base=judge9_fixture()
+    base.cues[1].id="echo-2"
+    base.cues[1].at=session.Time {ticks:2200,scale:48000}
+    let next=base.clone()
+    let layers=Vec.new<Judge9Layer>()
+    for c in base.cues {
+        let .Some(b)=judge9_render(c) else {assert false;return}
+        layers.push(move b)
+    }
+    let first=judge9_fit(base,layers,base)
+    assert first.timing>0.0 && judge9_shift(mut next,base,first)
+    assert next.cues[1].at.samples()?==2920
+    let second=judge9_fit(next,layers,base)
+    assert second.loss<first.loss && !judge9_shift(mut next,base,second)
+    next.cues[1].at=session.Time {ticks:12000,scale:48000}
+    let separate=judge9_fit(next,layers,base)
+    assert separate.timing==0.0
+}
+
+test "Scene audit catches rebounds with reversed level order without moving the contact" {
+    let base=judge9_fixture()
+    base.cues[0].gain_db= -12.0
+    base.cues[1].id="strike-2"
+    base.cues[1].gain_db= -18.0
+    base.cues[1].at=session.Time {ticks:12000,scale:48000}
+    let layers=Vec.new<Judge9Layer>()
+    for c in base.cues {
+        let .Some(layer)=judge9_render(c) else {assert false;return}
+        layers.push(move layer)
+    }
+    let next=base.clone()
+    next.cues[1].gain_db= -7.0
+    let fit=judge9_fit(next,layers,base)
+    assert fit.trim[1]<0.0 && fit.dynamics>4.0
+    let _=judge9_step(mut next,base,fit,EarReport {},EarGoal {},1)
+    assert next.cues[1].at==base.cues[1].at
+    assert judge9_fit(next,layers,base).dynamics<fit.dynamics
+}
+
+test "Scene audit protects the comparison baseline without a hidden limiter and rejects unbounded work" {
+    let x=judge9_fixture()
+    let .Some(no_edit)=judge9_search(x,"neutral","impact",0) else {assert false;return}
+    assert no_edit.original==no_edit.samples && no_edit.before==no_edit.after && no_edit.trials.is_empty()
+    let hot=x.cues[0].clone()
+    hot.gain_db=6.0
+    for i in 0..6 {
+        hot.id="contact-$i"
+        x.cues.push(hot.clone())
+    }
+    let .Some(guarded)=judge9_search(x,"a large lock","impact",0) else {assert false;return}
+    assert guarded.protection_db<0.0 && guarded.last.true_peak<=guarded.goal.ceiling && guarded.last.clipped==0
+    assert guarded.first==guarded.last && guarded.accepted==0
+    assert judge9_search(x,"","",97).is_none()
+    x.frames=576001
+    assert judge9_search(x,"","",2).is_none()
+    x.frames=48000
+    x.cues[0].sound="Sample"
+    x.cues[0].body="link.wav"
+    assert judge9_search(x,"","",2).is_none()
+}

@@ -1,14 +1,24 @@
 namespace studio
 
 priv struct CueUndo {
+    scene_key: str = ""
+    scene: Vec<SceneEvent> = []
     json: str
     root: str
     layer: u64
     layout: GameLayout = GameLayout {}
     spatial_saved: str = ""
+    timeline: TimelineMix = TimelineMix {}
+    head: u64 = 0
 }
 
 priv struct CueDesk {
+    scene_key: str = ""
+    scene: Vec<SceneEvent> = []
+    media: Vec<RenderMedia> = []
+    recovery: TimelineRecovery = TimelineRecovery {}
+    timeline: TimelineMix = TimelineMix {}
+    timeline_saved: str = ""
     layout: GameLayout = GameLayout {}
     spatial_saved: str = ""
     sheet: FoleySheet
@@ -19,12 +29,15 @@ priv struct CueDesk {
     hover: u64 = 0
     head: u64 = 0
     focus: u64 = 0
+    world_mode: bool = false
     cycle: bool = false
     message: str = ""
     undo: Vec<CueUndo> = []
+    redo: Vec<CueUndo> = []
 }
 
 priv fn retain_layout(mut d: CueDesk) {
+    timeline_retain(mut d)
     if d.layout.paths.is_empty() { return }
     let prior = std.mem.replace(mut d.layout, GameLayout {})
     for p in prior.paths {
@@ -39,29 +52,84 @@ priv fn cue_model() -> CueDesk {
     CueDesk { saved: std.json.encode(sheet), sheet: move sheet }
 }
 
-priv fn cue_undo(mut d: CueDesk) {
-    let state = d.undo.pop() ?? return
+priv fn cue_snapshot(d: CueDesk) -> CueUndo {
+    CueUndo { scene_key:d.scene_key.clone(), scene:d.scene.clone(), json: std.json.encode(d.sheet), root: d.root.clone(), layer: d.selected, layout: d.layout.clone(),
+        spatial_saved: d.spatial_saved.clone(), timeline: d.timeline.clone(), head: d.head }
+}
+
+priv fn cue_history(mut d: CueDesk, forward: bool) {
+    let state = if forward { d.redo.pop() ?? return } else { d.undo.pop() ?? return }
     let .Ok(sheet) = try std.json.decode<FoleySheet>(state.json) else { return }
+    let before = cue_snapshot(d)
+    if forward { d.undo.push(move before) } else { d.redo.push(move before) }
+    d.recovery.revision += 1
     d.sheet = move sheet
     d.root = move state.root
+    d.scene_key = move state.scene_key
+    d.scene = move state.scene
     d.layout = move state.layout
     d.spatial_saved = move state.spatial_saved
+    d.timeline = move state.timeline
+    // The cursor belongs to the transport. Undoing edits while auditioning
+    // keeps the running playhead, clamped when a shorter sheet returns.
     d.head = std.num.min(d.head, d.sheet.frames - 1)
     d.selected = std.num.min(d.sheet.cues.len() - 1, state.layer)
 }
 
+priv fn cue_undo(mut d: CueDesk) { cue_history(mut d, false) }
+
+priv fn cue_rollback(mut d: CueDesk) {
+    cue_undo(mut d)
+    d.redo.clear()
+}
+
 priv fn cue_remember(mut d: CueDesk) {
     if d.undo.len() == 24 { let _ = d.undo.remove(0) ?? return }
-    d.undo.push(CueUndo { json: std.json.encode(d.sheet), root: d.root.clone(), layer: d.selected, layout: d.layout.clone(), spatial_saved: d.spatial_saved.clone() })
+    let before = cue_snapshot(d)
+    d.redo.clear()
+    d.recovery.revision += 1
+    d.undo.push(move before)
 }
 
 priv fn cue_load(mut d: CueDesk, path: str) -> bool needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return false
     defer std.sys.close_quiet(move fd)
     let info = std.sys.Fs.stat_fd(fd) ?? return false
-    if info.kind != .File || info.len > 1048576 || info.len == 0 { return false }
+    if info.kind != .File || info.len > PROJECT_JSON || info.len == 0 { return false }
     let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len) ?? return false
     let text = bytes.to_str() ?? return false
+    if text.starts_with("{\"format\":\"Bloodsynth/Timeline/1\"") {
+        let root = std.path.parent(path) ?? "."
+        let recovered = timeline_recover(text,root) ?? return false
+        if timeline_dirty(d) || d.saved != std.json.encode(d.sheet) ||
+            (!d.layout.paths.is_empty() && d.spatial_saved != std.json.encode(d.layout)) {
+            if recovered.undo.len() + recovered.redo.len() == 24 {
+                if recovered.undo.is_empty() { let _ = recovered.redo.remove(0) ?? return false }
+                else { let _ = recovered.undo.remove(0) ?? return false }
+            }
+            let history: Vec<CueUndo> = [cue_snapshot(d)]
+            for state in recovered.undo { history.push(state.clone()) }
+            recovered.undo = move history
+        }
+        d = move recovered
+        return true
+    }
+    if info.len > 8388608 { return false }
+    if (try std.json.decode<ProjectCues>(text)) is .Ok(saved) {
+        let copy = project_uncues(saved) ?? return false
+        if !spot_valid(copy.sheet) { return false }
+        copy.root = std.path.parent(path) ?? "."
+        for c in copy.sheet.cues {
+            if !c.body.is_empty() && !timeline_valid_link(copy.root,c.body,c.sound == "Sample") { return false }
+            if !c.edge.is_empty() { let _ = spot_file(copy.root, c.edge) ?? return false }
+        }
+        cue_remember(mut d)
+        copy.undo = std.mem.replace(mut d.undo, Vec.new<CueUndo>())
+        copy.recovery = std.mem.replace(mut d.recovery, TimelineRecovery {})
+        d = move copy
+        return true
+    }
+    if info.len > 1048576 { return false }
     let sheet = if (try std.json.decode<FoleySheet>(text)) is .Ok(s) { move s }
         else {
             let events = std.json.decode<Vec<session.Evidence>>(text) ?? return false
@@ -70,9 +138,14 @@ priv fn cue_load(mut d: CueDesk, path: str) -> bool needs { std.sys.Fs } {
         }
     if !spot_valid(sheet) { return false }
     let root = std.path.parent(path) ?? "."
+    for c in sheet.cues {
+        if !c.body.is_empty() && !timeline_valid_link(root,c.body,c.sound == "Sample") { return false }
+        if !c.edge.is_empty() { let _ = spot_file(root,c.edge) ?? return false }
+    }
     cue_remember(mut d)
     let undo = std.mem.replace(mut d.undo, Vec.new<CueUndo>())
-    d = CueDesk { saved: std.json.encode(sheet), sheet: move sheet, root, undo: move undo }
+    let recovery = std.mem.replace(mut d.recovery, TimelineRecovery {})
+    d = CueDesk { saved: std.json.encode(sheet), sheet: move sheet, root, undo: move undo, recovery: move recovery }
     true
 }
 
@@ -90,7 +163,8 @@ priv fn cue_attach(mut d: CueDesk, path: str, edge: bool, frames: u64) -> bool {
     let n = d.selected
     let root = std.path.parent(path) ?? return false
     let name = std.path.file_name(path) ?? return false
-    if frames == 0 || frames > 2880000 || name.contains("\\") || name.is_empty() { return false }
+    if frames == 0 || frames > SPOT_CLIP || !spot_leaf(name) || !valid_title(name) || name.starts_with(".") { return false }
+    if edge && frames > TIMELINE_SHORT { return false }
     if edge && d.sheet.cues[n].body.is_empty() { return false }
     if root != d.root {
         for i in 0..d.sheet.cues.len() {
@@ -100,20 +174,38 @@ priv fn cue_attach(mut d: CueDesk, path: str, edge: bool, frames: u64) -> bool {
     let at = d.sheet.cues[n].at.samples() ?? return false
     cue_remember(mut d)
     d.root = root
-    if edge {
+    if frames > TIMELINE_SHORT {
+        // A recording starts at the current contact. At the two-hour
+        // boundary shift it back just enough to keep the complete take.
+        let begin = std.num.clamp(at-d.sheet.start,0i64,(SPOT_FRAMES-frames).to_i64()).to_u64()
+        let pos = session.Time { ticks:d.sheet.start+begin.to_i64(),scale:48000 }
+        let id = d.sheet.cues[n].id.clone()
+        d.sheet.cues[n] = SpotSound { id:move id,at:pos,sound:"Sample",length:frames,body:move name,color:1.0,gain_db:0.0 }
+        d.sheet.frames = std.num.max(d.sheet.frames,begin+frames)
+        d.world_mode = false
+        d.focus = 0
+    } else if edge {
         d.sheet.cues[n].sound = "Kit impact"
         d.sheet.cues[n].edge = name
-    } else {
-        d.sheet.cues[n].sound = "Sample"
+    } else if world_voice(d.sheet.cues[n].sound) {
+        d.sheet.cues[n].printed_from = .None
         d.sheet.cues[n].body = name
         d.sheet.cues[n].edge = ""
-        d.sheet.cues[n].length = std.num.clamp(frames, 128u64, 1440000u64)
+        d.sheet.cues[n].blend = 0.5
+        d.world_mode = true
+        d.focus = 9
+    } else {
+        d.sheet.cues[n].sound = "Sample"
+        d.sheet.cues[n].printed_from = .None
+        d.sheet.cues[n].body = name
+        d.sheet.cues[n].edge = ""
+        d.sheet.cues[n].length = std.num.clamp(frames, 128u64, SPOT_CLIP)
         d.sheet.cues[n].pitch = 0.5
         d.sheet.cues[n].color = 1.0
         d.sheet.cues[n].force = 0.7
         cue_shift(mut d, at)
     }
-    if !spot_valid(d.sheet) { cue_undo(mut d); return false }
+    if !spot_valid(d.sheet) { cue_rollback(mut d); return false }
     true
 }
 
@@ -124,7 +216,19 @@ priv fn cue_param(c: SpotSound, i: u64) -> f64 {
         2 => c.pitch
         3 => c.color
         4 => c.force
-        _ => std.f64.sqrt((c.length - 128).to_f64() / 1439872.0)
+        6 => std.f64.sqrt((c.distance_m - 1.0) / 199.0)
+        7 => c.obstruction
+        8 => c.room
+        9 => c.blend
+        10 => c.environment.to_f64()/world_choices(i)
+        11 => (c.travel+1.0)*0.5
+        12 => c.surface.to_f64()/world_choices(i)
+        13 => c.interaction.to_f64()/6.0
+        14 => c.scale
+        15 => c.roughness
+        16 => c.wetness
+        17 => c.evolution
+        _ => (c.length.to_f64()/128.0).ln() / (SPOT_CLIP.to_f64()/128.0).ln()
     }
 }
 
@@ -134,11 +238,26 @@ priv fn cue_set(mut d: CueDesk, i: u64, v: f64) {
     d.focus = i
     match i {
         0 => { d.sheet.cues[n].gain_db = x * 102.0 - 96.0 }
-        1 => { d.sheet.cues[n].pan = 2.0 * x - 1.0 }
+        1 => { spot_pan(mut d.sheet.cues[n],2.0 * x - 1.0) }
         2 => { d.sheet.cues[n].pitch = x }
         3 => { d.sheet.cues[n].color = x }
         4 => { d.sheet.cues[n].force = x }
-        _ => { d.sheet.cues[n].length = 128 + (x * x * 1439872.0).to_u64() }
+        6 => { d.sheet.cues[n].distance_m = 1.0 + x * x * 199.0 }
+        7 => { d.sheet.cues[n].obstruction = x }
+        8 => { d.sheet.cues[n].room = x }
+        9 => { d.sheet.cues[n].blend = x }
+        10 => { d.sheet.cues[n].environment = std.f64.round(x*world_choices(i)).to_u64() }
+        11 => { d.sheet.cues[n].travel = 2.0*x-1.0 }
+        12 => { d.sheet.cues[n].surface = std.f64.round(x*world_choices(i)).to_u64() }
+        13 => { d.sheet.cues[n].interaction = std.f64.round(x*6.0).to_u64() }
+        14 => { d.sheet.cues[n].scale = x }
+        15 => { d.sheet.cues[n].roughness = x }
+        16 => { d.sheet.cues[n].wetness = x }
+        17 => { d.sheet.cues[n].evolution = x }
+        _ => {
+            let frames = (128.0 * std.f64.pow(SPOT_CLIP.to_f64()/128.0,x)).round().to_u64()
+            d.sheet.cues[n].length = std.num.clamp(frames,128u64,SPOT_CLIP)
+        }
     }
 }
 
@@ -149,11 +268,22 @@ priv fn cue_edit(mut d: CueDesk, id: u64, fine: bool) {
         d.selected = (d.selected + (if id == 16 { count - 1 } else { 1u64 })) % count
         return
     }
-    if id == 20 { d.focus = (d.focus + 1) % 6; return }
+    if id == 20 {
+        d.focus = world_bank(d) + (d.focus + 1) % 6
+        return
+    }
     let n = d.selected
     let at = d.sheet.cues[n].at.samples() ?? return
     cue_remember(mut d)
-    if id == 8 && count < 512 {
+    if id == 62 {
+        let kind = spot_type(d.sheet.cues[n].sound) ?? return
+        let next = if kind < 55 || kind + 1 >= SPOT_COUNT { 55u64 } else { kind + 1 }
+        d.sheet.cues[n].sound = spot_name(next)
+        d.sheet.cues[n].edge = ""
+        d.world_mode = true
+        d.focus = 6
+        cue_shift(mut d, at)
+    } else if id == 8 && count < 512 {
         let suffix = count + 1
         for _ in 0..513 {
             let unique = for item in d.sheet.cues { if item.id == "cue-$suffix" { break false } } else { true }
@@ -171,9 +301,10 @@ priv fn cue_edit(mut d: CueDesk, id: u64, fine: bool) {
     } else if id == 10 || id == 11 {
         let kind = spot_type(d.sheet.cues[n].sound) ?? return
         let step = if id == 10 { SPOT_COUNT - 1 } else { 1u64 }
-        let next = (kind + step) % SPOT_COUNT
+        let next = if kind==sound.MODEL_ID {if id==10 {SPOT_COUNT-1} else {0u64}} else {(kind + step) % SPOT_COUNT}
         while !spot_generated(next) { next = (next + step) % SPOT_COUNT }
         d.sheet.cues[n].sound = spot_name(next)
+        d.sheet.cues[n].printed_from = .None
         d.sheet.cues[n].body = ""
         d.sheet.cues[n].edge = ""
         cue_shift(mut d, at)
@@ -183,19 +314,23 @@ priv fn cue_edit(mut d: CueDesk, id: u64, fine: bool) {
     } else if id == 18 || id == 19 {
         let value = cue_param(d.sheet.cues[n], d.focus)
         let focus = d.focus
-        cue_set(mut d, focus, value + (if id == 18 { -0.01 } else { 0.01 }))
-    } else if id == 21 && d.sheet.frames < 5760000 {
-        d.sheet.frames = std.num.min(d.sheet.frames + 48000, 5760000u64)
+        let choices = world_choices(focus)
+        let step = if choices > 0.0 { 1.0/choices } else { 0.01 }
+        cue_set(mut d, focus, value + (if id == 18 { -step } else { step }))
+    } else if id == 21 && d.sheet.frames < SPOT_FRAMES {
+        let step = if fine { 2880000u64 } else { 48000u64 }
+        d.sheet.frames = std.num.min(d.sheet.frames + step, SPOT_FRAMES)
     } else if id == 22 && d.sheet.frames > 48000 {
         let prior = d.sheet.frames
-        d.sheet.frames -= 48000
+        let step = if fine { 2880000u64 } else { 48000u64 }
+        d.sheet.frames -= std.num.min(step,d.sheet.frames-128)
         if !spot_valid(d.sheet) { d.sheet.frames = prior; d.message = "Move the last cue before trimming" }
         d.head = std.num.min(d.head, d.sheet.frames - 1)
     }
-    if !spot_valid(d.sheet) { cue_undo(mut d); d.message = "This change would exceed the cue budget" }
+    if !spot_valid(d.sheet) { cue_rollback(mut d); d.message = "This change would exceed the cue budget" }
 }
 
 priv fn cue_wav(d: CueDesk) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let samples = spot_mix(d.sheet, d.root) ?? return .None
+    let samples = timeline_mix(d) ?? return .None
     (try resonance.stereo_wave(samples.view_of(), 48000)).ok()
 }

@@ -1,0 +1,214 @@
+/// Offline converter of the 692 pinned Earshot CC0 spectral profiles.
+/// Derived from Leon Lin's MIT resyn.py (array layout, factor interpolation,
+/// residual scale and carrier offsets). See docs/licenses/library/Earshot.md.
+/// Input is the model.npy member from each trusted .npz, never a WAV.
+namespace compress
+
+priv fn signed(v:u8) -> f64 { if v > 127 { v.to_f64()-256.0 } else { v.to_f64() } }
+priv fn int32(b:[u8],j:u64) -> f64 {
+    let v = std.bytes.load_u32_le(b,j).to_f64()
+    if v > 2147483647.0 { v-4294967296.0 } else { v }
+}
+
+priv fn half(v:u16) -> f64 {
+    let e = ((v >> 10) & 31).to_u64()
+    let m = (v & 1023).to_f64()/1024.0
+    let x = if e == 0 { m/16384.0 } else { (1.0+m)*std.f64.pow(2.0,e.to_f64()-15.0) }
+    if v >= 32768 { -x } else { x }
+}
+
+// Bound the shape of each array before decoding data from the pinned bank.
+priv fn arrays(b:[u8]) -> Option<Map<str,Vec<u8>>> {
+    if b.len < 136 || b.len > 16000000 || std.bytes.load_u16_le(b,8)!=118 { return .None }
+    let len = std.bytes.load_u32_le(b,128).to_u64()
+    if len == 0 || len > 2048 || len+132 >= b.len { return .None }
+    let header = std.text.from_utf8_slice(b[132..132+len]) ?? return .None
+    let offset = 132+len
+    let v = Map.new<str,Vec<u8>>()
+    for raw in header.split("]], [") {
+        let items = raw.replace("[","").replace("]","").replace("\"","").split(", ")
+        if items.len() < 3 || items.len() > 4 { return .None }
+        let size = match items[1] { "<i4"|"<f4"=>4u64, "<f2"=>2, "|u1"|"|i1"=>1, _=>return .None }
+        for k in 2..items.len() {
+            if items[k].is_empty() { continue }
+            let n = std.num.parse_u64(items[k]) ?? return .None
+            if n > 1000000 { return .None }
+            size *= n
+        }
+        if size > b.len-offset || v.contains(items[0]) { return .None }
+        let data = Vec.with_capacity<u8>(size)
+        for j in offset..offset+size { data.push(b[j]) }
+        v.insert(items[0].clone(),move data)
+        offset += size
+    }
+    if offset != b.len { return .None }
+    .Some(move v)
+}
+
+priv fn digit(x:u64) -> u8 { (x+48+(if x>=44 { 1u64 } else { 0 })).to_u8() }
+
+priv fn pack(bytes:[u8]) -> Option<str> {
+    let a = arrays(bytes) ?? return .None
+    let g = a.get_view("g0") ?? return .None
+    let dt = a.get_view("dt") ?? return .None
+    let n = a.get_view("n") ?? return .None
+    let ap = a.get_view("ap") ?? return .None
+    let frq = a.get_view("frq") ?? return .None
+    let ton = a.get_view("ton") ?? return .None
+    let q = a.get_view("q") ?? return .None
+    let h = a.get_view("h") ?? return .None
+    let hs = a.get_view("hs") ?? return .None
+    let u = a.get_view("u") ?? return .None
+    let mean = a.get_view("mean") ?? return .None
+    let top = a.get_view("top") ?? return .None
+    let bands = 56u64
+    let count = dt.len()+1
+    let rank = hs.len()/4
+    let anchors = ap.len()/4
+    if g.len()!=4 || n.len()!=4 || top.len()!=4 || rank<1 || rank>32 || anchors==0 ||
+        mean.len()!=112 || u.len()!=112*rank || frq.len()!=56*anchors || ton.len()!=frq.len() || q.len()!=count*bands { return .None }
+    let frames = int32(n.view_of(),0)
+    if frames < 128.0 || frames > 480000.0 { return .None }
+    let peak = std.f32.from_bits(std.bytes.load_u32_le(top.view_of(),0)).to_f64()
+    let grid:Vec<f64> = [int32(g.view_of(),0)]
+    let kept:Vec<u64> = [0u64]
+    for i in 1..count {
+        grid.push(grid[i-1]+dt[i-1].to_f64())
+        if dt[i-1]<=4 || i%4==0 || i+1==count { kept.push(i) }
+    }
+    if kept.len()*rank != h.len() { return .None }
+    let base = Vec.new<f64>()
+    let basis = Vec.new<f64>()
+    for b in 0..bands {
+        base.push(half(std.bytes.load_u16_le(mean.view_of(),2*b))-peak)
+        for r in 0..rank {
+            let val = std.f32.from_bits(std.bytes.load_u32_le(hs.view_of(),4*r)).to_f64()
+            basis.push(half(std.bytes.load_u16_le(u.view_of(),2*(b*rank+r)))*val/127.0)
+        }
+    }
+    let total = (frames.to_u64()+383)/384
+    let energy = Vec.filled<f64>(total*56,0.0)
+    let totals = Vec.filled<f64>(total*4,0.0)
+    let counts = Vec.filled<u64>(total*4,0)
+    let scale = Vec.filled<f64>(rank,0.0)
+    let k = 0u64
+    for i in 0..count {
+        if grid[i]<0.0 || grid[i]*12.0>=frames { continue }
+        let f = grid[i].to_u64()/8
+        let t = f/4
+        while k+1<kept.len() && kept[k+1]<i { k+=1 }
+        let e = std.num.min(k+1,kept.len()-1)
+        let blend = (i-kept[k]).to_f64()/std.num.max(1u64,kept[e]-kept[k]).to_f64()
+        for r in 0..rank {
+            let j = r*kept.len()
+            scale[r] = (1.0-blend)*signed(h[j+k])+blend*signed(h[j+e])
+        }
+        let sum = 0.0
+        for b in 0..bands {
+            let db = base[b]
+            for r in 0..rank { db+=basis[b*rank+r]*scale[r] }
+            db+=signed(q[b*count+i])*(if db > -30.0 { 2.0 } else { 4.0 })
+            if !db.is_finite() { return .None }
+            let amp = std.f64.exp(0.2302585093*std.num.clamp(db,-100.0,4.0))
+            energy[t*56+b] += amp
+            sum+=amp
+        }
+        totals[f]+=sum
+        counts[f]+=1
+    }
+    let out = std.bytes.Bytes.new()
+    let anchor = 0u64
+    let first = total
+    let last = 0u64
+    for t in 0..total {
+        let weight = 0u64
+        let maxsub = 0.0
+        for j in 4*t..4*t+4 {
+            weight+=counts[j]
+            if counts[j]>0 { maxsub = std.num.max(maxsub,totals[j]/counts[j].to_f64()) }
+        }
+        if maxsub>0.000025 { first = std.num.min(first,t); last=t }
+        for j in 4*t..4*t+4 {
+            let rel = if counts[j]==0 || maxsub==0.0 { 1.0 } else { std.f64.sqrt(totals[j]/counts[j].to_f64()/maxsub) }
+            out.push_byte(digit(std.num.min(63u64,(63.0*rel+0.5).to_u64())))
+        }
+        while anchor+1<anchors && int32(ap.view_of(),(anchor+1)*4)<=t.to_f64()*32.0+28.0 { anchor+=1 }
+        let scores = [0.0f64;8]
+        let bins = [63u64;8]
+        for b in 0..56 {
+            let power = energy[t*56+b]/std.num.max(weight,1u64).to_f64()
+            let db = std.f64.ln(std.num.max(1e-10,power))*4.342944819
+            out.push_byte(digit(std.num.clamp(63.5+db,0.0,63.0).to_u64()))
+            let tonal = (ton[b*anchors+anchor]>>1).to_u64()
+            if tonal<3 { continue }
+            let score = power*tonal.to_f64()
+            let lo = 0u64
+            for j in 1..8 { if scores[j]<scores[lo] { lo=j } }
+            if score>scores[lo] { scores[lo]=score; bins[lo]=b }
+        }
+        for b in bins {
+            out.push_byte(digit(b))
+            let off = if b == 63 { 0.0 } else { signed(frq[b*anchors+anchor]) }
+            out.push_byte(digit(std.num.clamp((off*0.5+32.5),0.0,63.0).to_u64()))
+        }
+    }
+    if first>last { return .None }
+    let start = std.num.max(1u64,first)-1
+    let end = std.num.min(total,last+6)
+    let text = std.text.from_utf8_slice(out.view_of()[76*start..76*end]) ?? return .None
+    .Some(move text)
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide { std.sys.Host } {
+        let input = std.sys.Fs.read_text("profiles.tsv") ?? return 2
+        let head = "/// CC0 measurements. See docs/licenses/library/Credits.md. Generated by tools/earpack.blood.\nnamespace sound\n\n"
+        let list = ""
+        let index = ""
+        let table = ""
+        let split = ""
+        let group = 0u64
+        let previous = ""
+        let count = 0u64
+        let total = 0u64
+        let module = head.clone()
+        for row in input.lines() {
+            let columns = row.split("\t")
+            if columns.len()!=2 { return 2 }
+            let suffix = columns[0].replace("/",".")
+            let id = "ref.$suffix"
+            let file = columns[1]
+            if file.contains("/") || file.contains("..") || id.contains("\"") || id.contains("\\") { return 2 }
+            let raw = std.sys.Fs.read_regular_bounded_nofollow("arrays/$file.npy",16000000)?
+            let .Some(data) = pack(raw.view_of()) else {
+                std.sys.Stdio.eprintln("Unsupported profile $file")
+                return 1
+            }
+            if id!=previous {
+                if !previous.is_empty() { table.push("        \"$previous\" => ($total,$count)\n"); total+=count }
+                count=0
+                previous=id.clone()
+                list.push("        \"$id\",\n")
+            }
+            let number = total+count
+            if number%24==0 { module.push("priv fn ref7_set_$group(i:u64)->str {\n    match i {\n") }
+            module.push("        $number => \"$data\"\n")
+            count+=1
+            if number%24==23 || number==691 {
+                module.push("        _ => \"\"\n    }\n}\n")
+                std.sys.write_text("out/ref7_set_$group.blood",module)?
+                split.push("        $group => ref7_set_$group(i)\n")
+                module=head.clone()
+                group+=1
+            }
+        }
+        table.push("        \"$previous\" => ($total,$count)\n")
+        if total+count!=692 {return 1}
+        let text = head.clone()
+        text.push("priv fn ref7_names()->Vec<str> {\n    [\n$list    ]\n}\n")
+        text.push("priv fn ref7_index(key:str)->(u64,u64) {\n    match key {\n$table        _ => (0,0)\n    }\n}\n")
+        text.push("priv fn ref7_data(i:u64)->str {\n    match i/24 {\n$split        _ => \"\"\n    }\n}\n")
+        std.sys.write_text("out/ref7_index.blood",text)?
+        return 0
+    }
+}

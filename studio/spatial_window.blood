@@ -50,7 +50,7 @@ priv fn orbit_file(id: u64, mut s: SpatialDesk, mut d: CueDesk) needs { Kit, std
     let .Some(url) = Kit.save_url(panel) else { return }
     if !Kit.is_file(url) { s.message = "Choose a new local folder."; return }
     let .Some(name) = Kit.path_of(url) else { return }
-    let result = try game_export(d.sheet, d.root, native_text(name), d.layout)
+    let result = try game_tracks(d.sheet,d.root,native_text(name),d.layout,d.timeline)
     s.message = match result {
         .Ok(m) => {
             d.spatial_saved = std.json.encode(d.layout)
@@ -76,7 +76,7 @@ priv fn orbit_press(l: Layout, pos: Pair, hit: u64, mut s: SpatialDesk, mut d: C
     if hit == 16 || (hit >= 20 && hit <= 23) { orbit_drag(l, pos, mut s, mut d) }
 }
 
-priv fn spatial_window(app: Id, win: Id, mut d: CueDesk) -> bool needs { Kit, std.sys.Fs } {
+priv fn spatial_window(app: Id, win: Id, mut d: CueDesk,mut t: TimelineView,mut deck: device.Transport,mut nav: DeskNav) -> bool needs { Kit, std.sys.Fs,device.Output } {
     let .Ok(plan) = try game_layout(d.sheet, d.layout) else { d.message = "Check cues and linked motion."; return true }
     let s = SpatialDesk { plan }
     let panel = plane(Kit.content(win), "Space. Up and down select layers. Tab switches A and B. Drag in the field. S saves motion, O opens a layout, G exports, Escape returns to Cues.")
@@ -84,6 +84,7 @@ priv fn spatial_window(app: Id, win: Id, mut d: CueDesk) -> bool needs { Kit, st
     defer Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
     let mode = text_id("kCFRunLoopDefaultMode")
     let clock = Kit.process(Kit.process_class())
+    let watch = DeckWatch {}
     let w = -1.0
     let h = -1.0
     let dirty = true
@@ -91,6 +92,9 @@ priv fn spatial_window(app: Id, win: Id, mut d: CueDesk) -> bool needs { Kit, st
         let pool = Kit.pool()
         defer Kit.drain(pool)
         let l = geometry(win, false)
+        let active = Kit.key_window(win)
+        desk_tick(mut nav,win,active,Kit.uptime(clock))
+        if cue_progress(mut t,mut d,mut deck,mut watch,active,Kit.uptime(clock)) { dirty = true }
         if w != l.w || h != l.h || !Kit.key_window(win) {
             if s.held != 0 || s.motion || w != l.w || h != l.h { dirty = true }
             s.held = 0
@@ -114,6 +118,11 @@ priv fn spatial_window(app: Id, win: Id, mut d: CueDesk) -> bool needs { Kit, st
         let typ = Kit.event_type(e)
         if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
         if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if desk_event(mut nav,win,e,s.held) { if nav.next != 0 { return true }; continue }
+        if typ == 10 && Kit.key(e) == 49 && deck.active() {
+            if !Kit.repeat_key(e) { cue_stop(mut t,mut deck); s.message = "Cues stopped."; dirty = true }
+            continue
+        }
         let id = 0u64
         if typ == 10 {
             id = orbit_key(Kit.key(e), s.ending)

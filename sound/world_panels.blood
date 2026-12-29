@@ -1,0 +1,75 @@
+/// Thin surface contacts. Each bending mode has independent mass-normalized
+/// excitation, radiation and loss. State lasts across successive impacts.
+/// These are designed panels, not fits to measured specimens.
+namespace sound
+
+@derive(Copy)
+priv struct PanelMode {
+    a: f64 = 0.0
+    b: f64 = 0.0
+    weight: f64 = 0.0
+    drive: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+priv struct Panel {
+    modes: [PanelMode;12] = [PanelMode {};12]
+    stiffness: f64 = 0.0
+    cutoff: f64 = 0.0
+    pressure: f64 = 0.0
+    pulse: f64 = 0.0
+}
+
+priv const PANEL_H: [f64;12] = [1.0,2.0,1.0,2.0,3.0,1.0,3.0,4.0,2.0,4.0,5.0,3.0]
+priv const PANEL_V: [f64;12] = [1.0,1.0,2.0,2.0,1.0,3.0,2.0,1.0,3.0,2.0,1.0,4.0]
+
+priv fn panel_prepare(mut p: Panel,c: Cue,spray: bool) {
+    let index = c.surface-13
+    let root = [119.0f64,246.0,151.0][index]*std.f64.pow(2.0,2.65*(0.5-c.scale)+1.2*(c.pitch-0.5))
+    let loss = [0.71f64,0.47,0.19][index]*(0.55+0.9*c.scale)*(1.0-0.62*c.wetness)
+    let aspect = [1.38f64,1.17,2.27][index]
+    let rng = std.rand.seeded(std.rand.splitmix_word(c.seed,71941))
+    p.stiffness = [0.43f64,0.58,0.22][index]*(0.48+0.52*c.color)*(1.0-0.35*c.wetness)
+    for j in 0..12 {
+        let h = PANEL_H[j]
+        let v = PANEL_V[j]*aspect
+        // A simply supported rectangular plate has f proportional to the
+        // sum of squared wavenumbers. Small support irregularities detune it.
+        let ratio = (h*h+v*v)/(1.0+aspect*aspect)
+        let f = root*ratio*(1.0+rng.range_f64(-0.026,0.026)*c.roughness)
+        if f > 18600.0 { continue }
+        let seconds = loss*(if spray { 0.24 } else { 1.0 })/(1.0+ratio*(0.078+0.11*c.wetness))
+        let r = std.f64.exp(-6.907755279/(48000.0*seconds))
+        let angle = TAU*f/48000.0
+        let pickup = std.f64.sin(0.39*std.f64.PI*h)*std.f64.sin(0.31*std.f64.PI*PANEL_V[j])
+        let response = (if spray { 0.49 } else { 0.37 })/(1.0+ratio*(0.064+0.32*(1.0-c.color)))
+        p.modes[j] = PanelMode { a:2.0*r*std.f64.cos(angle), b:r*r, weight:pickup*response*std.f64.sin(angle) }
+    }
+}
+
+// Strike position selects which nodes are excited. The existing waves
+// continue to propagate, even when the next bead lands on a different node.
+priv fn panel_place(mut p: Panel,side: f64,depth: f64,force: f64) {
+    let x = std.f64.PI*(0.5+0.43*side)
+    let y = std.f64.PI*(0.48+0.39*depth)
+    for j in 0..12 {
+        p.modes[j].drive = p.modes[j].weight*std.f64.sin(PANEL_H[j]*x)*std.f64.sin(PANEL_V[j]*y)
+    }
+    p.cutoff = p.stiffness*(0.74+0.42*force)
+}
+
+priv fn panel_step(mut p: Panel,hit: f64) -> f64 {
+    // Finite contact time rolls off higher modes on compliant surfaces.
+    p.pressure += p.cutoff*(hit-p.pressure)
+    p.pulse += p.cutoff*(p.pressure-p.pulse)
+    let out = 0.0
+    for j in 0..12 {
+        let mode = p.modes[j]
+        let w = mode.a*mode.x-mode.b*mode.y+mode.drive*p.pulse
+        p.modes[j].y = mode.x
+        p.modes[j].x = w
+        out += w
+    }
+    out
+}

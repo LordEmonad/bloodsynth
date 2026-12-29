@@ -1,0 +1,149 @@
+/// Offline effect bank. See docs/Foley-070.md for recipe provenance.
+/// Prop, nature and vehicle actions adapted from FoleyKit (MIT, 2026 foleykit contributors).
+/// Process generators adapted from sfxwright (MIT, 2026 Mark Rogers).
+namespace sound
+
+priv const F7_HOUSE: str = " light_switch push_button padlock_lock padlock_open safe_door door_banging barrel_bolt toilet_lid door_knock door_knock_metal door_knocker door_latch door_slam door_pound screen_door drawer_shut drawer_stop magnetic_catch fridge_close oven_door letterbox_flap window_slam footstep_tile footstep_wood footstep_concrete footstep_metal footstep_stairs_down footstep_echo "
+priv const F7_EVENTS: str = " shaker modal footstep click switch beep creak pluck explosion gunshot impact shatter chop drum "
+priv const F7_FIELD: str = " wind fire whoosh bubbles rain motor engine jet cricket granular ir sea swing rolling scrape squeal riser downlifter subdrop cloth roomtone droid retro "
+priv const F7_CREATURES: str = " cat_purr dolphin_clicks rattlesnake_rattle horse_walk horse_gallop cuckoo_call dove_coo katydid_chorus "
+priv const F7_PROPS: str = " wood_knock large_wood_knock wood_set_down large_wood_drop wood_bounce wood_wobble wood_stack small_metal_tap metal_tap large_metal_tap metal_set_down small_metal_drop metal_bounce metal_wobble metal_stack glass_tap glass_set_down small_glass_bounce ceramic_tap ceramic_set_down small_ceramic_drop large_ceramic_drop plastic_knock plastic_set_down plastic_drop small_plastic_bounce plastic_wobble stone_knock small_stone_drop large_stone_drop stone_bounce cardboard_tap cardboard_set_down cardboard_drop "
+priv const F7_DESK: str = " pen_click stapler desk_bell coin_spin keys_jingle billiard_balls keyboard_typing mouse_click book_close hole_punch scissors_snip rubber_stamp clipboard_clip desk_clock kitchen_timer alarm_clock_bell hand_bell metronome coin_drop coins_pile keys_drop marbles bottles_clink glasses_toast cutlery_clatter pot_lid teaspoon_tap ice_glass pencil_tap cork_pop lighter_lid "
+
+priv const F7_RAIN:str = " drizzle rain_on_window rain_on_tin_roof rain_on_tent rain_on_umbrella downpour rain_on_leaves rain_on_puddles rain_on_car gutter_drip hail rain_indoors hail_burst "
+priv const F7_WIND:str = " breeze_grass wind_in_pines wind_in_leaves howling_wind blizzard sandstorm gale wind_whistle wind_gust "
+priv const F7_FIRE:str = " fireplace bonfire torch embers wildfire fire_ignite fire_douse log_collapse "
+
+priv const F7_WATER:str = " river rapids waterfall trickle fountain dripping_tap bubbling_mud lake_lapping calm_sea rocky_shore stormy_sea boat_lapping underwater splash big_splash pebble_plop puddle_splash wave_crash water_drop bubbles_rising paddle_stroke "
+
+priv const F7_VEHICLES:str = " car_idle motorbike_idle lawn_mower car_interior propeller_drone helicopter boat_motor airplane_cabin quadcopter tracked_vehicle car_start car_pass motorbike_rev jet_flyby engine_shutdown air_brake "
+
+priv const F7_FORGE:str = " forge_impact forge_pickup forge_ui_click forge_footstep "
+
+priv fn f7_groups() -> [str;12] {
+    [F7_HOUSE,F7_EVENTS,F7_FIELD,F7_CREATURES,F7_PROPS,F7_DESK,F7_RAIN,F7_WIND,F7_FIRE,F7_WATER,F7_VEHICLES,F7_FORGE]
+}
+
+pub fn foley7_names() -> Vec<str> {
+    let names = Vec.new<str>()
+    for group in f7_groups() {
+        for label in group.split(" ") {
+            if label.len() > 0 { names.push("foley.$label") }
+        }
+    }
+    names
+}
+
+priv fn f7_group(key:str) -> u64 {
+    if key.len() <= 6 || key.len() > 48 || !key.starts_with("foley.") { return 0 }
+    for ch in key[6..key.len()].chars() {
+        if ch != '_' && (ch < 'a' || ch > 'z') { return 0 }
+    }
+    let word = " ${key[6..key.len()]} "
+    let groups = f7_groups()
+    for i in 0..groups.len() { if groups[i].contains(word) { return i+1 } }
+    0
+}
+
+pub fn foley7_valid(key:str) -> bool { f7_group(key) != 0 }
+
+pub fn foley7_source(key:str)->str {
+    match f7_group(key) {
+        2|3=>"sfxwright"
+        12=>"SFX Forge"
+        0=>""
+        _=>"FoleyKit"
+    }
+}
+
+priv struct F7 {
+    data: Vec<f32>
+    first:u64
+    end:u64
+    total:u64
+    seed:u64
+    bright:f64
+    force:f64
+    pitch:f64
+    mass:f64
+    grit:f64
+    wet:f64
+    speed:f64
+    surface:u64
+    event:u64 = 0
+}
+
+pub fn foley7_render(key:str,c:Cue,start:u64,span:u64) -> Option<audio.Buffer> {
+    let category = f7_group(key)
+    if category == 0 || c.length < 128 || c.length > MAX_LENGTH || start > 1000000000000 { return .None }
+    let total = if span == 0 { start+c.length } else { span }
+    if total < start+c.length || total > 1000000000000 || !c.pan.is_finite() || c.pan.abs() > 1.0 { return .None }
+    for v in [c.color,c.force,c.pitch,c.scale,c.roughness,c.wetness,c.evolution] {
+        if !v.is_finite() || v < 0.0 || v > 1.0 { return .None }
+    }
+    let prop = category == 1 || category == 5 || category == 6
+    let history = if prop { std.num.min(7490u64,start) } else { 0u64 }
+    let p = F7 { first:start-history,end:start+c.length,total,seed:c.seed,
+        data:Vec.filled<f32>(2*(c.length+history),0.0),bright:c.color,force:c.force,
+        pitch:std.f64.pow(2.0,1.5*(c.pitch-0.5)-0.82*(c.scale-0.5)),
+        mass:c.scale,grit:c.roughness,wet:c.wetness,speed:1.0+c.evolution*1.1,surface:c.surface }
+    let id = key[6..key.len()]
+    match category {
+        1 => f7_house(mut p,id)
+        2 => f7_events(mut p,id)
+        4 => f7_creature(mut p,id)
+        5 => f7_prop(mut p,id)
+        6 => f7_desk(mut p,id)
+        12 => f7_forge(mut p,id)
+        _ => f7_field(mut p,id,category)
+    }
+    let continuous = category == 3 || (category >= 7 && category <= 11)
+    let attack = if continuous && id != "ir" { 430.0 } else { 18.0 }
+    let release = std.num.min(0.23*total.to_f64(),if continuous { 2900.0 } else { 880.0 })
+    let scale = (0.18+0.90*p.force)*(1.0-0.17*p.wet)
+    if prop { f7_near(mut p,category == 1) }
+    let frames = if history == 0 { p.data } else { p.data.slice(2*history,2*(history+c.length)) }
+    for i in 0..c.length {
+        let t = i+start
+        let g = scale*world_curve(t.to_f64()/attack)*world_curve((total-1-t).to_f64()/release)
+        for k in 0..2 {
+            let x = frames[2*i+k].to_f64()*g
+            frames[2*i+k] = (x/std.f64.sqrt(1.0+x*x)).to_f32()
+        }
+    }
+    cinema.position(mut frames[0..(2*c.length)],c.pan,1.0)
+    .Some(audio.Buffer { sample_rate:48000,samples:move frames })
+}
+
+priv fn f7_sec(t:f64) -> u64 { (48000.0*t+0.5).to_u64() }
+priv fn f7_sq(t:f64) -> f64 { t*t }
+priv fn f7_pole(hz:f64) -> f64 { 1.0-std.f64.exp(-TAU*std.num.min(hz,21000.0)/48000.0) }
+
+/// Constant-peak bandpass using the difference of the two zeros at ±1.
+@derive(Copy)
+priv struct F7Band {
+    a:f64=0.0
+    b:f64=0.0
+    c:f64=0.0
+    x:f64=0.0
+    y:f64=0.0
+    past:f64=0.0
+    old:f64=0.0
+}
+
+priv fn f7_tune(mut r:F7Band,hz:f64,q:f64) {
+    let w = std.num.clamp(hz,25.0,19500.0)*TAU/48000.0
+    let alpha = std.f64.sin(w)/(2.0*q)
+    r.a = 2.0*std.f64.cos(w)/(1.0+alpha)
+    r.b = (1.0-alpha)/(1.0+alpha)
+    r.c = alpha/(1.0+alpha)
+}
+
+priv fn f7_band(mut r:F7Band,v:f64) -> f64 {
+    let s = r.c*(v-r.old)+r.a*r.x-r.b*r.y
+    r.y = r.x
+    r.x = s
+    r.old = r.past
+    r.past = v
+    s
+}

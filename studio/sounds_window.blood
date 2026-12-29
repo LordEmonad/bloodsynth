@@ -1,0 +1,364 @@
+namespace studio
+
+priv fn sounds_choose(mut b: Sounds,fields: [Id;4],index: u64) needs { Kit,std.sys.Fs } {
+    if b.models {model7_choose(mut b,index);return}
+    b.selected = b.db.entries.len()
+    b.origin = ""
+    b.d.pcm = []
+    b.d.trace = []
+    b.d.cursor = 0
+    for i in 2..4 { Kit.set_text(fields[i],text_id("")) }
+    if index >= b.hits.len() { b.page = 0; return }
+    b.page = index/9
+    let i = b.hits[index]
+    let bytes = sounds_read(b.db,i) ?? { b.d.message = "Missing or changed WAV. The library still has its original fingerprint."; return }
+    let raw = audio.decode_wav(bytes.view_of()) ?? { b.d.message = "Cannot decode this file."; return }
+    b.selected = i
+    b.origin = sounds_origin(b.db,i)
+    let e = b.db.entries[i]
+    Kit.set_text(fields[2],text_id(e.collection))
+    Kit.set_text(fields[3],text_id(e.tags))
+    b.d.pcm = move raw.samples
+    dna_trace(mut b.d)
+    b.d.pending = b.d.playing
+}
+
+priv fn sounds_search(mut b: Sounds,fields: [Id;4]) needs { Kit,std.sys.Fs } {
+    let q = native_text(Kit.get_text(fields[0]))
+    if !sounds_text(q,128) { Kit.set_text(fields[0],text_id(b.query)); return }
+    b.query = q
+    if b.models {
+        b.hits=model7_find(b.bank,b.query,model7_group(b.section))
+        model7_choose(mut b,0)
+        return
+    }
+    b.hits = sounds_find(b.db,b.query,b.starred,b.near,b.history)
+    sounds_choose(mut b,fields,0)
+}
+
+priv fn sounds_capture(mut b: Sounds,s: Studio,w: Workspace,src: Option<session.Source>,title: str,file: bool) -> bool
+    needs { Kit,std.sys.Fs }
+{
+    if !sounds_text(title,96) { return false }
+    let name = title.trim()
+    if file {
+        let wav = source_pick() ?? return false
+        let pcm = lab_input(wav) ?? return false
+        if name.is_empty() { name = "Import ${b.db.next}" }
+        return sounds_add(mut b.db,name,pcm.view_of(),.None)
+    }
+    if b.input == 2 {
+        let p = if w.desks.forge is .Some(f) { forge_current(f) } else { forge_preset(0) ?? return false }
+        if name.is_empty() { name = forge_name(p.slot) }
+        return sounds_patch(mut b.db,p,name)
+    }
+    if b.input == 6 {
+        let .Some(c) = w.desks.session_cues else { return false }
+        let pcm = timeline_render(c,.Some(c.selected)) ?? return false
+        if name.is_empty() { name = sounds_short(c.sheet.cues[c.selected].id,90) }
+        return sounds_add(mut b.db,name,pcm.view_of(),.None)
+    }
+    if b.input == 7 {
+        let .Some(f) = w.finish else { return false }
+        let raw = finish_source(s,w,src,f.input) ?? return false
+        let pcm = finish_render(raw.view_of(),f) ?? return false
+        if name.is_empty() { name = "Finish" }
+        return sounds_add(mut b.db,name,pcm.view_of(),.None)
+    }
+    let pcm = finish_source(s,w,src,b.input) ?? return false
+    let defaults = ["Gesture","Rack","Forge","Sound DNA","Timeline","Source"]
+    if name.is_empty() { name = defaults[b.input].clone() }
+    sounds_add(mut b.db,name,pcm.view_of(),.None)
+}
+
+priv fn sounds_action(mut b: Sounds,fields: [Id;4],id: u64,s: Studio,mut w: Workspace,mut src: Option<session.Source>)
+    needs { Kit,std.sys.Fs }
+{
+    b.d.message = ""
+    if id==26 {
+        if !b.models {
+            b.file_query=b.query.clone()
+            b.file_index=b.selected
+            if b.bank.is_empty() {b.bank=model7_list()}
+        }
+        b.models=!b.models
+        Kit.set_text(fields[0],text_id(if b.models {""} else {b.file_query.clone()}))
+        Kit.placeholder(fields[0],text_id(if b.models {"Find a model   ⌘F"} else {"Search words or tags   ⌘F"}))
+        Kit.accessible_label(fields[0],text_id(if b.models {"Find a sound model"} else {"Search words or tags"}))
+        Kit.accessible_help(fields[0],text_id(if b.models {"Return leaves search. V tries another take. R resets."} else {"Return leaves search. Save labels applies collection and tags."}))
+        sounds_search(mut b,fields)
+        if !b.models {
+            for k in 0..b.hits.len() {
+                if b.hits[k]==b.file_index { sounds_choose(mut b,fields,k);break }
+            }
+        }
+        return
+    }
+    if b.models && id<30 && id!=16 && id!=17 {model7_action(mut b,fields,id,mut w);return}
+    if id == 10 { b.input = (b.input+1)%8; return }
+    if id == 9 || id == 11 {
+        let prior = b.db.next
+        if !sounds_capture(mut b,s,w,src,native_text(Kit.get_text(fields[1])),id==9) {
+            b.d.message = "No capture. Check the source, title and library folder. Imported WAVs can be up to 60 seconds."
+            return
+        }
+        if prior == b.db.next { b.d.message = "This version is already in your library."; return }
+        b.starred = false
+        b.near = .None
+        b.history = false
+        Kit.set_text(fields[0],text_id(""))
+        sounds_search(mut b,fields)
+        b.d.message = "Saved locally. Capture again with the same title to keep another version."
+        return
+    }
+    let i = b.selected
+    if id >= 6 && id <= 8 {
+        if id == 8 { b.starred = !b.starred }
+        if id == 7 { b.history = !b.history }
+        if id == 6 {
+            if b.near.is_some() { b.near = .None }
+            else if i < b.db.entries.len() { b.near = .Some(i); Kit.set_text(fields[0],text_id("")) }
+        }
+        sounds_search(mut b,fields)
+        if b.near is .Some(ref) { b.d.message = "Nearest matches to ${sounds_short(b.db.entries[ref].title,40)}. Click Similar again to clear." }
+        return
+    }
+    if id == 15 {
+        if (try std.sys.Fs.make_dir_all(b.db.root)).is_err() ||
+            !Kit.show_bounces(Kit.workspace(Kit.workspace_class()),Kit.location_url(Kit.url_class(),text_id(b.db.root))) {
+            b.d.message = "Cannot open the library in Finder."
+        }
+        return
+    }
+    if id == 16 || id == 17 || id == 40 || id == 41 {
+        if b.hits.is_empty() { return }
+        let n = b.hits.len()
+        let pages = (n+8)/9
+        let current = 0u64
+        for j in 0..n { if b.hits[j] == i { current = j; break } }
+        let next = match id {
+            16 => ((b.page+pages-1)%pages)*9, 17 => ((b.page+1)%pages)*9,
+            40 => (current+n-1)%n, _ => (current+1)%n
+        }
+        sounds_choose(mut b,fields,next)
+        return
+    }
+    if id >= 30 && id <= 38 {
+        let k = b.page*9+id-30
+        if k < b.hits.len() { sounds_choose(mut b,fields,k) }
+        return
+    }
+    if i >= b.db.entries.len() { return }
+    if id == 18 {
+        let take = sounds_replay(b.db,i) ?? { b.d.message = "Replay needs a Forge patch or intact recipe and its original WAV."; return }
+        if take.pcm != b.d.pcm { b.d.message = "Replay did not match this version. Your original WAV is unchanged."; return }
+        b.d.message = "Verified every sample against v${b.db.entries[i].revision}. Space plays the verified sound."
+        return
+    }
+    if id == 24 {
+        if b.pinned.is_some() { b.pinned = .None; b.d.message = "Recipe unpinned."; return }
+        let r = sounds_recipe(b.db,i) ?? { b.d.message = "Recipe is unreadable."; return }
+        if r.steps.is_empty() { b.d.message = "Use Vary first, then pin that version’s edits."; return }
+        b.pinned = .Some(i)
+        b.d.message = "Pinned ${r.steps.len()} edits from ${sounds_short(b.db.entries[i].title,38)}. Choose a similar source and Apply recipe."
+        return
+    }
+    if id == 19 || id == 25 {
+        if id==25 && b.pinned.is_none() { b.d.message = "Pin a variation before applying its edits."; return }
+        let from = if id==25 { b.pinned } else { Option<u64>.None }
+        let seed = b.db.next
+        if !sounds_branch(mut b.db,i,seed,0.30,from) {
+            b.d.message = "No version saved. Check the source type, files, 16-step limit and duplicate sounds."
+            return
+        }
+        b.near = .None
+        b.history = true
+        Kit.set_text(fields[0],text_id(""))
+        sounds_search(mut b,fields)
+        b.d.message = "Saved a new version. Select an earlier version to compare or branch again."
+        return
+    }
+    if id == 5 || id == 12 {
+        let e = SoundEntry { title: b.db.entries[i].title.clone(), tags: native_text(Kit.get_text(fields[3])),
+            collection: native_text(Kit.get_text(fields[2])), favorite: b.db.entries[i].favorite != (id==5) }
+        if !sounds_log(mut b.db,move e) { b.d.message = "Could not save labels. Limit collection to 64 bytes and tags to 192. Reopen if changed elsewhere."; return }
+        b.d.message = "Labels saved across all versions."
+        b.hits = sounds_find(b.db,b.query,b.starred,b.near,b.history)
+        if !b.hits.contains(i) { sounds_choose(mut b,fields,0) }
+    } else if id == 4 {
+        let bytes = sounds_read(b.db,i) ?? { b.d.message = "File changed."; return }
+        b.d.message = match save_wav("Library ${i+1}.wav",bytes.view_of()) { 1 => "Saved WAV.", 2 => "Could not save WAV.", _ => "Cancelled." }
+    } else if id == 13 {
+        let .Some(p) = b.db.entries[i].patch else {
+            let bytes = sounds_read(b.db,i) ?? { b.d.message = "File changed."; return }
+            let next = session.Source.take(move bytes) ?? { b.d.message = "Cannot use this WAV in Source."; return }
+            if src.is_some() && !confirm_loss("Replace the current Source and its Shape edits with this version?", "Load Source") { return }
+            src = .Some(move next)
+            w.source = ShapeMemory {}
+            w.effect = 0
+            w.edge = 1
+            b.d.message = "Loaded this version into Source. Press Back then I to edit."
+            return
+        }
+        let f = std.mem.replace(mut w.desks.forge,Option<Forge>.None) ?? forge_model()
+        forge_load(mut f,p.clone())
+        w.desks.forge = .Some(move f)
+        b.d.message = "Loaded this version into Forge. Press Back then ⌘7 to edit."
+    } else if id == 14 {
+        let (pid,n) = std.sys.Fs.temp_seed("takes")
+        let dest = "${b.db.root}/Variations $pid-$n"
+        if !sounds_batch(b.db,i,dest,4) { b.d.message = "Batch failed. Choose a non-silent sound up to 60 seconds."; return }
+        b.d.message = "Four new variations saved with editable settings and measurements."
+        let _ = Kit.show_bounces(Kit.workspace(Kit.workspace_class()),Kit.location_url(Kit.url_class(),text_id(dest)))
+    }
+}
+
+priv fn sounds_window(app: Id,win: Id,mut s: Studio,mut w: Workspace,mut src: Option<session.Source>,mut nav: DeskNav) -> bool
+    needs { Kit,std.sys.Fs,device.Output }
+{
+    let .Some(home) = Kit.path_of(Kit.home_dir(Kit.files(Kit.files_class()))) else { s.notice = "Cannot find the Music folder."; return true }
+    let root = std.path.join(native_text(home),"Music/Bloodsynth/Library")
+    let db = sounds_open(root) ?? { s.notice = "Cannot read Library. Files preserved."; return true }
+    let b = Sounds { db: move db }
+    let view = Kit.content(win)
+    let panel = export_plane(view,"Sound library. Command F searches. Up and Down select. Space plays. L loops. Escape returns.")
+    defer Kit.detach(panel)
+    let fields = [name_field(view),name_field(view),name_field(view),name_field(view)]
+    defer { for i in 0..4 { Kit.detach(fields[i]) } }
+    let labels = ["Search words or tags   ⌘F","Title for import or capture   ·   optional","Collection","Tags or description"]
+    for i in 0..4 {
+        Kit.accessible_label(fields[i],text_id(labels[i]))
+        Kit.accessible_help(fields[i],text_id("Press Return to leave this field. Save labels applies collection and tags."))
+        Kit.placeholder(fields[i],text_id(labels[i]))
+    }
+    Kit.set_text(fields[0],text_id(nav.library_search))
+    sounds_search(mut b,fields)
+    for k in 0..b.hits.len() {
+        if b.hits[k] == nav.library_index { sounds_choose(mut b,fields,k); break }
+    }
+    let clock = Kit.process(Kit.process_class())
+    let mode = text_id("kCFRunLoopDefaultMode")
+    let watch = DeckWatch {}
+    let deck = device.Transport.new()
+    b.d.looped = nav.library_cycle
+    b.d.playing = desk_resume(mut nav,mut deck,25)
+    if b.d.playing && b.selected != nav.library_index { deck.close(); b.d.playing = false }
+    defer {
+        nav.library_cycle = b.d.looped
+        nav.library_index = if b.models {b.file_index} else {b.selected}
+        nav.library_search = if b.models {b.file_query.clone()} else {b.query.clone()}
+        if b.models {deck.close()}
+        desk_park(mut nav,mut deck,25)
+    }
+    let width = -1.0
+    let height = -1.0
+    let dirty = true
+    while Kit.visible(win) || Kit.minimized(win) {
+        let pool = Kit.pool()
+        defer Kit.drain(pool)
+        let l = geometry(win,false)
+        let active = Kit.key_window(win)
+        desk_tick(mut nav,win,active,Kit.uptime(clock))
+        if width != l.w || height != l.h || !active { b.d.held = 0 }
+        if b.d.playing && (!active || b.d.pcm.is_empty()) {
+            deck.close()
+            b.d.playing = false
+            b.d.pending = false
+            dirty = true
+        }
+        if b.d.playing && b.d.pending && !deck.pending() {
+            watch = DeckWatch {}
+            b.d.pending = false
+            if !dna_submit(b.d,mut deck) { deck.close(); b.d.playing = false; b.d.message = "Preview unavailable." }
+            dirty = true
+        }
+        if b.d.playing {
+            let pos = deck.progress()
+            b.d.cursor = if deck.pending() || b.d.pending { 0u64 } else { pos.position }
+            if !b.d.pending && !deck.pending() && deck_done(mut watch,pos,Kit.uptime(clock)) {
+                deck.close()
+                b.d.playing = false
+                if pos.error != 0 { b.d.message = "Audio device stopped." }
+            }
+            dirty = true
+        }
+        if dirty || width != l.w || height != l.h {
+            sounds_paint(panel,l,b)
+            for i in 0..4 {
+                let r = sounds_box(l,20+i)
+                Kit.frame(fields[i],row(r.x+8.0,r.y+6.0,r.w-16.0,20.0))
+                Kit.hidden(fields[i],b.models && i>0)
+            }
+            Kit.update(app)
+            width = l.w
+            height = l.h
+            dirty = false
+        }
+        let delay = if b.d.playing { 0.032 } else { 0.11 }
+        let .Some(e) = Kit.next(app,std.u64.MAX,Kit.after(Kit.date_class(),delay),mode,true) else { continue }
+        let typ = Kit.event_type(e)
+        let cmd = Kit.modifiers(e)&0x100000 != 0
+        if typ == 10 && cmd && (Kit.key(e)==13 || Kit.key(e)==12) { return false }
+        if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app,e); continue }
+        let handled = false
+        for i in 0..4 {
+            let field = fields[i]
+            if Kit.editor(field) is .Some(editor) {
+                if typ == 1 && !inside(sounds_box(l,20+i),Kit.location(e).x,Kit.location(e).y) {
+                    let _ = Kit.responder(win,.None)
+                } else {
+                    handled = true
+                    if typ == 10 {
+                        let key = Kit.key(e)
+                        if (key==36 || key==76 || key==53) && !Kit.marked(editor) { let _ = Kit.responder(win,.None) }
+                        else if !cmd || !room_shortcut(field,win,key) { Kit.dispatch(app,e) }
+                    } else { Kit.dispatch(app,e) }
+                }
+                if i==0 && b.query != native_text(Kit.get_text(field)) { sounds_search(mut b,fields); dirty = true }
+                break
+            }
+        }
+        if handled { continue }
+        if desk_event(mut nav,win,e,b.d.held) { if nav.next != 0 { return true }; continue }
+        let id = 0u64
+        if typ == 10 {
+            if !active { continue }
+            if cmd {
+                if Kit.key(e)==3 { Kit.select_text(fields[0],win) }
+                continue
+            }
+            id = match Kit.key(e) { 53 => 1, 49 => 2, 37 => 3, 126 => 40, 125 => 41, 9 => if b.models {6} else {19}, 15 => if b.models {9} else {18}, _ => 0 }
+            if Kit.repeat_key(e) && id < 40 { continue }
+        } else if typ==1 || typ==2 || typ==5 || typ==6 {
+            let hit = sounds_hit(l,Kit.location(e))
+            if b.models && inside(field_button(l),Kit.location(e).x,Kit.location(e).y) {hit=27}
+            if export_event(panel,e,typ,hit,b.d.held,4) is .Some(first) {
+                b.d.held = 0
+                let bytes=if b.models {model7_wave(b)} else {sounds_read(b.db,b.selected)}
+                b.d.message = drag_print(panel,first,"Library",move bytes)
+                dirty = true
+                continue
+            }
+            if hit != b.d.hover { b.d.hover = hit; dirty = true }
+            if typ==1 {
+                if hit >= 20 && hit <= 23 && (!b.models || hit==20) { Kit.select_text(fields[hit-20],win); continue }
+                b.d.held = hit
+                if hit==0 { Kit.dispatch(app,e) }
+            }
+            if typ==2 {
+                if hit==b.d.held { id = hit }
+                b.d.held = 0
+            }
+        } else { Kit.dispatch(app,e) }
+        if id==0 { continue }
+        if id==1 { return true }
+        if id==26 && b.d.playing {deck.close();b.d.playing=false;b.d.pending=false}
+        dirty = true
+        if id==2 {
+            if b.d.playing { deck.close(); b.d.playing = false; b.d.pending = false }
+            else if !b.d.pcm.is_empty() { desk_stop(mut nav); b.d.playing = true; b.d.pending = true }
+        } else if id==3 { b.d.looped = !b.d.looped; deck.repeat(b.d.looped) }
+        else { sounds_action(mut b,fields,id,s,mut w,mut src) }
+    }
+    false
+}

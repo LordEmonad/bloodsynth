@@ -1,0 +1,176 @@
+/// Adapted from Glorb, Copyright (c) 2026 Matteo Bassi (bassimat), MIT.
+/// Source and changes in docs/Glorb-070.md. Each entry is an individual
+/// effect with an independent seed and a bounded offline render window.
+namespace sound
+
+priv fn glorb7_table()->[str;58] {
+    ["glorb.underwater.sonar","glorb.underwater.bubble","glorb.underwater.bubble-stream","glorb.underwater.hydrophone","glorb.underwater.creak",
+     "glorb.insects.cricket","glorb.insects.cicada","glorb.insects.grasshopper","glorb.insects.water-bug",
+     "glorb.weather.gust","glorb.weather.thunder","glorb.weather.raindrop","glorb.weather.hail","glorb.weather.lightning",
+     "glorb.glass.ping","glorb.glass.shards","glorb.glass.rim","glorb.clockwork.tick","glorb.clockwork.ratchet","glorb.clockwork.spring",
+     "glorb.electricity.arc","glorb.electricity.hum","glorb.electricity.relay","glorb.electricity.charge",
+     "glorb.cave.drip","glorb.cave.stone","glorb.cave.rumble","glorb.cave.wind",
+     "glorb.birds.peep","glorb.birds.double-peep","glorb.birds.whistle","glorb.birds.trill","glorb.birds.warble",
+     "glorb.creature.chirp","glorb.creature.growl","glorb.creature.call","glorb.creature.breath",
+     "glorb.cat.meow","glorb.cat.mewl","glorb.cat.call","glorb.cat.trill","glorb.cat.purr","glorb.cat.hiss",
+     "glorb.foley.knock","glorb.foley.step","glorb.foley.cloth","glorb.foley.paper","glorb.foley.impact",
+     "glorb.haptic.tap","glorb.haptic.click","glorb.haptic.buzz","glorb.haptic.thud","glorb.haptic.rumble",
+     "glorb.pinball.flipper","glorb.pinball.bumper","glorb.pinball.ball-roll","glorb.lofi.vinyl","glorb.lofi.line-buzz"]
+}
+
+pub fn glorb7_names()->Vec<str> {
+    let keys=Vec.new<str>()
+    for key in glorb7_table() {keys.push(key.clone())}
+    keys
+}
+
+priv fn glorb7_id(key:str)->Option<u64> {
+    if !key.starts_with("glorb.") {return .None}
+    let keys=glorb7_table()
+    for i in 0..58 {if keys[i]==key {return .Some(i)}}
+    .None
+}
+
+pub fn glorb7_valid(key:str)->bool {glorb7_id(key).is_some()}
+
+priv fn glorb7_ms(i:u64)->u64 {
+    [1040u64,55,370,850,485,185,575,165,65,835,2050,90,250,54,1420,270,1440,69,462,565,235,825,130,430,
+     1750,2010,1825,1450,184,425,510,540,1150,350,850,2040,740,990,515,1540,550,1650,890,
+     86,174,234,207,148,40,30,421,135,228,72,430,335,390,331][i]
+}
+
+pub fn glorb7_frames(key:str)->u64 {
+    let i=glorb7_id(key) ?? return 0
+    glorb7_ms(i)*48
+}
+
+// Constant peak two-pole bandpass. Independent states for the source,
+// breath and formants allow narrow and broad responses to move separately.
+@derive(Copy)
+priv struct GlorbBand {
+    a:f64
+    b:f64
+    g:f64
+    x:f64=0.0
+    y:f64=0.0
+}
+
+priv fn glorb7_band(lo:f64,hi:f64,tint:f64)->GlorbBand {
+    let fc=std.num.clamp(std.f64.sqrt(lo*hi)*tint,25.0,18900.0)
+    let w=TAU*fc/48000.0
+    let alpha=0.5*w.sin()*(hi-lo)/std.f64.sqrt(lo*hi)
+    let r=1.0/(1.0+alpha)
+    GlorbBand {a:2.0*w.cos()*r,b:(1.0-alpha)*r,g:alpha*r}
+}
+
+priv fn glorb7_pass(mut f:GlorbBand,v:f64)->f64 {
+    let z=f.g*v+f.x
+    f.x=f.a*z+f.y
+    f.y= -f.g*v-f.b*z
+    z
+}
+
+priv fn glorb7_sat(x:f64)->f64 {x/std.f64.sqrt(1.0+x*x)}
+
+priv fn glorb7_tone(phase:f64,hz:f64,ratio:f64)->f64 {
+    if hz*ratio>21000.0 {return 0.0}
+    (phase*ratio).sin()
+}
+
+priv fn glorb7_shape(mut data:Vec<f32>,id:u64,seed:u64,pitch:f64,tint:f64) {
+    let rng=std.rand.seeded(seed)
+    let base=rng.range_f64(3800.0,5200.0)
+    let root=rng.range_f64(1800.0,2800.0)
+    let spacing=rng.range_f64(0.014,0.035)
+    let count=match id {
+        2|7|12|46=>100u64
+        5=>2+seed%4
+        15=>3+seed%6
+        18=>4+seed%8
+        29|39=>2
+        32=>3+seed%4
+        35=>2+seed%4
+        50=>3+seed%6
+        _=>1
+    }
+    let at=0.0f64
+    for j in 0..count {
+        let k=match id {2=>1u64,18=>17,29=>28,35=>33,39=>if j==0 {38u64} else {37},50=>48,_=>id}
+        let length=glorb7_duration(k,rng.range_f64(0.0,1.0))
+        let offset=(at*48000.0).to_u64()
+        if offset>=data.len() {break}
+        let hz=if k==5 {base} else if k==32 {root*[1.0f64,1.28,1.12,1.5][j%4]} else {0.0}
+        let amplitude=if id==18 {1.0-j.to_f64()/(1.4*count.to_f64())}
+            else if count>1 {rng.range_f64(0.52,1.0)} else {1.0f64}
+        let s=std.rand.splitmix_word(seed,j)
+        glorb7_event(mut data,k,offset,length,s,pitch,tint,hz,amplitude)
+        at+=match id {
+            2=>rng.range_f64(0.004,0.020)
+            5=>length+rng.range_f64(0.003,0.012)
+            7=>rng.range_f64(0.004,0.013)
+            12=>rng.range_f64(0.001,0.010)
+            15=>rng.range_f64(0.009,0.027)
+            18=>spacing
+            29|39=>length+rng.range_f64(0.025,0.070)
+            32=>length+rng.range_f64(0.018,0.055)
+            35=>length+rng.range_f64(0.025,0.09)*(1.0+0.12*j.to_f64())
+            46=>rng.range_f64(0.001,0.008)
+            50=>0.010+spacing
+            _=>length
+        }
+        if (id==2 || id==7 || id==12 || id==46) && at*48000.0>data.len().to_f64()*0.86 {break}
+    }
+    if id==22 {glorb7_event(mut data,17,0,0.044,seed,pitch,tint,0.0,0.58)}
+    if id==15 {glorb7_event(mut data,13,0,0.061,seed,pitch,tint,0.0,0.36)}
+    if id==0 || id==14 || id==24 || id==25 || id==54 {
+        let cavern=id==24 || id==25
+        let taps=if cavern {9u64} else if id==0 {8u64} else {3u64}
+        let dry=data.clone()
+        for j in 0..taps {
+            let t=(j.to_f64()+rng.range_f64(0.58,1.12))*(if cavern {0.093} else if id==0 {0.081} else {0.048f64})
+            let d=(48000.0*t).to_u64()
+            if d>=data.len() {break}
+            let gain=(0.36*(-t*(if cavern {2.9} else {4.3f64})).exp()).to_f32()
+            let last=0.0f32
+            for i in d..data.len() {
+                last=0.66*last+0.34*dry[i-d]
+                data[i]+=gain*last
+            }
+        }
+    }
+}
+
+pub fn glorb7_render(key:str,c:Cue,start:u64,span:u64)->Option<audio.Buffer> {
+    let id=glorb7_id(key) ?? return .None
+    if start>1000000000000 || c.length<128 || c.length>MAX_LENGTH || c.pan.abs()>1.0 || !c.pan.is_finite() {return .None}
+    for v in [c.force,c.pitch,c.color] {if !v.is_finite() || v<0.0 || v>1.0 {return .None}}
+    let total=if span==0 {start+c.length} else {span}
+    if total<start+c.length {return .None}
+    let n=glorb7_ms(id)*48
+    let pcm=Vec.filled<f32>(2*c.length,0.0)
+    if start>=n {return .Some(audio.Buffer {sample_rate:48000,samples:move pcm})}
+    let pitch=std.f64.pow(2.0,1.75*(c.pitch-0.5))
+    let tint=std.f64.pow(2.0,1.35*(c.color-0.73))
+    let mono=Vec.filled<f32>(n,0.0)
+    glorb7_shape(mut mono,id,c.seed,pitch,tint)
+    let peak=0.000001f64
+    let smooth=0.0f64
+    let alpha=1.0-(-TAU*std.num.min(19900.0,17800.0*tint*tint)/48000.0).exp()
+    for j in 0..n {
+        smooth+=alpha*(mono[j].to_f64()-smooth)
+        let x=smooth*world_curve(j.to_f64()/8.0)*world_curve((n-j-1).to_f64()/244.0)
+        peak=std.num.max(peak,x.abs())
+        mono[j]=x.to_f32()
+    }
+    let gain=(0.114+0.624*c.force)/peak
+    let delay=if id>=28 && id<=32 {19+c.seed%120} else {0u64}
+    let pan=if id==8 {0.30*modal7_random(c.seed,413)} else {0.0}
+    for j in start..std.num.min(n,start+c.length) {
+        let i=2*(j-start)
+        let envelope=world_curve((total-j-1).to_f64()/180.0)
+        pcm[i]=(mono[j].to_f64()*gain*envelope*(1.0-pan)).to_f32()
+        if j>=delay {pcm[i+1]=(mono[j-delay].to_f64()*gain*envelope*(1.0+pan)).to_f32()}
+    }
+    cinema.position(mut pcm[0..2*c.length],c.pan,1.0)
+    .Some(audio.Buffer {sample_rate:48000,samples:move pcm})
+}

@@ -1,0 +1,104 @@
+namespace studio
+
+priv fn model7_paint(panel:Id,l:Layout,b:Sounds) needs {Kit} {
+    let area=row(0.0,0.0,l.w,l.h)
+    let img=layer_at(area)
+    let c=context()
+    box(c,area,CANVAS)
+    let x=420.0
+    let w=l.w-x-24.0
+    box(c,row(405.0,66.0,1.0,l.h-145.0),EDGE)
+    editorial("Models",103.0,l.h-39.0,36.0)
+    let groups=["All sounds","Materials","Objects","Interactions","Generators","References"]
+    let labels=["Back",if b.d.playing {"Stop"} else {"▶ Play"},"Loop","⠿ WAV ↗","Fit WAV…","Next take","+ Cues",
+        "${groups[b.section]}  ›","Reset","Save sheet…","Blood code…","Pitch  +","Force  +","Color  +","Room  +","‹ Prev","Next ›",
+        "Pitch  −","Force  −","","","","","Color  −","Room  −","‹   My files"]
+    let ok=b.patch.is_some()
+    for id in 1..=26 {
+        if id>=20 && id<=23 {continue}
+        let r=sounds_box(l,id)
+        let on=id==3 && b.d.looped || id==8 && b.section>0
+        let hot=id==2 || id==7
+        let dim=!ok && (id==2 || id==4 || id==6 || id==7 || id>=9 && id<=15 || id>=18 && id<26)
+        tile(c,r,7.0,if on {WARM} else if hot && !dim {MINT} else if id==b.d.hover {0x38383f} else {EDGE})
+        words(labels[id-1],middle(r).x,middle(r).y,12.0,0.2,if dim {DIM} else if on || hot {CANVAS} else {PAPER},false,1)
+    }
+    let query=sounds_box(l,20)
+    tile(c,query,6.0,0x1c1c22)
+    outline(c,inset(query,0.5),5.5,0x404049,1.0)
+    for n in 0..9 {
+        let k=b.page*9+n
+        if k>=b.hits.len() {break}
+        let i=b.hits[k]
+        let item=b.bank[i]
+        let r=sounds_box(l,30+n)
+        let y=middle(r).y
+        if i==b.selected || b.d.hover==30+n {tile(c,r,7.0,if i==b.selected {0x1c3332} else {0x27272e})}
+        title(sounds_short(item.label,32),r.x+14.0,y+8.0,13.5,if i==b.selected {MINT} else {PAPER})
+        mono(sounds_short("${item.section}  /  ${item.family}",43),r.x+14.0,y-9.0,10.5,SUB,0)
+        if item.takes>1 {mono("×${item.takes}",r.x+r.w-11.0,y+8.0,11.0,SUB,2)}
+    }
+    let count=if b.hits.len()==1 {"1 sound"} else {"${b.hits.len()} sounds"}
+    mono("$count    ${b.page+1} / ${std.num.max(1u64,(b.hits.len()+8)/9)}",388.0,80.0,11.0,SUB,2)
+    let h=l.h-483.0
+    let mid=346.0+h*0.5
+    tile(c,row(x,346.0,w,h),9.0,0x19191e)
+    let desc="No matches. Clear the search or change the section."
+    let field=false
+    if b.patch is .Some(v) {
+        let item=b.bank[b.selected]
+        let frames=b.d.pcm.len()/2
+        let take=if item.takes>1 {"Take ${(v.seed-41)%item.takes+1}/${item.takes}"} else {"Seed ${v.seed}"}
+        title(sounds_short(item.label,30),x,l.h-98.0,19.0,PAPER)
+        mono("$take  ·  ${seconds_text(frames.to_f64()/48000.0)}",l.w-24.0,l.h-98.0,11.0,MINT,2)
+        let fit=item.key.starts_with("fit.")
+        let key=if fit {"Captured in Bloodsynth"} else {item.key.clone()}
+        mono(sounds_short("$key   /   ${item.family}",65),x,l.h-120.0,11.0,SUB,0)
+        let n=std.num.min(b.d.trace.len(),w.to_u64()/2)
+        for i in 0..n {
+            let a=0.0
+            for j in i*b.d.trace.len()/n..(i+1)*b.d.trace.len()/n {a=std.num.max(a,b.d.trace[j])}
+            let amp=1.0+a*(h*0.44)
+            box(c,row(x+i.to_f64()*w/n.to_f64(),mid-amp,1.5,amp*2.0),if b.d.playing && i*frames<n*b.d.cursor {PAPER} else {MINT})
+        }
+        desc=if fit || item.section=="materials" || item.section=="interactions" || item.section=="objects" {sound.modal7_report(item.key)}
+            else if item.takes>0 {"Rebuilt from recording ${(v.seed-41)%item.takes+1} of ${item.takes}   ·   Earshot"}
+            else if item.key.starts_with("chip.") {"Chip synthesis   ·   ${sound.plink7_chip_style(item.key,v.seed)}"}
+            else {"Procedural synthesis   ·   ${item.family}"}
+        if sound.field8_fit(v.sound) is .Some(f) {
+            field=true
+            let r=sounds_box(l,21)
+            r.w-=148.0
+            let neutral=field_reference(v)
+            let text=if !f.changed {"Director kept base"} else if neutral {"Try Director match"} else {"Return to base"}
+            tile(c,r,7.0,if !f.changed {0x202026} else if b.d.hover==21 {0x304644} else {0x1c3332})
+            title(text,x+13.0,144.0,13.0,if f.changed {MINT} else {SUB})
+            let matched=f.changed && v.seed==41 && v.pitch==0.5 && v.color==f.color && v.force==f.force &&
+                v.gain_db==f.gain_db && v.room==0.0 && v.obstruction==0.0 && v.scale==0.5 && v.roughness==0.5 && v.wetness==0.0
+            let measurement=if matched {"Matched SNR  ${short_number(f.matched_db)} dB"} else if neutral {"Base SNR  ${short_number(f.raw_db)} dB"} else {"Edited"}
+            if r.w>=300.0 {mono(measurement,r.x+r.w-12.0,144.0,11.0,SUB,2)}
+            desc="${item.family}   ·   ${item.source}"
+        }
+        let parent=review10_parent(v.sound)
+        if parent.starts_with("field.x.") {
+            desc="${item.family} · ${sound.field10_attribution(parent)}"
+        }
+        let values=[v.pitch,v.force,v.color,v.room]
+        let names=["Pitch","Force","Color","Room"]
+        for j in 0..4 {
+            let y=x+(w+8.0)/4.0*j.to_f64()
+            mono("${names[j]}  ${(values[j]*100.0).round().to_u64()}%",y,292.0,11.0,PAPER,0)
+            box(c,row(y,270.0,(w-24.0)/4.0,3.0),EDGE)
+            box(c,row(y,270.0,(w-24.0)/4.0*values[j],3.0),MINT)
+        }
+    } else {words("Find a model or analyze a WAV",x+w*0.5,mid,14.0,0.14,SUB,false,1)}
+    mono(sounds_short(desc,(w/6.9).to_u64()),x,324.0,11.0,SUB,0)
+    if !field {type_in("Find a recording from a local example.",x,147.0,13.0,SUB)}
+    let lookup=field_button(l)
+    tile(c,lookup,7.0,if b.d.hover==27 {0x38383f} else {EDGE})
+    words("Find by WAV…",middle(lookup).x,middle(lookup).y,12.0,0.2,PAPER,false,1)
+    type_in(if b.d.message.is_empty() {"⌘F   Search      ↑ ↓   Select      Space   Listen      L   Loop      V   Next take      R   Reset      Esc   Back"} else {b.d.message.clone()},24.0,31.0,13.0,SUB)
+    complete(img,panel,area)
+    let selected=if b.patch is .Some(v) {"${model7_label(v.sound)}. Seed ${v.seed}. Pitch ${short_number(v.pitch)}. Force ${short_number(v.force)}. Color ${short_number(v.color)}. Room ${short_number(v.room)}."} else {""}
+    Kit.accessible_value(panel,text_id("Models. $count. $selected $desc. Find by WAV searches local recordings. ${b.d.message}"))
+}

@@ -1,0 +1,242 @@
+namespace studio
+
+priv fn act_limit(mut c:SpotSound,n:u64) {
+    c.length = std.num.max(128u64,std.num.min(n,c.length))
+    c.fade_out = std.num.min(c.length/4,c.fade_out)
+    c.fade_in = std.num.min(c.length/6,c.fade_in)
+}
+
+// Attenuate or replace supporting layers when they contradict a verb.
+// The shared source is mandatory. A tail or a second break is optional.
+priv fn act_orchestrate(mut s:FoleySheet,f:str,action:str,w:str,k:u64,at:u64) {
+    let b = s.cues[0].clone()
+    let small = b.scale < 0.27
+    let i = 1u64
+    while i < s.cues.len() {
+        let c = s.cues[i].clone()
+        if c.id == "break" && action == "crack" || c.id == "chest" && (small || action == "howl") ||
+            c.id == "debris" && action == "crack" && k%2 == 0 {
+            if (try s.cues.remove(i)).is_err() { return }
+            continue
+        }
+        if c.id == "break" { s.cues[i].sound = "Shatter"; s.cues[i].gain_db -= 5.0 }
+        if c.sound == "Glass ring" {
+            if action == "crack" {
+                s.cues[i].sound = "Stress crack"
+                s.cues[i].surface = 3
+                s.cues[i].gain_db -= 11.0
+                act_limit(mut s.cues[i],8040)
+            } else { s.cues[i].gain_db -= 8.0 }
+        }
+        if c.id == "debris" && action == "crack" { s.cues[i].sound = "Friction"; s.cues[i].gain_db -= 8.0 }
+        if c.id == "chest" { s.cues[i].gain_db -= if action == "growl" { 8.0 } else { 5.0 } }
+        if c.id == "reply" {
+            act_performer(mut s.cues[i],action,w,0.4)
+            s.cues[i].pitch = brief_clip(s.cues[i].pitch+0.09)
+        }
+        if c.id == "coat" { s.cues[i].gain_db -= 5.0; act_limit(mut s.cues[i],18432) }
+        if c.id == "gust" && brief_has(w,"rain|raining|downpour|storm|rainfall|drizzle") {
+            s.cues[i].sound = if brief_has(w,"drizzle|light rain") { "Drizzle" } else { "Downpour" }
+            s.cues[i].gain_db -= 4.0
+        }
+        if c.sound == "Driving rain" && (action == "drizzle" || action == "strike") { s.cues[i].gain_db -= 7.0 }
+        if action == "open" && c.id == "lock" { s.cues[i].sound = "Friction"; s.cues[i].gain_db -= 6.0 }
+        i += 1
+    }
+    if f == "creature" && k%3 == 1 && (small || action == "howl") {
+        performance_add(mut s,b,"throat","Friction",at+1640,6930,-23.0,0.08,k)
+    }
+    if f == "creature" && brief_has(w,"wounded|injured|exhausted|hurt|limping") && at > 9600 {
+        performance_add(mut s,b,"strain-in","Vent",at/6,at/3,-22.0,-0.34,k)
+        performance_add(mut s,b,"stumble","Walk",at/2,at/3,-16.0,-0.22,k)
+    }
+    if f == "impact" && action == "crack" && k%3 == 2 {
+        performance_add(mut s,b,"fiber","Stress crack",at+4176,14400,-13.5,-0.22,k)
+    }
+}
+
+// Structural mutations work on whole events, not just the final gain.
+// Keep the request anchor and the explicitly named phases invariant.
+priv fn act_variant(mut s:FoleySheet,f:str,t:str,k:u64,at:u64) -> str {
+    if k < 6 { return "" }
+    let r = std.rand.seeded(std.rand.splitmix_word(s.cues[0].seed,k))
+    let b = s.cues[0].clone()
+    let choice = ((k/3-2)+k%3)%7
+    let gap = (2320.0+r.range_f64(0.0,8200.0)).to_u64()
+    let pan = r.range_f64(-0.8,0.8)
+    let start = at+gap
+    if choice == 0 || t == "minimal" {
+        if s.cues.len() > 1 { if (try s.cues.remove(1+k%(s.cues.len()-1))).is_err() { return "retain" } }
+        s.cues[0].evolution = r.range_f64(0.23,0.98)
+        return "Subtract a supporting layer and expose the source"
+    }
+    if choice == 1 {
+        let texture = match f {
+            "impact" => "Friction"
+            "machine" => "Key tick"
+            "steps" => "Fabric drag"
+            "weather" => "Window wind"
+            _ => "Vent"
+        }
+        let where_at = if at > gap*2 { at-gap*2 } else { start }
+        performance_add(mut s,b,"pickup",texture,where_at,gap,-20.0,pan,k)
+        return "Separate a small physical detail from the main attack"
+    }
+    if choice == 2 {
+        for i in 1..s.cues.len() {
+            let tick = (s.cues[i].at.samples() ?? continue).to_u64()
+            if tick > at && tick+gap+512 < s.frames {
+                s.cues[i].at.ticks = (tick+gap).to_i64()
+                s.cues[i].at.scale = 48000
+                act_limit(mut s.cues[i],s.frames-tick-gap)
+            }
+            s.cues[i].pan *= -0.71
+        }
+        return "Separate trailing gestures and move the return"
+    }
+    if choice == 3 {
+        for i in 1..s.cues.len() {
+            s.cues[i].obstruction = r.range_f64(0.16,0.63)
+            s.cues[i].distance_m = r.range_f64(2.0,8.0)
+            s.cues[i].room = r.range_f64(0.21,0.59)
+        }
+        return "Move supporting sounds into the background"
+    }
+    if choice == 4 {
+        let texture = match f {
+            "impact" => if b.surface == 1 || b.surface == 15 { "Wood knock" } else { "Tap" }
+            "machine" => "Latch"
+            "steps" => "Friction"
+            "weather" => "Gale rise"
+            _ => "Brush"
+        }
+        performance_add(mut s,b,"answer-near",texture,start,9216,-15.5,pan,k)
+        performance_add(mut s,b,"answer-far",texture,start+gap*2/3,6890,-23.0,-pan,k+1)
+        return "Let a pair of quieter contacts answer the main gesture"
+    }
+    if choice == 5 && at > 6200 {
+        for i in 1..s.cues.len() {
+            let tick = (s.cues[i].at.samples() ?? continue).to_u64()
+            if tick+4096 < at && tick+s.cues[i].length <= at+2048 { act_limit(mut s.cues[i],at-tick-3496) }
+        }
+        performance_add(mut s,b,"pull","Vent",0,at-4700,-19.0,pan,k)
+        return "Leave a breath of silence before the reveal"
+    }
+    for i in 1..s.cues.len() {
+        s.cues[i].gain_db -= 5.0
+        act_limit(mut s.cues[i],s.cues[i].length*3/5)
+    }
+    s.cues[0].force = brief_clip(b.force+r.range_f64(-0.22,0.04))
+    return "Shorten the release and focus on the main object"
+}
+
+priv fn performance_stage(mut s:FoleySheet,words:str,f:str,t:str,k:u64,actions:Vec<str>) -> Option<str> {
+    if actions.is_empty() || s.cues.is_empty() { return .None }
+    let at = (s.cues[0].at.samples() ?? return .None).to_u64()
+    if at >= s.frames || s.frames-at < 128 { return .None }
+    let clauses = act_segments(words)
+    if clauses.len() != actions.len() { return .None }
+    let first = " ${clauses[0]} "
+    act_performer(mut s.cues[0],actions[0],first,0.0)
+    if f == "steps" && t == "minimal" {
+        s.cues[0].force *= 0.84
+        s.cues[0].roughness *= 0.54
+        s.cues[0].wetness *= 0.78
+    }
+    if actions[0] == "strike" && t == "minimal" {
+        for i in 1..s.cues.len() {
+            if s.cues[i].id == "gust" { s.cues[i].gain_db += 6.0 }
+        }
+    }
+    act_orchestrate(mut s,f,actions[0],words,k,at)
+    let name = act_variant(mut s,f,t,k,at)
+    if actions.len() > 1 {
+        let span = (s.frames-at)/actions.len()
+        if span < 6000 { return .None }
+        let base = s.cues[0].clone()
+        let end = at+span*4/5
+        let i = 0u64
+        while i < s.cues.len() {
+            let x = (s.cues[i].at.samples() ?? return .None).to_u64()
+            if x+128 >= end && i != 0 { if (try s.cues.remove(i)).is_err() { return .None }; continue }
+            act_limit(mut s.cues[i],end-x)
+            i += 1
+        }
+        let effort = base.force*0.43
+        for j in 1..actions.len() {
+            let w = " ${clauses[j]} "
+            let now = at+j*span
+            let family = act_family(actions[j])
+            let voice = act_voice(actions[j])
+            let last = j+1 == actions.len()
+            let recovery = last && family == "creature" && span >= 18000
+            let n = if last && !recovery { span*19/20 } else { span*4/5 }
+            let p = base.clone()
+            if family != f { p.pitch = 0.47; p.force = 0.76; p.surface = brief_surface(w) ?? 0u64; p.wetness = 0.0 }
+            p.pitch = brief_clip(p.pitch+0.03*j.to_f64())
+            if family == "weather" {
+                // A downpour does not inherit the spent effort or the soft
+                // attack of a previous drizzle. Give lightning its own front.
+                effort = 0.0
+                p.force = if actions[j] == "gust" { 0.61 } else { 0.82 }
+                if actions[j] == "strike" { p.pitch = 0.32; p.wetness = 0.0; p.travel = 0.0 }
+            }
+            act_performer(mut p,actions[j],w,effort)
+            if brief_has(w,"attacks|attack|lunges|lunge|lunging") {
+                performance_add(mut s,p,"lunge-$j","Whoosh",now-span/6,span/5,-14.0,0.45,k)
+                performance_add(mut s,p,"landing-$j","Wood knock",now+span/5,span/4,-12.0,0.0,k)
+            }
+            performance_add(mut s,p,"phase-$j",voice,now,n,base.gain_db-1.5*effort,base.pan,k+j)
+            s.cues[s.cues.len()-1].travel = p.travel
+            if actions[j] == "strike" && span >= 12000 {
+                performance_add(mut s,p,"roll-$j","Rumble",now+span/7,span*4/5,base.gain_db-4.0,-0.18,k+j)
+            }
+            if recovery { performance_add(mut s,p,"recovery","Vent",now+n,span/6,-19.0,0.17,k) }
+            effort = brief_clip(effort+p.force*0.39)
+        }
+        performance_sustain(mut s,actions,span)
+    }
+    if !spot_valid(s) { return .None }
+    .Some(move name)
+}
+
+// Let the previous air mass fall away underneath the next one. A strike
+// rides over its weather bed. A change of gait keeps the last footfall.
+priv fn performance_sustain(mut s:FoleySheet,actions:Vec<str>,span:u64) {
+    let overlap = std.num.min(19200u64,span/3)
+    let i = 0u64
+    for c in mut s.cues {
+        if c.id != "contact" && !c.id.starts_with("phase-") { continue }
+        let x = (c.at.samples() ?? return).to_u64()
+        if act_family(actions[i]) == "weather" && actions[i] != "strike" {
+            if i+1 < actions.len() && act_family(actions[i+1]) == "weather" {
+                let keep = actions[i+1] == "strike"
+                c.length = std.num.min(s.frames-x,if keep { 2*span } else { span+overlap })
+                c.fade_out = overlap
+            }
+            if i > 0 && act_family(actions[i-1]) == "weather" { c.fade_in = std.num.min(c.length/3,overlap) }
+        }
+        if i+1 < actions.len() && act_family(actions[i]) == "steps" && act_family(actions[i+1]) == "steps" {
+            c.length = span
+        }
+        i += 1
+    }
+}
+
+// Place each gesture on one continuous crossing, even when a room
+// supplied the direction. A deliberate reversal keeps separate paths.
+priv fn performance_cross(mut s:FoleySheet,actions:Vec<str>) {
+    let amount = s.cues[0].travel
+    if amount == 0.0 { return }
+    for a in actions { if act_family(a) != "steps" { return } }
+    for c in s.cues { if c.id.starts_with("phase-") && c.travel*amount < 0.0 { return } }
+    let n = actions.len().to_f64()
+    let k = 0.0
+    for c in mut s.cues {
+        if c.id != "contact" && !c.id.starts_with("phase-") { continue }
+        c.pan = std.num.clamp(c.pan+amount*((2.0*k+1.0)/n-1.0),-1.0,1.0)
+        c.travel = 0.70*amount/n
+        k += 1.0
+    }
+    environment_follow(mut s)
+}

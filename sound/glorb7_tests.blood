@@ -1,0 +1,40 @@
+namespace sound
+
+test "Glorb individual effects remain finite and deterministic across arbitrary pages" {
+    let keys=glorb7_names()
+    assert keys.len()==58
+    let seen=Set.new<str>()
+    for key in keys {
+        assert seen.insert(key.clone()) && glorb7_valid(key)
+        let n=glorb7_frames(key)
+        assert n>=128 && n<=100000
+        let c=Cue {sound:key.clone(),length:n}
+        let .Some(w)=glorb7_render(key,c,0,0) else {assert false;return}
+        assert w.frames()==n && w.sample_rate==48000 && w.all_finite()
+        let peak=0.0f64
+        for x in w.samples {peak=std.num.max(peak,x.to_f64().abs())}
+        assert peak>0.01 && peak<1.01
+        let at=n/7+3
+        c.length=193
+        let .Some(part)=glorb7_render(key,c,at,n) else {assert false;return}
+        for i in 0..386 {assert part.samples[i].to_bits()==w.samples[at*2+i].to_bits()}
+        c.seed=std.u64.MAX
+        c.pitch=1.0
+        c.force=1.0
+        c.color=0.0
+        c.pan=1.0
+        let .Some(v)=glorb7_render(key,c,0,n) else {assert false;return}
+        assert v.all_finite()
+        for i in 0..193 {assert v.samples[i*2]==0.0}
+    }
+}
+
+test "Glorb refuses invalid key, malformed cue or out-of-bounds span" {
+    let c=Cue {sound:"glorb.underwater.bubble",length:300}
+    assert glorb7_frames("glorb.nonexistent")==0 && !glorb7_valid("glorb.")
+    assert glorb7_render("glorb.zz",c,0,0).is_none()
+    assert glorb7_render(c.sound,c,1,300).is_none()
+    assert glorb7_render(c.sound,c,std.u64.MAX,0).is_none()
+    c.pitch=1.001
+    assert glorb7_render(c.sound,c,0,0).is_none()
+}

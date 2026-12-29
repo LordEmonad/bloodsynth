@@ -1,0 +1,158 @@
+/// A studio checkpoint is written when a modal editor returns. Protect
+/// intermediate work here too. Only relative, content-addressed sibling
+/// WAVs are accepted on recovery. No machine paths are stored in the JSON.
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TimelineJournal {
+    format: str
+    current: ProjectCues
+    undo: Vec<ProjectCues> = []
+    redo: Vec<ProjectCues> = []
+}
+
+priv struct TimelineFiles {
+    root: str
+    prior: Map<str,RecoveryLink> = Map.new()
+    kept: Map<str,RecoveryLink> = Map.new()
+    names: Map<str,str> = Map.new()
+    bytes: u64 = 0
+}
+
+priv struct TimelineRecovery {
+    copies: Map<str,RecoveryLink> = Map.new()
+    dir: str = ""
+    serial: u64 = 0
+    revision: u64 = 0
+    saved: u64 = 0
+    due: f64 = 0.0
+}
+
+priv fn timeline_media(mut files: TimelineFiles, root: str, name: str, write: bool, sample: bool) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() { return .Some("") }
+    if !valid_title(name) || name.starts_with(".") || name.contains("\\") || root.is_empty() { return .None }
+    let path = std.path.join(root,name)
+    if files.names.get_view(path) is .Some(prior) {
+        if !sample && timeline_recording(root,name).is_some() { return .None }
+        return .Some(prior.to_owned())
+    }
+    if !write && (!name.starts_with("Clip-") || !name.ends_with(".wav") || name.len() != 73) { return .None }
+    if sample && timeline_recording(root,name).is_some() { return timeline_long_media(mut files,path,name,write) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,session.PCM_MAX_BYTES) ?? return .None
+    if files.bytes + bytes.len() > RECOVERY_MEDIA_LIMIT || files.names.len() >= 1024 { return .None }
+    let label = "Clip-${std.enc.hex_32(std.hash.blake3(bytes.view_of()))}.wav"
+    if !write && label != name { return .None }
+    let source = session.Source.take(std.bytes.Bytes.into_vec(move bytes)) ?? return .None
+    if !timeline_archive_source(source,sample) { return .None }
+    if write {
+        let dest = std.path.join(files.root,label)
+        if !same_print(dest,source.original_bytes()) && !shot_save_file(dest,source.original_bytes()) { return .None }
+    }
+    files.bytes += source.original_bytes().len
+    files.names.insert(path,label.clone())
+    .Some(move label)
+}
+
+priv fn timeline_bind(mut c: ProjectCues, mut files: TimelineFiles, source: str, write: bool) -> bool needs { std.sys.Fs } {
+    if !spot_valid(c.sheet) || project_uncues(c).is_none() { return false }
+    for i in 0..c.sheet.cues.len() {
+        let body = timeline_media(mut files, source, c.sheet.cues[i].body, write,c.sheet.cues[i].sound == "Sample") ?? return false
+        let edge = timeline_media(mut files, source, c.sheet.cues[i].edge, write,false) ?? return false
+        c.sheet.cues[i].body = move body
+        c.sheet.cues[i].edge = move edge
+    }
+    true
+}
+
+priv fn timeline_history_files(history: Vec<CueUndo>, mut files: TimelineFiles, mut budget: u64) -> Vec<ProjectCues> needs { std.sys.Fs } {
+    let states = Vec.new<ProjectCues>()
+    // Nearest history first. If a remote older take has lost its original
+    // media, retain the current sound and the newer, contiguous undo steps.
+    for k in 0..history.len() {
+        let snap = history[history.len()-1-k]
+        let sheet = std.json.decode<FoleySheet>(snap.json) ?? break
+        let c = ProjectCues { scene:snap.scene.clone(), scene_key:snap.scene_key.clone(), sheet: move sheet, layout: snap.layout.clone(), selected: snap.layer, head: snap.head,
+            cycle: false, timeline: snap.timeline.clone() }
+        if !timeline_bind(mut c,mut files,snap.root,true) { break }
+        let bytes = std.json.encode(c).len()+1
+        if bytes > budget { break }
+        budget -= bytes
+        states.push(move c)
+    }
+    states
+}
+
+priv fn timeline_checkpoint(d: CueDesk, dir: str, serial: u64) -> bool needs { std.sys.Fs } {
+    let files = TimelineFiles { root: dir.clone() }
+    timeline_commit(d,dir,serial,mut files)
+}
+
+priv fn timeline_commit(d: CueDesk, dir: str, serial: u64, mut files: TimelineFiles) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let journal = TimelineJournal { format: "Bloodsynth/Timeline/1", current: project_cues(d) }
+    if !timeline_bind(mut journal.current,mut files,d.root,true) { return false }
+    let base = std.json.encode(journal).len()
+    if base > PROJECT_JSON { return false }
+    let budget = PROJECT_JSON - base
+    journal.undo = timeline_history_files(d.undo,mut files,mut budget)
+    journal.redo = timeline_history_files(d.redo,mut files,mut budget)
+    let text = std.json.encode(journal)
+    if text.len() > PROJECT_JSON || (try std.json.decode<TimelineJournal>(text)).is_err() { return false }
+    let dest = std.path.join(dir,"Timeline v${1 + serial%2}.json")
+    project_durable(dest,std.bytes.of_str(text).view_of())
+}
+
+priv fn timeline_restore_history(v: Vec<ProjectCues>, mut files: TimelineFiles, root: str) -> Option<Vec<CueUndo>> needs { std.sys.Fs } {
+    let states = Vec.new<CueUndo>()
+    for k in 0..v.len() {
+        let c = v[v.len()-1-k].clone()
+        if !timeline_bind(mut c,mut files,root,false) { return .None }
+        let d = project_uncues(c) ?? return .None
+        d.root = root.clone()
+        states.push(cue_snapshot(d))
+    }
+    .Some(move states)
+}
+
+priv fn timeline_recover(text: str, root: str) -> Option<CueDesk> needs { std.sys.Fs } {
+    let journal = std.json.decode<TimelineJournal>(text) ?? return .None
+    if journal.format != "Bloodsynth/Timeline/1" || journal.undo.len()+journal.redo.len() > 24 { return .None }
+    let files = TimelineFiles { root: root.clone() }
+    if !timeline_bind(mut journal.current,mut files,root,false) { return .None }
+    let d = project_uncues(journal.current) ?? return .None
+    d.root = root.clone()
+    d.undo = timeline_restore_history(journal.undo,mut files,root) ?? return .None
+    d.redo = timeline_restore_history(journal.redo,mut files,root) ?? return .None
+    d.message = "Recovered Timeline with ${d.undo.len()} undo and ${d.redo.len()} redo steps. Save a studio project to keep it."
+    .Some(move d)
+}
+
+priv fn timeline_recovery_dir() -> Option<str> needs { Kit, std.sys.Fs } {
+    let .Some(home) = Kit.path_of(Kit.home_dir(Kit.files(Kit.files_class()))) else { return .None }
+    let base = std.path.join(native_text(home),"Music/Bloodsynth/Recovery")
+    if (try std.sys.Fs.make_dir_all(base)).is_err() { return .None }
+    let (pid,token) = std.sys.Fs.temp_seed("timeline")
+    let dir = std.path.join(base,"Timeline-$pid-$token")
+    if (try std.sys.Fs.create_dir_mode(dir,448u32)).is_err() { return .None }
+    .Some(move dir)
+}
+
+priv fn timeline_autosave(mut d: CueDesk, now: f64, closing: bool) -> bool needs { Kit, std.sys.Fs } {
+    if d.recovery.revision == d.recovery.saved || (!closing && d.held != 0) { return true }
+    if d.recovery.due == 0.0 { d.recovery.due = now+1.0 }
+    if !closing && now < d.recovery.due { return true }
+    if d.recovery.dir.is_empty() { d.recovery.dir = timeline_recovery_dir() ?? "" }
+    let files = TimelineFiles { root:d.recovery.dir.clone(),prior:std.mem.replace(mut d.recovery.copies,Map.new()) }
+    if !timeline_commit(d,d.recovery.dir,d.recovery.serial,mut files) {
+        d.recovery.copies = move files.prior
+        d.recovery.due = now+15.0
+        d.message = "Recovery unavailable. Check media, disk space and the 4 GiB limit. Save Timeline beside the WAVs."
+        return false
+    }
+    d.recovery.copies = move files.kept
+    d.recovery.saved = d.recovery.revision
+    d.recovery.due = 0.0
+    d.recovery.serial += 1
+    true
+}

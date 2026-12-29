@@ -1,0 +1,78 @@
+/// Heel landing, load transfer, and a sole lifting off a vibrating panel.
+/// Generate each stance from its absolute index so a seek never restarts
+/// the gait, even when varying the interval between successive footfalls.
+namespace sound
+
+priv fn panel_walk(mut data: Vec<f32>,c: Cue,id: u64,phase: u64,seed: u64) {
+    let strength = if id >= 55 && !c.body.is_empty() { 1.0-c.blend } else { 1.0 }
+    if strength == 0.0 { return }
+    let gain = (0.26+0.74*c.force)*strength
+    let trim = (1.0-0.956*strength).to_f32()
+    for sample in mut data { sample *= trim }
+    let cadence = (28100.0/(0.57+0.78*c.force+0.19*c.pitch)).to_u64()
+    let floor = [0.82f64,0.74,0.38][c.surface-13]
+    let duration = cadence*4/5
+    let first = (phase/cadence).saturating_sub(1)
+    for foot in first..=(phase+c.length)/cadence {
+        let strike = std.rand.splitmix_word(seed,foot)
+        let rng = std.rand.seeded(strike)
+        let at = foot*cadence+if foot == 0 { 0u64 } else { (rng.range_f64(0.0,0.107)*cadence.to_f64()).to_u64() }
+        if at >= phase+c.length || at+duration <= phase { continue }
+        let sign = if foot%2 == 0 { -1.0f64 } else { 1.0f64 }
+        let place = sign*rng.range_f64(0.09,0.23)
+        let pan = std.num.clamp(c.pan+place,-1.0,1.0)
+        let weight = gain*rng.range_f64(0.72,1.0)*(1.0+0.05*sign)
+        let left = std.f64.sqrt(1.0-pan)*weight
+        let right = std.f64.sqrt(1.0+pan)*weight
+        let toe = (rng.range_f64(0.093,0.174)*cadence.to_f64()).to_u64()
+        let release = (rng.range_f64(0.28,0.57)*cadence.to_f64()).to_u64()
+        let slip = rng.range_f64(0.26,0.94)*(0.20+c.roughness)
+        let grip = rng.range_f64(0.071,0.19)*(0.48+0.93*c.color)
+        let plate = Panel {}
+        let board = c.clone()
+        board.seed = strike
+        board.scale = std.num.clamp(board.scale+rng.range_f64(-0.083,0.083),0.0,1.0)
+        panel_prepare(mut plate,board,false)
+        panel_place(mut plate,place,rng.range_f64(-0.83,0.83),weight)
+        let bass = 0.0
+        let low = 0.0
+        let grit = 0.0
+        let sole = 0.0
+        let crackle = 0.0
+        let load = 1.0f64
+        let scrape = 0.0f64
+        let press = 0.0
+        let loss = rng.range_f64(0.99914,0.99947)
+        for j in 0..std.num.min(duration,phase+c.length-at) {
+            let x = rng.range_f64(-1.0,1.0)
+            if j == toe { load += 0.22 }
+            if x > 0.986 { crackle = x*x*slip }
+            press += 0.016*(load-press)
+            // Continuous, softly varying drag from heel to release. A
+            // second sharp impulse on lift sounds like a third footfall.
+            scrape += 0.00045*(x-scrape)
+            let contact = world_curve(j.to_f64()/toe.to_f64())*world_curve(1.0-j.to_f64()/release.to_f64())
+            sole += 0.002*(contact*slip*std.num.clamp(0.55+11.0*scrape,0.12,1.0)-sole)
+            let hit = if j == 0 { 0.13 } else if j == toe { 0.037 } else { 0.0 }
+            let vibration = panel_step(mut plate,hit+0.009*x*press)
+            // Damp the tread as it flattens. Its low thump is broad
+            // noise coupled to the floor, distinct from the board pitch.
+            low += 0.026*(x-low)
+            bass += 0.006*(low-bass)
+            grit += grip*(x-grit)
+            let thump = (low-bass)*press*(1.44+0.8*c.scale)
+            let rub = (grit-low)*(0.22*press+0.26*sole)*(0.66+crackle)
+            let value = vibration*floor+thump+rub
+            let bounded = value/std.f64.sqrt(1.0+2.1*value*value)
+            if at+j >= phase {
+                let i = at+j-phase
+                let edge = world_curve(j.to_f64()/19.0)*world_curve((duration-j).to_f64()/640.0)*
+                    world_curve((c.length-1-i).to_f64()/768.0)
+                data[2*i] += (left*bounded*edge).to_f32()
+                data[2*i+1] += (right*bounded*edge).to_f32()
+            }
+            load *= loss
+            crackle *= 0.964
+        }
+    }
+}

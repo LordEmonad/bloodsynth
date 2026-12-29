@@ -1,0 +1,213 @@
+namespace studio
+
+priv fn hearing11_fixture()->FoleySheet {
+    let cue=SpotSound {id:"lead-a",at:session.Time {ticks:168000,scale:48000},length:12000,sound:"Tap",gain_db:-31.0}
+    let mask=cue.clone()
+    mask.id="bed-b"
+    mask.gain_db= -12.0
+    let other=mask.clone()
+    other.id="lead-c"
+    other.at.ticks=0
+    other.gain_db= -4.0
+    FoleySheet {frames:192000,cues:[move other,move cue,move mask]}
+}
+
+priv fn hearing11_input(samples:[f32])->DirectionReport {
+    let lead=SceneEvent {id:"a",actor:"wood",family:"impact",first:168000,end:192000,explicit:true,count:1,cues:["lead-a"]}
+    let early=SceneEvent {id:"b",actor:"switch",family:"machine",first:0,end:12000,cues:["lead-c"]}
+    DirectionReport {action:"create",design:"compose",title:"test",message:"",intent:"realistic",family:"machine",
+        after:ear_measure(samples) ?? EarReport {},scene:[move early,move lead]}
+}
+
+test "Scene hearing separates missing, silent and masked layers and checks reserved silence" {
+    let s=hearing11_fixture()
+    let pcm=story10_mix(s) ?? {assert false;return}
+    let d=hearing11_input(pcm.view_of())
+    d.scene.push(SceneEvent {id:"gone",actor:"missing",family:"steps",first:24000,end:48000,cues:["deleted"]})
+    d.scene.push(SceneEvent {id:"gap",family:"rest",state:"silence",first:48000,end:96000})
+    pcm[96000]=0.001
+    let notes=Vec.new<str>()
+    let problems=hearing11_scan(d.scene,s,pcm.view_of(),mut notes)
+    assert problems.len()==3 && notes.len()==4
+    assert problems[0].event=="gap" && problems[0].at==48000
+    assert problems[1].event=="gone" && problems[1].issue.contains("incomplete")
+    assert problems[2].event=="a" && problems[2].at>=168000 && problems[2].issue.contains("masked")
+
+    let total=Vec.filled<f32>(3200,0.0)
+    let quiet=hearing11_measure(total.view_of(),total.view_of(),1.0,12)
+    assert quiet.peak==0.0 && quiet.at==12
+}
+
+test "Scene hearing budgets a late repair and replays the exact sum with untouched neighboring samples" {
+    let s=hearing11_fixture()
+    let pcm=story10_mix(s) ?? {assert false;return}
+    let before=pcm.clone()
+    let d=hearing11_input(pcm.view_of())
+    let old=std.json.encode(s.cues[0])
+    hearing11_review(mut d,mut s,mut pcm,1)
+    assert d.family=="general"
+    assert d.attempts==1
+    assert d.trials[0].reason.is_empty()
+    assert d.accepted==1
+    // The contact now clears the masker but is still below the absolute
+    // level threshold. Keep the open issue and exactly one repair receipt.
+    assert d.findings.len()==2
+    assert d.findings[0].kind=="faint" && !d.findings[0].repaired
+    assert d.findings[1].kind=="masking" && d.findings[1].repaired && d.findings[1].cue=="lead-a"
+    assert s.cues[1].gain_db== -27.0 && std.json.encode(s.cues[0])==old
+    assert d.council.is_some() && d.after==ear_measure(pcm.view_of()).unwrap_or(EarReport {})
+    assert pcm!=before
+    for j in 0..pcm.len() {if j<336000 || j>=360000 {assert pcm[j]==before[j]}}
+    provide {std.sys.Host} {
+        let saved=std.json.decode<FoleySheet>(std.json.encode(s))?
+        assert spot_mix(saved,".")?==pcm
+        let report=std.json.decode<DirectionReport>(std.json.encode(d))?
+        assert std.json.encode(report.findings)==std.json.encode(d.findings)
+    }
+}
+
+test "Scene hearing keeps a weak trial, a protected take and a clean control unchanged" {
+    let s=hearing11_fixture()
+    s.cues[1].gain_db= -50.0
+    let pcm=story10_mix(s) ?? {assert false;return}
+    let before=pcm.clone()
+    let d=hearing11_input(pcm.view_of())
+    hearing11_review(mut d,mut s,mut pcm,2)
+    assert d.attempts==1 && d.accepted==0 && pcm==before && !d.trials[0].reason.is_empty()
+    let locked=hearing11_input(pcm.view_of())
+    locked.locks=["lead-a"]
+    hearing11_review(mut locked,mut s,mut pcm,2)
+    assert locked.attempts==0 && locked.findings.len()==1 && pcm==before
+    s.cues[1].gain_db= -9.0
+    pcm=story10_mix(s) ?? {assert false;return}
+    let clean=pcm.clone()
+    let neutral=hearing11_input(pcm.view_of())
+    hearing11_review(mut neutral,mut s,mut pcm,12)
+    assert neutral.findings.is_empty() && neutral.attempts==0 && pcm==clean
+}
+
+test "Scene hearing distinguishes opposite channel and overlapping band competition" {
+    let solo=Vec.filled<f32>(5760,0.0)
+    let split=solo.clone()
+    let covered=solo.clone()
+    for i in 0..2880 {
+        let v=std.f64.sin(std.f64.TAU*880.0*i.to_f64()/48000.0).to_f32()
+        solo[i*2]=v
+        split[i*2]=0.05f32*v
+        split[i*2+1]=0.6f32*v
+        covered[i*2]=0.65f32*v
+    }
+    let free=hearing11_measure(split.view_of(),solo.view_of(),0.05,0)
+    let hidden=hearing11_measure(covered.view_of(),solo.view_of(),0.05,0)
+    assert free.margin>20.0 && free.hidden==0.0
+    assert hidden.margin< -20.0 && hidden.hidden>0.97
+    let bins=Vec.filled<f64>(50,1.0)
+    assert hearing11_gap(bins,0).is_none()
+    for i in 23..33 {bins[i]=0.0}
+    assert hearing11_gap(bins,12000)==.Some(67200)
+}
+
+test "Scene hearing accepts a single dry foreground without inventing an ambience layer" {
+    let s=hearing11_fixture()
+    s.cues=[s.cues[0].clone()]
+    let result=judge9_search(s,"one isolated tap","impact",6) ?? {assert false;return}
+    assert result.sheet.cues.len()==1 && result.last.clipped==0 && result.attempts<=6
+}
+
+test "Scene hearing keeps room exclusions and delivery limits through creative trials" {
+    let s=hearing11_fixture()
+    let dry=judge9_search(s,"dry tap in a wide echoing room","impact",8) ?? {assert false;return}
+    for c in dry.sheet.cues {assert c.room==0.0}
+    let current=EarReport {lufs:-29.0,true_peak:-14.0,dc:0.004,correlation:0.80}
+    let boost=judge9_trim(s,current,EarGoal {},false)
+    assert boost>1.0 && boost<2.0 && current.dc*std.f64.pow(10.0,boost/20.0)<0.005
+    let bad=current.clone()
+    bad.dc=0.0051
+    assert !judge9_hygiene(current,bad).is_empty() && !hearing11_gate(current,bad,-1.8).is_empty()
+    bad.dc=current.dc
+    bad.correlation=0.14
+    assert !judge9_hygiene(current,bad).is_empty() && !hearing11_gate(current,bad,-1.8).is_empty()
+    assert judge9_hygiene(bad,current).is_empty()
+    bad=current.clone()
+    bad.lufs-=0.4
+    assert !hearing11_gate(current,bad,-1.8).is_empty()
+}
+
+priv fn hearing11_defects(sheet:FoleySheet,scene:Vec<SceneEvent>)->Vec<str> {
+    let pcm=story10_mix(sheet) ?? return ["bad fixture"]
+    let notes=Vec.new<str>()
+    let issues=hearing11_scan(scene,sheet,pcm.view_of(),mut notes)
+    let labels=Vec.new<str>()
+    for f in issues {labels.push(f.kind.clone())}
+    move labels
+}
+
+test "Scene hearing detects isolated defects and leaves the matching controls clean" {
+    let s=hearing11_fixture()
+    s.cues=[s.cues[0].clone(),s.cues[1].clone()]
+    s.cues[1].gain_db= -12.0
+    let a=SceneEvent {id:"first",actor:"switch",room:"hall",family:"impact",first:0,end:48000,cues:["lead-c"],source:"Tap"}
+    let b=SceneEvent {id:"return",actor:"switch",room:"hall",family:"impact",first:144000,end:192000,cues:["lead-a"],source:"Tap"}
+    let plan:Vec<SceneEvent>=[move a,b.clone()]
+    assert hearing11_defects(s,plan).is_empty()
+    plan[1].source="Metal"
+    assert hearing11_defects(s,plan)==["identity"]
+    plan[1].source="Tap"
+    s.cues[1].environment=3
+    assert hearing11_defects(s,plan)==["room"]
+    s.cues[1].obstruction=0.71
+    assert hearing11_defects(s,plan).is_empty()
+    s.cues[1].environment=0
+    s.cues[1].obstruction=0.0
+    plan[1].count=2
+    assert hearing11_defects(s,plan)==["count"]
+    plan[1].count=0
+    plan[1].first=48000
+    plan[1].end=96000
+    assert hearing11_defects(s,plan)==["timing"]
+    plan[1]=b.clone()
+    plan[1].family="machine"
+    plan[1].focus="background"
+    assert hearing11_defects(s,plan)==["gap"]
+    plan[1]=b.clone()
+    plan[1].words="from the left"
+    s.cues[1].pan=0.95
+    assert hearing11_defects(s,plan)==["side"]
+    plan[1]=b.clone()
+    s.cues[1].pan=0.0
+    s.cues[1].gain_db= -96.0
+    s.cues[1].distance_m=180.0
+    assert hearing11_defects(s,plan)==["silence"]
+    s.cues[1].gain_db= -12.0
+    s.cues[1].distance_m=1.0
+    let extra=s.cues[1].clone()
+    extra.id="strike-extra"
+    extra.at.ticks=84000
+    s.cues.push(move extra)
+    assert hearing11_defects(s,plan)==["extra"]
+    assert hearing11_defects(s,[SceneEvent {id:"all",actor:"switch",family:"impact",first:0,end:192000,
+        cues:["lead-c","strike-extra","lead-a"]}])==["repeat"]
+}
+
+test "Scene hearing localizes injected seams and clips across the whole print" {
+    let s=hearing11_fixture()
+    s.cues[1].gain_db= -12.0
+    let pcm=story10_mix(s) ?? {assert false;return}
+    let d=hearing11_input(pcm.view_of())
+    let notes=Vec.new<str>()
+    assert hearing11_scan(d.scene,s,pcm.view_of(),mut notes).is_empty()
+    for frame in [15480u64,96000u64,191998u64] {
+        for level in [0.72f32,1.01f32] {
+            pcm[2*frame]=level
+            let problems=hearing11_scan(d.scene,s,pcm.view_of(),mut notes)
+            assert problems.len()==1 && problems[0].at==frame
+            assert problems[0].kind==(if level>=1.0 {"clip"} else {"edge"})
+            pcm[2*frame]=0.0
+        }
+    }
+    let q:Vec<SceneFinding>=[SceneFinding {kind:"masking",cue:"lead-a",at:1200},
+        SceneFinding {kind:"masking",cue:"lead-b",at:14400},
+        SceneFinding {kind:"masking",cue:"lead-c",at:144000}]
+    let order=hearing11_queue(q,192000,2)
+    assert order[0]==0 && order[1]==2
+}

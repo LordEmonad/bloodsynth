@@ -1,0 +1,33 @@
+namespace sound
+
+test "Classic engines follow a firing order, render distinctly, and seek through the pipe tail" {
+    let names = plink7_engines()
+    assert names.len() == 16 && !plink7_valid("engine.invalid")
+    let fingerprints = Set.new<f64>()
+    for key in names {
+        assert plink7_valid(key) && plink7_category(key) == "engine" && plink7_frames(key) == 144000
+        let c = Cue { sound:key.clone(),length:50000,force:1.0,pitch:1.0,pan:-1.0 }
+        let .Some(a) = plink7_render(key,c,0,0) else { assert false; return }
+        assert a.frames() == 50000 && a.all_finite()
+        let peak = 0.0f32
+        let energy = 0.0f64
+        for i in 0..c.length {
+            let x = a.samples[2*i]
+            assert a.samples[2*i+1] == 0.0
+            peak = std.num.max(peak,x.abs())
+            energy += x.to_f64()*x.to_f64()
+        }
+        assert peak > 0.1 && peak < 1.0 && fingerprints.insert(energy)
+        c.length = 400
+        let .Some(page) = plink7_render(key,c,47800,50000) else { assert false; return }
+        for i in 0..page.samples.len() { assert page.samples[i] == a.samples[i+95600] }
+    }
+}
+
+test "A late seek in steady engine mode is bounded and pitch changes crank speed" {
+    let c = Cue { sound:"engine.vTwin",length:2400,pitch:0.0,evolution:1.0 }
+    let .Some(a) = plink7_render(c.sound,c,99999992000,100000000000) else { assert false; return }
+    c.pitch = 1.0
+    let .Some(b) = plink7_render(c.sound,c,99999992000,100000000000) else { assert false; return }
+    assert a.all_finite() && b.all_finite() && a.samples != b.samples
+}

@@ -1,0 +1,144 @@
+namespace tool
+
+priv fn example_credit()->Credit {
+    Credit {owner:"Uploader",title:"Natural source",url:"https://freesound.org/s/42/",first:1,end:1471,
+        file:"Extended.md",license:archive_cc0(),raw:digest("illustrative source samples"),curator:false}
+}
+
+test "a sample license and a collection assertion are not interchangeable" {
+    let c=example_credit()
+    assert matching("field.x.wood-42","42","wood cc0",c)
+    assert decision(c,"",true)=="starter"
+    c.title="FoleySet 00001.wav (wood)"
+    assert !matching("field.x.wood-42","42","wood cc0",c)
+    c.curator=true
+    assert !matching("field.x.wood-42","42","wood cc0",c)
+    assert matching("field.x.wood-42","42","wood foleyset cc0",c)
+    assert decision(c,"",true)=="curator-only"
+    c.file="Record.md"
+    c.recorded_key="field.r.wood-42"
+    c.raw="-"
+    assert matching("field.r.wood-42","42","wood foley",c)
+    assert !matching("field.r.paper-42","42","wood foley",c)
+    assert decision(c,"",true)=="curator-only"
+}
+
+test "a source match requires exact key suffix, URL, license path, frames and tag agreement" {
+    let c=example_credit()
+    assert !matching("field.x.wood-142","42","wood cc0",c)
+    assert !matching("field.x.wood-42","042","wood cc0",c)
+    assert !matching("field.x.wood-42","42","wood by3",c)
+    assert !matching("field.x.wood-42","42","wood by3 cc0",c)
+    assert !matching("field.x.wood-42","42","wood",c)
+    c.license=archive_by()
+    assert matching("field.x.wood-42","42","wood by3",c)
+    assert decision(c,"",true)=="requires-attribution"
+    c.license="http://creativecommons.org/publicdomain/zero/1.0/?changed"
+    assert !credit_ok("42",c)
+    c.license=archive_cc0()
+    c.url="https://freesound.org/s/420/"
+    assert !credit_ok("42",c)
+    c.url="https://freesound.org/s/42/"
+    c.end=c.first
+    assert !credit_ok("42",c)
+    c.end+=1
+    c.owner="  "
+    assert !credit_ok("42",c)
+}
+
+test "artist edits change the expected in-product credit and model digests cover bytes" {
+    let c=example_credit()
+    let before=caption(c)
+    c.owner="Different uploader"
+    assert caption(c)!=before
+    let hash=digest("abc")
+    assert digest_ok(hash)
+    assert !digest_ok(hash.replace("a","g"))
+    assert !digest_ok("")
+    assert model_ok("abc",3,hash)
+    assert !model_ok("abc",2,hash)
+    assert !model_ok("abd",3,hash)
+}
+
+test "cut offsets, peaks, lift and coefficient windows stay inside their parent" {
+    let f=["0","256","255","hit","low","1.0","0","160"]
+    assert valid_span(f[0..],256,160)
+    assert !valid_span(f[0..],255,160)
+    assert !valid_span(f[0..],256,159)
+    f[0]="18446744073709551615"
+    assert !valid_span(f[0..],256,160)
+    f[0]="0"
+    f[2]="256"
+    assert !valid_span(f[0..],256,160)
+    f[2]="0"
+    f[5]="7.0"
+    assert !valid_span(f[0..],256,160)
+    f[5]="1.0"
+    f[6]="160"
+    assert !valid_span(f[0..],256,160)
+}
+
+test "shortlist cannot bypass a flagged recording and tabular text stays inert" {
+    let c=example_credit()
+    assert decision(c,"",false)=="outside-shortlist"
+    assert decision(c,caution("429322","Footsteps","steps"),true)=="manual-review"
+    assert decision(c,caution("1","Rain_MUSIC","outdoor"),true)=="manual-review"
+    assert decision(c,caution("2","wind","voice"),true)=="manual-review"
+    assert decision(c,caution("3","=1+2","click"),true)=="manual-review"
+    assert cell("   @item\tvalue\nend")=="'   @item value end"
+    let keys=shortlist()
+    assert keys.len()==238
+    for id in ["74924","429322","329610"] {assert (keys.get(id) ?? "-")=="-"}
+    assert (keys.get("398430") ?? "-")=="creature"
+}
+
+test "an export does not replace files and verification detects the same length edit" {
+    provide {std.sys.Host} {
+        let temp=std.r#test.TempDir.new_in(std.sys.Env.var("PWD") ?? "/private/tmp","rights12")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path="${temp.path()}/Essential.keys"
+        assert deliver(path,"dog\n",true)
+        assert !deliver(path,"cat\n",true)
+        assert !deliver(path,"cat\n",false)
+        assert deliver(path,"dog\n",false)
+        assert !deliver(path,"dog",false)
+        assert !deliver("${temp.path()}/absent","",false)
+    }
+}
+
+test "the pack verifier checks membership, credits, every block and unlisted files" {
+    provide {std.sys.Host} {
+        let temp=std.r#test.TempDir.new_in(std.sys.Env.var("PWD") ?? "/private/tmp","rights12-pack")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir=temp.path()
+        let key="field.a.wood-42"
+        let bank=Catalog {}
+        let code=digest("abc")
+        let p=Parent {key:key.clone(),id:"42",frames:256,bytes:3,tags:"wood",wav:digest("dummy"),code:code.clone(),evidence:"Evidence.csv"}
+        bank.keys.push(key.clone())
+        bank.rows.insert(key.clone(),move p)
+        let data:Vec<str>=["Archive","Extended","Record"]
+        assert deliver("$dir/Archive.md",data[0],true)
+        assert deliver("$dir/Extended.md",data[1],true)
+        assert deliver("$dir/Record.md",data[2],true)
+        assert deliver("$dir/Contents.tsv","Bloodsynth recordings 1\n0\t$key\t3\t$code\n",true)
+        assert deliver("$dir/0.bsd","abc",true)
+        assert verify_starter(dir,bank,"$key\n",data)
+        assert !verify_starter(dir,bank,"$key\nfield.x.more-123\n",data)
+        assert !verify_starter(dir,bank,"$key\n$key\n",data)
+        data[1]="Modified"
+        assert !verify_starter(dir,bank,"$key\n",data)
+        data[1]="Extended"
+        std.sys.write_text("$dir/0.bsd","abd")?
+        assert !verify_starter(dir,bank,"$key\n",data)
+        std.sys.write_text("$dir/0.bsd","abc")?
+        assert verify_starter(dir,bank,"$key\n",data)
+        assert deliver("$dir/unlisted.bsd","abc",true)
+        assert !verify_starter(dir,bank,"$key\n",data)
+    }
+}
+
+test "the legacy credit index rejects gaps and incomplete take lists" {
+    assert reference_rows("    \"ref.wood.hit\" => (1,2)", "- `wood/hit` (1): https://invalid.invalid CC0 1.0").is_none()
+    assert reference_rows("    \"ref.wood.hit\" => (0,2)", "- `wood/hit` (1): https://invalid.invalid CC0 1.0").is_none()
+}

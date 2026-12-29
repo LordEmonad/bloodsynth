@@ -44,6 +44,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let ticket = if model == "openai/gpt-wrong" { "0" } else { id[0].clone() }
         let one = r#"{"ticket":TOKEN,"note":"Local fixture","listen":"forge","#.replace("TOKEN",ticket)
         let two = r#""steps":[{"op":"forge.preset","index":58},{"op":"forge.set","name":"width","value":0.3}]}"#
+        if prompt.contains("Review this exact rendered draft") {
+            if !prompt.contains("Render checks") || !prompt.contains("Forge preset 58") || prompt.contains("Recent accepted directions") { return 31u8 }
+            two = r#""steps":[{"op":"forge.set","name":"width","value":0.56}]}"#
+        }
         for part in [one,two] {
             let text = std.json.encode(part)
             std.sys.Stdio.write_out("{\"type\":\"text\",\"part\":{\"text\":$text}}\n")?
@@ -110,6 +114,17 @@ test "Director project calls only the isolated OpenCode fixture and validates th
             assert candidate.work.pilot.len() == 2 && doc.work.pilot.len() == 1
             let .Some(original) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
             assert raw == original
+            let follow = "$dir/review"
+            std.sys.Fs.make_dir_all(follow)?
+            let second = PilotReport {}
+            r.reviews = 2
+            assert pilot_make(raw.view_of(),follow,r,mut second).is_empty()
+            assert second.rejected.is_empty() && second.choices.len() == 2 && second.reviews.len() == 1
+            assert second.choices[0].steps.len() == 2 && second.choices[1].steps.len() == 3
+            let .Some(edited) = project_read("$follow/2/Project.bloodstudio","") else { assert false; return }
+            let .Some(updated) = edited.work.desks.forge else { assert false; return }
+            assert updated.book.patch.macros[2] == 0.56 && edited.work.pilot.len() == 2
+            r.reviews = 1
             let .Some(pcm) = pilot_audio(doc,"forge") else { assert false; return }
             for model in ["openai/gpt-error","openai/gpt-cut","openai/gpt-tool","openai/gpt-absent","claude-agent/sonnet"] {
                 r.model = model.clone()
@@ -133,6 +148,10 @@ priv fn pilot_fixture_http(doc: LoadedStudio, r: PilotRequest, pcm: [f32], meter
     fails { std.sys.IoError }
 {
     let prompt = pilot_prompt(doc,r,meter,ticket)
+    let .Some(crit) = pilot_critic(doc,r.focus,pcm,"",design_intent(r.brief)) else { assert false; return (false,"") }
+    prompt.push("\nCritical measurements ${std.json.encode(crit)}")
+    let .Some(h) = listening_print(pcm) else { assert false; return (false,"") }
+    prompt.push("\nMeasured hearing ${std.json.encode(pilot_hearing(doc,r.focus,h))}. Low to high bands ${std.json.encode(h.bands)}.")
     let .Some(body) = pilot_audio_body("studio-fixture",prompt,pcm,meter) else { assert false; return (false,"") }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 1 })?
     std.sys.Net.set_nonblocking(listener,true) ?? { std.sys.Net.close_quiet(move listener); assert false; return (false,"") }

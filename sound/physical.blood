@@ -1,0 +1,78 @@
+/// Events own their seed, envelopes and resonator history. Seek a page
+/// by skipping whole expired events, then warming each intersecting
+/// generator from its own origin. The later room stage works as before.
+namespace sound
+
+priv fn physical_texture(c: Cue,id: u64,src: [f32],phase: u64,span: u64) -> audio.Buffer {
+    let data = Vec.filled<f32>(2*c.length,0.0)
+    let total = if span == 0 { phase+c.length } else { span }
+    if src.len == 0 || c.blend < 1.0 {
+        match id {
+            68 => fracture_field(mut data,c,phase)
+            69 | 75 | 76 => tread_field(mut data,c,phase,total)
+            70 => mechanism_field(mut data,c,phase)
+            71 => squall_field(mut data,c,phase)
+            72 => throat_field(mut data,c,phase,total)
+            73 | 74 => split_field(mut data,c,phase,id == 74)
+            77 | 78 => gate_field(mut data,c,phase,total,id == 77)
+            79 | 80 => rain_field(mut data,c,phase,id == 80)
+            _ => call_field(mut data,c,phase,total,id)
+        }
+        let rain = id == 71 || id == 79 || id == 80
+        let attack = std.num.min(0.18*total.to_f64(),if rain { 4500.0 } else if id == 72 || id >= 81 { 580.0 } else { 6.0 })
+        let release = std.num.min(0.24*total.to_f64(),if rain { 5800.0 } else { 1460.0 })
+        for i in 0..c.length {
+            let t = phase+i
+            let fade = world_curve(t.to_f64()/attack)*world_curve((total-1-t).to_f64()/release)
+            for k in 0..2 {
+                let x = data[i*2+k].to_f64()*fade
+                data[i*2+k] = (x/std.f64.sqrt(1.0+x*x)).to_f32()
+            }
+        }
+    }
+    if src.len > 0 && c.blend > 0.0 { world_blend(mut data,src,c,phase,span) }
+    cinema.position(mut data[0..(2*c.length)],c.pan,1.0)
+    audio.Buffer { sample_rate:48000,samples:move data }
+}
+
+priv fn physical_surface(c: Cue,default_id: u64) -> ContactBody {
+    let material = if c.surface == 0 { default_id } else { c.surface }
+    if material < 13 { return contact_body(material) }
+    let k = material-13
+    let b = contact_body([4u64,3,1][k])
+    b.hz = [119.0f64,246.0,151.0][k]
+    b.decay = [0.71f64,0.47,0.19][k]
+    b.modes = [1.0,1.81,2.92,4.26,6.65]
+    b
+}
+
+// A complex-conjugate pole pair. The sin(theta) term keeps the impulse
+// peak bounded as the fundamental approaches zero. Decay is time to -60 dB.
+@derive(Copy)
+priv struct PhysicalMode {
+    a: f64 = 0.0
+    b: f64 = 0.0
+    injection: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+priv fn physical_tune(mut m: PhysicalMode,hz: f64,decay: f64,gain: f64) {
+    let angle = TAU*std.num.clamp(hz,26.0,18300.0)/48000.0
+    let r = std.f64.exp(-6.907755279/(48000.0*decay))
+    m.a = 2.0*r*std.f64.cos(angle)
+    m.b = r*r
+    m.injection = if hz > 18300.0 { 0.0 } else { gain*std.f64.sin(angle) }
+}
+
+priv fn physical_tick(mut m: PhysicalMode,force: f64) -> f64 {
+    let v = m.a*m.x - m.b*m.y + m.injection*force
+    m.y = m.x
+    m.x = v
+    v
+}
+
+priv fn physical_stereo(mut data: Vec<f32>,i: u64,x: f64,left: f64,right: f64) {
+    data[2*i] += (left*x).to_f32()
+    data[2*i+1] += (right*x).to_f32()
+}

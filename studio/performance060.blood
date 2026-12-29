@@ -1,0 +1,142 @@
+/// Lexical verbs feed a clocked performance. Each phase is a real cue.
+/// The first explicitly timed event remains the anchor through all variants.
+namespace studio
+
+priv fn act_voice(action:str) -> str {
+    match action {
+        "crack" => "Stress crack"
+        "shatter" => "Shatter"
+        "walk" => "Walk"
+        "run" => "Run"
+        "open" => "Gate open"
+        "close" => "Gate close"
+        "drizzle" => "Drizzle"
+        "downpour" => "Downpour"
+        "strike" => "Lightning"
+        "gust" => "Squall"
+        "growl" => "Throat growl"
+        "roar" => "Roar"
+        "howl" => "Howl"
+        _ => ""
+    }
+}
+
+priv fn act_family(action:str) -> str {
+    match action {
+        "growl" | "roar" | "howl" => "creature"
+        "walk" | "run" => "steps"
+        "strike" | "gust" | "drizzle" | "downpour" => "weather"
+        "open" | "close" => "machine"
+        "crack" | "shatter" => "impact"
+        _ => "general"
+    }
+}
+
+priv fn act_read(f:str,w:str) -> str {
+    if f == "creature" {
+        if brief_has(w,"howl|howls|howling|howled|wail|wailing|call|calls|calling") { return "howl" }
+        if brief_has(w,"roar|roars|roaring|roared|scream|screaming|attack|attacks|attacking|lunges|lunge|lunging|bellow|bellows") { return "roar" }
+        return "growl"
+    }
+    if f == "steps" { return if brief_has(w,"run|runs|running|sprint|sprints|sprinting|chase|racing|fast|rush|rushing") { "run" } else { "walk" } }
+    if f == "machine" { return if brief_has(w,"open|opens|opening|unlock|unlocking|unseal|unsealing") { "open" } else { "close" } }
+    if f == "impact" {
+        if brief_has(w,"shatter|shatters|shattered|shattering|smash|smashing|burst|breaks|breaking|break|collapse|collapses|collapsing|explodes|explosion|destruction|fragments") { return "shatter" }
+        return "crack"
+    }
+    if f == "weather" {
+        if brief_has(w,"strike|lightning|thunderstorm|thunderclap|thunder") { return "strike" }
+        if brief_has(w,"drizzle|drizzling|sprinkle|light rain|gentle rain|mist") { return "drizzle" }
+        if brief_has(w,"rain|raining|squall|downpour|deluge|storm|shower|pouring") { return "downpour" }
+        return "gust"
+    }
+    ""
+}
+
+priv fn act_follow(w:str,f:str) -> str {
+    if brief_has(w,"growl|growls|growling|snarl|snarling|roar|roars|roaring|howl|howls|howling|attacks|attack|lunges|lunge|lunging|screams|calls") { return act_read("creature",w) }
+    if brief_has(w,"run|runs|sprint|sprints|running|walk|walking|walks|footsteps") { return act_read("steps",w) }
+    if brief_has(w,"open|opens|opening|close|closes|closing|slam|slams|shut|shuts") { return act_read("machine",w) }
+    if brief_has(w,"shatter|shatters|shattering|cracks|crack|cracking|breaks|smash|breaking|collapses") { return act_read("impact",w) }
+    if brief_has(w,"rain|downpour|gust|thunder|lightning|drizzle|wind|storm|strike") { return act_read("weather",w) }
+    if brief_has(w,"again|repeats") { return f.clone() }
+    ""
+}
+
+priv fn act_segments(words:str) -> Vec<str> {
+    let v = words.replace(" followed by "," then ").replace(" before it "," then ").replace(" turns into "," then ").replace(" gives way to "," then ")
+    if brief_has(v,"creature|beast|animal|dragon|monster") {
+        for term in ["growls","howls","roars","attacks","runs","walks"] {
+            v = v.replace(" and $term "," then $term ")
+        }
+    }
+    v.split(" then ")
+}
+
+priv fn performance_actions(f:str,words:str) -> Vec<str> {
+    let pieces = act_segments(words)
+    let actions = Vec.new<str>()
+    if pieces.is_empty() || pieces.len() > 5 { return actions }
+    let first = act_read(f," ${pieces[0]} ")
+    if first.is_empty() { return actions }
+    actions.push(first.clone())
+    for i in 1..pieces.len() {
+        let later = act_follow(" ${pieces[i]} ",actions[i-1])
+        if later.is_empty() { return [] }
+        actions.push(move later)
+    }
+    move actions
+}
+
+priv fn act_source(s: FoleySheet) -> str {
+    if s.cues.is_empty() { return "" }
+    let voice = s.cues[brief_first(s)].sound
+    for action in ["crack","shatter","walk","run","open","close","strike","gust","drizzle","downpour","growl","roar","howl"] {
+        if act_voice(action) == voice { return action.clone() }
+    }
+    ""
+}
+
+priv fn performance_add(mut s:FoleySheet,base:SpotSound,tag:str,voice:str,at:u64,length:u64,db:f64,bearing:f64,k:u64) {
+    if voice.is_empty() || length < 128 || at+128 > s.frames { return }
+    let v = base.clone()
+    v.id = tag.clone()
+    v.sound = voice.clone()
+    v.at.ticks = at.to_i64()
+    v.at.scale = 48000
+    v.length = std.num.min(length,s.frames-at)
+    v.fade_out = std.num.min(v.length/4,2400u64)
+    v.fade_in = std.num.min(v.length/8,120u64)
+    v.pan = std.num.clamp(bearing,-1.0,1.0)
+    v.travel = 0.0
+    v.gain_db = db
+    v.seed = std.rand.splitmix_word(base.seed,k+31*s.cues.len())
+    s.cues.push(move v)
+}
+
+priv fn act_performer(mut c:SpotSound,action:str,words:str,spent:f64) {
+    c.sound = act_voice(action)
+    c.interaction = 0
+    let young = brief_has(words,"tiny|little|small|pup|young|juvenile")
+    let tired = brief_has(words,"tired|wounded|injured|hurt|limping|exhausted|failing|stalled")
+    let shy = brief_has(words,"cautious|cautiously|creeps|creeping|hesitant|hesitates|restrained|softly|quiet|slowly")
+    let violent = brief_has(words,"violent|aggressive|attacks|attack|furious|slamming|slams|sudden|suddenly")
+    let bias = if violent { 0.19f64 } else if shy { -0.22 } else { 0.0 }
+    c.force = brief_clip(c.force+bias-spent*0.15-if tired { 0.12 } else { 0.0 })
+    c.evolution = brief_clip(c.evolution+spent*0.24+if tired { 0.32 } else { 0.0 })
+    if tired { c.roughness = std.num.max(c.roughness,0.76) }
+    if act_family(action) == "creature" {
+        c.pitch = brief_clip(if young { 0.82 } else { 0.29+c.pitch*0.44 })
+        if young { c.scale = 0.16; c.force *= 0.72 }
+        if action == "growl" { c.force *= 0.77 }
+        if action == "howl" { c.pitch = brief_clip(c.pitch+0.11); c.roughness *= 0.54 }
+        if action == "roar" { c.force = brief_clip(c.force+0.14) }
+    }
+    if action == "drizzle" { c.wetness = 0.31; c.force *= 0.61 }
+    if action == "downpour" { c.wetness = 0.95 }
+    if action == "gust" { c.wetness = 0.0 }
+    if action == "walk" || action == "run" {
+        if brief_has(words,"right to left|left to right") { c.pan = 0.0; c.travel = if brief_has(words,"right to left") { -0.88 } else { 0.88 } }
+        if brief_has(words,"wet|puddles|muddy|damp") { c.wetness = if brief_has(words,"puddles|soaked") { 0.83 } else { 0.41 } }
+    }
+}

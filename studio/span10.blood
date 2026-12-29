@@ -1,0 +1,63 @@
+/// When there is no picture deadline, let the action set the length.
+/// Use the same flight integration and count cap as the event scheduler.
+namespace studio
+
+priv fn physics11_quick(s:str)->bool {
+    brief_has(s,"bark|barks|barking|squeaks|chirps|chirp|caw|caws|hoot|hoots|croak|croaks|quacks|quack|yap|yaps|clucks|yips") ||
+        brief_has(s,"owl|owls|frog|bullfrog|toad|crow|raven") && brief_has(s,"calls|calling|call")
+}
+
+priv fn span11_animal(s:str)->u64 {
+    if brief_has(s,"howl|howls|howling") {
+        let calls=std.num.clamp(compose9_count(s),1u64,12u64)
+        return std.num.min(12000u64,2780*calls+800)
+    }
+    if brief_has(s,"wing|wings|flaps|takes off|flies|dive|lands|jumps|splashes|growl|roar|howl|howls|howling") {return 3580}
+    let n=std.num.max(1u64,compose9_count(s))
+    let tail=if compose9_space(s)>2 {867u64} else {411u64}
+    if physics11_quick(s) {
+        let period=if brief_has(s,"fast|quick|rapid|excited") {310u64} else if brief_has(s,"slow|slowly|measured|spaced") {890u64} else {564u64}
+        return std.num.min(12000u64,649+(n-1)*period+tail)
+    }
+    std.num.min(12000u64,std.num.max(3580u64,n*1093+tail))
+}
+
+priv fn span10_contact(s:str)->u64 {
+    let stair=physics11_stair(s)
+    let bounce=stair || brief_has(s,"bounce|bounces|bouncing|rebound|tumbling|tumbles|ricochet|ricochets|rattles|clatters")
+    let falling=stair || brief_has(s,"fall|falls|falling|lands|landing|dropped|drop|drops|tossed|thrown|tumble|tumbles|tumbling|topples|toppling|topple|rolls off")
+    let c=kinetic10_pair(s)
+    let delay=if falling {(1000.0*std.f64.sqrt(c.height/4.905)).to_u64()} else {49u64}
+    let n=compose9_count(s)
+    let last=delay
+    if bounce {
+        let flights=kinetic10_flight(c,delay,12000,if n>0 {n} else {8u64},if stair {0.162} else {0.0})
+        if !flights.is_empty() {last=flights[flights.len()-1].at}
+    } else if n>1 {
+        last+=(n-1)*if brief_has(s,"fast|rapid|quick") {201u64} else {431u64}
+    }
+    let tail=if brief_has(s,"bell|bells|chime|chimes|gong") {3270u64} else if c.kg<0.19 {540u64} else {std.num.max(585u64,c.ring)}
+    std.num.min(12000u64,std.num.max(if falling {3*delay} else {0u64},last+tail))
+}
+
+priv fn span10_steps(s:str)->u64 {
+    let n=compose9_count(s)
+    if n==0 {return if brief_has(s,"slowly|slow|heavy") {4620u64} else {3420u64}}
+    let period=physics11_period(s)
+    let gap=if period>0 {period}
+        else if brief_has(s,"sprint|sprinting|run|runs|running|galloping|race|fast|quick|rapid") {295u64}
+        else if brief_has(s,"slowly|slow|heavy|limps|cautious|careful|tiptoe|hesitant") {690u64} else {510u64}
+    let pause=if brief_has(s,"pauses|pause|hesitates|hesitant|hesitation") {gap} else {0u64}
+    std.num.min(12000u64,std.num.max(1250u64,n*gap+pause+395))
+}
+
+test "Unconstrained spans reserve the last landing and respect walking cadence" {
+    let s=brief_words("A 2 kg steel ball dropped from 1.5 m onto a concrete floor bounces in a garage")
+    let ms=compose9_duration("impact",s)
+    let hits=kinetic10_flight(kinetic10_pair(s),553,ms,8,0.0)
+    assert hits.len()==8 && ms>=hits[7].at+900 && ms<=12000
+    assert compose9_duration("impact",brief_words("A ball dropped from 12 m bounces down the stairs"))<=12000
+    assert compose9_duration("steps",brief_words("Four heavy boots in snow at 90 bpm"))==3059
+    assert compose9_duration("steps",brief_words("Eight footsteps across gravel at 60 bpm"))>=8110
+    assert compose9_duration("steps",brief_words("Eight footsteps across gravel at 36 bpm"))==12000
+}

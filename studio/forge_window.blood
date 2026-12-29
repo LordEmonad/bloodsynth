@@ -143,15 +143,21 @@ priv fn forge_drag(mut f: Forge, l: Layout, pt: Pair) {
     }
 }
 
-priv fn forge_preview(mut f: Forge, mut deck: device.Transport) needs { device.Output } {
+priv fn forge_monitor(f: Forge) -> Option<Vec<f32>> {
     let p = forge_current(f)
-    let .Some(pcm) = forge_render(p) else { f.message = "Invalid patch"; return }
+    let pcm = forge_render(p) ?? return .None
     for v in mut pcm { v *= 0.25f32 }
-    let ok = if deck.active() { deck.replace_print(pcm.view_of(), true) }
+    .Some(move pcm)
+}
+
+priv fn forge_preview(mut f: Forge, mut deck: device.Transport) needs { device.Output } {
+    let .Some(pcm) = forge_monitor(f) else { f.message = "Invalid patch"; return }
+    if !deck.active() || !f.repeat || f.struck { f.progress = 0.0 }
+    let ok = if deck.active() { deck.replace_print(pcm.view_of(), !f.repeat || f.struck) }
         else { deck.play_editable(pcm.view_of(), f.repeat) }
+    f.struck = false
     if !ok { deck.close(); f.message = "Audio output unavailable" }
     f.playing = ok
-    f.progress = 0.0
 }
 
 priv fn forge_query(mut f: Forge, field: Id) needs { Kit } {
@@ -170,7 +176,7 @@ priv fn forge_query(mut f: Forge, field: Id) needs { Kit } {
     forge_filter(mut f, false)
 }
 
-priv fn forge_loop(app: Id, win: Id, mut f: Forge, mut deck: device.Transport) -> bool
+priv fn forge_loop(app: Id, win: Id, mut f: Forge, mut deck: device.Transport,mut nav: DeskNav) -> bool
     needs { Kit, std.sys.Fs, device.Output }
 {
     let panel = export_plane(Kit.content(win), "Forge. Draw a waveform or motion curve. Command F finds sounds. Space previews the selected patch. A to K play notes. Escape returns.")
@@ -187,11 +193,21 @@ priv fn forge_loop(app: Id, win: Id, mut f: Forge, mut deck: device.Transport) -
     let dirty = true
     let width = -1.0
     let height = -1.0
+    let recovery = desk_draft("Forge","json",std.json.encode(f.book.patch))
+    let sample_due = 0.0
     while Kit.visible(win) || Kit.minimized(win) {
+        if (f.held == 0) && Kit.uptime(clock) >= sample_due {
+            sample_due = Kit.uptime(clock)+0.25
+            if !desk_json(mut recovery,std.json.encode(f.book.patch),Kit.uptime(clock)) {
+                f.message = "Recovery unavailable. Save this edit manually."
+                dirty = true
+            }
+        }
         let pool = Kit.pool()
         defer Kit.drain(pool)
         let l = geometry(win, false)
         let active = Kit.key_window(win)
+        desk_tick(mut nav,win,active,Kit.uptime(clock))
         if !active || width != l.w || height != l.h { f.held = 0; f.last = 65 }
         if !active && (f.playing || f.requested) {
             deck.close()
@@ -200,6 +216,7 @@ priv fn forge_loop(app: Id, win: Id, mut f: Forge, mut deck: device.Transport) -
             dirty = true
         }
         if active && f.requested && !deck.pending() {
+            desk_stop(mut nav)
             f.requested = false
             watch = DeckWatch {}
             forge_preview(mut f, mut deck)
@@ -209,8 +226,7 @@ priv fn forge_loop(app: Id, win: Id, mut f: Forge, mut deck: device.Transport) -
             let waiting = f.requested || deck.pending()
             let pos = deck.progress()
             if waiting { pos.position = 0 }
-            let ms = if f.comparing && f.book.pin is .Some(a) { a.duration_ms } else { f.book.patch.duration_ms }
-            f.progress = forge_unit(pos.position.to_f64() / (48 * ms).to_f64())
+            else { f.progress = forge_unit(pos.position.to_f64()/std.num.max(1u64,pos.length).to_f64()) }
             if deck_done(mut watch, pos, Kit.uptime(clock)) {
                 if pos.position < pos.length || pos.error != 0 { f.message = "Audio device stopped" }
                 deck.close()
@@ -255,8 +271,9 @@ priv fn forge_loop(app: Id, win: Id, mut f: Forge, mut deck: device.Transport) -
             } else { Kit.dispatch(app, e); continue }
         }
         let id = 0u64
+        if desk_event(mut nav,win,e,f.held) { if nav.next != 0 { return true }; continue }
         if typ == 10 {
-            if !active || f.held != 0 { continue }
+            if !active || (f.held != 0 && Kit.key(e) != 53) { continue }
             id = forge_key(Kit.key(e), Kit.modifiers(e))
             if Kit.repeat_key(e) && id != 90 && id != 91 { continue }
         } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
@@ -325,10 +342,20 @@ priv fn forge_loop(app: Id, win: Id, mut f: Forge, mut deck: device.Transport) -
 }
 
 priv fn forge_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
-    q.deck.close()
     let f = std.mem.replace(mut q.desks.forge, Option<Forge>.None) ?? forge_model()
-    let back = forge_loop(app, win, mut f, mut q.deck)
-    q.deck.close()
+    let pending = q.nav.queued.is_some()
+    f.playing = desk_resume(mut q.nav,mut q.deck,9)
+    f.requested = f.playing && pending
+    let back = forge_loop(app, win, mut f, mut q.deck,mut q.nav)
+    if f.playing {
+        desk_park(mut q.nav,mut q.deck,9,if f.repeat { "Forge  ↻" } else { "Forge" })
+        if f.requested {
+            if forge_monitor(f) is .Some(pcm) {
+                q.nav.queued = .Some(DeskPrint { pcm:move pcm,restart:!f.repeat || f.struck })
+            } else { desk_stop(mut q.nav) }
+        }
+    }
+    f.struck = false
     f.playing = false
     f.requested = false
     f.held = 0

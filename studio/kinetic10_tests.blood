@@ -1,0 +1,56 @@
+namespace studio
+
+test "Kinetic stride pacing retains suspension and ordered contacts in a short scene" {
+    for n in 1..11 {
+        for gait in [" gallops "," canters "," runs "] {
+            let events=kinetic10_gait(41,n,500,257.0,0.0,false,false)
+            kinetic10_stride(mut events,gait,true)
+            assert events.len()==n && events[n-1].at<=379
+            for j in 1..n {assert events[j].at>events[j-1].at}
+            if n>=5 && gait==" gallops " {
+                assert events[4].at-events[3].at>events[1].at-events[0].at
+            }
+        }
+    }
+}
+
+test "Kinetic contact distinguishes the moving body, floor and height from an event count" {
+    let s=brief_words("Three taps of a 2kg steel spanner dropped 50cm onto polished oak over 4 seconds")
+    let c=kinetic10_pair(s)
+    assert c.body=="metal" && c.floor=="wood" && c.kg==2.0 && c.height==0.5
+    assert compose9_count(s)==3
+    assert kinetic10_unit(brief_words("a steel plate 4m away drops 75cm"),"m")==0.75
+    assert kinetic10_pair(brief_words("a steel plate dropped onto a tile")).body=="metal"
+    assert compose9_count(brief_words("4 kg stone from 2 m in 3 seconds"))==0
+    let v=kinetic10_flight(c,43,2000,6,0.0)
+    assert v.len()>=3 && v[0].at==43
+    assert (v[0].rate*v[0].rate-9.81).abs()<0.00001
+    assert (v[1].rate/v[0].rate-c.restitution).abs()<0.00001
+    assert v[2].at-v[1].at<v[1].at-v[0].at
+    let rug=kinetic10_pair(brief_words("a steel spanner dropped 50cm onto a rug"))
+    assert rug.restitution<c.restitution && rug.ring<c.ring && rug.friction>c.friction
+    let stair=kinetic10_flight(c,43,3000,6,0.162)
+    assert stair.len()==6 && stair[1].rate>v[1].rate && stair[1].at>v[1].at
+}
+
+test "Kinetic gait clocks preserve order under tempo ramps, holds and tight clip budgets" {
+    let a=kinetic10_gait(17,6,6000,500.0,0.73,false,false)
+    let b=kinetic10_gait(17,6,6000,500.0,-0.56,false,true)
+    assert a.len()==6 && b.len()==6
+    assert a[1].at-a[0].at>a[5].at-a[4].at
+    assert b[1].at-b[0].at<b[5].at-b[4].at
+    assert b[3].at-b[2].at>b[4].at-b[3].at
+    let tight=kinetic10_gait(99,8,500,600.0,0.0,true,true)
+    for i in 1..tight.len() {assert tight[i].at>tight[i-1].at && tight[i].at<500}
+}
+
+test "Kinetic drive integrates rotary speed before triggering a reduced mechanical cycle" {
+    let flat=kinetic10_drive(3000,120.0,false,false,false)
+    assert flat.len()==6 && flat[1].at-flat[0].at>=499 && flat[1].at-flat[0].at<=501
+    let load=kinetic10_drive(3000,120.0,true,false,true)
+    assert load.len()>=4 && load[0].at>flat[0].at
+    assert load[2].rate<flat[2].rate && load[3].rate>load[2].rate
+    let fast=kinetic10_drive(12000,100000.0,true,true,true)
+    assert !fast.is_empty() && fast.len()<=9
+    for i in 1..fast.len() {assert fast[i].at>fast[i-1].at && fast[i].at<12000}
+}

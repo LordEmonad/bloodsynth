@@ -1,4 +1,6 @@
-# Bloodsynth for Mac · 0.1.0
+# Bloodsynth for Mac · 0.3.0
+
+Read the [build 18 plug-in checks](Plugin-030.md) before using an instrument in a session. The standalone app and the plug-ins install separately.
 
 ## Try a handoff in a minute
 
@@ -10,6 +12,8 @@
 ## Drag audio
 
 The grip on a WAV button starts a native [AppKit dragging session](https://developer.apple.com/documentation/appkit/nsview/begindraggingsession%28with%3Aevent%3Asource%3A%29). Drag at least five points. The pointer can leave the button. Finishing a long render may take time. A click still opens Save.
+
+Press **⌘T** for a processed, time-aligned layer or the full [Timeline](Timeline.md) mix. **⇧⌘L** exports a saved [Library](Library.md) version. Cross-app acceptance depends on the receiver.
 
 | Window | WAV contents |
 | --- | --- |
@@ -43,6 +47,8 @@ Open **P** for Shape. **Enable keys** starts the electronic voice engine on your
 The developer archive includes [Audio Unit v2](AU.md), [VST3](VST3.md) and [CLAP](CLAP.md) instruments for Apple silicon. No files are installed by the standalone application. Each plug-in runs the 24-voice synth in the host with twelve starting sounds. Open the plug-in editor or the host’s parameter list. The AU view depends on host support. Hold a note during playback and raise **Beat pulse** to hear quarter-note modulation follow host position and tempo. The DAW owns scheduling and automation. The standalone app and the three plug-ins do not share a live transport or project state.
 
 ## Send the layers to Bloodshot
+
+With both source trees, [shared audio](Shared-audio.md) runs the same synthesis code in either host. Use the export below when an editor needs individual WAV clips.
 
 **B** in Cues writes an HD 60 fps project with a separate stereo float WAV per layer. Move, trim or mute the resulting clips independently. A clip starts on the frame before or at its first sample. Leading silence inside the WAV preserves subframe timing. The final frame can include up to 799 samples of zero padding. In-range contact markers use the containing picture frame. Layer order follows the sheet. The export is audio-only, ready for picture. Save the original sheet and any linked files to retain synthesis controls.
 

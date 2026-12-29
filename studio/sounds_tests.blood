@@ -1,0 +1,145 @@
+namespace studio
+
+test "Library versions keep edits, resolve only intact media and reject competing writes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","sounds")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let .Some(db) = sounds_open(tmp.path()) else { assert false; return }
+        let .Some(stale) = sounds_open(tmp.path()) else { assert false; return }
+        let .Some(p) = forge_preset(70) else { assert false; return }
+        assert sounds_patch(mut db,p,"Tower")
+        assert !sounds_patch(mut stale,p,"Rain")
+        assert sounds_patch(mut db,p,"Tower") && db.next == 2
+        assert sounds_log(mut db,SoundEntry { title: "Tower", collection: "Cathedral", favorite: true, tags: "Bells rain" })
+        let first = sounds_read(db,0) ?? []
+        assert !first.is_empty()
+        p.macros[0] = 1.0-p.macros[0]
+        assert sounds_patch(mut db,p,"Tower") && db.entries.len() == 2
+        assert !sounds_log(mut db,SoundEntry { title: "missing" })
+        let .Some(check) = sounds_open(tmp.path()) else { assert false; return }
+        assert sounds_find(check,"RAIN cath",true,.None,false) == [1u64]
+        assert sounds_find(check,"forge bells",false,.None,true) == [1u64,0]
+        assert sounds_find(check,"",false,.Some(1),true) == [0u64]
+        assert sounds_read(check,0) == .Some(first.clone()) && sounds_read(check,1) != .Some(first.clone())
+        assert check.entries[1].revision == 2 && check.entries[1].favorite
+        assert std.json.encode(check.entries[1].patch) == std.json.encode(p)
+        let file = "${tmp.path()}/${check.entries[1].digest}.wav"
+        std.sys.Fs.remove(file)?
+        assert sounds_read(check,1).is_none() && sounds_patch(mut check,p,"Tower")
+        assert sounds_read(check,1).is_some() && check.entries.len() == 2
+        assert project_durable("${tmp.path()}/${check.entries[1].digest}.wav",first.view_of())
+        assert !sounds_patch(mut check,p,"Tower") && same_print(file,first.view_of())
+        assert sounds_read(check,1).is_none() && sounds_read(check,0).is_some()
+        assert !sounds_batch(check,1,"${tmp.path()}/Broken",2)
+        assert !(std.sys.Fs.exists("${tmp.path()}/Broken")?)
+    }
+}
+
+test "Library similarity uses timbre and a finite, bounded duration term" {
+    let db = SoundIndex { root: "" }
+    for i in 0..4 {
+        let e = SoundEntry { title: "S$i", revision: 1, meter: EarReport {
+            frames: 48000, weight: if i == 1 { 0.97 } else { 0.1 }, brightness: if i==3 { 0.3 } else { 0.1 } } }
+        sounds_apply(mut db,move e)
+    }
+    assert sounds_find(db,"",false,.Some(0),false) == [2u64,3,1]
+    assert sounds_find(db,"deep",false,.None,false) == [1u64]
+    assert sounds_find(db,"bright",false,.None,false) == [3u64]
+    assert sounds_short("Ångström",1) == "…"
+}
+
+test "Library variations render deterministic distinct takes with measurements and refuse overwrite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","sounds-batch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SoundIndex { root: tmp.path().clone() }
+        let .Some(p) = forge_preset(5) else { assert false; return }
+        assert sounds_patch(mut db,p,"Phone")
+        let a = "${tmp.path()}/A"
+        let b = "${tmp.path()}/B"
+        assert sounds_batch(db,0,a,2) && sounds_batch(db,0,b,2)
+        assert !sounds_batch(db,0,a,2) && !sounds_batch(db,0,b,33)
+        let wav = std.sys.Fs.read_regular_bounded_nofollow("$a/Take 1.wav",5000000)?
+        assert same_print("$b/Take 1.wav",wav.view_of()) && !same_print("$a/Take 2.wav",wav.view_of())
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$a/Take 1.json",32768)?
+        let .Some(q) = forge_decode(raw.to_str() ?? "") else { assert false; return }
+        let pcm = forge_render(q) ?? []
+        assert sounds_add(mut db,"Take",pcm.view_of(),.None)
+        assert sounds_batch(db,1,"${tmp.path()}/C",2)
+        let meter = std.sys.Fs.read_regular_bounded_nofollow("${tmp.path()}/C/Meter 2.json",4096)?
+        let report = std.json.decode<EarReport>(meter.to_str() ?? "")?
+        assert report.clipped == 0 && report.frames > 0
+    }
+}
+
+test "Library and Timeline shortcuts, hit regions and paging work at minimum size" {
+    let s = initial()
+    assert key_input(mut s,17,true,false,0x100000,0.0) && s.destination == 95 && s.shaping
+    let t = initial()
+    assert key_input(mut t,37,true,false,0x120000,0.0) && t.document == 25
+    for width in [960.0f64,1320.0] {
+        let l = layout(width,640.0,false)
+        for i in 1..=38 {
+            if i>=26 && i<30 { continue }
+            let r = sounds_box(l,i)
+            assert r.w > 50.0 && r.y >= 0.0 && r.x+r.w <= width && r.y+r.h <= l.h
+            assert sounds_hit(l,middle(r)) == i
+        }
+    }
+}
+
+test "Library replays an entire starred chain, transfers its edits, and rejects changed recipes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","studio-versions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SoundIndex { root:tmp.path().clone() }
+        let .Some(a) = forge_preset(70) else { assert false; return }
+        let .Some(b) = forge_preset(7) else { assert false; return }
+        assert sounds_patch(mut db,a,"Tower")
+        assert sounds_log(mut db,SoundEntry { title:"Tower",tags:"peal",favorite:true })
+        assert sounds_patch(mut db,b,"Bridge")
+        let first = sounds_read(db,0) ?? []
+        assert !first.is_empty()
+        assert sounds_branch(mut db,0,131,0.2)
+        assert !sounds_branch(mut db,0,131,0.2)
+        assert sounds_branch(mut db,2,441,0.32)
+        assert sounds_branch(mut db,1,1,0.3,.Some(3))
+        let restored = sounds_open(tmp.path()) ?? { assert false; return }
+        assert sounds_find(restored,"peal",true,.None,true) == [3u64,2,0]
+        assert sounds_find(restored,"peal",true,.None,false) == [3u64]
+        for i in 0..5 {
+            let play = sounds_replay(restored,i) ?? { assert false; return }
+            let bytes = resonance.stereo_wave(play.pcm.view_of(),48000)?
+            assert sounds_read(restored,i) == .Some(bytes.clone())
+        }
+        assert sounds_read(restored,0) == .Some(first.clone())
+        let transfer = sounds_recipe(restored,4) ?? { assert false; return }
+        assert transfer.origin==2 && transfer.steps.len()==2 && transfer.steps[0].seed==131
+        transfer.steps[0].amount=0.7
+        let path = sounds_recipe_path(restored,4,restored.entries[4].digest)
+        std.sys.write_text(path,std.json.encode(transfer))?
+        assert sounds_replay(restored,4).is_none() && sounds_read(restored,4).is_some()
+        assert !sounds_branch(mut restored,4,10,0.25)
+        assert sounds_read(restored,0) == .Some(first.clone())
+    }
+}
+
+test "Library replays Finish steps on a captured WAV and rejects a mismatched recipe type" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","studio-finish")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SoundIndex { root:tmp.path().clone() }
+        let .Some(p) = forge_preset(5) else { assert false; return }
+        let data = forge_render(p) ?? []
+        assert sounds_add(mut db,"Sample",data.view_of(),.None)
+        assert sounds_replay(db,0).is_none()
+        assert sounds_branch(mut db,0,3,0.28)
+        assert sounds_patch(mut db,p,"Synth")
+        assert !sounds_branch(mut db,2,1,0.3,.Some(1))
+        let saved = sounds_open(tmp.path()) ?? { assert false; return }
+        let result = sounds_replay(saved,1) ?? { assert false; return }
+        assert sounds_read(saved,1) == .Some(resonance.stereo_wave(result.pcm.view_of(),48000)?)
+        std.sys.Fs.remove("${tmp.path()}/${saved.entries[0].digest}.wav")?
+        assert sounds_replay(saved,1).is_none() && sounds_read(saved,1).is_some()
+    }
+}

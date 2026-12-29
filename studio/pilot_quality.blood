@@ -1,0 +1,195 @@
+/// Evaluate full stereo renders. Never touch the caller's document, a saved
+/// recipe, a measurement-only request, or a desk the plan did not edit.
+namespace studio
+
+priv fn pilot_flags(m: EarReport) -> Vec<str> {
+    let flags = Vec.new<str>()
+    if m.peak <= -119.9 { return ["Silent or below the meter floor"] }
+    if m.clipped > 0 { flags.push("${m.clipped} clipped samples") }
+    if m.true_peak > -1.0 { flags.push("Low peak headroom (${short_number(m.true_peak)} dBTP)") }
+    if m.lufs <= -70.0 { flags.push("Below loudness gate") }
+    if m.clicks > 0 { flags.push("${m.clicks} abrupt steps to audition") }
+    if m.correlation < -0.1 { flags.push("Check mono compatibility") }
+    if m.dc > 0.005 { flags.push("Check DC offset") }
+    let edge = (cinema.AudioQaConfig {}).edge_max_peak_dbfs.to_f64()
+    if m.start_peak > edge { flags.push("Check the opening 20 ms for a hard start (${short_number(m.start_peak)} dBFS)") }
+    if m.end_peak > edge { flags.push("Check the final 20 ms for an abrupt cut (${short_number(m.end_peak)} dBFS)") }
+    move flags
+}
+
+priv fn pilot_summary(before: EarReport, focus: str, choice: PilotChoice) -> str {
+    let a = choice.after
+    let details = if focus == choice.listen { "Measured ${pilot_title(focus)}." }
+        else { "Compared ${pilot_title(focus)} with ${pilot_title(choice.listen)}." }
+    if !choice.steps.is_empty() {
+        let desks = Vec.new<str>()
+        for step in choice.steps {
+            let desk = pilot_title(pilot_desk(step.op))
+            if !desks.contains(desk) { desks.push(desk.clone()) }
+        }
+        details.push(" Edited ${std.text.join(desks,", ")}.")
+    }
+    if before.lufs > -70.0 && a.lufs > -70.0 {
+        let delta = a.lufs-before.lufs
+        details.push(if delta.abs() < 0.1 { " Similar loudness." } else if delta > 0.0 { " ${short_number(delta)} LU louder." } else { " ${short_number(-delta)} LU quieter." })
+    }
+    if before.peak > -119.9 && a.peak > -119.9 {
+        if (a.width-before.width).abs() > 0.05 { details.push(if a.width > before.width { " Wider stereo image." } else { " Narrower stereo image." }) }
+        if (a.brightness-before.brightness).abs() > 0.05 { details.push(if a.brightness > before.brightness { " More high-frequency energy." } else { " Less high-frequency energy." }) }
+        if (a.weight-before.weight).abs() > 0.05 { details.push(if a.weight > before.weight { " More low-frequency energy." } else { " Less low-frequency energy." }) }
+    }
+    if a.frames != before.frames {
+        details.push(" Length ${short_number(before.frames.to_f64()/48000.0)} → ${short_number(a.frames.to_f64()/48000.0)} s.")
+    }
+    if !choice.trials.is_empty() {
+        let accepted = 0u64
+        for t in choice.trials { if t.accepted { accepted += 1 } }
+        details.push(" Kept $accepted of ${choice.trials.len()} local refinements.")
+    }
+    details
+}
+
+priv fn pilot_generated(r: PilotRequest) -> bool {
+    r.recipe.is_empty() && (!r.provider.is_empty() || !r.brief.trim().starts_with("{"))
+}
+
+// Only steer toward explicit qualitative goals. Never raise a quiet print
+// to an assumed programme loudness. Use a one-sided target so the search
+// stops once the requested direction is reached.
+priv fn pilot_goal(words: str, before: EarReport) -> EarGoal {
+    let goal = EarGoal { lufs: 0.0 }
+    if brief_has(words,"brighter|more sparkle|more highs") {
+        goal.brightness = ear_unit(before.brightness + 0.1)
+        goal.at_least |= 2
+    } else if brief_has(words,"darker|warmer|softer highs|less bright") {
+        goal.brightness = ear_unit(before.brightness - 0.1)
+        goal.at_most |= 2
+    }
+    if brief_has(words,"wider|more stereo|open it up") {
+        goal.width = ear_unit(before.width + 0.15)
+        goal.at_least |= 4
+    } else if brief_has(words,"narrower|tighter stereo|less stereo") {
+        goal.width = ear_unit(before.width - 0.15)
+        goal.at_most |= 4
+    }
+    goal
+}
+
+// A Finish target or exact contact time can coexist with automatic fades on
+// a newly generated bed. Never infer consent to change existing cue layers
+// from an edit to Finish, a timeline strip or one selected cue.
+priv fn pilot_bed(doc: LoadedStudio, choice: PilotChoice, words: str) -> bool {
+    if choice.listen == "finish" {
+        let .Some(f) = doc.work.finish else { return false }
+        if f.input != 4 { return false }
+    } else if choice.listen != "cues" { return false }
+    if brief_has(words,"no fade|no fades|without fades|hard start|hard cut|abrupt|seamless|loop|looping|preserve|unchanged|keep the start|keep the end") { return false }
+    let created = false
+    for s in choice.steps {
+        if s.op == "cue.new" { created = true }
+        if s.op == "director.scene" {
+            let .Some(d) = doc.work.desks.direction else { return false }
+            created = d.selected < d.takes.len() && d.takes[d.selected].print.info.action == "create"
+        }
+        if s.op == "cue.set" && (s.name == "fade_in" || s.name == "fade_out") { return false }
+    }
+    created
+}
+
+priv fn pilot_adjustments(doc: LoadedStudio, listen: str, meter: EarReport, goal: EarGoal,
+    locks: Vec<str>, scale: f64, bed: bool, precise: bool) -> Vec<PilotStep>
+{
+    let steps = Vec.new<PilotStep>()
+    let hot = !precise && (meter.true_peak > -1.0 || meter.clipped > 0)
+    let fade = bed && ear_exposed(meter)
+    if hot || fade {
+        if (listen == "cues" || fade) && doc.work.desks.session_cues is .Some(c) {
+            let trim = if hot && listen == "cues" { ear_trim(meter,goal) } else { 0.0 }
+            let solo = timeline_solo(c)
+            for i in 0..c.sheet.cues.len() {
+                let layer = c.sheet.cues[i]
+                if locks.contains(layer.id) || layer.gain_db <= -96.0 { continue }
+                let strip = timeline_get(c,i)
+                if strip.mute || solo && !strip.solo { continue }
+                if trim != 0.0 { steps.push(PilotStep { op: "cue.set", name: "gain", index: i, value: std.num.max(-96.0,layer.gain_db+trim) }) }
+                if !fade { continue }
+                let edge = layer.clone()
+                ear_boundary(mut edge,c.sheet.start,c.sheet.frames,meter,trim)
+                if layer.fade_in != edge.fade_in { steps.push(PilotStep { op: "cue.set", name: "fade_in", index: i, value: edge.fade_in.to_f64() }) }
+                if meter.frames == c.sheet.frames && layer.fade_out != edge.fade_out { steps.push(PilotStep { op: "cue.set", name: "fade_out", index: i, value: edge.fade_out.to_f64() }) }
+                if steps.len() > 32 { return [] }
+            }
+        } else if listen == "mix" && doc.work.desks.session_mix is .Some(m) {
+            let ceiling = std.num.max(-6.0,m.ceiling+ear_trim(meter,goal))
+            if ceiling < m.ceiling { steps.push(PilotStep { op: "mix.master", name: "ceiling", value: ceiling }) }
+        }
+        return move steps
+    }
+    if precise { return [] }
+    let tone = ear_gap(goal,2,goal.brightness,meter.brightness)
+    let width = ear_gap(goal,4,goal.width,meter.width)
+    if listen == "forge" && doc.work.desks.forge is .Some(f) {
+        let macros = f.book.patch.macros
+        if tone.abs() > 0.01 { steps.push(PilotStep { op: "forge.set", name: "tone", value: ear_unit(macros[0]+2.5*scale*tone) }) }
+        if width.abs() > 0.01 { steps.push(PilotStep { op: "forge.set", name: "width", value: ear_unit(macros[2]+2.0*scale*width) }) }
+    } else if listen == "dna" && doc.work.dna.patch is .Some(p) {
+        if tone.abs() > 0.01 { steps.push(PilotStep { op: "dna.set", name: "brightness", value: std.num.clamp(p.controls.brightness+3.0*scale*tone,-1.0,1.0) }) }
+        if width.abs() > 0.01 { steps.push(PilotStep { op: "dna.set", name: "width", value: ear_unit(p.controls.width+2.0*scale*width) }) }
+    } else if listen == "finish" && doc.work.finish is .Some(f) {
+        if f.knobs[9] > 0.0 && width.abs() > 0.01 {
+            steps.push(PilotStep { op: "finish.set", name: "width", value: ear_unit(f.knobs[8]+1.6*scale*width) })
+        }
+    }
+    move steps
+}
+
+priv fn pilot_improve(mut doc: LoadedStudio, mut pcm: Vec<f32>, mut choice: PilotChoice,
+    r: PilotRequest, before: FoleySheet, locks: Vec<str>, base: EarReport, heavy: u64)
+    needs { std.sys.Fs,std.sys.Process,std.sys.Env,Kit }
+{
+    if pilot_excerpt(doc,choice.listen) || !choice.observations.is_empty() { return }
+    if !pilot_generated(r) || r.passes == 0 || choice.steps.is_empty() || choice.after.peak <= -119.9 { return }
+    let changed = for s in choice.steps { if pilot_desk(s.op) == choice.listen { break true } } else { false }
+    let words = brief_words(r.brief)
+    if !changed || brief_has(words,"verbatim|do not|dont|no changes|read only|no edits|only|just") { return }
+    let bed = pilot_bed(doc,choice,words)
+    let precise = brief_has(words,"exactly|keep|preserve|unchanged|db|dbtp|lufs") || choice.listen == "cues" && !bed
+    if precise && (!bed || !ear_exposed(choice.after)) { return }
+    if choice.steps.len() == 1 && choice.steps[0].op.starts_with("director.") { return }
+    let goal = pilot_goal(words,if r.focus == choice.listen { base } else { choice.draft })
+    let count = std.num.min(PROJECT_RENDER_MAX.saturating_sub(heavy),r.passes)
+    let scale = 1.0
+    for _ in 0..count {
+        let extra = pilot_adjustments(doc,choice.listen,choice.after,goal,locks,scale,bed,precise)
+        if extra.is_empty() || choice.steps.len()+extra.len() > PROJECT_STEP_MAX { break }
+        let steps = choice.steps.clone()
+        for s in extra {
+            if !pilot_allowed(doc,s,r.locks,locks) || pilot_heavy(s.op) { return }
+            steps.push(s.clone())
+        }
+        let candidate = PilotOption { note: choice.note.clone(), listen: choice.listen.clone(), steps: move steps }
+        if std.json.encode(candidate).len() > MODEL_REPLY_LIMIT || !pilot_steps_ok(candidate.steps) { break }
+        let trial = doc.clone()
+        for s in extra {
+            if !pilot_step(mut trial,s,"") || !pilot_guard(trial,before,locks) { return }
+        }
+        let .Some(sound) = pilot_audio(trial,choice.listen) else { break }
+        let .Some(m) = ear_measure(sound.view_of()) else { break }
+        let fading = extra[0].name == "fade_in" || extra[0].name == "fade_out"
+        let target = if fading { EarGoal { lufs: 0.0, ceiling: -1.0 } } else { goal }
+        let ok = ear_better(choice.after,m,target) && (!fading || !ear_exposed(m))
+        let action = if fading { "Fade exposed ambience" }
+            else if choice.after.true_peak > -1.0 || choice.after.clipped > 0 { "Reduce peak level" }
+            else { "Match requested tone or width" }
+        choice.trials.push(EarTrial { action, score: ear_score(m,target), lufs: m.lufs, true_peak: m.true_peak, accepted: ok })
+        if ok {
+            choice.steps = move candidate.steps
+            choice.after = move m
+            doc = move trial
+            pcm = move sound
+        } else {
+            if fading || choice.after.true_peak > -1.0 || choice.after.clipped > 0 { break }
+            scale *= 0.5
+        }
+    }
+}

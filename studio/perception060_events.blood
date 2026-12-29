@@ -1,0 +1,148 @@
+namespace studio
+
+// Positive spectral flux across 32 ms. A level drop alone is not an
+// attack. Compare early frames to silence and count adjacent rises as
+// one gesture. Footfalls have an extended refractory interval so the heel
+// and sole normally count as one landing.
+priv fn council_rise(e:CouncilEar,i:u64,steps:bool) -> f64 {
+    let rise = 0.0f64
+    let energy = 0.0f64
+    for k in 0..20 {
+        let now = e.band[i*20+k]
+        let then = if i >= 3 { e.band[(i-3)*20+k] } else { 0.0 }
+        let factor = if steps && k > 8 { 0.06f64 } else { 1.0 }
+        rise += factor*std.num.max(0.0,now-then)
+        energy += factor*now
+    }
+    if energy < 0.001*e.peak { return 0.0 }
+    ear_unit(rise/energy)*ear_unit(std.f64.sqrt(energy/e.peak)*4.0)
+}
+
+// Cosine similarity over the first eight windows (85 ms).
+// Include all 20 bands for tonal and broadband contact sounds.
+priv fn council_repeat(e:CouncilEar,left:u64,right:u64) -> f64 {
+    if right+8 > e.rows || left+8 > e.rows { return 0.0 }
+    let xx = 0.0f64
+    let yy = 0.0f64
+    let xy = 0.0f64
+    for j in 0..160 {
+        let a = e.band[20*left+j]
+        let b = e.band[20*right+j]
+        xx += a
+        yy += b
+        xy += std.f64.sqrt(a*b)
+    }
+    if xx*yy == 0.0 { return 0.0 }
+    ear_unit(xy/std.f64.sqrt(xx*yy))
+}
+
+priv fn council_events(mut e:CouncilEar,mut c:Council) {
+    let step = c.family == "steps"
+    let pause = if step { 16u64 } else if c.family == "impact" { 5u64 } else { 9u64 }
+    let last = 0u64
+    let best = 0.0f64
+    let count = 0u64
+    let first = e.rows
+    let end = 0u64
+    let low = 1.0f64
+    let high = -1.0f64
+    let flow = 0.0f64
+    let mass = 0.0f64
+    let body = 0.0f64
+    let onset = 0.0f64
+    for i in 0..e.rows {
+        if e.energy[i] < e.peak*0.0008 { continue }
+        count += 1
+        first = std.num.min(first,i)
+        end = i+1
+        if e.energy[i] >= e.peak*0.014 {
+            low = std.num.min(low,e.pan[i])
+            high = std.num.max(high,e.pan[i])
+        }
+        if i >= 6 && e.energy[i-6] >= e.peak*0.0008 {
+            let sum = 0.0f64
+            for k in 0..20 {
+                let a = e.band[20*i+k]/e.energy[i]
+                let b = e.band[20*(i-6)+k]/e.energy[i-6]
+                sum += std.f64.sqrt(a*b)
+            }
+            let weight = std.f64.sqrt(e.energy[i]*e.energy[i-6])
+            flow += weight*std.f64.sqrt(ear_unit(1.0-sum))
+            mass += weight
+        }
+        let rise = council_rise(e,i,step)
+        if rise > 0.44 {
+            if e.marks.is_empty() || i >= last+pause {
+                if !e.marks.is_empty() { onset += best }
+                e.marks.push(i)
+                last = i
+                best = rise
+            } else if rise > best { e.marks[e.marks.len()-1] = i; best = rise }
+        }
+        body += e.energy[i]
+        if i > e.peak_row+18 { e.tail += e.energy[i] }
+    }
+    c.events = e.marks.len()
+    e.attack = (onset+best)/std.num.max(1u64,c.events).to_f64()
+    e.occupied = count.to_f64()/e.rows.to_f64()
+    e.span = end.saturating_sub(first).to_f64()*512.0/48000.0
+    e.movement = ear_unit((high-low)*0.5)
+    if body > 0.0 { e.tail = ear_unit(std.f64.sqrt(e.tail/body)) }
+    if mass > 0.0 { e.variation = ear_unit(flow/mass*2.5) }
+    if c.events < 2 { return }
+    let intervals = Vec.new<u64>()
+    let same = 0.0f64
+    for i in 1..c.events {
+        let a = e.marks[i-1]
+        let b = e.marks[i]
+        intervals.push(b-a)
+        let corr = council_repeat(e,a,b)
+        same += ear_unit((corr-0.82)/0.18)
+    }
+    intervals.sort()
+    c.interval_ms = intervals[intervals.len()/2].to_f64()*512.0/48.0
+    c.repetition = ear_unit(same/intervals.len().to_f64())
+}
+
+// The first meaningful rise within a narrow search window is evidence of
+// picture sync. A distant or sustained sound may intentionally bloom late.
+priv fn council_focus(e:CouncilEar,mut c:Council) -> f64 {
+    let at = c.focus/512
+    let (clear,delta,release) = council_contrast(e,at)
+    c.masking_db = delta
+    c.recovery_db = release
+    let best = 0.0f64
+    let mark = at
+    for i in at.saturating_sub(3)..std.num.min(e.rows,at+13) {
+        let merit = council_rise(e,i,false)/(1.0+0.06*(i.to_f64()-at.to_f64()).abs())
+        if merit > best { best = merit; mark = i }
+    }
+    c.offset_ms = if best < 0.13 { 150.0 } else { (mark.to_f64()-at.to_f64())*512.0/48.0 }
+    clear
+}
+
+priv fn council_axes(e:CouncilEar,c:Council,clarity:f64) -> Vec<f64> {
+    let pace = if c.events < 2 { 0.0f64 } else { ear_unit(180.0/(120.0+c.interval_ms)) }
+    let space = ear_unit(0.65*e.tail+0.35*ear_unit(e.mono/3.0))
+    let size = ear_unit(0.77*std.f64.sqrt(e.body)+0.23*e.tail)
+    [e.tonal,size,e.attack,pace,e.variation*(1.0-0.6*c.repetition),e.movement,e.rough,clarity,1.0-e.occupied,space]
+}
+
+// Report the strongest 21 ms window in the first 300 ms of each
+// scheduled gesture. Other sounds can occupy this interval. An empty
+// interval is evidence of a missing action, never proof of identity.
+priv fn council_phases(e:CouncilEar,s:FoleySheet,mut c:Council) {
+    for v in s.cues {
+        if v.id != "contact" && !v.id.starts_with("phase-") { continue }
+        let at = (v.at.samples() ?? continue)-s.start
+        if at < 0 || at >= s.frames.to_i64() { continue }
+        let first = at.to_u64()/512
+        let last = std.num.min(e.rows,(at.to_u64()+std.num.min(v.length,14400u64)+511)/512)
+        let best = 0.0f64
+        for i in first..last { best = std.num.max(best,e.energy[i]) }
+        let db = 10.0*std.f64.log10(std.num.max(1e-9,best/e.peak))
+        c.marks.push(at.to_u64())
+        c.levels_db.push(db)
+        if db < -40.0 && v.gain_db >= -30.0 && v.fade_in < 4800 && v.distance_m < 40.0 { c.missing += 1 }
+    }
+}

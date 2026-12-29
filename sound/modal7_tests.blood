@@ -1,0 +1,147 @@
+/// Deterministic synthetic models. No WAV, filesystem or microphone.
+namespace sound
+
+priv fn modal7_fixture(hz:f64,life:f64) -> Vec<f32> {
+    let result=Vec.filled<f32>(2*48000,0.0)
+    for i in 0..45000 {
+        let t=i.to_f64()/48000.0
+        let sample=(0.36*(-t/life).exp()*(TAU*hz*t).sin()).to_f32()
+        result[2*i+2162]=sample
+        result[2*i+2163]= -sample
+    }
+    result
+}
+
+test "Modal fit recovers pitch and decay after leading silence even for opposite channel polarity" {
+    let source=modal7_fixture(913.2,0.43)
+    let .Some(k)=modal7_fit(source) else {assert false;return}
+    let .Some(b)=modal7_decode(k) else {assert false;return}
+    assert k.starts_with("fit.1.") && k.len()<384 && b.confidence>70
+    assert modal7_valid(k) && modal7_report(k).contains("913 Hz")
+    assert (b.modes[0].hz-913.2).abs()<0.25
+    assert (b.modes[0].seconds-0.43).abs()<0.04
+    let cue=Cue {sound:k.clone(),length:48000}
+    let .Some(rendered)=modal7_render(k,cue,0,0) else {assert false;return}
+    let .Some(repeat)=modal7_fit(rendered.samples) else {assert false;return}
+    let .Some(refit)=modal7_decode(repeat) else {assert false;return}
+    assert (refit.modes[0].hz-913.2).abs()<0.35
+}
+
+test "Modal analysis refuses poor input or forged parameters before rendering" {
+    let source=modal7_fixture(730.0,0.36)
+    assert modal7_fit([]).is_none()
+    assert modal7_fit(source[0..2001]).is_none()
+    assert modal7_fit(Vec.filled<f32>(6000,0.3)).is_none()
+    assert modal7_fit(Vec.filled<f32>(6000,0.0)).is_none()
+    source[6407]=std.f32.from_bits(0x7fc00000)
+    assert modal7_fit(source).is_none()
+    let k="fit.1.78.2300.52.450.9124-4900-10000-1420"
+    assert modal7_valid(k)
+    for bad in ["fit.","fit.1.0","fit.1.20.1.1.1.9000-500-1-0","fit.2.89.0.55.20.5123-1422-500-0",
+        "fit.1.75.003.50.33.220-800-330-0","fit.1.11.1000.65.480.4800-1500-999999999999999-0",
+        "fit.1.34.1400.77.700.6128-0-333-7","fit.1.101.1.47.350.7484-1000-17-4","fit.1.34.12.33.540.5124-1500-999-0⁰",
+        "fit.1.00.425.25.540.8800-2500-0-0","$k-","$k.","$k.9124-5400-650-7","$k.2323-1500-123-62832",
+        "object.unknown","action.nope","material.void"] {
+        assert !modal7_valid(bad)
+        assert modal7_render(bad,Cue {sound:bad.clone()},0,0).is_none()
+    }
+    let c=Cue {sound:k.clone(),length:128}
+    assert modal7_render(k,c,985,1000).is_none()
+    c.length=std.u64.MAX
+    assert modal7_render(k,c,0,0).is_none()
+}
+
+test "Modal library keys are unique, non-silent and stable at arbitrary page boundaries" {
+    let names=modal7_names()
+    assert names.len()==1874
+    let seen=Set.new<str>()
+    for key in names {
+        assert seen.insert(key.clone()) && modal7_valid(key)
+        if key.starts_with("object.impact-") {
+            let tiny=Cue {sound:key.clone(),length:768,seed:83}
+            let .Some(one)=modal7_render(key,tiny,0,0) else {assert false;return}
+            assert one.all_finite() && field_energy(one,0,768)>0.00001
+            continue
+        }
+        let c=Cue {sound:key.clone(),length:27400,seed:81}
+        let .Some(w)=modal7_render(key,c,0,0) else {assert false;return}
+        assert w.all_finite() && w.frames()==27400 && w.sample_rate==48000
+        assert field_energy(w,0,2000)>0.00001
+        assert w.samples[0]==0.0 && w.samples[54799]==0.0
+        let piece=c.clone()
+        piece.length=257
+        for first in [1013u64,13729,27143] {
+            let .Some(part)=modal7_render(key,piece,first,c.length) else {assert false;return}
+            for j in 0..514 {assert w.samples[first*2+j].to_bits()==part.samples[j].to_bits()}
+        }
+    }
+}
+
+test "Modal interactions alter geometry, damp a ring, preserve the same seed and honor hard pan" {
+    let c=Cue {sound:"object.glass",length:48000}
+    let .Some(w)=modal7_render(c.sound,c,0,c.length) else {assert false;return}
+    let .Some(held)=modal7_render("action.damp",c,0,c.length) else {assert false;return}
+    for i in 0..9400 {assert held.samples[i]==w.samples[i]}
+    assert field_energy(held,14500,20000)<field_energy(w,14500,20000)*0.01
+    let .Some(other)=modal7_render("action.double-tap",c,0,0) else {assert false;return}
+    assert field_energy(other,11520,12000)>field_energy(w,11520,12000)
+    c.surface=5
+    c.pan=1.0
+    let .Some(remapped)=modal7_render(c.sound,c,0,0) else {assert false;return}
+    for i in 0..48000 {assert remapped.samples[2*i]==0.0}
+    assert field_energy(remapped,14500,20000)<field_energy(w,14500,20000)*0.04
+    c.seed=std.u64.MAX
+    c.length=129
+    for n in 0..7 {
+        c.interaction=n
+        let .Some(last)=modal7_render("object.glass",c,1000000000000,std.u64.MAX) else {assert false;return}
+        assert last.all_finite()
+    }
+}
+
+test "Noise analysis preserves distinct impacts and the rests between, with seeded texture and exact seeking" {
+    let source=Vec.filled<f32>(2*168000,0.0)
+    for i in 0..168000 {
+        if i<5300 || (i>106000 && i<111000) || i>=164000 {
+            source[2*i+1]=(0.244*modal7_random(777,i)).to_f32()
+        }
+    }
+    let .Some(key)=modal7_fit(source) else {assert false;return}
+    assert key.starts_with("fit.2.") && key.len()<1024 && modal7_valid(key)
+    assert modal7_report(key).contains("8 bands")
+    let .Some(second)=modal7_fit(source) else {assert false;return}
+    assert key==second
+    let cue=Cue {sound:key.clone(),length:168000,seed:22}
+    let .Some(w)=modal7_render(key,cue,0,0) else {assert false;return}
+    assert w.all_finite() && field_energy(w,0,5300)>0.001
+    assert field_energy(w,45000,75000)<1.0e-8
+    assert field_energy(w,106000,111000)>0.001
+    assert field_energy(w,164000,168000)>0.001
+    cue.length=257
+    for first in [0u64,491,103723,107139,167743] {
+        let .Some(part)=modal7_render(key,cue,first,168000) else {assert false;return}
+        for i in 0..514 {assert part.samples[i].to_bits()==w.samples[2*first+i].to_bits()}
+    }
+    cue.seed=23
+    let .Some(other)=modal7_render(key,cue,0,168000) else {assert false;return}
+    assert other.samples[200]!=w.samples[200]
+    for n in 1..7 {
+        cue.interaction=n
+        let .Some(x)=modal7_render(key,cue,1835,168000) else {assert false;return}
+        assert x.all_finite()
+    }
+}
+
+test "Texture parser bounds time, resolution, levels and narrow spectral peaks" {
+    let short="fit.2.15.1.12.00l19Vpi0000B8c003b1Nw00"
+    assert modal7_valid(short)
+    for bad in ["fit.2.3.2.8.1234567890123456","fit.2.1.0.8.1234567890123456",
+        "fit.2.01.1.8.abcdefgh12345678","fit.2.23.1.8.123456789012345_",
+        "fit.2.1.1.8.0000000000000000","fit.2.1.1.0.1234567890123456",
+        "fit.2.15.1.12.00l19Vpi0000B8c003b1ZZ00","$short.","$short-zero"] {
+        assert !modal7_valid(bad)
+    }
+    let cue=Cue {sound:short.clone(),length:2901}
+    let .Some(w)=modal7_render(short,cue,0,0) else {assert false;return}
+    assert w.all_finite() && field_energy(w,0,768)>0.00001
+}

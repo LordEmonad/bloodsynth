@@ -1,0 +1,134 @@
+namespace studio
+
+priv fn coverage12_has(event:SceneEvent,kind:str,status:str)->bool {
+    for detail in event.coverage {
+        if detail.kind==kind && detail.status==status {return true}
+    }
+    false
+}
+
+test "Coverage12 no fabricated receipt for a project made before interpretation notes" {
+    let legacy=std.json.decode<SceneEvent>("{\"id\":\"old\",\"actor\":\"bird\"}")?
+    assert legacy.coverage.is_empty() && coverage12_hint(legacy).is_empty()
+    assert coverage12_summary([legacy.clone()]).is_empty()
+    let note=SceneDetail {kind:"detail",text:"odd",status:"unresolved",advice:"Name an action."}
+    let sample=SceneEvent {id:"new",coverage:[move note]}
+    let copy=std.json.decode<SceneEvent>(std.json.encode(sample))?
+    assert coverage12_hint(copy).contains("odd") && coverage12_summary([legacy,copy]).contains("Partial")
+}
+
+test "Coverage12 preserve unknown clauses as visibly empty windows with no substitute and no fake success" {
+    provide {std.sys.Host} {
+        let t=compose9_run("A clock ticks. A lyrebloom scintillates. A bell rings.","",41,0) ?? {assert false;return}
+        let scene=t.info.scene
+        assert scene.len()==3 && scene[1].state=="unresolved" && scene[1].cues.is_empty()
+        assert scene[0].end==scene[1].first && scene[1].end==scene[2].first
+        assert !scene[0].cues.is_empty() && !scene[2].cues.is_empty()
+        assert coverage12_has(scene[1],"actor","unresolved") && coverage12_hint(scene[1]).contains("lyrebloom")
+        assert t.info.message.contains("Unresolved") && coverage12_summary(scene).contains("unresolved")
+        assert scene_relink(scene,t.sheet).len()==3
+        let restored=std.json.decode<DirectionReport>(std.json.encode(t.info))?
+        assert std.json.encode(restored.scene)==std.json.encode(scene)
+        assert compose9_run("A lyrebloom scintillates then a velourine glimmers","",41,0).is_none()
+        assert compose9_run("A clock ticks then a lyrebloom scintillates without kaleidoscopes","",41,0).is_none()
+    }
+}
+
+test "Coverage12 a specific unsupported modifier alongside actual lead counts, offset and exclusions" {
+    provide {std.sys.Host} {
+        let t=compose9_run("At 1 second a silkily iridescent dog barks twice on the left without rain. Total duration 4 seconds.","",41,1) ?? {assert false;return}
+        let e=t.info.scene[0]
+        assert coverage12_has(e,"detail","unresolved") && coverage12_hint(e).contains("iridescent")
+        assert coverage12_has(e,"position","mapped") && coverage12_has(e,"timing","mapped")
+        assert coverage12_has(e,"count","mapped") && coverage12_has(e,"exclusion","mapped")
+        assert e.first==48000 && e.count==2 && e.exclude==["rain"]
+        assert t.sheet.cues[0].pan< -0.25 && coverage12_summary(t.info.scene).len()<=55 && coverage12_hint(e).len()<=80
+        let right=compose9_run("A bell rings from the right","",41,0) ?? {assert false;return}
+        assert right.sheet.cues[0].pan>0.25 && right.sheet.cues[0].travel==0.0
+        assert !coverage12_summary(right.info.scene).contains("unresolved")
+    }
+}
+
+test "Coverage12 distinguish a chosen referent from a genuinely ambiguous repetition" {
+    let a=scene11_fixture("A dog barks then another dog growls then the first one barks then the second one barks then it barks again")
+    assert a.issue.is_empty() && a.events.len()==5
+    assert a.events[2].actor==a.events[0].actor && a.events[3].actor==a.events[1].actor
+    assert a.events[3].actor!=a.events[2].actor && a.events[3].uncertain.is_empty()
+    let e=scene11_event(a.events[4],4,false)
+    assert e.actor==a.events[3].actor && coverage12_has(e,"reference","estimated")
+    let b=scene11_fixture("A crow calls then a dog barks then it caws twice")
+    assert b.issue.is_empty() && b.events[2].actor=="crow" && b.events[2].uncertain.is_empty()
+}
+
+test "Coverage12 distinguish silent omission, an approximate material and an actual horn layer" {
+    provide {std.sys.Host} {
+        let r=compose9_run("Two short car horn honks on the left and a small brass bell rings on the right.","",41,0) ?? {assert false;return}
+        let a=r.info.scene[0]
+        let b=r.info.scene[1]
+        assert a.actor=="horn" && a.first==b.first && a.count==2 && b.actor=="bell"
+        assert a.source=="plink.carHorn" && coverage12_has(a,"count","mapped")
+        assert !coverage12_summary(r.info.scene).contains("unresolved")
+        assert r.sheet.cues[0].pan< -0.3 && r.sheet.cues[1].pan< -0.3
+        assert r.sheet.cues[2].pan>0.3 && coverage12_has(b,"material","estimated")
+        let f=compose9_run("A porter takes five footsteps on gravel and a latch clicks.","",41,0) ?? {assert false;return}
+        assert f.info.scene.len()==2 && coverage12_has(f.info.scene[0],"count","mapped")
+        assert f.info.scene[1].actor=="latch"
+    }
+}
+
+test "Coverage12 preserve wet ambience endpoints and causal opening order independently of other marks" {
+    let a=scene11_fixture("Wind throughout. Rain starts at 1 second. At 3 seconds a bell rings. Rain stops at 6 seconds. Total duration 9 seconds.")
+    assert a.issue.is_empty() && a.events.len()==3
+    assert a.events[0].end==432000 && a.events[1].first==48000 && a.events[1].end==288000
+    let b=scene11_fixture("A coin drops and a flap opens. A tin can rolls under steady rain.")
+    assert b.issue.is_empty() && b.events.len()==4
+    assert b.events[1].first>=b.events[0].end && b.events[1].actor=="flap"
+    assert b.events[2].family=="impact" && b.events[2].actor=="can" && b.events[2].first==b.events[3].first
+    let d=scene11_fixture("A horse neighs behind a closed gate. The gate opens. The same horse snorts.")
+    assert d.issue.is_empty() && d.events[0].portal=="gate"
+    assert d.events[2].words.contains(" doorway ") && d.events[2].portal=="gate"
+    let f=scene11_fixture("A lift opens. Footsteps pass. It closes.")
+    assert f.issue.is_empty() && f.events[2].actor=="lift" && f.events[2].family=="machine"
+}
+
+test "Coverage12 the direct design route links only printed cues and preserves one design" {
+    provide {std.sys.Host,Kit} {
+        let r=Direction {sheet:spot_example(),brief:"A heavy hydraulic airlock closes in 3 seconds.",seed:41,passes:1}
+        let take=direct(r)
+        assert take.info.action=="create" && take.info.scene.len()==1
+        let e=take.info.scene[0]
+        assert e.cues.len()==take.sheet.cues.len() && e.end==take.sheet.frames
+        assert coverage12_has(e,"design","mapped") && coverage12_has(e,"actor","estimated")
+        assert !coverage12_has(e,"timing","mapped")
+        assert !coverage12_has(e,"detail","unresolved")
+        for id in e.cues {assert hearing11_index(take.sheet,id).is_some()}
+    }
+}
+
+test "Coverage12 contrastive negatives are filters even inside unfamiliar held and timed scenes" {
+    let examples=["Two footsteps on tile rather than gravel","A small dog barks instead of a cat","Rain falling without thunder",
+        "A padlock clicks but no rattling","A steel pan drops without glass"]
+    let terms=["gravel","cat","thunder","rattling","glass"]
+    let labels=["steps","creature","weather","machine","impact"]
+    for i in 0..examples.len() {
+        let t=scene11_fixture("At 1 second ${examples[i]}. At 4 seconds a bell rings. Total duration 6 seconds.")
+        assert t.issue.is_empty() && t.events.len()==2 && t.frames==288000
+        assert t.events[0].first==48000 && t.events[1].first==192000
+        assert t.events[0].exclude.contains(terms[i]) && !t.events[0].words.contains(" ${terms[i]} ")
+        assert t.events[0].family==labels[i]
+    }
+    let r=scene11_fixture("An enormous pale jevelin flickers while the clock ticks. At 3 seconds a bell rings. Total duration 5 seconds.")
+    assert r.issue.is_empty() && r.events.len()==3
+    assert r.events[0].state=="unresolved" && r.events[0].first==r.events[1].first && r.events[2].first==144000
+    assert !scene11_fixture("A dog barks instead of barking").issue.is_empty()
+}
+
+test "Coverage12 never calls opposing static positions or unsupported counts mapped" {
+    let c=SpotSound {id:"lead",at:session.Time {ticks:0,scale:48000},length:9000,sound:"Tap"}
+    let sheet=FoleySheet {frames:96000,cues:[move c]}
+    let event=SceneEvent {actor:"knock",family:"impact",words:"three knocks on the left and right",cues:["lead"],end:96000,count:3}
+    coverage12_trace(mut event,sheet)
+    assert coverage12_has(event,"position","unresolved") && coverage12_has(event,"count","unresolved")
+    assert !coverage12_has(event,"count","mapped") && !coverage12_has(event,"position","mapped")
+    assert coverage12_has(event,"source","estimated")
+}

@@ -1,5 +1,130 @@
 # Changelog
 
+## 0.12.0 · Mac alpha candidate · Build 29
+
+- Start in [Describe a sound](docs/Welcome-0120.md) with eight editable examples. Compare a suggested revision, inspect the initial plan, move between uncertain details and export optional local feedback.
+- [Director](docs/Understanding-0120.md) records mapped, estimated and unresolved details with the original take. It can retain supported actions around a gap. This is still a bounded offline interpreter.
+- [Core](docs/Edition-0120.md) builds without the recorded library. Separate, verified packs enable Essential and Full. Check a cue sheet or project with `sound edition FILE` before moving it.
+- Three new generated voices cover rain, gravel and a single bark. Source selection accounts for held recordings, animal family, foot contact and changing weather texture.
+- Added a contributor build, a Mac Core workflow, feedback templates, private reporting guidance and a [distribution review](docs/Distribution-0120.md). See [build 29](docs/Build-29.md) for the evidence and remaining risks.
+
+## 0.11.0 · Private Mac preview · Build 28
+
+- New scenes have independent mixer and spatial settings. Revisions carry the chosen take’s processing. Changed source projects invalidate pending applications.
+- [Director](docs/Scene-0110.md) keeps an editable action plan. Overlapping performers, actor and room references, rests, exclusions, named contacts and measured findings travel with saved projects.
+- In ⌘5 choose **Continue** or **Revise**. G switches between plan and layers. F moves to a finding. 3 auditions a difference. Cues retains the accepted score and one portable undo checkpoint when the previous score has no linked WAVs.
+- Long-scene pilot up to 48 actions, 300 seconds and 512 layers. Eligible long directions expose a provisional opening. Full playback uses short device windows.
+- The [shared engine](docs/Physics-0110.md) adds 25 original procedural gestures, controlled performance changes, motion and source filtering. Existing recording keys remain available.
+- New rendered cues retain their built-in recording credits through repeated prints. Project Director declines transfers into snapshots that cannot preserve required attribution.
+- [Project Director](docs/Director-operations.md) adds nine operations for scene inspection and revision. See [build 28](docs/Build-28.md) for measured comparisons, listening and limits.
+
+## 0.10.2 · Private Mac preview · Build 27
+
+- Local Direct, Compose and the Project Director compose operation accept [sequences](docs/Director.md) with up to 24 actions and up to 120 seconds of playback. One take holds the entire editable score.
+- Director carries a spacecraft and its passenger across a pickup, launch, laboratory scan, return flight and drop-off. The landing can bring back the original field ambience.
+- Long scenes share a review budget across sections. Preview and export use the same edited faders and clock. Invalid lengths and impossible time marks get separate guidance.
+
+## 0.10.1 · Private Mac preview · Build 26
+
+- **Direct** and **Return** can create local scenes in the Director window without a command prefix. A new result becomes the selected audition. The cue sheet changes only on **Use take**.
+- Added editable spacecraft, flight, lift and night layers. A rural abduction can include a recorded animal call during the lift and insects that stay on the ground.
+- Director can search the field library by object when it has no matching action. A fallback is labeled **Closest recording**. Failed requests keep the previous audio and display **No new take**.
+- The app’s native check now submits a series of briefs through one Director room and verifies the selected audio and the unchanged project. See the [installed app check](docs/Build-26.md).
+
+## 0.10.0 · Private Mac preview · Build 25
+
+- Specify [mass, drop height, cadence or shaft speed](docs/Kinetic-0100.md) in a brief. Place successive actions on a clock and change the room or listener perspective between them.
+- [Compose](docs/Compose-0100.md) compares recorded events with related sources, checks the solo layers and mix, and can replace a weak recording during revision. Both local and connected plans can request the same physical controls and inspect the results.
+- Search 6,733 additional recordings and 13,546 cuts of those recordings in the [expanded field library](docs/Archive-0100.md). Use **CC0 only** to filter BY sources in Compose. Inspect current source credits with `sound credits FILE`.
+- See the [200-request trial](docs/Trial-0100.md) and [build results](docs/Build-25.md). Installed plug-ins are unchanged.
+
+## 0.9.0 · Private Mac preview · Build 24
+
+- Use **Compose** in Director to build editable sounds from whole performances, individual events and procedural layers. The local reviewer checks each part and the mix.
+- Search and export 14,718 measured [cuts](docs/Cuts-090.md) from 4,397 of the existing recordings. The app needs no source WAVs to play them.
+- Use [director.compose](docs/Director-operations.md) in a local plan or authorized connected proposal. Pin a lead, choose the seed, control the room and supporting layers, then reopen the saved result.
+- See the [100-request trial](docs/Trial-090.md) and [build results](docs/Build-24.md). Existing plug-in installations are unchanged.
+
+## 0.8.0 · Private Mac preview · Build 23
+
+- Search real recorded effects by name or by playing an example into the local comparison engine. Find by WAV uses an existing file. It never opens a microphone.
+- Open a field result in Models to audition, compare a tested Director adjustment, add an editable cue or export the actual coefficients in Blood.
+- Use `sound compare`, `sound refine` and `sound calibration` to measure and replay matches. Project Director can search by example with `cue.fit` and refine with `cue.match`.
+- Read the [field library](docs/Field-080.md), [comparison method](docs/Match-080.md) and [build results](docs/Build-23.md). The standalone Mac app and shared offline engine changed. Installed instrument plug-ins are unchanged.
+
+## 0.7.0 · Private Mac preview · Build 22
+
+- Open **⇧⌘L → Models** to search materials, objects, interactions, generators and references. Change the performance, audition it, export WAV, JSON or Blood, or add an editable layer.
+- Fit a local mono or stereo WAV as resonances or an evolving texture. A saved fit plays without the input recording.
+- Use measured reference takes, simulated resonances and procedural effects in both hosts. Ask local Director for a sound, a sequence or a comparison. Project Director gains `inspect.models` and `cue.fit`.
+- See the [model guide](docs/Models-070.md) for sources and the [build report](docs/Build-22.md) for limitations. Existing instrument plug-ins are unchanged.
+
+## 0.6.0 · Private Mac preview · Build 21
+
+- [Director](docs/Director-060.md) can plan up to five ordered actions across impact, footsteps, mechanisms, weather and creatures. The shared Bloodshot engine adds [11 voices](docs/Physics-060.md). Storms overlap across gestures and successive gaits can follow one crossing.
+- Press **D** in Explore to compare up to 6, 24 or 108 arrangements. The winning three remain editable. Seven [reviewers](docs/Perception-060.md) measure the stereo render. Delivery warnings can trigger changes to the performance and supporting layers.
+- Load a [room or recording](docs/Environment-060.md) and attach preferences specific to the project, family and style. Numerical recording fits stay local unless explicitly shared. Profiles can be edited directly or updated from a chosen comparison.
+- Project Director has 128 operations, two new recipes and replayable numerical controls for connected exploration. [Build 21 verification](docs/Build-21.md) includes live reviews and offline replays. [Trials](docs/Trials-060.md) show lower delivery reliability for multi-action scenes. Independent listening results remain open.
+
+## 0.5.0 · Private Mac preview · Build 20
+
+- Explore in Director compares three arrangements from six local sketches across five families and six creative directions. The separate critic measures the rendered result at several time scales.
+- Fracture, Footfall, Mechanism, Squall and Vocal tract join the shared Bloodshot sound engine. A weather bed can continue across an early strike. Directed footsteps move across the stereo field.
+- Project Director can open space before a contact using three reversible regions. Connected reviewers can request exploration, inspect the result and compare local mix changes.
+- The listening lab randomizes matched pairs, keeps voting local and exports per-family preferences. No independent preference rate is established.
+- Playback now accounts for device and client sample rates when bounding a callback. The instrument plug-ins remain at build 18. See [Build 20](docs/Build-20.md).
+
+## 0.4.0 · Private Mac preview · Build 19
+
+- [Director](docs/Director-040.md) compares up to 96 measured trials, protects timing and explains the winning edits, rejected trials, unmet goals and stopping point. Switch between level-matched takes at the same position when their lengths match.
+- [Listening](docs/Listening-040.md) adds timing, repetition, resonance, stereo and speaker checks. Reference comparisons include spectral shape and how the sound evolves. A stored reference uses numerical measurements.
+- [Masking](docs/Masking-040.md) compares three ways to clear space around a sound, then offers editable spectral regions. [Taste](docs/Taste-040.md) learns from explicit choices and respects pinned controls.
+- Project Director exposes 123 operations, including `inspect.hearing`, `director.search` and `director.unmask`. Connected reviewers can use the locally measured results. Profile sharing requires an explicit choice. The [Airlock](fixtures/Director/Airlock.json) recipe runs offline.
+- [Build 19](docs/Build-19.md) updates the standalone app. The instrument plug-ins stay at build 18.
+
+## 0.3.0 · Private Mac preview · Build 18
+
+- [Rack and Mix](docs/Workspace-030.md) identify the playing source and Back destination. Rack remembers its bank layout. Compatible loops keep their position through a change of instrument, a mix comparison and a queued handoff.
+- [Project Director](docs/Director-030.md) can constrain a chain of edits to one layer. It compares isolated levels with overlapping cues, flags masking and monitor gain changes, and prints a difference signal for aligned previews.
+- [Sound](docs/Sound-030.md) adds sheet metal, glass panes, boards, two rooms and changing drips and footfalls. Try the new Panel example in both Bloodsynth and Bloodshot.
+- [Timeline](docs/Timeline.md) can smooth curves and change a single spectral region. Reuse processed audio during curve edits. Stream long linked recordings into recovery and repair missing copies from an exact match.
+- [Library](docs/Library.md) retains up to 16 steps per variation. Verify the result, pin the steps and apply them to another compatible sound.
+- [Instruments](docs/Plugin-030.md) fix AU recall under automation, handle partial VST3 state transfers and report CLAP sample conversion latency.
+- [Verification and limitations](docs/Build-18.md) include connected ChatGPT trials, crash recovery, matching prints, callback timings and a build 17 memory comparison.
+
+## 0.2.0 · Private Mac preview · Build 17
+
+- Bloodsynth and the Mac Bloodshot source build can now compile the same [audio engine](docs/Shared-audio.md). One package supplies 66 generated voices and two recording modes. Existing projects keep their sound settings.
+- Render 19 project signals, a Timeline or a Foley sheet offline. Convert signed sample events from a film into editable cues. The app and the film build share the same readers and signal paths.
+- Fixed a delay-line indexing error for extreme stereo positions in the cavern environment. The instrument plug-ins are unchanged.
+
+## 0.2.0 · Private Mac preview · Build 16
+
+- Timeline supports two-hour scenes and generated clips, bounded playback windows and full-length Finish processing. Try the twelve-minute [Breakwater](docs/Build-16.md) project.
+- A running preview can follow you between workspaces. A visible title identifies which editor owns playback. Press Space to stop it. See [Playback](docs/Playback.md) for the exceptions.
+- Project Director supports 120 operations, including sampler and graph processing, layer measurement, staged stems, spatial deliveries and library matches. Named text models can review measurements in up to three calls per Send. One is the default.
+- A selected cue now receives subsequent layer edits when the index is omitted. An explicit zero still targets the first layer. Saved plans resolve selections before execution.
+- Added wet and dry material contacts, evolving weather, travel, early reflections, lightning strokes and bronze partials. Earlier voices keep their baseline controls.
+- This is a standalone Mac preview. The plug-ins remain at the previous instrument build.
+
+## 0.2.0 · Private Mac preview · Build 15
+
+- Project Director can compare alternatives, revisit earlier proposals, measure and refine drafts and recall accepted preferences locally. Timeline and World controls are available to connected providers. History sharing stays off by default.
+- Added 13 World voices, recording blends, distance, obstruction, room response and continuous audition of four weather and fire generators.
+- Added **⌘T** Timeline with layer waveforms, automation, spectral gain masks, four inserts, solo, mute and aligned layer export. Cues, Mix, Finish, Director, game and film deliveries use the processed sound.
+- Added **⇧⌘L** Library with capture, label and acoustic search, favorites, collections, version recall, WAV drag and variation batches.
+- Opening a new cue sheet during playback starts the new scene at frame zero. Canceling or opening an invalid file leaves the current preview playing. Timeline honors the saved loop setting when switching sheets.
+- Added editor recovery, Rack and Mix undo and redo, and Source-backed Mix recall. Improved waveform redraws and updated Audio Unit parameter and preset names.
+- Added a 74-case sound sweep, native workspace profiling and new regression tests. See [build notes](docs/Build-15.md) for the limits of the evidence.
+
+## 0.1.0 · Local Mac app · Build 14
+
+- Local Director recognizes rain and thunder in follow-up edits. Asking for a quieter rain layer preserves the rest of the storm. Thunderstorms include rainfall, and “Distant thunder” stays dry.
+- Project Director keeps local questions and explicit requests to leave controls alone read-only. Try “A rainstorm with a cassette finish” to build a scene and finish it in one proposal.
+- Director exposes its limits, synthetic sounds and supported project operations through `director capabilities`. Connected requests use the active capabilities. Oversized new synthetic scenes can fit the shared render budget locally while retaining contact times. Review identifies shortened layers as a group.
+- Sustained Rainfall cues ease in and fade more gradually. Rendering an existing Rainfall cue longer than one second can sound different. Saved WAV files are unchanged.
+- This update covers the standalone app. The plug-ins and the original build 13 archives retain their existing versions.
+
 ## 0.1.0 · Mac preview · Build 13
 
 Private test build for Apple silicon on macOS 15 and later. The standalone app, Audio Unit, VST3 and CLAP instruments report the same release version. Use `bloodsynth --version` to check the standalone binary.

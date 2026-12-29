@@ -7,6 +7,7 @@ priv struct DirectionJob {
     dir: str
     start: f64
     cancel: bool = false
+    transfer: Option<Directed> = .None
 }
 
 priv fn dir_write(dir: str, name: str, text: str) -> bool needs { std.sys.Fs } {
@@ -22,6 +23,8 @@ priv fn dir_audio(dir: str, name: str, samples: Vec<f32>) -> bool needs { std.sy
 
 pub fn director_write(dir: str, result: Directed, include_original: bool) -> bool needs { std.sys.Fs } {
     if !dir_write(dir, "Cues.json", std.json.encode_pretty(result.sheet)) { return false }
+    let credits=credits10_file(result)
+    if !credits.is_empty() && !dir_write(dir,"Credits.txt",credits) {return false}
     if !dir_audio(dir, "Take.wav", result.samples) { return false }
     if include_original && !dir_audio(dir, "Original.wav", result.original) { return false }
     dir_write(dir, "Review.json", std.json.encode_pretty(result.info))
@@ -38,7 +41,7 @@ pub fn direction_worker(arg: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let dir = arg[offset..arg.len()].clone()
     if !dir.starts_with("/private/tmp/bloodsynth-director-") || dir.len() > 128 ||
         std.path.normalize(dir) != dir || (std.path.parent(dir) ?? "") != "/private/tmp" { return 2 }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/Request.json", 2097152) ?? return 2
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/Request.json", 8388608) ?? return 2
     let text = bytes.to_str() ?? return 2
     let r = std.json.decode<Direction>(text) ?? return 2
     if r.mode == "project" { return pilot_worker(dir,model) }
@@ -48,8 +51,22 @@ pub fn direction_worker(arg: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         return if dir_write(dir, "Accounts.json", data) { 0u8 } else { 1u8 }
     }
     if model != (r.model || !r.provider.is_empty()) { return 2 }
+    if r.mode == "explore" {
+        if model { return 2 }
+        let .Some(choices) = director_explore(r) else {
+            let problem = direction_failure(r,"Check duration, hit time, named actions and family memory. Each phase needs at least 125 ms.")
+            return if director_write(dir,problem,true) { 0u8 } else { 1u8 }
+        }
+        if choices.len() != 3 { return 1 }
+        for i in 0..3 {
+            let name = "$dir/Pick-$i"
+            if (try std.sys.Fs.create_dir_mode(name,448u32)).is_err() || !director_write(name,choices[i],true) { return 1 }
+        }
+        return if dir_write(dir,"Picks","3") { 0u8 } else { 1u8 }
+    }
+    job_opening(r,dir)
     let out = direct(r)
-    if director_write(dir, out, true) { 0u8 } else { 1u8 }
+    if job_send(dir,out) { 0u8 } else { 1u8 }
 }
 
 priv fn job_start(r: Direction, now: f64) -> Option<DirectionJob> needs { Kit, std.sys.Fs } {
@@ -83,7 +100,7 @@ priv fn job_cleanup(job: DirectionJob) needs { Kit, std.sys.Fs } {
 
 priv fn job_audio(path: str, frames: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
     if frames == 0 { return .Some([]) }
-    if frames > 6000000 { return .None }
+    if frames > STORY10_LIMIT { return .None }
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 8 * frames + 256) ?? return .None
     let b = cinema.decode_wav(raw.view_of()) ?? return .None
     if b.frames() != frames || !b.all_finite() || b.sample_rate != 48000 { return .None }
@@ -91,7 +108,7 @@ priv fn job_audio(path: str, frames: u64) -> Option<Vec<f32>> needs { std.sys.Fs
 }
 
 priv fn job_read(dir: str) -> Option<Directed> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/Review.json", 1048576) ?? return .None
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/Review.json", 8388608) ?? return .None
     let raw = bytes.to_str() ?? return .None
     let info = std.json.decode<DirectionReport>(raw) ?? return .None
     let .Some(sheet) = director_snapshot("$dir/Cues.json") else { return .None }

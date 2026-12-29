@@ -1,0 +1,78 @@
+/// Timeline state is local to the worker. Only the rendered signal, its
+/// measurements and redacted controls may reach an opted-in provider.
+namespace studio
+
+priv fn director_source(c: CueDesk) -> str {
+    let sheet = std.json.encode(c.sheet)
+    if c.timeline.strips.is_empty() && c.layout.paths.is_empty() && c.scene_key.is_empty() { return sheet }
+    let encoded = std.json.encode(c.timeline)
+    if !c.layout.paths.is_empty() || !c.scene_key.is_empty() { encoded.push("\n${c.scene_key}\n${std.json.encode(c.layout)}\n${std.json.encode(c.scene)}") }
+    let data = std.bytes.of_str(encoded)
+    "$sheet\n${std.enc.hex_32(std.hash.blake3(data.view_of()))}"
+}
+
+priv fn director_strips(sheet: FoleySheet, mix: TimelineMix) -> TimelineMix {
+    if mix.strips.is_empty() { return TimelineMix {} }
+    let c = CueDesk { sheet: sheet.clone(), timeline: mix.clone() }
+    timeline_retain(mut c)
+    move c.timeline
+}
+
+priv fn director_settings(sheet: FoleySheet, mix: TimelineMix) -> str {
+    if mix.strips.is_empty() { return "" }
+    std.json.encode(director_strips(sheet,mix))
+}
+
+pub fn director_replay(sheet:FoleySheet,root:str)->Option<Vec<f32>> needs {std.sys.Fs} {
+    director_mix(sheet,root,TimelineMix {})
+}
+
+priv fn director_mix(sheet: FoleySheet, root: str, mix: TimelineMix) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if sheet.frames > SPOT_BUFFER {
+        if sheet.frames > STORY10_LIMIT || !spot_valid(sheet) { return .None }
+        let desk = CueDesk { sheet: sheet.clone(), root: root.clone(), timeline: director_strips(sheet,mix) }
+        return director_region(desk,0,sheet.frames)
+    }
+    if mix.strips.is_empty() { return (try spot_mix(sheet, root)).ok() }
+    let c = CueDesk { sheet: sheet.clone(), timeline: director_strips(sheet,mix), root: root.clone() }
+    timeline_mix(c)
+}
+
+priv fn director_solo(sheet: FoleySheet, index: u64, d: CueDesk) -> Option<Audition> needs { std.sys.Fs } {
+    if d.timeline.strips.is_empty() { return solo_layer(sheet,index,d.root) }
+    if index >= sheet.cues.len() || !spot_valid(sheet) { return .None }
+    let c = CueDesk { sheet: sheet.clone(), timeline: director_strips(sheet,d.timeline), root: d.root.clone() }
+    let cue = sheet.cues[index]
+    let first = spot_first(cue) ?? return .None
+    let start = std.num.max(sheet.start,first) - sheet.start
+    let end = std.num.min(sheet.start+sheet.frames.to_i64(),first+cue.length.to_i64()) - sheet.start
+    if end <= start { return .None }
+    let pcm = timeline_render(c,.Some(index)) ?? return .None
+    let out = pcm.slice(2*start.to_u64(),2*end.to_u64())
+    let peak = 1.0f32
+    for x in out { peak = std.num.max(peak,x.abs()) }
+    for x in mut out { x *= 0.25f32/peak }
+    .Some(Audition { samples: move out, start: start.to_u64(), frames: sheet.frames })
+}
+
+// The model's compact creation schema cannot recreate long, precisely
+// timed local scenes. Instead offer those drafts as editable layers. An
+// unknown brief still needs creation even when the fallback sheet is long.
+priv fn director_generate(r: Direction, p: DirectorPlan, unknown: bool) -> bool {
+    if p.action != "create" { return false }
+    if unknown { return true }
+    if !p.locked.is_empty() || p.sheet.frames > (CueLimits {}).max_frames { return false }
+    if brief_numbers(brief_words(r.brief)) is .Some(n) {
+        if n.contact.is_some() || n.duration != 0 { return false }
+    }
+    true
+}
+
+priv fn review_switch(mut d: DirectorRoom, index: u64) {
+    if index >= d.takes.len() || d.selected >= d.takes.len() { return }
+    if !direct_protected(d.takes[d.selected].print.sheet,d.takes[index].print.sheet,d.locks) {
+        d.status = "Unlock the protected layers to switch to this take."
+        return
+    }
+    review_pick(mut d,index)
+}

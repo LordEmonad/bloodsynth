@@ -1,0 +1,242 @@
+/// Ballots are one-time, separate files in assignment order. Read the
+/// votes before decoding evidence. Never return a partial answer key.
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PanelBallot {
+    commitment: str
+    index: u64
+    pick: str
+    reason: str
+}
+
+@derive(std.Json)
+priv struct PanelResult {
+    index: u64
+    family: str
+    candidate_side: str
+    pick: str
+    winner: str
+    reason: str
+    baseline_gain_db: f64
+    candidate_gain_db: f64
+    baseline: EarReport
+    candidate: EarReport
+    baseline_hearing: ListeningPrint
+    candidate_hearing: ListeningPrint
+    distance: f64
+}
+
+priv struct PanelMeter {
+    meter: EarReport
+    heard: ListeningPrint
+}
+
+@derive(std.Json)
+priv struct PanelCount {
+    group: str
+    candidate: u64 = 0
+    baseline: u64 = 0
+    ties: u64 = 0
+    decisive: u64 = 0
+    candidate_fraction_of_decisive: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct PanelAggregate {
+    provenance: str
+    case_ballots: u64 = 0
+    packs: u64 = 0
+    total: PanelCount = PanelCount { group:"all" }
+    families: Vec<PanelCount> = []
+    reasons: Vec<PanelCount> = []
+}
+
+@derive(std.Json)
+priv struct PanelReport {
+    format: str = "Bloodsynth/LabReview/1"
+    summary: PanelAggregate
+    results: Vec<PanelResult> = []
+}
+
+priv fn panel_hex(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        let c = text.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn panel_key(root: str) -> Option<PanelKey> needs { std.sys.Fs } {
+    if !panel_path(root) { return .None }
+    for path in [root.clone(),"$root/Listen","$root/Ballots","$root/Private.noindex"] {
+        let stat = std.sys.Fs.lstat(path) ?? return .None
+        if stat.kind != .Dir { return .None }
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/Private.noindex/Key.json",65536) ?? return .None
+    let key = std.json.decode<PanelKey>(raw.to_str() ?? return .None) ?? return .None
+    if key.format != "Bloodsynth/Lab/1" || !panel_hex(key.run) || key.pairs.is_empty() || key.pairs.len() > PANEL_LIMIT { return .None }
+    let seen = Set.new<str>()
+    for p in key.pairs {
+        if panel_index(p.family).is_none() || p.a.source == p.b.source || p.a.played == p.b.played ||
+            !panel_hex(p.a.source) || !panel_hex(p.b.source) || !panel_hex(p.a.played) || !panel_hex(p.b.played) ||
+            !p.a.gain_db.is_finite() || !p.b.gain_db.is_finite() || p.a.gain_db.abs() > 180.0 || p.b.gain_db.abs() > 180.0 ||
+            !seen.insert(panel_fingerprint(p)) { return .None }
+    }
+    .Some(move key)
+}
+
+priv fn panel_ballot_ok(pick: str,reason: str) -> bool {
+    (pick == "A" || pick == "B" || pick == "tie") && panel_reason(reason)
+}
+
+priv fn panel_ballot(root: str,index: u64,commitment: str) -> Option<PanelBallot> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/Ballots/$index.json",1024) ?? return .None
+    let v = std.json.decode<PanelBallot>(raw.to_str() ?? return .None) ?? return .None
+    if v.commitment != commitment || v.index != index || !panel_ballot_ok(v.pick,v.reason) { return .None }
+    .Some(move v)
+}
+
+priv fn panel_pcm(path: str,print: PanelPrint) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,23041024) ?? return .None
+    if panel_hash(bytes.view_of()) != print.played { return .None }
+    let source = session.Source.take(std.bytes.Bytes.into_vec(move bytes)) ?? return .None
+    if source.rate() != 48000 || !source.floating() || source.bits() != 32 { return .None }
+    lab_input(source)
+}
+
+priv fn panel_level(pcm: [f32]) -> Option<EarReport> {
+    let m = ear_measure(pcm) ?? return .None
+    if m.lufs <= -70.0 || m.true_peak > -2.0 || m.clipped != 0 { return .None }
+    .Some(move m)
+}
+
+priv fn panel_check(path: str,print: PanelPrint) -> Option<PanelMeter> needs { std.sys.Fs } {
+    let pcm = panel_pcm(path,print) ?? return .None
+    let m = panel_level(pcm.view_of()) ?? return .None
+    let heard = listening_print(pcm.view_of()) ?? return .None
+    .Some(PanelMeter { meter:move m,heard:move heard })
+}
+
+priv fn panel_meters(root: str,i: u64,p: PanelPair) -> Option<(PanelMeter,PanelMeter)> needs { std.sys.Fs } {
+    let a = panel_check("$root/Listen/$i-A.wav",p.a) ?? return .None
+    let b = panel_check("$root/Listen/$i-B.wav",p.b) ?? return .None
+    if (a.meter.lufs-b.meter.lufs).abs() > 0.1 { return .None }
+    .Some((move a,move b))
+}
+
+priv fn panel_vote(root: str,index: u64,pick: str,reason: str,expected: str="") -> bool needs { std.sys.Fs } {
+    let key = panel_key(root) ?? return false
+    let seal = panel_digest(std.json.encode(key))
+    if !expected.is_empty() && seal != expected { return false }
+    if index < 1 || index > key.pairs.len() || !panel_ballot_ok(pick,reason) { return false }
+    if panel_meters(root,index,key.pairs[index-1]).is_none() { return false }
+    let ballot = PanelBallot { commitment:seal,index,pick:pick.clone(),reason:reason.clone() }
+    dir_write(root,"Ballots/$index.json",std.json.encode_pretty(ballot))
+}
+
+priv fn panel_pending(root: str) -> Option<str> needs { std.sys.Fs } {
+    let key = panel_key(root) ?? return .None
+    let seal = panel_digest(std.json.encode(key))
+    let pending = Vec.new<u64>()
+    for i in 1..=key.pairs.len() {
+        if !(std.sys.Fs.exists("$root/Ballots/$i.json") ?? return .None) { pending.push(i) }
+        else if panel_ballot(root,i,seal).is_none() { return .None }
+    }
+    .Some("${key.pairs.len()} cases. Pending ${std.json.encode(pending)}.")
+}
+
+priv fn panel_count(mut count: PanelCount,winner: str) {
+    if winner == "tie" { count.ties += 1; return }
+    if winner == "candidate" { count.candidate += 1 } else { count.baseline += 1 }
+    count.decisive += 1
+    count.candidate_fraction_of_decisive = .Some(count.candidate.to_f64()/count.decisive.to_f64())
+}
+
+priv fn panel_group(mut rows: Vec<PanelCount>,group: str,winner: str) {
+    for i in 0..rows.len() {
+        if rows[i].group == group { panel_count(mut rows[i],winner); return }
+    }
+    let count = PanelCount { group:group.clone() }
+    panel_count(mut count,winner)
+    rows.push(move count)
+}
+
+priv fn panel_tally(mut summary: PanelAggregate,r: PanelResult) {
+    summary.case_ballots += 1
+    panel_count(mut summary.total,r.winner)
+    panel_group(mut summary.families,r.family,r.winner)
+    panel_group(mut summary.reasons,r.reason,r.winner)
+}
+
+priv fn panel_blank(practice: bool) -> PanelReport {
+    let source = if practice { "Practice only. Exclude from preference results." }
+        else { "Local ballots. Listener identity, independence and human provenance unverified." }
+    PanelReport { summary:PanelAggregate { provenance:source,packs:1 } }
+}
+
+priv fn panel_review(root: str,key: PanelKey) -> Option<PanelReport> needs { std.sys.Fs } {
+    let report = panel_blank(key.practice)
+    if !panel_advance(root,key,mut report,key.pairs.len()) { return .None }
+    .Some(move report)
+}
+
+// The native window advances one pair per event loop. Every step must
+// still have all ballots and agree with the previously measured cases.
+priv fn panel_advance(root: str,key: PanelKey,mut report: PanelReport,stop: u64) -> bool needs { std.sys.Fs } {
+    if stop > key.pairs.len() || report.results.len() > stop { return false }
+    let seal = panel_digest(std.json.encode(key))
+    let votes = Vec.new<PanelBallot>()
+    for i in 1..=key.pairs.len() {
+        let ballot = panel_ballot(root,i,seal) ?? return false
+        if i <= report.results.len() {
+            let previous = report.results[i-1]
+            if previous.pick != ballot.pick || previous.reason != ballot.reason { return false }
+        }
+        votes.push(move ballot)
+    }
+    let begin = report.results.len()
+    for j in begin..stop {
+        let p = key.pairs[j]
+        let v = votes[j]
+        let (left,right) = panel_meters(root,j+1,p) ?? return false
+        let side = if p.candidate_a { "A" } else { "B" }
+        let winner = if v.pick == "tie" { "tie" } else if v.pick == side { "candidate" } else { "baseline" }
+        let row = PanelResult { index:j+1,family:p.family.clone(),candidate_side:side,pick:v.pick.clone(),winner,
+            reason:v.reason.clone(),baseline_gain_db:if p.candidate_a { p.b.gain_db } else { p.a.gain_db },
+            candidate_gain_db:if p.candidate_a { p.a.gain_db } else { p.b.gain_db },
+            baseline:if p.candidate_a { right.meter.clone() } else { left.meter.clone() },
+            candidate:if p.candidate_a { left.meter.clone() } else { right.meter.clone() },
+            baseline_hearing:if p.candidate_a { right.heard.clone() } else { left.heard.clone() },
+            candidate_hearing:if p.candidate_a { left.heard.clone() } else { right.heard.clone() },
+            distance:listening_distance(left.heard,right.heard) }
+        panel_tally(mut report.summary,row)
+        report.results.push(move row)
+    }
+    true
+}
+
+// Explicitly requested provider context. No raw records, source names,
+// hashes, contact IDs, narrative text, order or waveform may be forwarded.
+pub fn lab_summary(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let key = panel_key(folder) ?? return .None
+    if key.practice { return .None }
+    let report = panel_review(folder,key) ?? return .None
+    .Some(std.json.encode(report.summary))
+}
+
+priv fn panel_total(roots: [str]) -> Option<str> needs { std.sys.Fs } {
+    if roots.len == 0 || roots.len > 64 { return .None }
+    let seen = Set.new<str>()
+    let total = PanelAggregate { provenance:"Local ballots. Listener identity, independence and human provenance unverified." }
+    for root in roots {
+        let key = panel_key(root) ?? return .None
+        if key.practice || !seen.insert(key.run.clone()) { return .None }
+        let report = panel_review(root,key) ?? return .None
+        for r in report.results { panel_tally(mut total,r) }
+        total.packs += 1
+    }
+    .Some(std.json.encode_pretty(total))
+}

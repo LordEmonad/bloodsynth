@@ -1,0 +1,84 @@
+namespace studio
+
+test "Editor autosave skips idle opens, rotates durable changes, retries failures and preserves prior files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","desk-recovery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = DeskDraft { root: tmp.path().clone(),stem: "Test",ext: "json",key: "a",saved: "a" }
+        assert !desk_due(mut d,"a",1.0) && !desk_due(mut d,"b",2.0)
+        assert !desk_due(mut d,"c",2.7) && !desk_due(mut d,"c",3.5)
+        assert desk_due(mut d,"c",3.7) && !desk_store(mut d,"")
+        assert !desk_due(mut d,"c",5.0) && desk_json(mut d,"c",14.0)
+        assert d.serial == 1 && d.saved == "c"
+        for key in ["d","e","f"] {
+            assert !desk_due(mut d,key,15.0) && desk_json(mut d,key,16.0)
+        }
+        assert d.serial == 4 && same_print("${d.root}/Test v1.json","f")
+        assert same_print("${d.root}/Test v2.json","d") && same_print("${d.root}/Test v3.json","e")
+    }
+}
+
+test "Editor autosave recovers trimmed source and arranged clip placements as separate portable projects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","edit-recovery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let draft = DeskDraft { root: tmp.path().clone(),stem: "Edit",ext: "bloodstudio",key: "",saved: "" }
+        let src = session.Source.take(recipe_input())?
+        src.trim(40,src.frames()-1)?
+        src.reverse()?
+        let ui = source_model(src)
+        ui.effect = 2
+        assert draft_source(mut draft,src,ui,0.0) && draft_source(mut draft,src,ui,1.0)
+        let .Some(loaded) = project_read("${draft.root}/Edit v1.bloodstudio","") else { assert false; return }
+        let .Some(saved) = loaded.audio else { assert false; return }
+        assert saved.byte_version() == src.byte_version() && saved.state().reversed && saved.state().first == 40
+        assert loaded.work.effect == 2
+        let first_key = desk_source_key(src,ui)
+        ui.media_serial += 1
+        assert desk_source_key(src,ui) != first_key
+        let .Some(q) = lab_model(src,patch(9)) else { assert false; return }
+        let .Some(a) = arrange_mix(q.input.view_of(),q.p) else { assert false; return }
+        a.cue = 128
+        a.extra = [0.25f32,-0.25]
+        a.extra_cue = 300
+        assert desk_cut(mut draft,q,a,1,2.0) && desk_cut(mut draft,q,a,1,3.0)
+        let .Some(doc) = project_read("${draft.root}/Edit v2.bloodstudio","") else { assert false; return }
+        let .Some(cut) = doc.work.source.cut else { assert false; return }
+        let .Some(source) = doc.audio else { assert false; return }
+        assert cut.cue == 128 && cut.extra_cue == 300 && cut.extra == a.extra
+        assert lab_input(source) == .Some(q.input.clone()) && doc.work.source.patch_json == std.json.encode(q.p)
+    }
+}
+
+test "Wet Timeline edits survive portable sessions and reach the game and film exports" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","wet-prints")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = cue_model()
+        let strip = timeline_get(d,1)
+        strip.solo = true
+        strip.gain = [0.1,0.4,0.0]
+        strip.fx[0] = TimelineFx { kind: 1,amount: 0.66 }
+        timeline_put(mut d,move strip)
+        let .Some(mix) = timeline_mix(d) else { assert false; return }
+        let w = Workspace {}
+        w.desks.session_cues = .Some(d.clone())
+        let .Some(bytes) = project_bytes(initial(),w,.None) else { assert false; return }
+        let .Some(doc) = project_decode(bytes.view_of(),"") else { assert false; return }
+        let .Some(c) = doc.work.desks.session_cues else { assert false; return }
+        assert timeline_mix(c) == .Some(mix.clone()) && !timeline_dirty(c)
+        let game = "${tmp.path()}/Game"
+        let film = "${tmp.path()}/Film"
+        let manifest = game_tracks(c.sheet,c.root,game,c.layout,c.timeline)?
+        let expected = game_wave(mix.view_of(),2,manifest.stereo_trim)?
+        assert same_print("$game/Stereo.wav",expected.view_of())
+        assert export_tracks(c.sheet,c.root,film,c.timeline)
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$film/layer1.wav",2000000)?
+        let muted = audio.decode_wav(raw.view_of())?
+        assert game_peak(muted.samples.view_of())? == 0.0
+        let active = std.sys.Fs.read_regular_bounded_nofollow("$film/layer2.wav",2000000)?
+        let layer = audio.decode_wav(active.view_of())?
+        assert game_peak(layer.samples.view_of())? > 0.0
+        for i in 0..layer.samples.len() { assert layer.samples[i] == mix[48000+i] }
+    }
+}

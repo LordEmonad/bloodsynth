@@ -1,0 +1,160 @@
+/// The plan and layer lists share the playhead. Event operations are
+/// resolved by cue ID so Timeline reordering cannot retarget them.
+namespace studio
+
+priv fn room_event_index(t:Directed,layer:u64)->u64 {
+    if layer<t.sheet.cues.len() {
+        for i in 0..t.info.scene.len() {
+            if t.info.scene[i].cues.contains(t.sheet.cues[layer].id) {return i}
+        }
+    }
+    0
+}
+
+priv fn room_event_select(mut d:DirectorRoom,index:u64) {
+    if d.takes.is_empty() {return}
+    let t=d.takes[d.selected].print
+    if index>=t.info.scene.len() {return}
+    let e=t.info.scene[index]
+    d.event=index
+    d.position=std.num.min(0.99999,e.first.to_f64()/t.sheet.frames.to_f64())
+    if !e.cues.is_empty() {
+        for i in 0..t.sheet.cues.len() {if t.sheet.cues[i].id==e.cues[0] {d.layer=i;break}}
+    }
+    let source=if e.cues.is_empty() {"Rest"} else {"${e.cues.len()} layers"}
+    let excluded=if e.exclude.is_empty() {""} else {"  ·  No ${std.text.join(e.exclude,", ")}"}
+    let assumption=if e.notes.is_empty() {""} else {"  ·  ${e.notes[0]}"}
+    d.status="${index+1}  ·  ${e.actor}  ·  $source$excluded  ·  ${e.words}$assumption"
+}
+
+priv fn room_event_near(mut d:DirectorRoom) {
+    if d.takes.is_empty() {return}
+    let t=d.takes[d.selected].print
+    let at=(d.position*t.sheet.frames.to_f64()).to_u64()
+    let nearest=t.sheet.frames
+    let picked=0u64
+    for i in 0..t.info.scene.len() {
+        let e=t.info.scene[i]
+        if e.first>at || at>=e.end {continue}
+        if at-e.first<nearest {nearest=at-e.first;picked=i}
+    }
+    if nearest<t.sheet.frames {
+        let pos=d.position
+        room_event_select(mut d,picked)
+        d.position=pos
+    }
+}
+
+priv fn room_event_lock(mut d:DirectorRoom) {
+    if d.takes.is_empty() {return}
+    let t=d.takes[d.selected].print
+    if d.event>=t.info.scene.len() {return}
+    let ids=t.info.scene[d.event].cues.clone()
+    if ids.is_empty() {d.status="A rest has no layers to lock.";return}
+    let all=for id in ids {if !d.locks.contains(id) {break false}} else {true}
+    let keep=Vec.new<str>()
+    for id in d.locks {if !ids.contains(id) {keep.push(id.clone())}}
+    if !all {for id in ids {keep.push(id.clone())}}
+    d.locks=move keep
+    d.status=if all {"Unlocked this event."} else {"Locked ${ids.len()} layers in this performance."}
+}
+
+priv fn room_event_solo(t:Directed,event:u64,root:str)->Option<Audition> needs {std.sys.Fs} {
+    if event>=t.info.scene.len() {return .None}
+    let e=t.info.scene[event]
+    if e.cues.is_empty() || e.first>=e.end || e.end>t.sheet.frames {return .None}
+    let desk=CueDesk {sheet:t.sheet.clone(),timeline:take_strips(t) ?? return .None,root:root.clone()}
+    for i in 0..desk.sheet.cues.len() {
+        let s=timeline_get(desk,i)
+        s.solo=e.cues.contains(s.id)
+        s.mute= !s.solo
+        timeline_put(mut desk,move s)
+    }
+    let n=std.num.min(device.PROGRAM_LIMIT,e.end-e.first)
+    let pcm=director_region(desk,e.first,n) ?? return .None
+    let peak=1.0f32
+    for v in pcm {peak=std.num.max(peak,v.abs())}
+    for x in mut pcm {x*=0.25f32/peak}
+    .Some(Audition {samples:move pcm,start:e.first,frames:t.sheet.frames})
+}
+
+priv fn room_groups(c:Id,l:Layout,d:DirectorRoom,t:Directed) needs {Kit} {
+    let n=room_rows(l)
+    let page=d.event/n*n
+    if d.event>=t.info.scene.len() {return}
+    let entry=t.info.scene[d.event]
+    let fixed= !entry.cues.is_empty() && (for id in entry.cues {if !d.locks.contains(id) {break false}} else {true})
+    let y=middle(room_box(l,11)).y
+    room_button(c,l,d,57,"Layers  G",true)
+    mono("PLAN   ${d.event+1} / ${t.info.scene.len()}",135.0,y,11.0,MINT,0)
+    if room_side(l)>740.0 {mono("3   Difference    F   Finding",252.0,y,10.5,SUB,0)}
+    room_button(c,l,d,46,if d.solo {"■ Solo"} else {"Solo"},d.solo)
+    room_button(c,l,d,11,if fixed {"Unlock"} else {"Lock"},fixed)
+    room_button(c,l,d,12,"↑",false)
+    room_button(c,l,d,13,"↓",false)
+    for i in 0..n {
+        let index=page+i
+        if index>=t.info.scene.len() {break}
+        let b=room_box(l,i+40)
+        let e=t.info.scene[index]
+        let selected=index==d.event
+        let tint=if selected {WARM} else if e.focus=="background" {0xb0abde} else {MINT}
+        let y0=middle(b).y
+        tile(c,b,5.0,if selected {0x2e1e1b} else if i+40==d.hover {EDGE} else {0x16161b})
+        mono("${short_number(e.first.to_f64()/48000.0)}s",b.x+55.0,y0,10.5,tint,2)
+        let label=if e.actor.is_empty() {e.family.clone()} else {e.actor.clone()}
+        let descriptor=if !e.state.is_empty() {e.state.clone()} else if !e.motion.is_empty() {e.motion.clone()}
+            else if !e.barrier.is_empty() {e.barrier.clone()} else {e.room.clone()}
+        let heading=if descriptor.is_empty() {label.clone()} else {"$label  ·  $descriptor"}
+        let lines=room_lines(heading,160.0)
+        if !lines.is_empty() {words(if lines.len()>1 {"${lines[0]}…"} else {lines[0].clone()},b.x+66.0,y0,12.0,0.24,PAPER,false,0)}
+        mono("${e.cues.len()}×",b.x+265.0,y0,10.0,SUB,2)
+        let scale=(b.w-293.0)/t.sheet.frames.to_f64()
+        let start=b.x+280.0+scale*e.first.to_f64()
+        let width=std.num.max(2.0,scale*e.end.saturating_sub(e.first).to_f64())
+        dye(c,tint,if selected {0.48} else {0.23})
+        Kit.rect(c,row(start,y0-6.5,width,13.0))
+        box(c,row(start,y0-6.5,2.0,13.0),tint)
+        for cue in t.sheet.cues {
+            if !e.cues.contains(cue.id) || !direction_primary(cue) {continue}
+            let offset=std.num.max(0i64,(spot_first(cue) ?? t.sheet.start)-t.sheet.start).to_u64()
+            if offset>=t.sheet.frames {continue}
+            let length=std.num.min(t.sheet.frames-offset,cue.length)
+            let x=b.x+280.0+scale*offset.to_f64()
+            dye(c,tint,if selected {0.96} else {0.72})
+            Kit.rect(c,row(x,y0-2.5,std.num.max(1.5,scale*length.to_f64()),5.0))
+        }
+        let playhead=b.x+280.0+(b.w-293.0)*d.position
+        box(c,row(playhead,y0-9.0,1.0,18.0),PAPER)
+    }
+}
+
+priv fn room_finding(mut d:DirectorRoom) {
+    if d.takes.is_empty() {return}
+    let t=d.takes[d.selected].print
+    if t.info.findings.is_empty() {d.status="No event warnings on this take.";return}
+    let n=d.finding%t.info.findings.len()
+    let f=t.info.findings[n].clone()
+    let total=t.sheet.frames
+    let entries=t.info.scene.clone()
+    d.finding=n+1
+    for i in 0..entries.len() {
+        if entries[i].id==f.event {d.groups=true;room_event_select(mut d,i);break}
+    }
+    d.position=std.num.min(0.99999,f.at.saturating_sub(14400).to_f64()/total.to_f64())
+    d.status="F  ·  ${f.at/48} ms   ${f.issue}   ${f.advice}"
+}
+
+priv fn room_difference(t:Directed,at:u64)->Option<Audition> {
+    if t.samples.len()!=t.original.len() || at>=t.samples.len()/2 {return .None}
+    let n=std.num.min(t.sheet.frames-at,480000u64)
+    let pcm=Vec.with_capacity<f32>(2*n)
+    let peak=1.0f32
+    for i in 2*at..2*(at+n) {
+        let v=t.samples[i]-t.original[i]
+        peak=std.num.max(peak,v.abs())
+        pcm.push(v)
+    }
+    for x in mut pcm {x*=0.25f32/peak}
+    .Some(Audition {samples:move pcm,start:at,frames:t.sheet.frames})
+}

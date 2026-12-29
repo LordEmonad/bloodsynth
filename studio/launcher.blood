@@ -45,6 +45,9 @@ priv fn tool_name(n: u64) -> str {
         19 => "Bounce project"
         20 => "Show bounces"
         21 => "Finish"
+        23 => "Project AI"
+        24 => "Timeline"
+        25 => "Library"
         _ => "Show recovery files"
     }
 }
@@ -72,12 +75,16 @@ priv fn tool_detail(n: u64) -> str {
         19 => "Queue stems, MIDI, game and film layers"
         20 => "Reveal your exports in Finder"
         21 => "Process a track through stereo effects"
+        23 => "Direct the project and compare proposals"
+        24 => "Edit layers, automation and effects"
+        25 => "Search, organize and reuse sounds"
         _ => "Find earlier snapshots in Finder"
     }
 }
 
 priv fn tool_key(n: u64) -> str {
     match n {
+        23 => "⌘ 0", 24 => "⌘ T", 25 => "⇧⌘L",
         7 => "P", 8 => "I", 9 => "⌘ 7", 10 => "⌘ 8", 11 => "⇧⌘S", 12 => "⇧⌘O",
         13 => "⌥⌘Z", 14 => "⌥⌘Y", 15 => "⌘ N", 16 => "⇧⌘]", 21 => "⌘ 9", 17 | 18 | 19 | 20 | 22 => "↵", _ => "⌘ $n"
     }
@@ -87,12 +94,14 @@ priv fn tool_box(l: Layout, n: u64) -> Rect {
     let b = key_box(l, .Tools)
     let x = std.num.min(b.x, l.w - 776.0)
     if n == 23 { return row(x+251.0,b.y-48.0,116.0,28.0) }
+    if n == 24 { return row(x+507.0,b.y-48.0,116.0,28.0) }
+    if n == 25 { return row(x+631.0,b.y-48.0,116.0,28.0) }
     let line = if n > 20 { 11u64 } else { 1 + (n-1)%10 }
     row(if n <= 10 || n == 21 { x } else { x + 382.0 }, b.y - 49.0 - 42.0 * line.to_f64(), 368.0, 41.0)
 }
 
 priv fn tool_at(l: Layout, p: Pair) -> u64 {
-    for i in 1..=23 { if inside(tool_box(l, i), p.x, p.y) { return i } }
+    for i in 1..=25 { if inside(tool_box(l, i), p.x, p.y) { return i } }
     0
 }
 
@@ -111,7 +120,12 @@ priv fn paint_tools(l: Layout, s: Studio) needs { Kit } {
     tile(c,ai,7.0,if s.tool == 23 { shade(s.mode) } else { EDGE })
     words("Project AI   ⌘0",middle(ai).x,middle(ai).y,12.0,0.20,accent(s.mode),false,1)
     mono("PROJECTS", first.x + 394.0, top, 11.0, accent(s.mode), 0)
-    mono("↑ ↓ ← →   Select     ↵   Open     Esc   Close", first.x + 740.0, top, 10.0, SUB, 2)
+    for id in 24..=25 {
+        let chip = tool_box(l,id)
+        tile(c,chip,7.0,if s.tool == id { shade(s.mode) } else { EDGE })
+        let label = if id == 24 { "Timeline   ⌘T" } else { "Library   ⇧⌘L" }
+        words(label,middle(chip).x,middle(chip).y,12.0,0.20,accent(s.mode),false,1)
+    }
     for i in 1..=22 {
         let b = tool_box(l, i)
         let y = middle(b).y
@@ -131,7 +145,12 @@ priv fn select_tool(mut s: Studio, n: u64, now: f64) {
     s.launcher = false
     s.tool_down = 0
     s.v.hover = .None
-    if n == 23 && !s.take.recording { s.tool = 23; s.document = 23; return }
+    if n >= 23 && n <= 25 && !s.take.recording {
+        s.tool = n
+        if n == 24 { s.destination = 95; act(mut s,.Lab,now) }
+        else { s.document = n }
+        return
+    }
     if n == 0 || n > 22 || s.take.recording { return }
     s.tool = n
     if n >= 10 { s.document = n; return }
@@ -146,11 +165,11 @@ priv fn studio_shortcut(code: u16, mods: u64) -> u64 {
     if chord == 0x100000 {
         return match code {
             18 => 1, 19 => 2, 20 => 3, 21 => 4, 23 => 5, 22 => 6,
-            26 => 9, 28 => 10, 25 => 21, 29 => 23, 45 => 15, _ => 0
+            26 => 9, 28 => 10, 25 => 21, 29 => 23, 45 => 15, 17 => 24, _ => 0
         }
     }
     if chord == 0x180000 { return match code { 6 => 13, 16 => 14, _ => 0 } }
-    if chord == 0x120000 { return match code { 1 => 11, 31 => 12, 30 => 16, _ => 0 } }
+    if chord == 0x120000 { return match code { 1 => 11, 31 => 12, 30 => 16, 37 => 25, _ => 0 } }
     0
 }
 
@@ -161,15 +180,21 @@ priv fn tool_input(mut s: Studio, code: u16, repeat: bool, mods: u64, now: f64) 
         if target != 0 || code == 40 && (mods & 0x1e0000) == 0x100000 { select_tool(mut s, target, now) }
         return
     }
-    // Tab traverses the Project AI header as well as both columns. Keep
+    // Tab traverses all three header buttons as well as both columns. Keep
     // arrow-key wrapping within the existing rectangular grid.
     if code == 48 {
         let reverse = (mods & 0x20000) != 0
-        if s.tool == 23 { s.tool = if reverse { 22 } else { 1 }; return }
-        if reverse && s.tool == 1 || !reverse && s.tool == 22 { s.tool = 23; return }
+        if s.tool >= 23 {
+            s.tool = if reverse { s.tool-1 } else if s.tool == 25 { 1 } else { s.tool+1 }
+            return
+        }
+        if reverse && s.tool == 1 { s.tool = 25; return }
+        if !reverse && s.tool == 22 { s.tool = 23; return }
     }
-    if s.tool == 23 && code >= 123 && code <= 126 {
-        s.tool = if code == 126 { 21 } else if code == 124 { 11 } else { 1 }
+    if s.tool >= 23 && code >= 123 && code <= 126 {
+        if code == 123 || code == 124 { s.tool = 23 + (s.tool - 23 + (if code == 124 { 1u64 } else { 2u64 })) % 3 }
+        else if s.tool > 23 { s.tool = if code == 126 { 22 } else { 11 } }
+        else { s.tool = if code == 126 { 21 } else { 1 } }
         return
     }
     if code == 123 || code == 124 { s.tool = if s.tool == 21 { 22u64 } else if s.tool == 22 { 21u64 } else if s.tool <= 10 { s.tool + 10 } else { s.tool - 10 }; return }

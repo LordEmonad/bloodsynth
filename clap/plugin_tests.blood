@@ -164,3 +164,80 @@ test "CLAP descriptor remains deterministic and data only" {
 // name only for the test binary. No test invokes the module entry points.
 @c_fn("clap_entry")
 pub fn test_placeholder() -> u64 { 0 }
+
+test "CLAP recalled gain holds until a timestamped cut with zero added sample delay at session rates" {
+    provide { Native, Mock, std.Unsafe } {
+        let b = Native.alloc(1,8192)
+        assert b != 0
+        defer Native.drop(b)
+        let host = b + 512
+        put32(host,1)
+        text_at(host + 96,PLUGIN_ID)
+        let p = cb_create(host + 128,host,host + 96)
+        assert p != 0 && cb_initialize(p)
+        defer cb_destroy(p)
+        text_at(b + 880,"clap.latency")
+        assert cb_lookup(p,b + 880) == p + LATENCY && word(p + LATENCY) != 0
+        let stream = b + 640
+        put(stream + 8,Mock.io().raw())
+        set_value(p,6,0.75)
+        assert cb_save(p,stream)
+        put(stream,1)
+        put32(b + 8,128)
+        put32(b + 44,1)
+        put(b + 32,b + 64)
+        put32(b + 80,2)
+        put(b + 96,b + 1024)
+        put(b + 48,b + 128)
+        put(b + 136,Mock.len().raw())
+        put(b + 144,Mock.event().raw())
+        let midi = b + 152
+        put32(midi,24)
+        put32(midi + 4,17)
+        put16(midi + 10,10)
+        put16(midi + 18,0x4591)
+        put16(midi + 20,127)
+        let gain = midi + 64
+        put32(gain,56)
+        put32(gain + 4,103)
+        put16(gain + 10,5)
+        put32(gain + 16,6)
+        for hz in [44100.0f64,48000.0,96000.0] {
+            for step in [4u64,8] {
+                set_value(p,6,0.1)
+                assert cb_load(p,stream) && value(p,6).to_bits() == 0.75f64.to_bits()
+                assert cb_activate(p,hz,1,128) && cb_latency(p) == 0 && cb_start(p)
+                put(b + 64,if step == 4 { b + 96 } else { 0u64 })
+                put(b + 72,if step == 8 { b + 96 } else { 0u64 })
+                for plane in [b + 1024,b + 4096] {
+                    put(plane - 8,43)
+                    put(plane + step * 128,81)
+                }
+                put(b + 104,b + 4097)
+                provide { Host } { assert budgeted(p,b) == 0 }
+                assert value(p,6).to_bits() == 0.75f64.to_bits()
+                put(b + 104,b + 4096)
+                provide { Host } { assert budgeted(p,b) == 1 }
+                for plane in [b + 1024,b + 4096] {
+                    let first = 128u64
+                    for i in 0..128 {
+                        let x = if step == 4 { std.ffi.Ptr.from_raw<f32>(plane).read_at(i).to_f64() }
+                            else { std.ffi.Ptr.from_raw<f64>(plane).read_at(i) }
+                        if x != 0.0 { first = std.num.min(i,first); assert i < 103 }
+                    }
+                    assert first == 17 && word(plane - 8) == 43 && word(plane + step * 128) == 81
+                }
+                assert value(p,6).to_bits() == 0.0f64.to_bits()
+                cb_stop(p)
+                cb_deactivate(p)
+            }
+        }
+        for hz in [8000.0f64,22050.0,384000.0,768000.0] {
+            assert cb_activate(p,hz,1,128)
+            let expected = if hz == 8000.0 { 7u32 } else if hz == 22050.0 { 15u32 }
+                else if hz == 384000.0 { 1u32 } else { 3u32 }
+            assert cb_latency(p) == expected
+            cb_deactivate(p)
+        }
+    }
+}

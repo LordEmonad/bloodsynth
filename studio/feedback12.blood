@@ -1,0 +1,57 @@
+/// Explicit, local feedback export. Construct an allowlisted report from
+/// counts and fixed strings. Never serialize a project or filter user prose.
+namespace studio
+
+priv fn feedback12_text(d:DirectorRoom)->str {
+    let s="# Bloodsynth test notes\n\nKeep this file private until you review it. Share only what you choose.\n\n"
+    s.push("Mac build 29 · 0.12.0 · 48 kHz internal clock\n")
+    s.push("Recording edition · ${sound.field12_size()} sources · ${sound.field12_id()}\n")
+    s.push("Provider selector at export · ")
+    s.push(if !d.remote {"Off\n"} else {"Selected\n"})
+    s.push("Takes · ${d.takes.len()}\n")
+    if d.selected<d.takes.len() {
+        let t=d.takes[d.selected].print
+        let a=t.info
+        let shape=match a.family {
+            "machine"=>"Machine"
+            "steps"=>"Footsteps"
+            "creature"=>"Creature"
+            "impact"=>"Impact"
+            "weather"=>"Weather"
+            _=>"Mixed or unclassified"
+        }
+        let seconds=t.sheet.frames/48000
+        let ms=(t.sheet.frames%48000)/48
+        let changed=0u64
+        let missing=0u64
+        let estimate=0u64
+        let mapped=0u64
+        for event in a.scene {
+            for item in event.coverage {
+                if item.status=="mapped" {mapped+=1}
+                else if item.status=="estimated" {estimate+=1}
+                else {missing+=1}
+            }
+        }
+        for cue in t.sheet.cues {if !cue.body.is_empty() || !cue.edge.is_empty() {changed+=1}}
+        s.push("Selected take · ${d.selected+1} · $shape · $seconds s $ms ms\n")
+        s.push("Scene · ${a.scene.len()} plan events · ${t.sheet.cues.len()} layers · linked audio on $changed\n")
+        s.push("Coverage · $mapped mapped · $estimate estimated · $missing unresolved\n")
+        s.push("Review · ${a.findings.len()} findings · ${a.accepted} accepted trials\n")
+    } else {s.push("No selected take.\n")}
+    s.push("\n## Your experience\n\n1. What did you ask for? Use a made-up example if needed.\n2. What did you actually hear? Include the time of any problem.\n3. Which part sounded convincing? Which part sounded artificial?\n4. Could you fix it? What steps reproduced the issue?\n5. Would you use this in a project? Why?\n\nFor a bug, add your macOS version and whether this happened in preview, playback or export. Omit private material, credentials and account details.\n")
+    s
+}
+
+priv fn feedback12_save(d:DirectorRoom)->str needs {Kit,std.sys.Fs} {
+    let panel=Kit.save_panel(Kit.save_panel_class()) ?? return "Could not open the save panel."
+    Kit.save_name(panel,text_id("Bloodsynth test notes.md"))
+    Kit.file_types(panel,Kit.array_one(Kit.array_class(),text_id("md")))
+    if Kit.save_modal(panel)!=1 {return "Feedback cancelled · nothing sent"}
+    let url=Kit.save_url(panel) ?? return "No file selected"
+    if !Kit.is_file(url) {return "Choose a local file."}
+    let file=Kit.path_of(url) ?? return "Choose a local file."
+    let raw=std.bytes.of_str(feedback12_text(d))
+    if !shot_save_file(native_text(file),raw.view_of()) {return "Choose a new filename. Existing files are preserved."}
+    "Saved local test notes · prompts, filenames and audio omitted · nothing sent"
+}

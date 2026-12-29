@@ -44,6 +44,10 @@ priv fn project_unrack(r: ProjectRack) -> Option<RackDesk> {
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 priv struct ProjectCues {
+    scene_key: str = ""
+    scene: Vec<SceneEvent> = []
+    previous: Option<SceneHistory> = .None
+    timeline: TimelineMix = TimelineMix {}
     sheet: FoleySheet
     layout: GameLayout
     selected: u64
@@ -52,19 +56,25 @@ priv struct ProjectCues {
 }
 
 priv fn project_cues(d: CueDesk) -> ProjectCues {
-    ProjectCues { sheet: d.sheet.clone(), layout: d.layout.clone(), selected: d.selected, head: d.head, cycle: d.cycle }
+    ProjectCues { scene_key:d.scene_key.clone(), scene:scene_relink(d.scene,d.sheet), previous:scene_history(d), timeline: d.timeline.clone(), sheet: d.sheet.clone(), layout: d.layout.clone(), selected: d.selected, head: d.head, cycle: d.cycle }
 }
 
 priv fn project_uncues(c: ProjectCues) -> Option<CueDesk> {
-    if c.selected >= c.sheet.cues.len() || c.head >= c.sheet.frames { return .None }
+    if !timeline_valid(c.sheet,c.timeline) || c.selected >= c.sheet.cues.len() || c.head >= c.sheet.frames { return .None }
     let _ = game_layout(c.sheet,c.layout) ?? return .None
-    .Some(CueDesk { sheet: c.sheet.clone(), layout: c.layout.clone(), saved: std.json.encode(c.sheet),
-        spatial_saved: std.json.encode(c.layout), selected: c.selected, head: c.head, cycle: c.cycle })
+    let desk = CueDesk { scene_key:c.scene_key.clone(), scene:scene_relink(c.scene,c.sheet), sheet: c.sheet.clone(), layout: c.layout.clone(), saved: std.json.encode(c.sheet),
+        timeline: c.timeline.clone(), timeline_saved: std.json.encode(c.timeline),
+        spatial_saved: std.json.encode(c.layout), selected: c.selected, head: c.head, cycle: c.cycle }
+    if c.previous is .Some(entry) {
+        if !scene_restore(mut desk,entry) { return .None }
+    }
+    .Some(move desk)
 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 priv struct ProjectMix {
+    frozen_fx: bool = false
     selected: u64
     source: u64
     focus: u64
@@ -79,8 +89,8 @@ priv struct ProjectMix {
     decay: f64
 }
 
-priv fn project_mix(m: MixDesk, mut data: Vec<u8>) -> Option<ProjectMix> {
-    let mix = ProjectMix { selected: m.selected, source: m.source, focus: m.focus, mute: [], solo: [],
+priv fn project_mix_controls(m: MixDesk) -> ProjectMix {
+    let mix = ProjectMix { frozen_fx: !m.frozen_fx.is_empty(), selected: m.selected, source: m.source, focus: m.focus, mute: [], solo: [],
         gain: [], pan: [], send: [], duck: m.duck, target: m.target, ceiling: m.ceiling, decay: m.decay }
     for i in 0..3 {
         let l = m.lanes[i]
@@ -89,25 +99,46 @@ priv fn project_mix(m: MixDesk, mut data: Vec<u8>) -> Option<ProjectMix> {
         mix.gain.push(l.gain)
         mix.pan.push(l.pan)
         mix.send.push(l.send)
-        if i != 0 && !project_pcm(mut data, l.audio) { return .None }
     }
-    if !project_pcm(mut data, m.impulse) { return .None }
+    move mix
+}
+
+priv fn project_mix(m: MixDesk, mut data: Vec<u8>) -> Option<ProjectMix> {
+    let mix = project_mix_controls(m)
+    if !project_pcm(mut data, m.lanes[1].audio) || !project_pcm(mut data, m.lanes[2].audio) ||
+        !project_pcm(mut data, m.impulse) { return .None }
+    if mix.frozen_fx && (m.frozen_fx.len() > 11712000 || !project_pcm(mut data, m.frozen_fx)) { return .None }
     .Some(move mix)
 }
 
-priv fn project_unmix(m: ProjectMix, data: [u8], mut pos: u64) -> Option<MixDesk> {
-    if m.selected >= 3 || m.source >= 3 || m.focus < 10 || m.focus > 22 || m.mute.len() != 3 || m.solo.len() != 3 ||
-        m.gain.len() != 3 || m.pan.len() != 3 || m.send.len() != 3 { return .None }
-    let d = MixDesk { selected: m.selected, source: m.source, focus: m.focus, duck: m.duck, target: m.target, ceiling: m.ceiling, decay: m.decay }
+priv fn project_mix_apply(mut d: MixDesk, m: ProjectMix) {
+    d.selected = m.selected
+    d.source = m.source
+    d.focus = m.focus
+    d.duck = m.duck
+    d.target = m.target
+    d.ceiling = m.ceiling
+    d.decay = m.decay
     for i in 0..3 {
-        if i > 0 { mixdesk_set(mut d, i, project_samples(data, mut pos, 2880000) ?? return .None) }
         d.lanes[i].mute = m.mute[i]
         d.lanes[i].solo = m.solo[i]
         d.lanes[i].gain = m.gain[i]
         d.lanes[i].pan = m.pan[i]
         d.lanes[i].send = m.send[i]
     }
+}
+
+priv fn project_unmix(m: ProjectMix, data: [u8], mut pos: u64) -> Option<MixDesk> {
+    if m.selected >= 3 || m.source >= 3 || m.focus < 10 || m.focus > 22 || m.mute.len() != 3 || m.solo.len() != 3 ||
+        m.gain.len() != 3 || m.pan.len() != 3 || m.send.len() != 3 { return .None }
+    let d = MixDesk {}
+    for i in 1..3 { mixdesk_set(mut d, i, project_samples(data, mut pos, 2880000) ?? return .None) }
+    project_mix_apply(mut d, m)
     d.impulse = project_samples(data, mut pos, 144000) ?? return .None
+    if m.frozen_fx {
+        d.frozen_fx = project_samples(data, mut pos, 5856000) ?? return .None
+        if d.frozen_fx.is_empty() { return .None }
+    }
     for id in 10..=22 {
         let v = desk_value(d,id)
         if !v.is_finite() || v < -0.0000001 || v > 1.0000001 { return .None }

@@ -1,0 +1,268 @@
+/// Local catalog retrieval for a performance. Rank metadata, then measure
+/// the most promising individual attacks off the device thread.
+namespace studio
+
+priv struct Stock9 {
+    key:str
+    caption:str
+    title:str
+    frames:u64
+    profile:sound.Profile10
+    subject:f64=0.0
+}
+
+priv fn bank11_set_focus(mut inventory:Vec<Stock9>,words:str) {
+    let focus=subject10_terms(words)
+    for row in mut inventory {
+        let match_score:f64=0.0
+        for term in focus {
+            if field_hit(row.title,term) {match_score+=12.0}
+            else if field_hit(row.caption,term) {match_score+=6.0}
+        }
+        row.subject=std.num.min(22.0,match_score)
+    }
+}
+
+priv fn compose9_stock(cc0:bool=false,words:str="",exclude:Vec<str>=[])->Vec<Stock9> {
+    let set=Vec.new<Stock9>()
+    for k in sound.field8_names() {
+        let m=sound.field8_meta(k)
+        if !bank11_eligible(k,m.tags) {continue}
+        if m.id==0 || m.frames==0 || cc0 && (m.tags.contains(" by3") || k.starts_with("field.x.") && !m.tags.contains(" cc0")) {continue}
+        let name=k[8..k.len()].clone().replace("-"," ")
+        let caption=" ${m.tags} "
+        let title=" $name "
+        if !exclude.is_empty() && scene11_forbidden(caption,title,exclude) {continue}
+        set.push(Stock9 {key:k.clone(),caption,title,frames:m.frames,profile:sound.field10_profile(m.id)})
+    }
+    if !words.is_empty() {bank11_set_focus(mut set,words)}
+    set
+}
+
+priv struct Pick9 {
+    key:str
+    size:u64
+    peak:u64=0
+    parent:str
+    rank:f64=0.0
+    fragment:bool=false
+    peer:sound.Profile10=sound.Profile10 {}
+    witness:str=""
+    neighbors:u64=0
+}
+
+priv fn compose9_number(seed:u64,lane:u64)->f64 {
+    let n=((seed%1000000013)*65537+lane*37073+9137)%2147483647
+    n=(n*48271)%2147483647
+    n=(n*48271)%2147483647
+    n.to_f64()/2147483647.0
+}
+
+// The first token is mandatory. Treat disjunctions as synonyms for a
+// single cause. Use the rest of the query to prefer an action or material.
+priv fn compose9_find(bank:Vec<Stock9>,used:Vec<str>,pieces:Vec<str>,query:str,span:u64,seed:u64,mode:str,omit:str="")->Option<Pick9> {
+    if span==0 {return .None}
+    let terms=query.split(" ")
+    if terms.is_empty() {return .None}
+    let heads=terms[0].split("|")
+    let best=-100000.0
+    let chosen=bank.len()
+    let contact=mode=="hit"
+    let gait=contact && terms[0]=="footstep"
+    let sustain=mode=="texture"
+    let near=Peers10 {}
+    for i in 0..bank.len() {
+        let v=bank[i]
+        let front=false
+        let ok=for a in heads {
+            if field_hit(v.title,a) {front=true;break true}
+            if field_hit(v.caption,a) {break true}
+        } else {false}
+        if gait && terms.len()>=3 && terms[2]=="gravel" {
+            // A loose aggregate contact is audibly different from a heel on tile.
+            // In a small bank, a runner may supply the only isolated footsteps.
+            if !field_hit(v.caption,"gravel") && !field_hit(v.title,"gravel") {continue}
+            if brief_has(v.caption,"runner|running") {ok=true}
+        }
+        if !ok || v.key==omit {continue}
+        // Keep a breath in the requested animal family even in sparse editions.
+        if terms[0]=="snort" && query.contains("!pig") &&
+            (!brief_has(v.caption,"horse|horses|equine|pony|donkey") && !brief_has(v.title,"horse|horses|equine|pony|donkey") ||
+                brief_has(v.caption,"pig|pigs|boar|hog") || brief_has(v.title,"pig|pigs|boar|hog")) {continue}
+        let score:f64=v.subject+if front {15.0} else {0.0}
+        score+=bank11_bias(v,terms[0],query,contact)
+        for j in 1..terms.len() {
+            let w=terms[j]
+            if w.is_empty() {continue}
+            if w.starts_with("!") {
+                if w.len()>1 && (field_hit(v.caption,w[1..w.len()]) || field_hit(v.title,w[1..w.len()])) {score-=55.0}
+            } else if field_hit(v.title,w) {score+=22.0}
+            else if field_hit(v.caption,w) {score+=15.0}
+        }
+        if v.caption.contains(" voice ") || v.caption.contains(" noise ") {score-=17.0}
+        if (sustain || mode=="performance") && (terms[0]=="rain" || terms[0]=="wind" || terms[0]=="forest") {
+            if brief_has(v.caption,"drip|faucet|sink|bath|tap|thump|footsteps|cat|dog|kitchen|toilet|pans|keys|motor|car|door|pour|rattle|rattling") {score-=61.0}
+            if v.profile.pulses>3 && v.profile.density<0.44 {score-=18.0}
+        }
+        if contact && terms[0]=="metal" && !query.contains("bullet") && !query.contains("hammer") &&
+            brief_has(v.caption,"bullet|ammunition|shell|casing|hammer|gun|chisel|wrench|weapon") {score-=32.0}
+        if v.caption.contains(" complete ") {score+=4.0}
+        if v.caption.contains(" isolated ") {score+=2.0}
+        // A single walker stays on one floor. Favour a family of contacts
+        // from the same recording before introducing a second perspective.
+        if gait && terms.len()>=4 && !terms[2].is_empty() {
+            if field_hit(v.title,terms[2]) {score+=36.0}
+            else if field_hit(v.caption,terms[2]) {score+=22.0}
+        }
+        if terms[0]=="footstep" && !query.contains("heels") && (v.caption.contains(" high shoes ") || brief_has(v.caption,"heels|stilettos")) {score-=64.0}
+        if terms[0]=="footstep" && v.frames>=33600 && score>best-99.0 {
+            score+=pace10_evidence(v.key,terms.len()>1 && terms[1]=="run")
+        }
+        if mode=="performance" && terms[0]=="footstep" && terms.len()>=3 && !terms[2].is_empty() &&
+            (field_hit(v.title,terms[2]) || field_hit(v.caption,terms[2])) {score+=49.0}
+        if contact && v.caption.contains(" single ") {score+=7.0}
+        if contact && v.caption.contains(" sequence ") {score-=2.5}
+        if sustain && v.frames<span/2 {score-=16.0}
+        if mode=="performance" && v.frames<span {
+            score-=(1.0-v.frames.to_f64()/span.to_f64())*65.0
+            if v.frames<span/2 {score-=35.0}
+        }
+        if !contact && v.frames>span*2 {score-=6.0}
+        if !contact && !sustain && v.frames<span/5 {score-=5.0}
+        if contact && v.frames>span && score>best-65.0 {
+            let valid=0u64
+            for k in sound.cut9_for(v.key) {
+                let snap=sound.cut9_info(k)
+                if snap.kind=="hit" && snap.peak<4752 && !pieces.contains(k) &&
+                    (!gait || snap.frames>=7200 && snap.frames<=29000) {valid+=1}
+            }
+            if valid>0 {
+                score+=if gait {9.0+std.num.min(valid,3u64).to_f64()*12.0} else {8.0}
+                if gait && used.contains(v.key) {score+=36.0}
+            }
+            else {score-=if gait {17.0} else {8.0}}
+        }
+        if contact {
+            if v.profile.pulses==1 && v.profile.rise<4800 && v.profile.start<4320 {score+=6.0}
+            if v.frames<=span && v.profile.pulses>2 {score-=10.0}
+            if v.frames<=span && v.profile.start>4800 {score-=8.0}
+        }
+        if (sustain || mode=="performance") && !v.caption.contains(" sequence ") {
+            if v.profile.density>0.54 {score+=4.0}
+            if v.profile.width<span/3 || v.profile.density<0.14 {score-=8.0}
+        }
+        if v.profile.start>span/2 && !contact {score-=19.0}
+        peers10_insert(mut near,i,score)
+        if used.contains(v.key) {score-=if gait {9.0} else {26.0}}
+        score+=compose9_number(seed,i+3)*8.5
+        if score>best {best=score;chosen=i}
+    }
+    if chosen==bank.len() {return .None}
+    let v=bank[chosen]
+    let pick=Pick9 {key:v.key.clone(),parent:v.key.clone(),size:v.frames,rank:best}
+    peers10_choose(mut pick,near,bank,chosen)
+    if mode=="whole" || mode=="performance" {return .Some(move pick)}
+    let top=-100.0
+    let cuts=sound.cut9_for(v.key)
+    let ranked=Peers10 {}
+    for j in 0..cuts.len() {
+        let key=cuts[j]
+        let cut=sound.cut9_info(key)
+        if cut.frames<768 || (contact && cut.peak>span*3/4) {continue}
+        let ratio=cut.frames.to_f64()/span.to_f64()
+        let score:f64=if cut.kind==mode {10.0} else if cut.kind=="tail" {-8.0} else {1.0}
+        if contact {score-=std.num.min(14.0,cut.peak.to_f64()/675.0)}
+        if pieces.contains(key) {score-=17.0}
+        if gait && (cut.frames<7200 || cut.frames>29000) {score-=10.0}
+        if gait && cut.kind=="hit" && cut.peak<4752 {score+=8.0}
+        score-=std.f64.ln(ratio).abs()*3.2
+        if sustain && ratio<0.6 {score-=12.0}
+        score+=compose9_number(seed,cut.first)*3.5
+        if contact {peers10_insert(mut ranked,j,score)}
+        if score>top {
+            top=score
+            pick.key=key.clone()
+            pick.peak=cut.peak
+            pick.size=cut.frames
+        }
+    }
+    if contact && ranked.score[0]> -60.0 {
+        top=bank11_rerank(mut pick,cuts,ranked,span,gait)
+        if v.frames<=span && v.profile.pulses==1 && bank11_single(v.profile,span,gait)>top {top= -3.0}
+    }
+    if top< -2.0 && (!contact || pick.key==v.key || v.frames<=span) || sustain && pick.size<span/2 {
+        pick.key=v.key.clone()
+        pick.size=v.frames
+        pick.peak=0
+    }
+    pick.fragment=pick.key!=v.key
+    .Some(move pick)
+}
+
+priv fn compose9_family(s:str)->str {
+    if sky10_match(s) {return "machine"}
+    // Resolve the principal event before words that describe its surroundings.
+    // A mechanical setting does not imply motion, nor does an animal imply a call.
+    let subject=s.trim()
+    for word in [" under "," beside "," behind "," through "," across "," near "," in "," onto "," into "," with "," as "," while "," beneath "," over "," on "," against "] {
+        if subject.contains(word) {subject=subject.split(word)[0].clone()}
+    }
+    let first=" $subject "
+    if brief_has(first,"window|windows|skylight|porthole") && brief_has(s,"opens|slides|locks|unlocks|shuts|closes|opening|closing|sliding") {return "machine"}
+    if brief_has(first,"vending machine|dispenser|coin operated|coin slot|turnstile") {return "machine"}
+    if physics11_stair(s) {return "impact"}
+    if brief_has(first,"spider|spiders|scuttles|scuttling|crawling insect|ants|centipede|rodent|rodents|scurries|scurry|gnaws|gnawing") {return "creature"}
+    if brief_has(first,"runners|walkers|joggers|hikers|marchers|racing shoes|runners feet|backs away|backing away|paces|pacing|stride|strides|tramps|marching|tiptoes|limps|limping") &&
+        !brief_has(first,"vehicle|truck|engine|machine|van|clock|treadmill") {return "steps"}
+    if brief_has(first,"clock|clockwork|metronome|windup|wind up toy|pulley|pendulum|sprocket|gearwheel|crankshaft|windlass") &&
+        !brief_has(first,"dropped|falls|shatters|steps|boots|footsteps") {return "machine"}
+    if brief_has(first,"helicopter|chopper|rotorcraft|van|lorry|motorbike|motorcycle|engine shutdown") &&
+        !brief_has(first,"parked|silent|footsteps|climbs|boots|keys|helmet|helmets|visor|gloves|jacket|tool|seat|belt|tyre|tire|mirrors") {return "machine"}
+    if brief_has(first,"heel|heels|stilettos|stiletto|sneaker|loafer|loafers|kicks off her shoes") {return "steps"}
+    if brief_has(first,"knocks|knock|rap|raps|knocking|taps") && brief_has(s,"gate|door|hatch|window|fence") &&
+        !brief_has(first,"motor|engine|machine|truck") {return "impact"}
+    if brief_has(first,"bell|bells|gong|chime|chimes") && !brief_has(first,"bike|bicycle|door|clock|alarm|doorbell|wind") {return "impact"}
+    if brief_has(first,"sheep|lamb|ewe|goat|cow|calf|bull|cattle|rooster|ram|bleats|moos|croaks|barks|whinnies") && !brief_has(first,"hoofbeats|runs|canter|gallop|gallops|footsteps|steps") {return "creature"}
+    let actor=actor10(first)
+    if !actor.is_empty() {return actor}
+    if brief_has(s,"drops of water|drop of water|water drops|a dripping|drips of water|water drips|raindrops|dripping water|dripping rain|rain drops") && !brief_has(first,"boot|splashing boots|footsteps|footfall|walker|water pump") {return "weather"}
+    if brief_has(first,"shuffle|shuffling|stomp|stomps|tiptoe|limp|limping|stride|sneak|trudging|trudge|marcher|clogs|sandals|workboots|tiptoeing|hiker|hiking|stomping|footfalls|walker|runner") {return "steps"}
+    if brief_has(first,"woodpecker|cicada|cicadas|leopard|panther|songbird|sparrow|crickets|lion|hawk|falcon|swan|owl|crow|raven|eagle|paws|insect|mosquito|wasp|swarm|bat|flock|pigeon|hen|goose|goat|donkey|frog|bullfrog|toad|kitten|puppy|fox|lizard|squirrel|squeals|howls|chirps|gallops|pony|hooves|wolf|cat|dog|horse|wings|wingbeats|beetle|snarling|roaring|roars|growls|snarls|barks|hissing snake|dragonfly") && !brief_has(first,"footsteps|boots|footfalls|steps|walker|wind|thunder|rain|windmill|machine|engine|motor|turbine|baseball bat|cricket bat") {return "creature"}
+    if brief_has(first,"tram|honking|horn|aeroplane|locomotive|outboard|ship|boat|doorbell|chopper|metronome|watch|saw|sawing|winch|ratchet|sewing|printer|lathe|starter|ignition|flywheel|latch|clutch|gears|clockwork|compressor|conveyor|turbine|shutter|appliance|projector|generator|vacuum|valve|lock|locker|crank|pulley|crane|train|airplane|helicopter|diesel|pump|elevator|piston|gearbox|transformer|breaker|camera|ventilator|motorcycle|motorbike|fan|bicycle|carriage|hydraulic|electric|pneumatic|mechanism|toaster|microwave|kettle|coffee maker|dryer|refrigerator|cash register|switch|hinge|chimes|lever|vending|factory machine|servo|drill") && !brief_has(first,"rain|wind|sleet|hail|storm|boots|footsteps|slams|falls|dropped") {return "machine"}
+    if brief_has(first,"slide|skid|tumble|ricochet|drop|topple|topples|ricochets|rolls|bounces|smash|slam|shatter|crack|rips|tear|snap|collapse|clatter|shatters|knocks|clink|landing|tossed|blow|bang|clang|drag|scrape|scraping|rattles") && !brief_has(first,"wind|rain|thunder|hail|wave|machine|runner|boots|footsteps|shoes|heels|steps") {return "impact"}
+    if brief_has(first,"dragon|animal|beast|creature|monster|tiger|bear|serpent|dinosaur|reptile|snake") {return "creature"}
+    if brief_has(first,"faucet|tap handle|plumbing|drainpipe|dispenser|spool|typewriter|grinder|mixer|juicer|appliance|shredder|wheelchair|dishwasher|toaster|switch|rotor|motor|engine") {return "machine"}
+    if brief_has(first,"throw|throwing|drop|dropped|pounds|hits|punch|punches|tap|hammer|chisel|strikes|smash|falls|break|slams|fall|crashes|strike") &&
+        !brief_has(first,"thunder|wave|waves|fire|hail|storm|tide|shower|rain|press|hydraulic|machine|wind|rainfall|rainwater|lightning") {return "impact"}
+    if brief_has(first,"breezy|embers|downpour|thunderstorm|drizzle|sleet|snowfall|raindrop|raindrops|raining|rainstorm|rainy|dripping|hailstones|flood|shore|coast|stream|creek|brook|rapids|waterfall|breeze|fog|squall|tornado|hurricane|gale|forest|gust|gusts|shower|torrent|windstorm|wind|gale|thunderclap|thunder|hail|lightning|thunderstorm|snowstorm|wave|waves|ocean|sea|drips|melting|rainwater|rain|rainfall|river|stream|campfire|blizzard|fire|wildfire|bonfire|surf|waterfall|fireplace|water runs") &&
+        !brief_has(first,"boots|footsteps|walking|walker|running shoes|car|engine|dog|cat|creature|cricket|frog") {return "weather"}
+    if brief_has(s,"thunderclap|windstorm|gust of wind|thundershower|rainwater") && !brief_has(s,"footsteps|boots|engine|dog|creature") {return "weather"}
+    if brief_has(s,"barefoot|bare feet|foot|paws|trudge|trudges|trots|skips|skip|trot|scurry|tiptoes|jogs|runs|marches|hooves") && !brief_has(first,"water|stream|motor|engine|growls|roars|barks|stamp|stamps|neighs|hissing|snorts") {return "steps"}
+    if brief_has(s,"grinder|appliance|tape|dispenser|faucet|typewriter|juicer|shredder|mixer|toaster|compressor|dishwasher") {return "machine"}
+    if brief_has(s,"running water|running river|running stream|running tap|running creek|rolling thunder|rain drops|howling wind") {return "weather"}
+    if brief_has(s,"dog|puppy|wolf|cat|horse|monster|beast|creature|dragon") && !brief_has(s,"boots|shoes|footsteps|footfalls") {return "creature"}
+    if brief_has(s,"engine running|running engine|motor running|running motor|running machine|washing machine|hydraulic press|factory press") {return "machine"}
+    if brief_has(s,"typing|kettle|drilling|buzzer|winch|saw|machine|blower|chainsaw|motorcyclist|wheel|cog|cogs|clock|lever|blender|projector|treadmill|ratchet|hoist|valve|turnstile|pneumatic|pressure|drone|propeller|steam|padlock") {return "machine"}
+    if brief_has(s,"splinters|crushes|collapses|knocking|clank|pounding|hammering|break|shatter|smash|breaks|clinks|scraping|scrapes|cracking|shatters|fall|clang|shards|cracked|banging|clattering|crashes|crash|shattered") {return "impact"}
+    if brief_has(s,"footsteps|steps|footfall|footfalls|boots|heels|sneakers|shoes|walk|walker|walking|walks|run|runner|running|sprint|sprinting|jogging|marching|march|stride|strides|stomping|trotting|galloping|hoofbeats|pacing|tiptoe|tiptoeing") {return "steps"}
+    if brief_has(s,"dog|dogs|puppy|wolf|wolves|cat|kitten|cats|tiger|lion|bear|bird|birds|owl|crow|raven|eagle|seagull|duck|goose|rooster|hen|chicken|wings|bat|bats|pig|hog|boar|horse|cow|sheep|goat|frog|frogs|toad|rat|mouse|insect|insects|bee|bees|swarm|cricket|crickets|snake|lizard|reptile|dragon|monster|creature|animal|beast|dinosaur|whale|alien|bark|barks|barking|trill|chirping|chirps|howls|snarl|growl|growls|roar|roars|hisses|screeches") {return "creature"}
+    if brief_has(s,"gate|hinge|elevator|lift|hatch|garage|machine|factory|robot|motor|gears|servo|hydraulic|winch|engine|tractor|truck|motorbike|motorcycle|train|subway|printer|drill|turbine|compressor|airlock|pump|chainsaw|fan|vacuum|generator|piston|crane|mechanism|conveyor|bike|bicycle|starter|motorized") {return "machine"}
+    if brief_has(s,"thrown|smacks|falling|dropped|drops|drop|struck|strikes|breaks|smashes|bounces|clatters|hits|slams|knocks|crashes|explodes|lands|landing|collision|tumbles|rolling|bouncing|shatters|shattering|hammer|sword|punch|splintering|knock|bang|metal impact") && !brief_has(s,"raindrops|rain drops|rolling thunder|rainfall|thunder rolls|storm") {return "impact"}
+    if brief_has(s,"rain|rainy|rainfall|raining|raindrops|rainstorm|drizzle|downpour|storm|thunderstorm|thunder|lightning|hail|sleet|blizzard|gale|gusts|wind|windy|breeze|waves|seashore|sea|surf|ocean|beach|river|waterfall|stream|creek|brook|campfire|wildfire|fireplace|forest|jungle|ambience|dripping|drips|drip") {return "weather"}
+    if brief_has(s,"car|bus|door|drawer|latch|lock|camera|click|hinges|mechanical|lever|pulley|switch|keyboard|vault|switches|panel|cogs") {return "machine"}
+    let f=design_family(s)
+    if f=="general" {"impact"} else {f}
+}
+
+priv fn compose9_space(s:str)->u64 {
+    if brief_has(s,"booth|closet|wardrobe") {return 9}
+    if brief_has(s,"cave|cavern|cavernous|grotto|catacomb|mine|canyon|chasm") {return 4}
+    if brief_has(s,"tunnel|drain|pipe|sewer|underpass|shaft|corridor|passage|tube|subway") {return 3}
+    if brief_has(s,"cathedral|atrium|hangar|church|station|stairwell|castle|temple") {return 8}
+    if brief_has(s,"hall|hallway|vault|warehouse|large room|barn|empty room|chamber|echoing") {return 5}
+    if brief_has(s,"garage|shop|workshop|factory|kitchen|bathroom|cellar|basement|shed|industrial") {return 6}
+    if brief_has(s,"alley|alleyway|street|city|courtyard|urban|rooftop|road") {return 2}
+    if brief_has(s,"forest|trees|woods|valley|woodland|garden|jungle|field|park") {return 1}
+    if brief_has(s,"cabin|room|indoors|inside|house|bedroom|attic|small room") {return 7}
+    0
+}

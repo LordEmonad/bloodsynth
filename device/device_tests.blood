@@ -103,3 +103,38 @@ test "only an explicit silence request may start one to ten bounded cycles" {
     assert cycles(["--silence", "--cycles", "N"]) is .None
     assert cycles(["--silence", "--cycles", "18446744073709551616"]) is .None
 }
+
+test "DefaultOutput translates device slices into bounded client frames" {
+    assert client_limit(480,44100.0,24000.0) == 882
+    assert client_limit(480,48000.0,24000.0) == 960
+    assert client_limit(512,48000.0,44100.0) == 558
+    assert client_limit(512,48000.0,48000.0) == 512
+    assert client_limit(512,48000.0,96000.0) == 512
+    assert client_limit(512,48000.0,0.0) == 512
+    assert client_limit(512,48000.0,std.f64.from_bits(0x7FF8_0000_0000_0000u64)) == 512
+    assert client_limit(4096,192000.0,24000.0) == LIMIT
+}
+
+test "Muted transport accepts a converted 20 ms period and rejects an oversized client span" {
+    provide { Output, std.Unsafe } {
+        let cap = client_limit(480,48000.0,24000.0)
+        let .Some(c) = seed_transport([0.125f32,-0.125f32],2,cap.to_u64(),true,true) else { assert false }
+        defer Output.release(c)
+        let .Some(list) = Output.allocate(1,24) else { assert false }
+        defer Output.release(list)
+        let .Some(out) = Output.allocate(1924,4) else { assert false }
+        defer Output.release(out)
+        std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+        let plane = std.ffi.MutPtr.from_raw<Plane>(list.raw()+8)
+        let pcm = std.ffi.MutPtr.from_raw<f32>(out.raw())
+        for frames in [960u32,960,961] {
+            for j in 0..1924 { pcm.write_at(j,0.5) }
+            plane.write(Plane { channels:2,bytes:frames*8,data:out.raw()+4 })
+            let status = transport_render(.Some(c),.None,.None,0,frames,.Some(list))
+            assert status == (if frames > cap { BAD_LAYOUT } else { 0 })
+            for j in 1..(frames.to_u64()*2+1) { assert pcm.read_at(j) == 0.0 }
+            assert pcm.read() == 0.5 && pcm.read_at(frames.to_u64()*2+1) == 0.5
+        }
+        assert take_word(c.raw(),DELIVERED) == 960 && take_word(c.raw(),FAULT) == 1
+    }
+}

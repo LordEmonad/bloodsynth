@@ -1,0 +1,93 @@
+namespace sound
+
+test "Motion field DC correction is opt in and independent on both channels" {
+    let c=Cue {sound:"Click",length:12000}
+    assert !std.json.encode(c).contains("dc_filter")
+    let pcm=Vec.filled<f32>(24000,0.25)
+    for i in 0..12000 {pcm[i*2+1]= -0.125}
+    let original=pcm.clone()
+    assert finish(mut pcm,c,0,41,0)
+    assert pcm==original
+    c.dc_filter=.Some(true)
+    assert finish(mut pcm,c,0,41,0)
+    assert pcm[0]>0.245 && pcm[1]< -0.12
+    assert pcm[23998].abs()<0.000001 && pcm[23999].abs()<0.000001
+}
+
+test "Motion continuation stays on a single arrival clock through long windows" {
+    let m=Motion {speed_mps:32.0,offset_m: -528.0}
+    let .Some(mid)=motion_advance(m,6.0,528000) else {assert false;return}
+    let .Some(through)=motion_advance(mid,6.0,432000) else {assert false;return}
+    let .Some(direct)=motion_advance(m,6.0,960000) else {assert false;return}
+    assert mid.offset_m<0.0 && through.offset_m>0.0
+    assert (through.offset_m-direct.offset_m).abs()<0.0000001
+    assert motion_advance(m,0.5,1300).is_none()
+}
+
+test "Motion inverts propagation delay on both sides of closest approach" {
+    let m=Motion {speed_mps:18.0,offset_m: -30.0}
+    let near=3.0
+    let origin=std.f64.sqrt(909.0)
+    for j in 0..42 {
+        let t=j.to_f64()*0.1
+        let x=t*m.speed_mps+m.offset_m
+        let d=std.f64.sqrt(x*x+near*near)
+        let received=t+(d-origin)/343.0
+        assert (motion_time(m,near,received)-t).abs()<0.000000001
+    }
+    assert motion_time(m,near,0.6)-motion_time(m,near,0.5)>0.1
+    assert motion_time(m,near,3.1)-motion_time(m,near,3.0)<0.1
+}
+
+test "Motion rejects impossible geometry and preserves the legacy wire shape" {
+    let c=Cue {sound:"Click"}
+    assert !std.json.encode(c).contains("motion")
+    c.motion=.Some(Motion {speed_mps:121.0,offset_m:0.0})
+    assert !valid(c)
+    c.motion=.Some(Motion {speed_mps:0.0,offset_m:0.0,obstruction_end:.Some(1.2)})
+    assert !valid(c)
+    c.motion=.Some(Motion {speed_mps:10.0,offset_m: -10.0})
+    assert valid(c)
+    let json=std.json.encode(c)
+    let .Ok(restored)=try std.json.decode<Cue>(json) else {assert false;return}
+    assert valid(restored) && std.json.encode(restored)==json
+}
+
+test "Motion reverses stereo movement, preserves mono and brightens through an opening" {
+    let c=Cue {sound:"Click",length:48000,travel:1.0,distance_m:2.0,
+        motion:.Some(Motion {speed_mps:35.0,offset_m: -17.5})}
+    let a=Vec.filled<f32>(96000,0.0)
+    for i in 0..48000 {
+        let v=(0.1*std.f64.sin(i.to_f64()*0.073)).to_f32()
+        a[2*i]=v
+        a[2*i+1]=v
+    }
+    let b=a.clone()
+    let d=a.clone()
+    assert finish(mut a,c,0,41,48000)
+    c.travel= -1.0
+    assert finish(mut b,c,0,41,48000)
+    let first=0.0
+    let last=0.0
+    let mono=0.0
+    for i in 0..48000 {
+        assert a[2*i]==b[2*i+1] && a[2*i+1]==b[2*i]
+        let l=a[2*i].to_f64()
+        let r=a[2*i+1].to_f64()
+        if i<12000 {first+=l*l-r*r}
+        if i>=36000 {last+=r*r-l*l}
+        mono+=(l+r)*(l+r)
+    }
+    assert first>0.0 && last>0.0 && mono>1.0
+    c.travel=0.0
+    c.obstruction=0.8
+    c.motion=.Some(Motion {speed_mps:0.0,offset_m:0.0,obstruction_end:.Some(0.0)})
+    assert finish(mut d,c,0,41,48000)
+    let start=0.0
+    let end=0.0
+    for j in 0..8192 {
+        start+=d[1024+j].to_f64().abs()
+        end+=d[85000+j].to_f64().abs()
+    }
+    assert end>1.8*start
+}

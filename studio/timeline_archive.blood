@@ -1,0 +1,123 @@
+/// Long recovery media never enter the portable studio archive. Stream
+/// bounded blocks, check the samples, and publish an immutable sibling.
+namespace studio
+
+priv const RECOVERY_MEDIA_LIMIT: u64 = 4294967296
+
+priv struct RecoveryLink {
+    source: std.sys.Stat
+    copy: std.sys.Stat
+    name: str
+}
+
+priv fn recovery_digest(fd: std.os.Fd, info: std.sys.Stat) -> Option<str> needs { std.sys.Fs } {
+    if info.kind != .File || info.len <= 8*TIMELINE_SHORT || info.len > SPOT_CLIP*8+TIMELINE_HEADER_MAX { return .None }
+    let prefix = std.sys.Fs.read_exact_at(fd,0,TIMELINE_HEADER_MAX) ?? return .None
+    let (data,n) = session.recording_range(prefix.view_of(),info.len) ?? return .None
+    if n <= TIMELINE_SHORT || n > SPOT_CLIP { return .None }
+    let digest = std.hash.Blake3.new()
+    digest.update(prefix[0..data])
+    let offset = data
+    while offset < info.len {
+        let size = std.num.min(1048576u64,info.len-offset)
+        let bytes = std.sys.Fs.read_exact_at(fd,offset,size) ?? return .None
+        let block = bytes.view_of()
+        for k in 0..(size/4) {
+            if !std.f32.from_bits(std.bytes.load_u32_le(block,k*4)).is_finite() { return .None }
+        }
+        digest.update(block)
+        offset += size
+    }
+    if (std.sys.Fs.stat_fd(fd) ?? return .None) != info { return .None }
+    .Some("Clip-${std.enc.hex_32(digest.finish())}.wav")
+}
+
+priv fn recovery_copy(fd: std.os.Fd, info: std.sys.Stat, dest: str, label: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(dest) ?? return false {
+        let other = std.sys.Fs.open(dest,.ReadNonBlockNoFollow) ?? return false
+        defer std.sys.close_quiet(move other)
+        let seen = std.sys.Fs.stat_fd(other) ?? return false
+        return seen.len == info.len && (recovery_digest(other,seen) ?? "") == label
+    }
+    let staged = std.sys.AtomicFile.create(dest,384u32) ?? return false
+    let (temp,out) = std.sys.AtomicFile.into_parts(move staged)
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    let copied = recovery_stream(fd,out,info,label)
+    if (try std.sys.Fs.close(move out)).is_err() || !copied { return false }
+    (try std.sys.Fs.link_os(temp,std.path.OsPath.from_str(dest))).is_ok()
+}
+
+priv fn recovery_stream(fd: std.os.Fd, out: std.os.Fd, info: std.sys.Stat, label: str) -> bool needs { std.sys.Fs } {
+    let off = 0u64
+    let digest = std.hash.Blake3.new()
+    while off < info.len {
+        let n = std.num.min(1048576u64,info.len-off)
+        let data = std.sys.Fs.read_exact_at(fd,off,n) ?? return false
+        digest.update(data.view_of())
+        std.sys.Fs.write_all(out,data.view_of()) ?? return false
+        off += n
+    }
+    if label != "Clip-${std.enc.hex_32(digest.finish())}.wav" || (std.sys.Fs.stat_fd(fd) ?? return false) != info { return false }
+    (try std.sys.Fs.sync(out,.Stable)).is_ok()
+}
+
+priv fn timeline_long_media(mut files: TimelineFiles, path: str, name: str, write: bool) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.len > RECOVERY_MEDIA_LIMIT-files.bytes || files.names.len() >= 1024 { return .None }
+    if write {
+        if files.prior.get_view(path) is .Some(cached) {
+            let dest = std.path.join(files.root,cached.name)
+            if cached.source == info && (try std.sys.Fs.lstat(dest)) is .Ok(copy) && copy == cached.copy {
+                let entry = cached.to_owned()
+                let label = entry.name.clone()
+                files.kept.insert(path.clone(),move entry)
+                files.names.insert(path.clone(),label.clone())
+                files.bytes += info.len
+                return .Some(move label)
+            }
+        }
+    }
+    let label = recovery_digest(fd,info) ?? return .None
+    if write {
+        let dest = std.path.join(files.root,label)
+        if !recovery_copy(fd,info,dest,label) { return .None }
+        let copy = std.sys.Fs.lstat(dest) ?? return .None
+        if copy.kind != .File || copy.len != info.len { return .None }
+        files.kept.insert(path.clone(),RecoveryLink { source:info,copy,name:label.clone() })
+    } else if name != label { return .None }
+    files.bytes += info.len
+    files.names.insert(path.clone(),label.clone())
+    .Some(move label)
+}
+
+// Repair only a missing file explicitly referenced by the chosen journal.
+// Neither the selected original nor an existing sibling can be overwritten.
+priv fn timeline_relink(path: str, original: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path,PROJECT_JSON) ?? return false
+    let j = std.json.decode<TimelineJournal>(raw.to_str() ?? return false) ?? return false
+    if j.format != "Bloodsynth/Timeline/1" || j.undo.len()+j.redo.len() > 24 { return false }
+    let root = std.path.parent(path) ?? "."
+    let fd = std.sys.Fs.open(original,.ReadNonBlockNoFollow) ?? return false
+    defer std.sys.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? return false
+    if info.kind != .File || info.len == 0 || info.len > SPOT_CLIP*8+TIMELINE_HEADER_MAX { return false }
+    let label = if info.len > session.PCM_MAX_BYTES { recovery_digest(fd,info) ?? return false } else {
+        let bytes = std.sys.Fs.read_exact_at(fd,0,info.len) ?? return false
+        let digest = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+        let source = session.Source.take(move bytes) ?? return false
+        if !timeline_archive_source(source,true) { return false }
+        "Clip-$digest.wav"
+    }
+    let wanted = recovery_wants(j.current,label)
+    for state in j.undo { if recovery_wants(state,label) { wanted = true } }
+    for state in j.redo { if recovery_wants(state,label) { wanted = true } }
+    let dest = std.path.join(root,label)
+    wanted && !(std.sys.Fs.exists(dest) ?? return false) && recovery_copy(fd,info,dest,label)
+}
+
+priv fn recovery_wants(state: ProjectCues,label: str) -> bool {
+    for c in state.sheet.cues { if c.body == label || c.edge == label { return true } }
+    false
+}

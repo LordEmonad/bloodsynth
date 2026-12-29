@@ -49,25 +49,27 @@ pub struct Source {
 
 // Accept standard RIFF/WAVE chunks and stereo extensible headers.
 // Padding belongs to the outer container, never to an audio frame.
-priv fn inspect_wave(b: [u8]) -> Wave fails { PcmError } {
-    if b.len > PCM_MAX_BYTES { fail .TooLarge }
-    if b.len < 44 || std.bytes.load_u32_le(b, 0) != 0x46464952 ||
-        std.bytes.load_u32_le(b, 4).to_u64() != b.len - 8 ||
+// A range reader may supply only the prefix, through the data chunk
+// header. The same checks apply to both paths. Never accept uninspected
+// trailing chunk headers or an incomplete format description.
+priv fn wave_format(b: [u8], size: u64,mono:bool=false) -> Wave fails { PcmError } {
+    if b.len < 44 || b.len > size || std.bytes.load_u32_le(b, 0) != 0x46464952 ||
+        std.bytes.load_u32_le(b, 4).to_u64() != size - 8 ||
         std.bytes.load_u32_le(b, 8) != 0x45564157 { fail .Malformed }
     let pos: u64 = 12
     let fmt: u64 = 0
     let fmt_size: u64 = 0
     let data: u64 = 0
     let bytes: u64 = 0
-    while pos < b.len {
-        if b.len - pos < 8 { fail .Malformed }
+    while pos < size {
+        if pos + 8 > b.len { fail .Malformed }
         let kind = std.bytes.load_u32_le(b, pos)
         let count = std.bytes.load_u32_le(b, pos + 4).to_u64()
         pos += 8
         let padded = count + count % 2
-        if padded > b.len - pos { fail .Malformed }
+        if padded > size - pos { fail .Malformed }
         if kind == 0x20746d66 {
-            if fmt != 0 || count < 16 || count == 17 { fail .Malformed }
+            if fmt != 0 || count < 16 || count == 17 || count > b.len-pos { fail .Malformed }
             fmt = pos
             fmt_size = count
         } else if kind == 0x61746164 {
@@ -79,7 +81,7 @@ priv fn inspect_wave(b: [u8]) -> Wave fails { PcmError } {
     }
     if data == 0 || fmt == 0 { fail .Malformed }
     let tag = std.bytes.load_u16_le(b, fmt)
-    if std.bytes.load_u16_le(b, fmt + 2) != 2 { fail .NotStereo }
+    if std.bytes.load_u16_le(b, fmt + 2) != (if mono {1u16} else {2u16}) { fail .NotStereo }
     let rate = std.bytes.load_u32_le(b, fmt + 4)
     if rate < 8000 || rate > 384000 { fail .Rate }
     let bits = std.bytes.load_u16_le(b, fmt + 14)
@@ -88,7 +90,7 @@ priv fn inspect_wave(b: [u8]) -> Wave fails { PcmError } {
         if fmt_size < 40 || std.bytes.load_u16_le(b, fmt + 16) < 22 { fail .Malformed }
         let valid = std.bytes.load_u16_le(b, fmt + 18)
         let mask = std.bytes.load_u32_le(b, fmt + 20)
-        if valid == 0 || valid > bits || (mask != 0 && mask != 3) { fail .UnsupportedEncoding }
+        if valid == 0 || valid > bits || (mask != 0 && mask != (if mono {4u32} else {3u32})) { fail .UnsupportedEncoding }
         let suffix: [u8; 14] = [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
         for i in 0..14 {
             if b[fmt + 26 + i] != suffix[i] { fail .UnsupportedEncoding }
@@ -101,15 +103,28 @@ priv fn inspect_wave(b: [u8]) -> Wave fails { PcmError } {
     } else if tag == 3 {
         if bits != 32 && bits != 64 { fail .UnsupportedEncoding }
     } else { fail .UnsupportedEncoding }
-    let stride = bits.to_u64() / 4
+    let stride = bits.to_u64() / (if mono {8u64} else {4u64})
     if bytes % stride != 0 || std.bytes.load_u16_le(b, fmt + 12).to_u64() != stride ||
         std.bytes.load_u32_le(b, fmt + 8) != rate * stride.to_u32() { fail .Malformed }
-    let frames = bytes / stride
-    if frames > PCM_MAX_FRAMES { fail .TooLarge }
-    if tag == 3 {
-        for i in 0..(frames * 2) {
-            let at = data + i * (stride / 2)
-            if bits == 32 {
+    Wave { rate, bits, floating: tag == 3, stride, data, frames:bytes/stride, fmt, fmt_size }
+}
+
+/// Byte offset and frame count for streaming 48 kHz stereo float32 WAV.
+/// Every read of a sample range must still reject non-finite samples.
+pub fn recording_range(header: [u8], size: u64) -> Option<(u64,u64)> {
+    let w = wave_format(header,size) ?? return .None
+    if w.rate != 48000 || w.bits != 32 || !w.floating || w.data+w.frames*8 != size { return .None }
+    .Some((w.data,w.frames))
+}
+
+priv fn inspect_wave(b: [u8]) -> Wave fails { PcmError } {
+    if b.len > PCM_MAX_BYTES { fail .TooLarge }
+    let w = wave_format(b,b.len)?
+    if w.frames > PCM_MAX_FRAMES { fail .TooLarge }
+    if w.floating {
+        for i in 0..(w.frames * 2) {
+            let at = w.data + i * (w.stride / 2)
+            if w.bits == 32 {
                 if !std.f32.from_bits(std.bytes.load_u32_le(b, at)).is_finite() { fail .Nonfinite }
             } else {
                 let x = std.f64.from_bits(std.bytes.load_u64_le(b, at))
@@ -117,7 +132,31 @@ priv fn inspect_wave(b: [u8]) -> Wave fails { PcmError } {
             }
         }
     }
-    Wave { rate, bits, floating: tag == 3, stride, data, frames, fmt, fmt_size }
+    w
+}
+
+/// Analysis-only import. Expand a mono recording in memory, then apply the
+/// same finite-sample, byte and rate checks as for stereo. Never write back.
+pub fn Source.for_analysis(move bytes:Vec<u8>) -> Source fails {PcmError} {
+    if bytes.len()>PCM_MAX_BYTES {fail .TooLarge}
+    if (try wave_format(bytes.view_of(),bytes.len())).is_ok() {return Source.take(move bytes)?}
+    let w=wave_format(bytes.view_of(),bytes.len(),true)?
+    let size=44+w.frames*w.stride*2+(if w.floating {12u64} else {0u64})
+    if size>PCM_MAX_BYTES || w.frames>PCM_MAX_FRAMES || w.frames>60*w.rate.to_u64() {fail .TooLarge}
+    let out=begin_wav(size)
+    out.push_u32_le(16)
+    out.push_u16_le(if w.floating {3u16} else {1u16})
+    out.push_u16_le(2)
+    out.push_u32_le(w.rate)
+    out.push_u32_le(w.rate*w.stride.to_u32()*2)
+    out.push_u16_le(w.stride.to_u16()*2)
+    out.push_u16_le(w.bits)
+    wave_data(mut out,w.frames,2*w.stride,w.floating)
+    for frame in 0..w.frames {
+        let at=w.data+frame*w.stride
+        for _ in 0..2 {for i in 0..w.stride {out.push(bytes[at+i])}}
+    }
+    Source.take(move out)?
 }
 
 /// Take ownership without copying a file buffer.

@@ -1,0 +1,44 @@
+namespace studio
+
+test "Scene operations reject ambiguous timing, stale routing, missing fields and edits to pinned actors" {
+    provide {std.sys.Host,Kit} {
+        let bytes=pilot_test_snapshot()
+        let doc=project_decode(bytes.view_of(),"") ?? {assert false;return}
+        doc.work.desks.direction=.None
+        let notes=Vec.new<str>()
+        let step=PilotStep {op:"director.compose",text:"Rain on glass while a dog barks twice behind a door in eight seconds",value:6.0}
+        assert pilot_compose9(mut doc,step,mut notes)
+        let c=doc.work.desks.session_cues.clone() ?? {assert false;return}
+        assert c.scene.len()==2
+        let revision=pilot_event_revision(c)
+        assert pilot_scene_context(c).contains(revision) && !pilot_scene_context(c).contains("dog")
+        let item=PilotStep {op:"director.level",name:revision.clone(),index:1,value: -2.0}
+        assert !pilot_scoped_operation(item.op)
+        assert !pilot_unfrozen(item,["take"]) && !pilot_unfrozen(item,["cues"])
+        let steps:Vec<PilotStep>=[item.clone()]
+        assert !pilot_resolve(mut steps,[PilotIndex {value:.Some(1.0)}])
+        assert !pilot_resolve(mut steps,[PilotIndex {index:.Some(1u64)}])
+        assert pilot_resolve(mut steps,[PilotIndex {index:.Some(1u64),value:.Some(-2.0)}])
+        let bad=PilotStep {op:"director.move",name:revision.clone(),index:1,value:1.7}
+        assert !pilot_event_change(mut doc,bad,mut notes)
+        bad.value=3000.0
+        bad.input="seconds"
+        assert !pilot_event_change(mut doc,bad,mut notes)
+        assert pilot_event_change(mut doc,item,mut notes)
+        assert !pilot_event_change(mut doc,item,mut notes)
+        let edited=doc.work.desks.session_cues.clone() ?? {assert false;return}
+        for i in 0..edited.sheet.cues.len() {
+            let prior=c.sheet.cues[i].clone()
+            if c.scene[1].cues.contains(prior.id) {prior.gain_db-=2.0}
+            assert std.json.encode(prior)==std.json.encode(edited.sheet.cues[i])
+        }
+        let pin=PilotStep {op:"director.pin",name:pilot_event_revision(edited),index:1,value:1.0}
+        assert pilot_event_change(mut doc,pin,mut notes)
+        item.name=pin.name.clone()
+        assert !pilot_event_change(mut doc,item,mut notes)
+        let tree=std.r#test.TempDir.new_in("/private/tmp","event-log")?
+        defer std.r#test.TempDir.close_quiet(move tree)
+        assert pilot_read_event(doc,PilotStep {op:"inspect.scene"},"${tree.path()}/one",mut notes)
+        assert pilot_read_event(doc,PilotStep {op:"inspect.passage",name:item.name.clone(),values:[0.0,90000.0]},"${tree.path()}/two",mut notes)
+    }
+}

@@ -1,0 +1,90 @@
+/// Only discard grammatical glue and words already assigned a role.
+/// Remaining words may have biased source search. Do not present a search
+/// term alone as proof that a sound or an instruction was delivered.
+namespace studio
+
+priv fn coverage12_glue(s:str)->bool {
+    brief_has(s,"the|a|an|of|that|this|there|here|as|by|with|for|at|in|and|or|but|instead|is|are|it|its|his|her|he|she|their|they|them|we|my|me|our|us|to|from|towards|toward|across|on|into|along|against|onto|through|under|behind|over|above|beside|around|near|nearby|between|out|up|down|off|next|past|then|first|second|another|same|other|again|named|called|while|when|during|meanwhile|simultaneously|before|after|because|until|later|followed|only|without|no|any|except|avoid|exclude|omit|include|add|not|never|do|dont|please|compose|create|make|give|sound|sounds|scene|recordings|cc|attribution|realistic|foley|lasting|lasts|total|duration|times|just|goes|both|last|final|exactly|one")
+}
+
+priv fn coverage12_action(family:str,s:str)->bool {
+    if phrase10_continuation(family,s) {return true}
+    if brief_has(s,"starts|stops|continues|resumes|begins|ends|starts|repeats|stopping|fades|fade|grows|builds|rising|falling|approaches|approaching|recedes|receding|comes|moves|passes|returns|retreats|away|closer|further|vanishes|gets|stays|keeps|throughout|continuous|continuously|background|foreground|constant|steady|entire|whole") {return true}
+    match family {
+        "creature"=>brief_has(s,"bark|barking|howl|howling|growl|growling|neighs|snorts|whinnies|call|calls|calling|chirp|hoot|hooting|yaps|meow|purring|moo|moos|caw|cawing|bleats|quacks|hiss|squeals|clucks|snarls|buzzes|answers|replies")
+        "steps"=>brief_has(s,"steps|footsteps|hooves|paws|running|runner|runners|hikers|walkers|joggers|walking|walk|paces|strides|marches|trudges|trudge|canters|gallops|trots|sprints|rushes|cross|each|pass|takes|take|step|footfalls|crossing|crunch|crunching|pads|sprint|stomps")
+        "machine"=>brief_has(s,"turns|driving|idling|idle|starts|shuts|dies|stalls|flies|hovers|revs|restarts|hums|buzzes|whirs|ticks|ticking|flies|pulls|rumbles|rotates|running|creaks|slides|swings|shut|open|closes|close|closing|opening|locked|locked|carries|carrying|hoists|raises|lowers|releases|lifts|cycles|cycle")
+        "weather"=>brief_has(s,"blows|falls|rains|raining|pours|drips|drops|drop|dripping|falls|falling|swirls|pounds|howls|rumbles|cracks|rolling|rolls|trickles|flows|crashes|pattering|patter|patters|swells|swelling|steady|roars")
+        _=>brief_has(s,"knocks|knock|taps|tap|strike|hits|hit|slams|bang|bangs|clangs|thuds|thud|clinks|clink|strikes|rings|ring|ringing|struck|roll|rolling|falls|fall|falling|dropped|drop|smashes|scrapes|slides|bouncing|thrown|lands|landing|shatters|breaking|breaks|cracks|splashes|splash|slap|snaps|drags|skids|clatters")
+    }
+}
+
+priv fn coverage12_style(s:str)->bool {
+    brief_has(s,"heavy|light|soft|softly|quiet|quietly|gently|gentle|hard|loud|loudly|forceful|lightly|faint|strong|violent|sharply|sharp|bright|crisp|delicate|giant|huge|massive|big|small|large|tiny|fast|faster|slow|slower|quickly|slowly|angry|angrily|deep|thick|old|young|smaller|larger|little|softens|louder|quieter|harder|electric|automatic|pneumatic|diesel|hydraulic|manual|rusty|wet|dry|drenched|dull|dark|warm|bright|thin|barely|muffled|soaked|underwater")
+}
+
+priv fn coverage12_flush(mut e:SceneEvent,words:Vec<str>,kind:str) {
+    if words.is_empty() {return}
+    let text=std.text.join(words," ")
+    if kind=="actor" {
+        coverage12_add(mut e,"actor",text,.Unresolved,"No separate actor linked.","Use while or then and a verb.")
+    } else {
+        coverage12_add(mut e,"detail",text,.Unresolved,"No distinct control traced.","Name an action or a material.")
+    }
+}
+
+priv fn coverage12_remainder(mut e:SceneEvent,w:str) {
+    let style=Vec.new<str>()
+    let extra=Vec.new<str>()
+    let unused=Vec.new<str>()
+    let units=Vec.new<str>()
+    let setting=Vec.new<str>()
+    let tokens=w.trim().split(" ")
+    let label=" ${e.actor} "
+    let actor=e.actor.split(" ")[0]
+    for i in 0..tokens.len() {
+        let token=tokens[i]
+        let s=" $token "
+        if token.is_empty() || e.exclude.contains(token) || label.contains(s) || token==e.passenger || token==e.room {continue}
+        if actor=="horn" && brief_has(s,"short|long|brief|honks|honk|toots|blows|blaring|honking|blasts|beeps") {continue}
+        if actor=="horn" && w.contains(" $token horn ") && brief_has(s,"bus|car|truck|lorry|train|ship|taxi|van") {continue}
+        if actor=="bell" && w.contains(" $token bell ") && brief_has(s,"bike|bicycle|hand|tower|ships|handlebar") {continue}
+        if (actor=="lift" || actor=="elevator") && brief_has(s,"door|doors") {continue}
+        if actor=="footsteps" && brief_has(s,"walker|runner|hikers|hiker|joggers|jogger|walkers|runners|marchers|pedestrians") {continue}
+        if (actor=="door" || actor=="gate" || actor=="window") && brief_has(s,"knocks|knock|taps|raps|rapping") {continue}
+        if coverage12_glue(s) || story10_factor(token)>0.0 || kinetic10_quantity(token).is_some() {continue}
+        if brief_has(s,"once|twice|thrice|single|double|triple|pair|couple") && e.count>0 {continue}
+        if brief_has(s,"rpm|bpm|kg|g|m|km|mph|mps|cm|mm|feet|ft|grams|kilograms|metres|meters|meter|metre") {
+            if i>0 && kinetic10_quantity(tokens[i-1]).is_some() {units.push("${tokens[i-1]} $token")}
+            continue
+        }
+        if brief_has(s,"left|leftmost|right|rightmost|distant|far|faraway|nearer|slightly|extreme|nearby") {continue}
+        if !e.barrier.is_empty() && brief_has(s,"door|gate|window|shutter|wall|glass|closed|open|doorway|ajar|shut") {continue}
+        if e.family=="weather" && brief_has(s,"trees|treetops|branches|leaf|foliage|bushes|reeds|roof|roofs|rooftop|ceiling|eaves|sky|walls|canopy|panes|shoreline|shore|beach|waves|sea|surface") {
+            if !setting.contains(token) {setting.push(token.clone())}
+            continue
+        }
+        if !compose9_material(s).is_empty() || !scene11_room(s).is_empty() {continue}
+        if coverage12_action(e.family,s) {continue}
+        if coverage12_style(s) {
+            if !style.contains(token) {style.push(token.clone())}
+            continue
+        }
+        let candidate=phrase10_actor(s)
+        if !candidate.is_empty() {
+            if candidate==actor || candidate==e.passenger {continue}
+            if !extra.contains(token) {extra.push(token.clone())}
+        } else if !unused.contains(token) {unused.push(token.clone())}
+    }
+    coverage12_flush(mut e,extra,"actor")
+    coverage12_flush(mut e,unused,"detail")
+    if !setting.is_empty() {
+        coverage12_add(mut e,"setting",std.text.join(setting," "),.Estimated,"Context for the weather layer","Describe a separate object action for a distinct layer.")
+    }
+    if !style.is_empty() && (style.len()>1 || e.intensity.is_empty()) {
+        coverage12_add(mut e,"character",std.text.join(style," "),.Estimated,"Design cues, no exact match guaranteed","Compare the takes in context.")
+    }
+    if !units.is_empty() {
+        coverage12_add(mut e,"quantity",std.text.join(units,", "),.Estimated,"Approximate physical design","Check the audible pace, scale and distance.")
+    }
+}

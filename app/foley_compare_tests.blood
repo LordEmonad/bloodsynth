@@ -1,0 +1,32 @@
+namespace bloodsynth
+
+test "Foley blind comparisons replay the assigned sheets, match loudness and refuse a second write" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","bloodsynth_foley")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/Blind"
+        let args: Vec<str> = ["foley","compare",dir.clone(),"151"]
+        let _ = foley_command(args)?
+        let reveal = std.sys.Fs.read_text("$dir/Reveal.json")?
+        let key = std.json.decode<FoleyComparison>(reveal)?
+        assert key.seed == "151" && key.takes.len() == 10
+        for i in 0..key.takes.len() {
+            let t = key.takes[i]
+            let source = t.file.replace(".wav",".json")
+            assert std.sys.Fs.read_text("$dir/Sources/$source")? == std.json.encode_pretty(t.sheet)
+            let decoded = direct_pcm("$dir/${t.file}")?
+            let expected = studio.spot_mix(t.sheet,".")?
+            for v in mut expected { v *= audio.db_to_lin(t.gain_db.to_f32()) }
+            assert expected == decoded
+            let .Some(report) = studio.ear_measure(decoded.view_of()) else { assert false; return }
+            assert report.lufs == t.lufs && report.clipped == 0 && report.true_peak < -1.99
+            if i%2 == 0 {
+                assert t.file.ends_with("-A.wav") && key.takes[i+1].file.ends_with("-B.wav")
+                assert t.variant != key.takes[i+1].variant
+                assert (key.takes[i+1].lufs-t.lufs).abs() <= 0.1
+            }
+        }
+        let again: Option<str> = try foley_command(args)
+        assert again.is_none() && std.sys.Fs.read_text("$dir/Reveal.json")? == reveal
+    }
+}

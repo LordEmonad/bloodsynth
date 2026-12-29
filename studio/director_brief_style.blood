@@ -22,8 +22,12 @@ priv fn brief_active(b: BriefStyle) -> bool {
         b.spread != 1.0 || b.length != 1.0 || b.organic || b.alien || b.mechanical || b.pan.is_some()
 }
 
-priv fn brief_style(s: str, n: BriefNumbers) -> BriefStyle {
+priv fn brief_style(words: str, n: BriefNumbers) -> BriefStyle {
+    // Playback destination and search depth do not specify object size.
+    let s = words.replace(" small speakers "," speakers ").replace(" small speaker "," speaker ")
+        .replace(" deep refine "," refine ").replace(" deep search "," search ")
     let b = BriefStyle { goal: EarGoal {} }
+    if translation_request(words) || natural_request(words) { b.goal.lufs = 0.0 }
     if brief_has(s, "heavy|heavier|weight|weightier|big|bigger|huge|large|larger|giant|massive|epic|colossal|deep|deeper|boomy|thick|thicker|more bass|more low end|more sub|more body|more powerful|powerful") {
         b.tune -= 0.105
         b.force += 0.10
@@ -58,7 +62,7 @@ priv fn brief_style(s: str, n: BriefNumbers) -> BriefStyle {
         b.force += 0.15
         b.goal.punch = 0.68
     }
-    if brief_has(s, "soft|softer|gentle|gentler|delicate|less punch|smoother|more subtle") {
+    if brief_has(s, "soft|softly|softer|gentle|gently|gentler|delicate|less punch|smoother|more subtle") {
         b.force -= 0.26
         b.color -= 0.08
         b.goal.punch = 0.20
@@ -102,7 +106,7 @@ priv fn brief_style(s: str, n: BriefNumbers) -> BriefStyle {
     if brief_has(s, "longer|long|lengthen|sustain|lingering|stretch|slower|more decay|more tail") {
         b.length = 1.43
         b.goal.tail = 0.53
-    } else if brief_has(s, "shorter|short|shorten|tighter|tighten|trim|brief|faster|less decay|less tail") {
+    } else if brief_has(s, "shorter|short|shorten|tighter|tighten|trim|brief|faster|less decay|less tail|reduce the tail|reduce tail|reduce the decay|reduce decay") {
         b.length = 0.66
         b.goal.tail = 0.17
     }
@@ -119,12 +123,13 @@ priv fn brief_style(s: str, n: BriefNumbers) -> BriefStyle {
         b.gain -= 7.0
         b.goal.lufs = -32.0
     }
-    let down = brief_has(s, "quieter|reduce level|reduce gain|reduce volume|softer volume|turn down|turn it down|less volume|attenuate|decrease volume|less loud")
+    let turn = brief_has(s, "turn")
+    let down = (turn && brief_has(s, "down")) || brief_has(s, "quieter|reduce level|reduce gain|reduce volume|softer volume|less volume|attenuate|decrease volume|less loud")
     if n.db is .Some(db) {
         b.gain = if down || brief_has(s, "lower|down|cut|drop|reduce|decrease") { -db.abs() } else { db }
         b.fixed = true
     } else if down { b.gain -= 3.0; b.fixed = true }
-    else if brief_has(s, "louder|turn up|turn it up|more volume|bring up|boost") { b.gain += 3.0; b.fixed = true }
+    else if (turn && brief_has(s, "up")) || brief_has(s, "louder|more volume|bring up|boost") { b.gain += 3.0; b.fixed = true }
     if n.lufs is .Some(lufs) { b.goal.lufs = lufs }
     if n.ceiling is .Some(db) { b.goal.ceiling = db }
     // A request for more weight should not pull an already-heavy render
@@ -142,7 +147,7 @@ priv fn brief_clip(x: f64) -> f64 { std.num.clamp(x, 0.0, 1.0) }
 
 priv fn brief_style_hit(mut c: SpotSound, style: BriefStyle, seed: u64, index: u64, vary: bool) {
     let r = std.rand.seeded(std.rand.splitmix_word(seed, index))
-    if vary || style.organic {
+    if (vary && !c.sound.starts_with("field.")) || style.organic {
         c.seed = r.next()
         c.pitch = brief_clip(c.pitch + r.range_f64(-0.066, 0.066))
         c.color = brief_clip(c.color + r.range_f64(-0.067, 0.067))
@@ -177,7 +182,7 @@ priv fn brief_style_hit(mut c: SpotSound, style: BriefStyle, seed: u64, index: u
     c.color = brief_clip(c.color + style.color)
     c.force = brief_clip(c.force + style.force)
     c.gain_db = std.num.clamp(c.gain_db + style.gain, -96.0, 6.0)
-    if style.pan is .Some(p) { c.pan = p }
+    if style.pan is .Some(p) { spot_pan(mut c,p) }
     else if style.spread != 1.0 {
         let bias = if c.pan.abs() < 0.025 && style.spread > 1.0 { if index % 2 == 0 { -0.23 } else { 0.23 } } else { 0.0 }
         c.pan = std.num.clamp((c.pan + bias) * style.spread, -1.0, 1.0)
@@ -196,7 +201,7 @@ priv fn brief_first(sheet: FoleySheet) -> u64 {
     0
 }
 
-priv fn brief_sheet(scene: BriefScene, n: BriefNumbers, style: BriefStyle, seed: u64, mirror: bool) -> Option<FoleySheet> {
+priv fn brief_sheet(scene: BriefScene, n: BriefNumbers, style: BriefStyle, seed: u64, mirror: bool, fit: bool = false) -> Option<FoleySheet> {
     let base = scene.span * 48
     let requested = if n.duration == 0 { base } else { n.duration }
     if requested < 12000 || requested > 960000 { return .None }
@@ -213,15 +218,35 @@ priv fn brief_sheet(scene: BriefScene, n: BriefNumbers, style: BriefStyle, seed:
     let out = FoleySheet { frames: draft.frames, cues: [] }
     for i in 0..draft.cues.len() {
         let v = draft.cues[i].clone()
-        let at = std.f64.round((v.at.samples() ?? return .None).to_f64() * scale).to_i64() + shift
+        let tick = v.at.samples() ?? return .None
+        let at = std.f64.round(tick.to_f64() * scale).to_i64() + shift
+        let stretch = scale
+        if fit && n.contact is .Some(focus) {
+            if focus < 0 || focus >= draft.frames.to_i64() { return .None }
+            // Compress the lead-in independently so moving an impact
+            // earlier cannot throw away a motor start or an inhalation.
+            if tick == 0 && (v.id == "gust" || v.id == "gap" || v.id == "rain") && v.length == base {
+                at = 0
+                stretch = draft.frames.to_f64()/base.to_f64()
+            } else if tick < first {
+                if focus < 128 { continue }
+                stretch = focus.to_f64()/first.to_f64()
+                at = (tick.to_f64()*stretch).round().to_i64()
+            } else {
+                stretch = (draft.frames.to_f64()-focus.to_f64())/(base.to_f64()-first.to_f64())
+                at = focus + ((tick-first).to_f64()*stretch).round().to_i64()
+            }
+        }
         let offset = if v.sound == "Riser" { 1i64 } else { 0i64 }
         if at < offset || at >= draft.frames.to_i64() + offset {
             if i == root { return .None }
             continue
         }
         v.at = session.Time { ticks: at, scale: 48000 }
-        v.length = std.num.clamp(std.f64.round(v.length.to_f64() * scale).to_u64(), 128u64, 1440000u64)
+        v.length = std.num.clamp(std.f64.round(v.length.to_f64() * stretch).to_u64(), 128u64, 1440000u64)
         brief_style_hit(mut v, style, seed, i, true)
+        if sound.model_valid(v.sound) {v.seed=seed+i}
+        if n.distance is .Some(meters) { v.distance_m = meters }
         if mirror {
             v.pan *= -1.0
             if v.sound == "Whoosh" || v.sound == "Sweep" || v.sound == "Glide" { v.force = 1.0 - v.force }

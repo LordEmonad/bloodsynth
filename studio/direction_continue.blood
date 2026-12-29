@@ -1,0 +1,96 @@
+/// Append an independent, locally composed passage. Never feed the old
+/// sound back into the arranger or master the combined print a second time.
+namespace studio
+
+priv fn direction_continue(r:Direction,mix:TimelineMix)->Directed needs {std.sys.Fs} {
+    if !r.locks.is_empty() {return direction_failure(r,"A continuation extends the locked time range. Unlock it first.")}
+    let text=r.brief.trim()
+    for prefix in ["continue the scene","continue scene","continue with"] {
+        if text.ascii_lower_str().starts_with(prefix) {text=text[prefix.len()..text.len()].trim();break}
+    }
+    if text.starts_with("with ") {text=text[5..text.len()].trim()}
+    if text.is_empty() {return direction_failure(r,"Describe what follows the current scene.")}
+    let s=brief_words(text)
+    let events=scene_relink(r.scene,r.sheet)
+    let lead=""
+    let restricted=false
+    let found=false
+    let room=""
+    for j in 0..events.len() {
+        let e=events[events.len()-1-j]
+        if e.cc0 {restricted=true}
+        if room.is_empty() {room=e.room.clone()}
+        if found || e.family=="rest" {continue}
+        let actor=for name in brief_words(e.actor).trim().split(" ") {
+            if name.len()>=3 && brief_has(s,name) {break true}
+        } else {false}
+        if actor || direction_subject(e,s) || s.starts_with(" it ") && j==0 {
+            found=true
+            if s.starts_with(" it ") {text="${e.actor} ${s[4..s.len()].trim()}"}
+            if brief_has(s,"same|again") && scene11_articulation(s)==scene11_articulation(brief_words(e.words)) && !brief_has(s,"then|while") &&
+                (e.source.starts_with("field.") || e.source.starts_with("cut.")) {lead=e.source.clone()}
+        }
+    }
+    if !found && brief_has(s,"same|it") {return direction_failure(r,"Name the returning source so I can continue its performance.")}
+    if !room.is_empty() && scene11_room(s).is_empty() {text.push(" in the $room")}
+    if restricted && !find10_cc0(s) {text.push(" CC0 only")}
+    let tail=compose9_run(text,"",r.seed,r.passes,lead) ?? return direction_failure(r,scene11_problem(text))
+    let sheet=r.sheet.clone()
+    let start=sheet.frames
+    if start+tail.sheet.frames>STORY10_LIMIT {return direction_failure(r,story10_length_issue())}
+    let count=sheet.cues.len()+tail.sheet.cues.len()
+    if count>sound.MAX_CUES {return direction_failure(r,"This would need $count of ${sound.MAX_CUES} Timeline slots.")}
+    if events.len()+tail.info.scene.len()>STORY10_ACTIONS {return direction_failure(r,"The continuation exceeds the action budget.")}
+    if timeline_solo(CueDesk {sheet:sheet.clone(),timeline:mix.clone()}) {return direction_failure(r,"Clear Timeline solo to hear a new passage.")}
+    sheet.frames+=tail.sheet.frames
+    let info=tail.info.clone()
+    let offset=events.len()
+    let prefix="at-$start"
+    for c in tail.sheet.cues {
+        let cue=c.clone()
+        cue.id.push("-$prefix")
+        cue.at=session.Time {ticks:(c.at.samples() ?? return direction_failure(r,"Invalid clock."))+sheet.start+start.to_i64(),scale:48000}
+        sheet.cues.push(move cue)
+    }
+    for item in tail.info.scene {
+        let e=item.clone()
+        e.id.push("-$prefix")
+        if !e.parent.is_empty() {e.parent.push("-$prefix")} else if offset>0 {e.parent=events[offset-1].id.clone();e.relation="then"}
+        e.first+=start
+        e.end+=start
+        for id in mut e.cues {id.push("-$prefix")}
+        events.push(move e)
+    }
+    if !spot_valid(sheet) {return direction_failure(r,"Invalid continuation. No change.")}
+    let original=director_mix(r.sheet,r.root,mix) ?? return direction_failure(r,"Cannot hear the current scene.")
+    let samples=Vec.with_capacity<f32>(sheet.frames*2)
+    for v in original {samples.push(v)}
+    for v in tail.samples {samples.push(v)}
+    if !mix.strips.is_empty() || !r.layout.paths.is_empty() || r.scene.is_empty() {
+        let replay=director_mix(sheet,r.root,mix) ?? return direction_failure(r,"Cannot replay this extension.")
+        if replay!=samples {return direction_failure(r,"Extending the sheet would alter a tail or automation. Print that layer first.")}
+    }
+    info.original=ear_measure(original.view_of()) ?? return direction_failure(r,"Cannot measure the original.")
+    info.before=info.original.clone()
+    info.after=ear_measure(samples.view_of()) ?? return direction_failure(r,"Cannot measure the continuation.")
+    if info.after.clipped>0 {return direction_failure(r,"The extended mix clips. Lower the level before extending.")}
+    for f in mut info.findings {
+        f.at+=start
+        f.event.push("-$prefix")
+        if !f.cue.is_empty() {f.cue.push("-$prefix")}
+    }
+    info.scene=move events
+    info.action="edit"
+    info.design="continuation"
+    info.title="Continue scene"
+    info.message="New passage from ${start/48} ms · previous audio preserved"
+    info.feedback=info.message.clone()
+    info.judgment=[info.message.clone()]
+    info.phases=credits10_lines(r.sheet,sheet)
+    info.heard=.None
+    info.critical=.None
+    info.council=.None
+    info.match_before= -1.0
+    info.match_after= -1.0
+    Directed {sheet:move sheet,original:move original,samples:move samples,info:move info}
+}

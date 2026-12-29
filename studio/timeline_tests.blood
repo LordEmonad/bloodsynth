@@ -1,0 +1,278 @@
+namespace studio
+
+test "Timeline clips null against the original stereo mix before processing and add to the same signed picture anchor" {
+    provide { std.sys.Host } {
+        let d = cue_model()
+        d.sheet.start = 6000
+        let raw = spot_mix(d.sheet, d.root)?
+        let .Some(flat) = timeline_render(d, .None) else { assert false; return }
+        assert flat == raw
+        let sum = Vec.filled<f32>(flat.len(), 0.0)
+        for i in 0..d.sheet.cues.len() {
+            let .Some(layer) = timeline_render(d,.Some(i)) else { assert false; return }
+            for j in 0..sum.len() { sum[j] += layer[j] }
+        }
+        assert flat == sum
+        assert pilot_timeline(mut d, PilotStep { op: "timeline.solo", value: 1.0 })
+        let .Some(selected) = timeline_render(d,.Some(0)) else { assert false; return }
+        let .Some(solo) = timeline_mix(d) else { assert false; return }
+        assert selected == solo && solo != raw
+        assert pilot_timeline(mut d, PilotStep { op: "timeline.mute", value: 1.0 })
+        let .Some(silence) = timeline_mix(d) else { assert false; return }
+        for x in silence.view_of() { assert x == 0.0f32 }
+        let .Some(layer) = timeline_render(d,.Some(0)) else { assert false; return }
+        assert layer == selected
+    }
+}
+
+test "Timeline spectral mask suppresses a selected tone, preserves opposite-channel energy, and leaves distant samples exact" {
+    let pcm = Vec.new<f32>()
+    for i in 0..48000 {
+        pcm.push(std.f64.sin(TAU * 750.0 * i.to_f64() / 48000.0).to_f32())
+        pcm.push(std.f64.sin(TAU * 6000.0 * i.to_f64() / 48000.0).to_f32())
+    }
+    let original = pcm.clone()
+    timeline_mask(mut pcm, [TimelineMask { start: 0.25, end: 0.75, low: 400.0, high: 1100.0, db: -60.0 }])
+    let peak = 0.0f32
+    let err = 0.0f32
+    for j in 0..48000 {
+        if j < 10000 || j > 38000 { assert pcm[2*j] == original[2*j] && pcm[2*j+1] == original[2*j+1] }
+        if j > 13400 && j < 34200 {
+            peak = std.num.max(peak, pcm[2*j].abs())
+            err = std.num.max(err, (pcm[2*j+1]-original[2*j+1]).abs())
+        }
+    }
+    assert peak < 0.002f32 && err < 0.001f32
+    let h = timeline_heat(pcm.view_of())
+    assert h.len() == TL_COLS * TL_ROWS
+    assert h[64*TL_ROWS + 12] > 0.95
+}
+
+test "Timeline chain ordering, bypass, automation and cut masks survive reopening, undo and redo" {
+    provide { std.sys.Host } {
+        let d = cue_model()
+        let t = TimelineView {}
+        let dry = cue_wav(d) ?? { assert false; return }
+        d.selected = 1
+        assert pilot_timeline(mut d,PilotStep { op: "timeline.fx", name: "drive", value: 0.8 })
+        assert pilot_timeline(mut d,PilotStep { op: "timeline.fx", name: "lowpass", values: [1.0,0.0], value: 0.8 })
+        let processed = cue_wav(d) ?? { assert false; return }
+        assert processed != dry
+        timeline_action(mut t, mut d, 63, false)
+        let reordered = cue_wav(d) ?? { assert false; return }
+        assert reordered != processed
+        timeline_action(mut t,mut d,54,false)
+        timeline_action(mut t,mut d,55,false)
+        let bypass = cue_wav(d) ?? { assert false; return }
+        assert bypass == dry
+        assert pilot_timeline(mut d,PilotStep { op: "timeline.automation", name: "gain", values: [0.0,0.9,0.0] })
+        assert pilot_timeline(mut d,PilotStep { op: "timeline.automation", name: "pan", values: [0.0,1.0] })
+        assert pilot_timeline(mut d,PilotStep { op: "timeline.spectrum", value: -30.0, values: [0.1,0.5,100.0,230.0] })
+        let wet = cue_wav(d) ?? { assert false; return }
+        assert wet != dry
+        let target = std.json.encode(d.timeline)
+        timeline_action(mut t,mut d,9,false)
+        assert timeline_valid(d.sheet,d.timeline) && d.timeline.strips.is_empty()
+        timeline_action(mut t,mut d,15,false)
+        assert std.json.encode(d.timeline) == target
+        timeline_action(mut t,mut d,18,false)
+        assert d.timeline.strips.is_empty()
+        timeline_action(mut t,mut d,15,false)
+        let w = Workspace {}
+        w.desks.session_cues = .Some(move d)
+        let packed = project_bytes(initial(), w, .None) ?? { assert false; return }
+        let replay = project_decode(packed.view_of(),"") ?? { assert false; return }
+        let .Some(saved) = replay.work.desks.session_cues else { assert false; return }
+        assert !timeline_dirty(saved)
+        let bounce = cue_wav(saved) ?? { assert false; return }
+        assert bounce == wet
+    }
+}
+
+test "Timeline rejects unbound, duplicate, malformed or excessive strip edits without corrupting the project" {
+    let d = cue_model()
+    for s in [PilotStep { op: "timeline.fx", name: "other" }, PilotStep { op: "timeline.fx", name: "drive", values: [4.0] },
+        PilotStep { op: "timeline.solo", value: 1.2 }, PilotStep { op: "timeline.automation", name: "gain", values: [0.1] },
+        PilotStep { op: "timeline.spectrum", value: -30.0, values: [0.1,0.5,300.0,24001.0] }] {
+        assert !pilot_timeline(mut d,s)
+    }
+    assert !timeline_dirty(d)
+    let c = project_cues(d)
+    c.timeline.strips.push(TimelineStrip { id: "absent" })
+    assert project_uncues(c).is_none()
+    c.timeline.strips[0].id = d.sheet.cues[0].id.clone()
+    c.timeline.strips.push(TimelineStrip { id: d.sheet.cues[0].id.clone() })
+    assert project_uncues(c).is_none()
+    c.timeline.strips = [TimelineStrip { id: d.sheet.cues[0].id.clone(), fx: [] }]
+    assert project_uncues(c).is_none()
+    for j in 0..17 {
+        let ok = pilot_timeline(mut d,PilotStep { op: "timeline.spectrum", value: -3.0, values: [0.1,0.5,300.0,24000.0] })
+        assert ok == (j < 16)
+    }
+}
+
+test "Timeline control hit testing, drag coalescing, clip switching and safe monitor loop boundaries" {
+    provide { std.sys.Host } {
+        let t = TimelineView { tab: 2 }
+        let d = cue_model()
+        cue_edit(mut d,8,false)
+        for l in [layout(960.0,640.0,false),layout(1320.0,824.0,false),layout(2200.0,1700.0,false)] {
+            for id in 1..73 {
+                let b = timeline_box(l,id)
+                if b.w == 0.0 { continue }
+                assert b.x >= 0.0 && b.y >= 0.0 && b.x+b.w <= l.w && b.y+b.h <= l.h
+                assert timeline_hit(l,t,d,middle(b)) == id
+            }
+            for id in [28u64,29] { assert cue_hit(l,middle(cue_rect(l,id))) == id }
+        }
+        let l = layout(960.0,640.0,false)
+        let b = timeline_box(l,25)
+        t.tab = 0
+        let count = d.undo.len()
+        timeline_press(mut t,mut d,l,25,middle(b))
+        timeline_motion(mut t,mut d,l,middle(b))
+        timeline_motion(mut t,mut d,l,Pair { x:b.x+b.w, y:b.y })
+        timeline_release(mut t,mut d,true)
+        assert d.undo.len() == count+1
+        let curve = timeline_get(d,d.selected)
+        assert curve.gain.len() == 33 && curve.gain[24] == 0.25 && curve.gain[32] == 0.0
+        d.cycle = true
+        t.playing = true
+        t.first = 1200
+        t.end = 33000
+        timeline_action(mut t,mut d,11,false)
+        assert t.playing && t.pending && d.cycle && !t.restart
+        timeline_refresh(mut t,d)
+        let before = timeline_monitor(mut t,d) ?? { assert false; return }
+        timeline_action(mut t,mut d,11,false)
+        timeline_refresh(mut t,d)
+        let after = timeline_monitor(mut t,d) ?? { assert false; return }
+        assert after != before && after.len() == (33000-1200)*2
+        assert after[0] == 0.0f32 && after[after.len()-1] == 0.0f32
+        for x in after.view_of() { assert x.is_finite() && x.abs() <= 0.251f32 }
+    }
+}
+
+test "Timeline recovery rotates snapshots, preserves redo, and rebinds two folders with same-name recordings" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","timeline-recovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let a = "$root/A"
+        let b = "$root/B"
+        let recovery = "$root/Recovery"
+        std.sys.Fs.create_dir_mode(a,448u32)?
+        std.sys.Fs.create_dir_mode(b,448u32)?
+        std.sys.Fs.create_dir_mode(recovery,448u32)?
+        let one = recipe_input()
+        let two = resonance.stereo_wave(spot_mix(spot_example(),".")?.view_of(),48000)?
+        assert shot_save_file("$a/strike.wav",one.view_of())
+        assert shot_save_file("$b/strike.wav",two.view_of())
+        let d = project_test_sample(a)
+        d.selected = 1
+        let t = TimelineView {}
+        let original = cue_wav(d) ?? { assert false; return }
+        cue_remember(mut d)
+        d.root = b.clone()
+        let edited = cue_wav(d) ?? { assert false; return }
+        assert edited != original
+        timeline_action(mut t,mut d,50,false)
+        let processed = cue_wav(d) ?? { assert false; return }
+        assert processed != edited
+        timeline_action(mut t,mut d,15,false)
+        assert timeline_checkpoint(d,recovery,0)
+        assert timeline_checkpoint(d,recovery,1)
+        std.sys.Fs.remove("$a/strike.wav")?
+        std.sys.Fs.remove("$b/strike.wav")?
+        let restored = cue_model()
+        assert cue_load(mut restored,"$recovery/Timeline v1.json")
+        assert restored.undo.len() == 1 && restored.redo.len() == 1
+        assert (cue_wav(restored) ?? { assert false; return }) == edited
+        cue_history(mut restored,true)
+        assert (cue_wav(restored) ?? { assert false; return }) == processed
+        cue_history(mut restored,false)
+        cue_history(mut restored,false)
+        assert (cue_wav(restored) ?? { assert false; return }) == original
+        let corrupt = "$recovery/${restored.sheet.cues[1].body}"
+        std.sys.Fs.remove(corrupt)?
+        assert shot_save_file(corrupt,two.view_of())
+        let state = std.json.encode(restored.sheet)
+        assert !cue_load(mut restored,"$recovery/Timeline v2.json")
+        assert std.json.encode(restored.sheet) == state
+    }
+}
+
+test "Timeline World voice retains hybrid recording and changes all perspective controls without damaging source" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","timeline-world")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = "${temp.path()}/wind.wav"
+        let wav = recipe_input()
+        assert shot_save_file(file,wav.view_of())
+        let d = cue_model()
+        d.selected = 1
+        cue_edit(mut d,62,false)
+        assert world_voice(d.sheet.cues[1].sound)
+        let dry = cue_wav(d) ?? { assert false; return }
+        assert cue_attach(mut d,file,false,48000)
+        assert d.world_mode && d.focus == 9 && d.sheet.cues[1].blend == 0.5
+        assert world_voice(d.sheet.cues[1].sound)
+        assert (cue_wav(d) ?? { assert false; return }) != dry
+        for j in 6..10 {
+            cue_set(mut d,j,0.4)
+            assert (cue_param(d.sheet.cues[1],j)-0.4).abs() < 0.000001
+        }
+        assert spot_valid(d.sheet)
+        let state = std.json.encode(project_cues(d))
+        let path = "${temp.path()}/View.json"
+        assert shot_save_file(path,std.bytes.of_str(state).view_of())
+        let reopened = cue_model()
+        assert cue_load(mut reopened,path)
+        assert std.json.encode(project_cues(reopened)) == state
+        assert same_print(file,wav.view_of())
+    }
+}
+
+test "Timeline rapid transport changes coalesce, preserve loop and match the processed layer WAV in solo" {
+    provide { std.sys.Host } {
+        let d = cue_model()
+        let t = TimelineView {}
+        let play = timeline_key(49,false,false)
+        let loop_key = timeline_key(37,false,false)
+        assert play == 5 && loop_key == 6 && timeline_key(1,false,true) == 3
+        assert timeline_key(1,false,false) == 71 && timeline_key(46,false,false) == 70
+        assert timeline_key(14,true,false) == 45 && timeline_key(6,true,true) == 18
+        assert cue_key(17) == 28 && cue_key(16) == 62
+        timeline_toggle(mut t,mut d,play)
+        timeline_toggle(mut t,mut d,play)
+        assert !t.pending && !t.playing
+        timeline_toggle(mut t,mut d,loop_key)
+        timeline_toggle(mut t,mut d,play)
+        assert t.pending && t.restart && d.cycle
+        t.playing = true
+        t.pending = false
+        t.restart = false
+        for _ in 0..16 {
+            timeline_toggle(mut t,mut d,loop_key)
+            timeline_action(mut t,mut d,11,false)
+            timeline_action(mut t,mut d,17,false)
+            assert t.playing && t.pending && !t.restart
+        }
+        assert d.cycle
+        timeline_action(mut t,mut d,50,false)
+        timeline_action(mut t,mut d,71,false)
+        timeline_refresh(mut t,d)
+        let output = timeline_monitor(mut t,d) ?? { assert false; return }
+        let print = timeline_wave(d,true) ?? { assert false; return }
+        assert print == (timeline_wave(d,false) ?? { assert false; return })
+        let clip = session.Source.take(print.clone())?
+        assert clip.frames() == d.sheet.frames && clip.rate() == 48000
+        timeline_action(mut t,mut d,70,false)
+        assert (timeline_wave(d,true) ?? { assert false; return }) == print
+        let muted = timeline_monitor(mut t,d) ?? { assert false; return }
+        assert muted != output
+        for x in muted.view_of() { assert x == 0.0f32 }
+        timeline_toggle(mut t,mut d,play)
+        assert !t.pending && !t.playing && d.cycle
+    }
+}

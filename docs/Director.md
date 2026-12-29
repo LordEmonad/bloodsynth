@@ -1,6 +1,28 @@
 # Director
 
-To work across the whole session, choose **Project AI** in the top bar or press **⌘0** on the instrument. [Project Director](Director-project.md) can measure an existing signal, combine edits across tools, render alternative designs and apply your choice as one session edit. The [recipes](Director-operations.md) cover local automation. The controls below describe the **⌘5** cue editor.
+Start with [scene controls and continuity](Scene-0110.md). For motion, material and recording controls see [performance and sources](Physics-0110.md).
+
+## Direct a sequence
+
+In local mode, type “A UFO picks up a cow, then takes off into space, then scans the cow, then returns to Earth and drops it back off”. Press **Return** and wait for **Take ready**. Press **Space** to play. This creates one editable scene with five actions. **Save layers** keeps the cue sheet. **Use take** transfers the whole scene to Cues.
+
+Separate actions with **then** or **followed by**. A request can contain up to 48 performances and run up to 300 seconds in the long-scene pilot. Try “Boots crunch on gravel then a door shuts then at 12 seconds a dog barks then rain on a roof in 22 seconds”. Give one total duration. Start marks use the scene clock. Leave at least half a second per action and more time for sustained sounds. Without a duration, Director chooses one. Single impacts can leave quiet time after they decay.
+
+Director measures short sections and assembles the results on one clock. The scene can contain more than 16 editable layers. Long takes use more of the audition history memory, so export favorites before generating another. For longer arrangements use [Timeline](Timeline.md). Connected Project Director can use the same [compose operation](Director-operations.md).
+
+## Try several sounds in a row
+
+In **⌘5 Director**, enter a new scene and press **Return** or click **Direct** in local mode. Try “A UFO picking up a cow in a field at night with crickets and other night sounds”. Wait for the selected take and press **Space**. Press **Tab**, type “Boots crunch through gravel” and hit **Return**. Use **[** and **]** to compare takes. **Recall** restores a selected brief for editing. Use **WAV** or **Save layers** to keep a favorite before the oldest takes leave the audition list.
+
+Requests run one at a time. **Compose** explicitly requests the local scene builder. A short object request may return a **Closest recording** when no action recipe fits. This describes a library match, which may omit details. **No new take** means Play still refers to the previous selection. Change the wording or name the action. No local parser can interpret every description.
+
+The spacecraft example is a designed effect. It uses a pitched sweep, changes in stereo position and fades to suggest lifting. It does not determine a real altitude. For more control try “A spaceship hovering in 6 seconds” or “A flying saucer lands in 5 seconds”.
+
+Press **E** in Director to [compare three local designs](Director-060.md). The [critic](Perception-060.md) reviews the rendered signal. Open the [listening lab](Lab-050.md) to compare matched takes anonymously.
+
+See [Direct by listening](Director-040.md) for depth, matched comparisons, reference distance and explanations. [Profiles](Taste-040.md) let you set targets or vote on a pair. Use [Project Director](Masking-040.md) to preserve a foreground sound while editing the background around it.
+
+To work across the whole session, choose **Project AI** in the top bar or press **⌘0** on the instrument. [Project Director](Director-project.md) can measure an existing signal, combine edits across tools, render alternative designs and apply your choice as one session edit. The [recipes](Director-operations.md) cover local automation. For longer manual scores use [Timeline](Timeline.md). The controls below describe the **⌘5** cue editor.
 
 Give Director a sound and a moment to hit. It builds editable layers in Cues, renders them together, measures the stereo print and tries refinements. You choose which take to keep.
 
@@ -13,7 +35,7 @@ Give Director a sound and a moment to hit. It builds editable layers in Cues, re
 5. For a particular sonic target, choose a local WAV with **Reference** and run **Refine**. Recheck the new take in context. A brighter edge might read better on a small speaker and still compete with dialogue.
 6. Choose **Use take** to apply the editable sheet to **Cues**. This leaves the Shape patch and original recordings alone. Undo the change in Cues or save the sheet before quitting. See [Cues and the cinema tools](Cinema.md).
 
-Director keeps up to five auditions in memory, including the source. They survive a return to the main instrument. Long A/B pairs can evict older proposals sooner. These are temporary auditions. If the source sheet or its folder has changed, reopen Director to review against the current source.
+Director keeps up to five auditions in memory, including the source. They survive a return to the main instrument. Long A/B pairs can evict older proposals sooner. Reopen Director after a change to the source sheet, Timeline processing or media folder to review against the current source.
 
 Local operation needs no account, model, microphone or internet connection. [ChatGPT, Claude and Fortytwo](Director-providers.md) can propose layers, suggest changes or critique a take using text and measurements. [Sending a draft to an audio model](Director-model.md) is an optional action for a single request. It shares the brief, measurements, an excerpt of the actual mix and, for existing sheets, numbered layer controls. Linked recordings can be audible in that excerpt.
 
@@ -25,7 +47,11 @@ Local operation needs no account, model, microphone or internet connection. [Cha
 
 The meters follow the active A or B mix. White ticks show the other mix. The highlighted interval on the B waveform marks the selected layer. A dot on the interval marks its contact, including the end of a riser. **S** solos the audible part of that layer, **P** toggles Loop, and Space stops a preview. Solo plays the final layer and leaves both mixes and the export untouched. The meters still describe the full mix.
 
-**Save layers** or **⌘S** writes the final take as editable Cues JSON without applying it, even when A is selected. Linked WAVs must live beside that file. To resume later, open **Cues** and press **O**. The JSON holds synthesis settings and timing. The brief, comparisons and audition locks are temporary.
+The cue editor measures Timeline effects, automation, masks, mute and solo. A layer solo auditions that strip’s processing independently. Save the studio project to keep the Timeline settings alongside the cue sheet. An editable cue JSON file contains the synthesis controls and fades only.
+
+Review flags include abrupt edges in the first or last 20 ms. Local refinement can add a short fade to an unlocked sustained ambience at the boundary. It preserves the contact and layer duration and respects existing fades, linked recordings and protected layers. Check intentional hard cuts by ear.
+
+**Save layers** or **⌘S** writes the final take as editable Cues JSON without applying it, even when A is selected. Linked WAVs must live beside that file. To resume later, open **Cues** and press **O**. The JSON holds synthesis settings and timing. This JSON omits the brief, comparisons and audition locks. Full `.bloodstudio` projects and their recovery copies can contain the brief, locks, reports and both audition recordings. Review those files before sharing.
 
 **↑** and **↓** select a layer. **L** toggles its lock. **[** and **]** move between takes. **⌘Return** applies the proposal. **⌘Z** undoes an application in this window. **Export WAV** writes the full-level final take even when previewing A. **Cues** and **Mix** use the committed sheet. Escape returns to the window you opened Director from. Changes to the source sheet outside Director start a fresh review.
 
@@ -49,7 +75,7 @@ See [Directing sound locally](Director-language.md) for more worked examples. Lo
 
 **Timing.** `At 750 ms` uses the sheet start as zero. `At sample 37123` specifies an absolute position on the signed 48 kHz timeline. A Riser ends at its contact. Other sounds start there. A contact marks the scheduled event. The loudest sample can fall elsewhere. Moving a scene near an edge can omit supporting events outside the range or trim their tails.
 
-**Protection.** Numbered layers start at 1. Lock important layers before a change. A protected cue retains its identity, source, timing and controls. Other layers may still change the sound around it. When editing the tail, “keep the initial impact” protects the main hit and its lead-in. Exact edits can leave no eligible layers for a later automatic adjustment in that turn.
+**Protection.** Numbered layers start at 1. Lock important layers before a change. A protected cue retains its identity, source, timing and controls. Unlock it before switching to a take where that layer differs. Other layers may still change the sound around it. When editing the tail, “keep the initial impact” protects the main hit and its lead-in. Exact edits can leave no eligible layers for a later automatic adjustment in that turn.
 
 **Intent.** A question mark or phrasing such as “Can you make it brighter?” requests a critique. Use “Make it brighter” to request an edit. Use “keep layer 2” for an exception. A brief is limited to 3,000 bytes. Local directions use a limited vocabulary and may miss details in long or ambiguous sentences. They cannot load a recording by name, infer a timeline from a movie or synthesize arbitrary dialogue. Bring linked recordings in through Cues.
 
@@ -82,7 +108,8 @@ Supply a saved `Cues.json` for edits and refinements. A standalone WAV supports 
 | `--takes N` | 1–5 local takes using consecutive seeds. Multiple takes go in `Take-1`, `Take-2` and so on. Deterministic edits or refinement alone may produce identical results. |
 | `--layer N` | Select a one-based layer for wording such as “selected layer”. By default the CLI selects the first. |
 | `--lock ID` | Protect an existing cue by the exact `id` in the sheet. Repeat for different IDs. |
-| `--passes N` | Up to 12 local refinement trials, default 5 on the CLI. Zero renders and measures the requested draft without automatic refinement. |
+| `--passes N` | Up to 96 local refinement trials, default 5 on the CLI. Zero renders and measures the requested draft without automatic refinement. |
+| `--taste PROFILE.json` | Use [local preferences](Taste-040.md) for unset goals. A named provider can receive the effective numerical targets when requested. |
 | `--reference WAV` | Replace the local search target with measurements from a stereo reference. |
 | `--provider NAME` | Use `chatgpt`, `claude` or `fortytwo` for a single take or listening report. Only text leaves the app through this route. |
 | `--model-id ID` | Pick an exact model listed by `director providers` for the selected provider. |
@@ -119,7 +146,7 @@ The usual refinement target is −20 LUFS with a −1.6 dBTP ceiling. A directio
 
 ## Practical limits
 
-- Local new designs span 0.25–20 seconds. Existing sheets can span up to 120 seconds and contain up to 512 cues. Individual cues span 128 frames through 30 seconds, with a combined layer budget of 600 seconds. Each cue must overlap the sheet.
+- One-shot designs span 0.25–20 seconds. The earlier short-sheet tools accept up to 120 seconds and contain up to 512 cues. Individual cues span 128 frames through 30 seconds, with a combined layer budget of 600 seconds. Each cue must overlap the sheet.
 - Linked recordings, references and direct WAV listening use supported stereo PCM or IEEE float WAV files up to one minute and 128 MiB each. Audio is converted locally to 48 kHz. A reference must measure above −70 LUFS. Keep linked recordings beside the source sheet. Avoid the reserved filenames `Take.wav` and `Original.wav` for your recordings.
 - Long renders, many layers and linked recordings reduce the number of trials. The search can also stop early if no useful change remains. Asking for more passes never guarantees a better result.
 - [Named providers](Director-providers.md) receive text and measurements only. A model can propose a new design of 1–16 layers lasting 0.25–12 seconds or suggest changes to up to eight unlocked layers on an existing sheet of up to 64 layers.

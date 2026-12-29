@@ -1,0 +1,40 @@
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TasteFile {
+    format: str
+    profile: TasteProfile
+}
+
+pub fn taste_load(path: str) -> Option<TasteProfile> needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,4096) ?? return .None
+    let f = std.json.decode<TasteFile>(bytes.to_str() ?? return .None) ?? return .None
+    if f.format != "Bloodsynth/Taste/1" || !taste_valid(f.profile) { return .None }
+    .Some(f.profile)
+}
+
+// New files use no-clobber publication. Replacements use a private
+// atomic sibling and require a recognized file at the supplied path.
+priv fn taste_write(path: str,profile: TasteProfile,existing: bool) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") || !taste_valid(profile) { return false }
+    let raw = std.bytes.of_str(std.json.encode_pretty(TasteFile { format:"Bloodsynth/Taste/1",profile }))
+    if !(std.sys.Fs.exists(path) ?? return false) { return !existing && shot_save_file(path,raw.view_of()) }
+    let stat = std.sys.Fs.lstat(path) ?? return false
+    if stat.kind != .File || taste_load(path).is_none() { return false }
+    let f = std.sys.AtomicFile.create(path,384u32) ?? return false
+    if (try f.write_all(raw.view_of())).is_err() || (try std.sys.Fs.lstat(path)).ok() != .Some(stat) {
+        std.sys.AtomicFile.abort(move f)
+        return false
+    }
+    (try std.sys.AtomicFile.commit_durable(move f,.Stable)).is_ok()
+}
+
+pub fn taste_save(path: str,profile: TasteProfile) -> bool needs { std.sys.Fs } {
+    taste_write(path,profile,false)
+}
+
+pub fn taste_reset(path: str) -> bool needs { std.sys.Fs } {
+    taste_write(path,TasteProfile {},true)
+}

@@ -114,7 +114,7 @@ test "AU factory presets retain names beyond instance life and recall before the
 }
 
 test "AU state preserves all normalized parameters and rejects a foreign dictionary" {
-    provide { Native, std.Unsafe, CF } {
+    provide { Native, std.Unsafe, CF, Presets } {
         let d = description()
         defer Native.free(d)
         let p = factory(d)
@@ -132,5 +132,162 @@ test "AU state preserves all normalized parameters and rejects a foreign diction
         assert load_state(p, state)
         assert get(p + PARAMS + 40) == 0.75f32.to_bits().to_u64()
         assert close_unit(p) == 0
+    }
+}
+
+test "AU parameter metadata supplies owned CFStrings at the native arm64 offsets and leaves a short buffer untouched" {
+    provide { Native, CF, std.Unsafe } {
+        let desc = description()
+        defer Native.free(desc)
+        let p = factory(desc)
+        assert p != 0
+        let buf = Native.alloc(1,120)
+        assert buf != 0
+        defer Native.free(buf)
+        let size_ptr = buf+104
+        put(buf+112,0x12345678)
+        let names = [c"Engine", c"Color", c"Motion", c"Drive", c"Release", c"Spread", c"Output", c"Beat pulse"]
+        let retained = [0u64;8]
+        for i in 0..8 {
+            put(size_ptr,103)
+            put(buf,123)
+            assert get_property(p,4,0,i.to_u32(),buf,size_ptr) == -50 && get(buf) == 123
+            put(size_ptr,104)
+            assert get_property(p,4,0,i.to_u32(),buf,size_ptr) == 0 && get(size_ptr) == 104
+            assert get(buf) == 0 && get(buf+56) == 0 && get(buf+96) == 0xc8000010
+            assert get(buf+112) == 0x12345678
+            retained[i] = get(buf+72)
+            assert retained[i] != 0 && CF.type_id(retained[i]) == CF.string_type()
+        }
+        assert close_unit(p) == 0
+        for i in 0..8 {
+            let expected = CF.key(0,names[i],0x08000100)
+            assert expected != 0 && CF.equal(expected,retained[i]) != 0
+            CF.release(expected)
+            CF.release(retained[i])
+        }
+    }
+}
+
+test "AU ClassInfo round-trips factory identity, host rename and Unicode after source disposal, rejects non-string names atomically" {
+    provide { Native, CF, Presets, std.Unsafe } {
+        let desc = description()
+        defer Native.free(desc)
+        let p = factory(desc)
+        assert p != 0
+        let key = CF.key(0,c"name",0x08000100)
+        let version = CF.key(0,c"version",0x08000100)
+        assert key != 0 && version != 0
+        defer CF.release(key)
+        defer CF.release(version)
+        put(desc,9)
+        put(desc+8,0)
+        assert set_property(p,36,0,0,desc,16) == 0
+        let saved = save_state(p)
+        assert saved != 0
+        let preset = preset_name(9)
+        defer CF.release(preset)
+        assert CF.find(saved,key) != 0 && CF.equal(CF.find(saved,key),preset) != 0
+        put(desc,3)
+        assert set_property(p,36,0,0,desc,16) == 0 && get(p+PRESET) == 4
+        assert load_state(p,saved) && get(p+PRESET) == 10
+        let text = "Crème brûlée — 海 <A & B>"
+        let rename = Presets.text(0,std.bytes.of_str(text),text.len().to_i64(),0x08000100,0)
+        assert rename != 0
+        CF.set(saved,key,rename)
+        CF.release(rename)
+        assert load_state(p,saved) && get(p+PRESET) == 0
+        CF.release(saved)
+        let replay = save_state(p)
+        assert replay != 0
+        defer CF.release(replay)
+        let expected = Presets.text(0,std.bytes.of_str(text),text.len().to_i64(),0x08000100,0)
+        defer CF.release(expected)
+        assert CF.equal(CF.find(replay,key),expected) != 0
+        assert set_parameter(p,6,0,0,0.44,0) == 0
+        let number = CF.find(replay,version)
+        assert number != 0
+        CF.set(replay,key,number)
+        assert !load_state(p,replay)
+        assert get(p+PARAMS+48) == 0.44f32.to_bits().to_u64()
+        put(desc,0xffffffff)
+        put(desc+8,number)
+        assert set_property(p,36,0,0,desc,16) == -10851
+        assert NAME_BUSY + 8 <= EVENTS
+        put(p+NAME_BUSY,1)
+        assert set_property(p,36,0,0,desc,16) == -10863
+        put(p+NAME_BUSY,0)
+        put(desc+16,16)
+        assert get_property(p,36,0,0,desc,desc+16) == 0
+        let result = get(desc+8)
+        assert close_unit(p) == 0
+        assert result != 0 && CF.equal(result,expected) != 0
+        CF.release(result)
+    }
+}
+
+test "AU Cocoa factory is global, read only and requires a complete URL and class record" {
+    provide { Native, std.Unsafe } {
+        let desc = description()
+        defer Native.free(desc)
+        let p = factory(desc)
+        assert p != 0
+        let data = Native.alloc(1, 24)
+        assert data != 0
+        defer Native.free(data)
+        let len = data + 8
+        let writable = data + 16
+        let flags = std.ffi.Ptr.from_raw<u8>(writable)
+        assert info(p,31,0,0,len,writable) == 0 && get(len) == 16 && flags.read() == 0
+        assert info(p,31,1,0,len,writable) == -10879
+        assert info(p,31,0,1,len,writable) == -10879
+        put(data,0x12345678)
+        put(len,8)
+        assert get_property(p,31,0,0,data,len) == -50 && get(data) == 0x12345678
+        assert set_property(p,31,0,0,data,16) == -10865
+        assert close_unit(p) == 0
+    }
+}
+
+test "AU recall keeps the loaded gain until a scheduled change, with sample-accurate note onset across rates" {
+    provide { Native,CF,Presets,std.Unsafe } {
+        let desc = description()
+        defer Native.free(desc)
+        let p = factory(desc)
+        assert p != 0
+        defer { assert close_unit(p) == 0 }
+        assert set_parameter(p,6,0,0,0.75,0) == 0
+        let state = save_state(p)
+        assert state != 0
+        defer CF.release(state)
+        put(p+PLANAR,0)
+        let storage = Native.alloc(1,1040)
+        assert storage != 0
+        defer Native.free(storage)
+        let signal = std.ffi.Ptr.from_raw<f32>(storage+8)
+        put(storage,45)
+        put(storage+1032,81)
+        put(desc,1)
+        put(desc+8,(1024u64 << 32)|2)
+        put(desc+16,storage+8)
+        for rate in [44100u64,48000,96000] {
+            put(p+RATE,rate)
+            assert initialize(p) == 0
+            assert set_parameter(p,6,0,0,0.1,0) == 0
+            assert load_state(p,state)
+            assert midi(p,0x91,69,127,17) == 0
+            assert set_parameter(p,6,0,0,0.0,103) == 0
+            provide { Host } { assert guarded(p,128,desc) == 0 }
+            let first = 128u64
+            for i in 0..128 {
+                if signal.read_at(2*i) != 0.0 || signal.read_at(2*i+1) != 0.0 {
+                    first = std.num.min(first,i)
+                    assert i >= 17 && i < 103
+                }
+            }
+            assert first == 17
+            assert get(p+APPLIED+48) == 0 && get(storage) == 45 && get(storage+1032) == 81
+            assert uninitialize(p) == 0
+        }
     }
 }

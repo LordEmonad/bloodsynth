@@ -1,0 +1,95 @@
+namespace studio
+
+priv fn render_new_file(dest: str) -> bool needs { std.sys.Fs } {
+    !dest.is_empty() && !dest.contains("\0") && !(std.sys.Fs.exists(dest) ?? return false)
+}
+
+priv fn render_open(path: str) -> Option<LoadedStudio> needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,PROJECT_MAX) ?? return .None
+    project_decode(bytes.view_of(),"",true)
+}
+
+// Consume the exact same ordered windows as a WAV export. Keeping the
+// untrimmed samples allows a single render even when matching loudness.
+priv fn render_pages(d: CueDesk,route: TimelinePrint,target: f64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if route.frames == 0 || route.frames > RENDER_MAX_FRAMES || !spot_valid(d.sheet) ||
+        !timeline_valid(d.sheet,d.timeline) { return .None }
+    let pages = TimelinePages {}
+    let memory = FinishMemory {}
+    let out = Vec.with_capacity<f32>(2*route.frames)
+    let at = 0u64
+    while at < route.frames {
+        let n = std.num.min(route.frames-at,TIMELINE_PAGE)
+        let pcm = timeline_take(d,route,at,n,mut pages,mut memory) ?? return .None
+        if pcm.len() != n*2 { return .None }
+        for x in pcm.view_of() { out.push(x) }
+        at += n
+    }
+    if target != 0.0 {
+        let before = TimelineMeter {}
+        timeline_meter(mut before,out.view_of())
+        let (loud,peak) = timeline_levels(before)
+        if loud <= -120.0 || peak <= -120.0 { return .None }
+        let db = std.num.min(target-loud,route.ceiling-peak-0.01)
+        let gain = std.f64.pow(10.0,db/20.0)
+        for x in mut out { x = (x.to_f64()*gain).to_f32() }
+        let after = TimelineMeter {}
+        timeline_meter(mut after,out.view_of())
+        let (lufs,dbtp) = timeline_levels(after)
+        if lufs <= -120.0 || dbtp > route.ceiling || after.clipped > 0 { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn render_sheet(d: CueDesk,signal: RenderSignal,index: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let route = TimelinePrint { frames:d.sheet.frames,ceiling:-1.5 }
+    if signal == .Layer { route.only = .Some(index) }
+    render_pages(d,route,if signal == .Master { -18.0 } else { 0.0 })
+}
+
+priv fn render_sheet_wav(d: CueDesk,dest: str,signal: RenderSignal,index: u64) -> bool needs { std.sys.Fs } {
+    if signal == .Master { return timeline_master(d,dest,-18.0,-1.5).is_some() }
+    let route = TimelinePrint { frames:d.sheet.frames }
+    if signal == .Layer {
+        if index >= d.sheet.cues.len() { return false }
+        route.only = .Some(index)
+    }
+    timeline_write(d,route,dest).is_some()
+}
+
+// Only an explicit cue sheet or the Timeline save format is eligible.
+// Never infer a project from a contact list, model prompt or recent state.
+priv fn render_read_sheet(path: str) -> Option<CueDesk> needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,8388608) ?? return .None
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    let absolute = std.sys.Fs.resolve(path) ?? return .None
+    let root = std.path.parent(absolute) ?? return .None
+    if (try std.json.decode<ProjectCues>(text)) is .Ok(saved) {
+        if !spot_valid(saved.sheet) { return .None }
+        let desk = project_uncues(saved) ?? return .None
+        desk.root = move root
+        return .Some(move desk)
+    }
+    if bytes.len() > 1048576 { return .None }
+    let sheet = std.json.decode<FoleySheet>(text) ?? return .None
+    if !spot_valid(sheet) { return .None }
+    .Some(CueDesk { sheet:move sheet,root:move root })
+}
+
+/// Render a full raw Foley sheet or saved Timeline JSON, with sibling
+/// recordings resolved beside it. Master matches foley master, targeting
+/// −18 LUFS and a −1.5 dBTP true-peak ceiling with a single linked gain.
+pub fn render_foley(path: str,master: bool = false) -> Option<audio.Buffer> needs { std.sys.Fs } {
+    let d = render_read_sheet(path) ?? return .None
+    let pcm = render_sheet(d,if master { .Master } else { .Cues },0) ?? return .None
+    render_buffer(move pcm)
+}
+
+/// Stream an entire cue sheet or Timeline to a new stereo WAV, up to two hours.
+pub fn render_foley_wav(path: str,dest: str,master: bool = false) -> bool needs { std.sys.Fs } {
+    if !render_new_file(dest) { return false }
+    let d = render_read_sheet(path) ?? return false
+    render_sheet_wav(d,dest,if master { .Master } else { .Cues },0)
+}

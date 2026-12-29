@@ -2,6 +2,7 @@ namespace studio
 
 // Scratch and imported scores have separate lifetimes. A session remembers both.
 priv struct RackDesk {
+    bank_hidden: bool = false
     voice: u64 = 4
     pitch: u64 = 42
     intensity: f64 = 0.8
@@ -47,6 +48,8 @@ priv fn rackdesk_index(s: str) -> u64 {
     0
 }
 
+priv fn rackdesk_step(d: RackDesk,i: u64) -> u64 { (720000 * i + d.tempo / 2) / d.tempo }
+
 priv fn rackdesk_sketch(d: RackDesk) -> cinema.ScoreFile {
     let name = rackdesk_names()[d.voice].clone()
     let instrument = cinema.score_instruments()[d.voice].clone()
@@ -55,13 +58,13 @@ priv fn rackdesk_sketch(d: RackDesk) -> cinema.ScoreFile {
     let end = 0u64
     for i in 0..16 {
         if d.steps[i] == 0 { continue }
-        let at = (720000 * i + d.tempo / 2) / d.tempo
+        let at = rackdesk_step(d,i)
         let velocity = d.intensity * (if d.steps[i] == 1 { 0.45 } else { 1.0 })
         notes.push(cinema.ScoreNote { at, frames: duration, velocity: velocity.to_f32(), midi: d.pitch.to_f32() })
         end = at + duration
     }
     let tail = if d.room > 0.0 { 36000u64 } else { 7200u64 }
-    let bar = (720000 * 16 + d.tempo / 2) / d.tempo
+    let bar = rackdesk_step(d,16)
     let frames = if notes.len() > 1 || d.steps[0] == 0 { std.num.max(end, bar) } else { end }
     cinema.ScoreFile { schema: 1, frames, tail, bpm: d.tempo.to_f64(), tracks: [cinema.ScoreTrack {
         name, instrument, notes: move notes, pan: d.pan.to_f32(), send: d.room.to_f32()
@@ -74,7 +77,7 @@ priv fn rackdesk_print(f: cinema.ScoreFile) -> Option<audio.Buffer> {
 }
 
 priv fn rackdesk_retrigger(d: RackDesk) -> bool {
-    !d.loaded && d.cues == 1 && d.steps[0] != 0
+    !d.looped && !d.loaded && d.cues == 1 && d.steps[0] != 0
 }
 
 priv fn rackdesk_render(mut d: RackDesk) {
@@ -82,6 +85,8 @@ priv fn rackdesk_render(mut d: RackDesk) {
     // Selection-only actions never enter here and leave the cursor alone.
     d.replace_pending = d.playing
     d.message = ""
+    let previous_frames = d.frames
+    let previous_cursor = d.cursor
     d.trace = []
     d.frames = 0
     d.peak = 0.0
@@ -103,6 +108,11 @@ priv fn rackdesk_render(mut d: RackDesk) {
     let .Ok(wav) = try audio.encode_wav_f32(b) else { d.message = "WAV encoding failed"; return }
     d.wav = move wav
     d.frames = b.frames()
+    // Hold the old playhead while the replacement waits for the next
+    // audio boundary. The callback uses the same phase mapping.
+    if d.playing && !rackdesk_retrigger(d) && previous_frames != 0 {
+        d.cursor = std.num.min(previous_frames,previous_cursor) * d.frames / previous_frames
+    }
     let bins = std.num.min(1100u64, d.frames)
     d.trace = Vec.filled(bins, 0.0f64)
     for j in 0..bins {

@@ -1,0 +1,86 @@
+/// Independent acceptance check for the named Essential selection. A
+/// structurally valid pack with additional BY or unreviewed parents fails.
+namespace tool
+
+priv fn pack_part(dir:str,n:u64,parents:Vec<Parent>)->bool needs {std.sys.Fs} {
+    let bytes=0u64
+    for p in parents {bytes+=p.bytes}
+    let data=std.sys.Fs.read_regular_bounded_nofollow("$dir/$n.bsd",bytes) ?? return false
+    if data.len()!=bytes {return false}
+    let offset=0u64
+    for p in parents {
+        let end=offset+p.bytes
+        if std.enc.hex_32(std.hash.blake3(data.view_of()[offset..end]))!=p.code {return false}
+        offset=end
+    }
+    true
+}
+
+priv fn verify_starter(dir:str,bank:Catalog,keys:str,data:Vec<str>)->bool needs {std.sys.Fs,std.sys.Stdio} {
+    let stat=std.sys.Fs.lstat(dir) ?? return false
+    if stat.kind!=.Dir {return false}
+    let names=["Archive.md","Extended.md","Record.md"]
+    for i in 0..3 {
+        if !deliver("$dir/${names[i]}",data[i],false) {return false}
+    }
+    let selected=Set.new<str>()
+    for key in keys.lines() {
+        if !key.is_empty() && !selected.insert(key.clone()) {return false}
+    }
+    let expected="Bloodsynth recordings 1\n"
+    let found=0u64
+    let parts=0u64
+    let groups=Vec.new<Vec<Parent>>()
+    for i in 0..525 {groups.push([])}
+    for i in 0..bank.keys.len() {
+        let key=bank.keys[i]
+        if !selected.contains(key) {continue}
+        let p=bank.rows.get(key) ?? return false
+        let part=if i<5854 {i/24} else {244+(i-5854)/24}
+        expected.push("$i\t$key\t${p.bytes}\t${p.code}\n")
+        groups[part].push(p.clone())
+        found+=1
+    }
+    if found!=selected.len() || !deliver("$dir/Contents.tsv",expected,false) {return false}
+    for i in 0..groups.len() {
+        if groups[i].is_empty() {continue}
+        if !pack_part(dir,i,groups[i]) {std.sys.Stdio.eprintln("Incorrect pack part $i");return false}
+        parts+=1
+    }
+    let files=std.sys.Fs.list(dir) ?? return false
+    files.len()==parts+4
+}
+
+// Legacy references have separate upstream credits. Check the take ordinals
+// against the source index rather than treating them as Field recordings.
+priv fn reference_rows(index:str,credits:str)->Option<str> {
+    let source=Vec.new<str>()
+    for row in credits.lines() {
+        if row.starts_with("- `") {source.push(row.clone())}
+    }
+    let table="model\ttake\tindex\tevidence\tcredit\n"
+    let total=0u64
+    let distinct=Set.new<str>()
+    let preview=0u64
+    for line in index.lines() {
+        if !line.contains("\"ref.") || !line.contains(" => (") {continue}
+        let f=line.split("\"")
+        if f.len()!=3 || !distinct.insert(f[1].clone()) {return .None}
+        let parts=f[2].replace(" => (","").replace(")","").split(",")
+        if parts.len()!=2 {return .None}
+        let start=std.num.parse_u64(parts[0]) ?? return .None
+        let count=std.num.parse_u64(parts[1]) ?? return .None
+        if total!=start || count==0 || count>source.len()-total {return .None}
+        let name=f[1].replace("ref.","").replace(".","/")
+        for j in 0..count {
+            let row=source[total]
+            if !row.starts_with("- `$name` (${j+1}): ") || !row.contains("CC0 1.0") || !row.contains("https://") {return .None}
+            let evidence=if row.contains("Openverse") {"secondary-preview"} else {"upstream-credit"}
+            if evidence=="secondary-preview" {preview+=1}
+            table.push("${f[1]}\t${j+1}\t$total\t$evidence\t${cell(row)}\n")
+            total+=1
+        }
+    }
+    if total!=source.len() || total!=692 || distinct.len()!=309 || preview!=36 {return .None}
+    .Some(move table)
+}

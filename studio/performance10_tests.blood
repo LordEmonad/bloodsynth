@@ -1,0 +1,101 @@
+namespace studio
+
+test "Performance10 successive press cycles preserve the actuator and exhaust identity" {
+    let .Some(r)=compose9_run("A steel press cycles three times under load in 7 seconds","",41,6) else {assert false;return}
+    assert r.info.family=="machine"
+    for prefix in ["stroke-","exhaust-"] {
+        let last=""
+        let n=0u64
+        let t=0i64
+        for v in r.sheet.cues {
+            if !v.id.starts_with(prefix) {continue}
+            assert last.is_empty() || v.sound==last
+            assert t<v.at.ticks
+            last=v.sound.clone()
+            t=v.at.ticks
+            n+=1
+        }
+        assert n==3
+    }
+}
+
+test "Performance10 distinguishes distance, mass, height, propagation and simultaneous units" {
+    let words=brief_words("2 kg ball dropped from 50 cm onto oak 12 meters away")
+    assert range10(words)==12.0 && kinetic10_unit(words,"m")==0.50
+    assert kinetic10_unit(words,"kg")==2.0
+    assert arrival10(343.0)==1000 && arrival10(686.0)==2000
+    assert compose9_count(words)==0
+    assert range10(brief_words("Two glass marbles from 4 ft"))==1.2192
+    assert range10(brief_words("Drop from 4 ft"))==0.0
+    assert compose9_run("Thunder 2 km away in 1 second","weather",41,0).is_none()
+}
+
+test "Performance10 exact-count contacts keep one performer and reject unrelated family substitutions" {
+    let .Some(r)=compose9_run("Two barks from a dog behind a closed door","creature",41,6) else {assert false;return}
+    assert r.sheet.cues.len()>=2 && r.sheet.cues[1].id=="strike-2"
+    assert r.sheet.cues[1].at.ticks>r.sheet.cues[0].at.ticks
+    assert r.sheet.cues[0].obstruction>0.4
+    assert review10_parent(r.sheet.cues[0].sound)==review10_parent(r.sheet.cues[1].sound)
+    assert r.info.match_after<=r.info.match_before && r.info.attempts==r.info.trials.len()
+    assert compose9_family(brief_words("Two drops of water land in a copper bowl"))=="weather"
+}
+
+test "Performance10 fixed reference and role clock penalize missing onsets and repeated attacks" {
+    let q=sound.Profile10 {start:0,width:4800,rise:240,pulses:1,density:0.60,air:0.12,bass:0.63,center:0.26}
+    let a=Role10 {query:"wood",mode:"hit",lo:0,hi:48000,target:1200,span:12000,pinned:false,
+        peer:q,neighbors:4,witness:"field.r.peer"}
+    let b=Role10 {query:"wood",mode:"hit",lo:0,hi:48000,target:14400,span:12000,pinned:false,peer:q,neighbors:4}
+    let sheet=FoleySheet {frames:48000,cues:[
+        SpotSound {id:"lead",sound:"cut.1.1",at:session.Time {ticks:1200,scale:48000}},
+        SpotSound {id:"step-2",sound:"cut.1.2",at:session.Time {ticks:14400,scale:48000}}
+    ]}
+    let layer=Judge9Layer {pcm:[],bands:[],level:0.0,broad:0.1,profile:q,onset:0}
+    let bank:Vec<Judge9Layer>=[layer.clone(),layer.clone()]
+    let first=review10_measure(sheet,bank,[a.clone(),b.clone()])
+    bank[1].profile.start=9600
+    bank[1].profile.pulses=3
+    bank[1].profile.air=0.61
+    sheet.cues[1].sound=sheet.cues[0].sound.clone()
+    let last=review10_measure(sheet,bank,[a.clone(),b.clone()])
+    assert first.matched==2 && first.witness==a.witness && first.loss<last.loss
+    assert last.late==1 && last.repeats==1
+}
+
+test "Performance10 project parameters render the same controlled print as the local description" {
+    provide {std.sys.Host,Kit} {
+        let raw=pilot_test_snapshot()
+        let .Some(doc)=project_decode(raw.view_of(),"/private/tmp") else {assert false;return}
+        doc.work.desks.direction=.None
+        let step=PilotStep {op:"director.compose",input:"impact",text:"A metal sphere bounces on oak",index:41,value:3.0,
+            values:[1.0,1.0,3.0,0.4,1.2,0.0]}
+        let notes=Vec.new<str>()
+        assert pilot_compose9(mut doc,step,mut notes)
+        let .Some(local)=compose9_run("A metal sphere bounces on oak 0.4 kg dropped from 1.2 m 3 m away","impact",41,3) else {assert false;return}
+        let sheet=pilot_sheet(doc)
+        assert local.samples==spot_mix(sheet,".")?
+        assert sheet.cues[0].distance_m==3.0
+        step.values[5]=87.0
+        assert compose10_description(step).is_none()
+        step.values=[1.0,1.0,4.0,0.0,0.0,97.0]
+        step.input="steps"
+        step.text="Four boots on stone"
+        assert compose10_description(step).is_some()
+        step.text="Four boots on stone at 50 bpm"
+        assert compose10_description(step).is_none()
+    }
+}
+
+test "Performance10 CC0 requests filter parents, windows, replacements and pinned leads" {
+    let .Some(a)=compose9_run("CC0 only rain with distant thunder","weather",41,3) else {assert false;return}
+    for v in a.sheet.cues {assert !sound.field8_meta(review10_parent(v.sound)).tags.contains(" by3")}
+    assert credits10_file(a).is_empty()
+    for k in sound.field8_names() {
+        if !sound.field8_meta(k).tags.contains(" by3") {continue}
+        assert compose9_run("CC0 only rain","weather",41,1,k).is_none()
+        let .Some(b)=compose9_run("Rain on a roof","weather",41,3,k) else {assert false;return}
+        assert b.sheet.cues[0].sound==k
+        assert credits10_file(b).contains("CC BY 3.0")
+        return
+    }
+    assert false
+}

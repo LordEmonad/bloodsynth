@@ -1,0 +1,233 @@
+namespace studio
+
+priv fn scene11_fixture(text:str)->SceneReading {
+    let read=scene11_read(text)
+    scene11_prepare(mut read,"",false)
+    read
+}
+
+test "Scene11 distinguishes one person taking two steps from two independently paced performers" {
+    let a=scene11_fixture("A walker takes two steps on loose gravel")
+    assert a.issue.is_empty() && a.events.len()==1 && compose9_count(a.events[0].words)==2
+    let b=scene11_fixture("At 1 second two hikers cross each other in the rain in 4 seconds")
+    assert b.issue.is_empty() && b.events.len()==2 && b.events[1].first==48000
+    assert b.events[0].actor!=b.events[1].actor && b.events[0].first==b.events[1].first
+    assert compose9_count(b.events[0].words)==0 && compose9_count(b.events[1].words)==0
+    assert physics11_period(b.events[0].words)!=physics11_period(b.events[1].words)
+    provide {std.sys.Host} {
+        let take=compose9_run("Two joggers pass each other on concrete in 3 seconds","",41,0) ?? {assert false;return}
+        assert take.info.scene.len()==2 && take.info.family=="steps"
+        for j in 0..2 {
+            let ids=take.info.scene[j].cues
+            let left=false
+            let right=false
+            for cue in take.sheet.cues {
+                if !ids.contains(cue.id) {continue}
+                if cue.pan< -0.35 {left=true}
+                if cue.pan>0.35 {right=true}
+            }
+            assert left && right
+        }
+    }
+}
+
+test "Scene11 an implied source keeps its material through a change of state" {
+    let a=scene11_fixture("A bronze gong rings in a warehouse then a dog barks then the same gong rings outdoors")
+    assert a.issue.is_empty() && a.events[2].words.contains(" bronze ") && a.events[2].room=="outdoors"
+    assert !a.events[1].words.contains(" bronze ")
+    let b=scene11_fixture("A hydraulic door slides open then closes in the garage")
+    assert b.issue.is_empty() && b.events[1].actor=="door" && b.events[1].state=="closed"
+    assert b.events[1].words.contains(" hydraulic ")
+    let c=scene11_fixture("A motor spins freely then jams under load")
+    assert c.issue.is_empty() && c.events[1].family=="machine" && c.events[1].state=="stopped"
+    let d=scene11_fixture("A drill rattles when the bolt is tight")
+    assert d.issue.is_empty() && d.events.len()==1 && d.events[0].actor=="drill"
+    let e=scene11_fixture("A light drizzle ends except for three final drops")
+    assert e.issue.is_empty() && e.events.len()==2
+    assert e.events[1].family=="weather" && scene11_slots(e.events[1])==3 && e.events[1].exclude.is_empty()
+    let f=scene11_fixture("A heavy wooden crate falls then splashes into a lake")
+    assert f.issue.is_empty() && f.events[1].actor=="crate" && f.events[1].words.contains(" splash ")
+}
+
+test "Scene11 schedules concurrent tracks, exact marks, beds and linked room changes" {
+    let a=scene11_fixture("Rain on metal throughout. At 2 seconds a dog barks twice in a garage while a cat meows. At 5 seconds the gate creaks. At 7 seconds it barks once. Total duration 11 seconds.")
+    assert a.issue.is_empty()
+    assert a.frames==528000 && a.events.len()==5
+    assert a.events[0].first==0 && a.events[0].end==a.frames && a.events[0].bed
+    assert a.events[1].first==96000 && a.events[1].first==a.events[2].first
+    assert a.events[2].actor=="cat" && a.events[2].end==240000
+    assert a.events[4].actor=="dog" && a.events[4].family=="creature"
+    assert a.events[4].first==336000 && a.events[4].room=="garage"
+    let b=scene11_fixture("At 1 second a wooden door creaks then at 1 second a cat meows then at 3 seconds a van starts in 6 seconds.")
+    assert b.issue.is_empty() && b.events.len()==3
+    assert b.events[0].first==48000 && b.events[1].first==48000 && b.events[2].first==144000
+    assert !scene11_fixture("At 3 seconds a dog barks then at 2 seconds a cat purrs in 5 seconds").issue.is_empty()
+    assert !scene11_fixture("At 1 second a fan starts then at 1 second the fan stops").issue.is_empty()
+}
+
+test "Scene11 preserves a bounded bed across absolute marks and does not replay an isolated storm arrival" {
+    let b=scene11_fixture("Wind from 1 second to 8 seconds. At 3 seconds a bicycle bell rings. At 6 seconds a window opens. Total duration 10 seconds")
+    assert b.issue.is_empty() && b.events.len()==3
+    assert b.events[0].first==48000 && b.events[0].end==384000
+    assert b.events[1].first==144000 && b.events[1].actor=="bell" && b.events[1].family=="impact"
+    assert b.events[2].first==288000 && b.events[2].state=="open" && b.events[2].family=="machine"
+    let thunder=scene11_fixture("One thunderclap 1029 m away in 24 seconds")
+    assert thunder.issue.is_empty() && story10_windows(thunder.events[0])==1
+    let air=scene11_fixture("A helicopter lifts a goat then it bleats twice then the helicopter lands")
+    assert air.issue.is_empty() && air.events[0].bed && air.events[0].end==air.events[2].first
+    assert air.events[0].vocal && air.events[1].actor=="goat"
+    let load=scene11_fixture("A conveyor machine whirs and ejects a small parcel")
+    assert load.issue.is_empty() && load.events.len()==2 && load.events[1].passenger=="parcel"
+}
+
+test "Scene11 typed source lineage, motion and scale persist independently of actor order" {
+    let r=scene11_fixture("A large dog barks. A smaller dog answers. The first dog barks again. A van passes by at 27 m/s from 5 m away.")
+    assert r.issue.is_empty() && r.events.len()==4
+    assert r.events[0].actor!=r.events[1].actor && r.events[0].actor==r.events[2].actor
+    let e=scene11_event(r.events[2],2,false)
+    assert e.prior=="event-1" && e.parent=="event-2"
+    let v=scene11_event(r.events[3],3,false)
+    assert v.speed_mps==27.0 && v.distance_m==5.0 && v.motion=="passing"
+}
+
+test "Scene11 scene-wide or overlapping exclusions differ from a change in time" {
+    let r=scene11_fixture("No birds. A breeze in the forest while boots walk on gravel. No thunder.")
+    assert r.issue.is_empty() && r.events.len()==2
+    for event in r.events {assert event.exclude.contains("birds") && event.exclude.contains("thunder")}
+    let g=scene11_fixture("A dog barks. A wind blows in the forest. No birds. Total duration 9 seconds.")
+    assert g.issue.is_empty() && g.frames==432000 && g.events.len()==2
+    for event in g.events {assert event.exclude.contains("birds")}
+    assert !scene11_fixture("No wind. A dog barks then the wind blows in a field.").issue.is_empty()
+    assert !scene11_fixture("A dog barks without thunder while thunder rolls").issue.is_empty()
+    let timed=scene11_fixture("A dog barks without thunder then thunder rolls")
+    assert timed.issue.is_empty() && timed.events[1].exclude.is_empty()
+    provide {std.sys.Host} {
+        let dry=compose9_run("A single bell rings in a garage without reverb","",41,6) ?? {assert false;return}
+        for cue in dry.sheet.cues {assert cue.room==0.0}
+    }
+}
+
+test "Scene11 uses compatible references, local room barriers and distinct animal identities" {
+    let r=scene11_fixture("A dog barks behind a closed door in a workshop then another dog growls then the door opens then the first dog barks again then a wolf howls outdoors then a gate creaks back in the workshop.")
+    assert r.issue.is_empty() && r.events.len()==6
+    assert r.events[0].actor!=r.events[1].actor && r.events[0].actor==r.events[3].actor
+    assert r.events[0].blocked && !r.events[1].blocked
+    assert r.events[3].words.contains(" doorway ") && r.events[3].room=="workshop"
+    assert r.events[4].room=="outdoors" && r.events[5].room=="workshop"
+    let named=scene11_fixture("A van named Atlas starts in a shed then a dog barks then Atlas stalls then the same van drives away.")
+    assert named.issue.is_empty()
+    assert named.events[2].actor==named.events[0].actor && named.events[2].state=="stopped"
+    let arrival=scene11_fixture("A dog named Scout barks. A gate opens while Scout comes closer.")
+    assert arrival.issue.is_empty() && arrival.events.len()==3
+    assert arrival.events[2].actor==arrival.events[0].actor && arrival.events[2].family=="steps"
+}
+
+test "Scene11 binds carriage independently of craft, mechanism or passenger species" {
+    for text in [
+        "A helicopter hovers over a river then it lifts a dog out of the water then the dog barks in the cabin then the helicopter lands then it releases the dog on the ground in 20 seconds",
+        "A crane starts then it lifts a crate from a ship then it carries it over a dock then it lowers it onto the deck then it releases the crate in 18 seconds",
+        "A spacecraft lifts a sheep in a meadow then it takes off then it scans the sheep then it returns to Earth then it releases the sheep in 23 seconds"
+    ] {
+        let r=scene11_fixture(text)
+        assert r.issue.is_empty() && r.events.len()==5
+        assert r.events[0].actor==r.events[1].actor && r.events[1].actor==r.events[4].actor
+        assert !r.events[1].passenger.is_empty() && r.events[1].passenger==r.events[4].passenger
+        assert r.events[4].state=="released"
+    }
+}
+
+test "Scene11 explicit rests, delayed reactions and bounded quantities survive planning" {
+    let rpm=scene11_fixture("At 1 second an electric motor turns at 1500 revolutions per minute. Silence from 3 to 5 seconds. At 5 seconds a bell rings in 7 seconds")
+    assert rpm.issue.is_empty() && rpm.events[0].first==48000 && kinetic10_unit(rpm.events[0].words,"rpm")==1500.0
+    assert rpm.events[1].first==144000 && rpm.events[1].end==240000 && rpm.events[1].state=="silence"
+    let sustain=scene11_fixture("A compressor hums then gradually grows louder then moves away without clanking")
+    assert sustain.issue.is_empty() && sustain.events[2].actor=="compressor" && sustain.events[2].exclude.contains("clanking")
+    let mark=scene11_fixture("At 0:02.25 a bell rings then one and a half seconds later a cat meows in 6 seconds")
+    assert mark.issue.is_empty() && mark.events[0].first==108000 && mark.events[1].first==180000
+    assert !scene11_fixture("A door opens at 1:62").issue.is_empty()
+    let a=scene11_fixture("A bell rings then at 2 seconds silence for 2 seconds then at 4 seconds the same bell rings in 8 seconds")
+    assert a.issue.is_empty() && a.events.len()==3
+    assert a.events[1].family=="rest" && a.events[1].state=="silence"
+    assert a.events[1].first==96000 && a.events[1].end==192000
+    let b=scene11_fixture("A bell rings then half a second later a dog barks twice in 6 seconds")
+    assert b.issue.is_empty() && b.events[1].first==24000
+    let c=scene11_fixture("A dog barks because a branch snaps in 6 seconds")
+    assert c.issue.is_empty() && c.events[0].actor=="branch"
+    assert c.events[1].actor=="dog" && c.events[1].first>c.events[0].first
+    assert !scene11_fixture("A glass falls from 31 m onto stone").issue.is_empty()
+    assert !scene11_fixture("Wind in 301 seconds").issue.is_empty()
+}
+
+test "Scene11 mandatory negatives reach retrieval and cannot create a contrary layer" {
+    let text="A dog barks twice without thunder or rain in 4 seconds"
+    let a=scene11_fixture(text)
+    assert a.issue.is_empty() && a.events.len()==1
+    assert a.events[0].exclude==["thunder","rain"]
+    assert !a.events[0].words.contains("thunder") && !a.events[0].words.contains("rain")
+    assert scene11_forbidden(" storm lightning "," ",a.events[0].exclude)
+    assert scene11_forbidden(" door slam "," rainstorm ",a.events[0].exclude)
+    assert !scene11_forbidden(" train "," drain ",a.events[0].exclude)
+    assert !scene11_fixture("Rain without rain").issue.is_empty()
+    assert !scene11_fixture("A dog barks with no glimmering").issue.is_empty()
+    provide {std.sys.Host,Kit} {
+        let a1=direct(Direction {sheet:spot_example(),brief:text.clone(),seed:74,passes:1})
+        let b1=direct(Direction {sheet:spot_example(),brief:text.clone(),seed:74,passes:1,compose:true})
+        assert a1.info.action=="create" && a1.info.scene.len()==1 && a1.info.scene[0].count==2
+        assert a1.info.scene[0].cues.len()==2 && a1.samples==b1.samples
+        assert a1.samples==spot_mix(a1.sheet,".")?
+        for c in a1.sheet.cues {assert scene11_source_allowed(c.sound,a.events[0].exclude,false)}
+    }
+}
+
+test "Scene11 a quiet interval is sample silent and the same subject returns with its own recording" {
+    provide {std.sys.Host} {
+        let take=compose9_run("A brass bell rings then at 2 seconds absolute silence then at 3 seconds the same bell rings in 5 seconds","",41,2) ?? {assert false;return}
+        assert take.info.scene.len()==3
+        assert take.info.scene[0].source==take.info.scene[2].source && !take.info.scene[0].source.is_empty()
+        assert take.info.scene[1].cues.is_empty()
+        for i in 192000..288000 {assert take.samples[i]==0.0 && take.original[i]==0.0}
+        assert take.samples==spot_mix(take.sheet,".")?
+    }
+}
+
+test "Scene11 overlapping sources keep independent treatment and all links resolve after print" {
+    provide {std.sys.Host} {
+        let take=compose9_run("Steady rain on a tin roof while a dog barks twice behind a closed door in 8 seconds","",41,3) ?? {assert false;return}
+        assert take.info.scene.len()==2 && take.info.scene[0].end==384000
+        assert take.info.scene[1].cues.len()==2
+        for c in take.sheet.cues {
+            if take.info.scene[0].cues.contains(c.id) {assert c.obstruction==0.0}
+            else {assert take.info.scene[1].cues.contains(c.id) && c.obstruction>0.6}
+        }
+        assert take.samples==spot_mix(take.sheet,".")?
+        assert take.info.attempts<=3
+    }
+}
+
+test "Scene11 source vetoes precede substitutions and remain independent of attribution" {
+    let clauses=scene11_fixture("A concrete block drops. No thunder. CC0 only.")
+    assert clauses.issue.is_empty() && clauses.cc0 && clauses.events.len()==1
+    assert clauses.events[0].exclude.contains("thunder")
+    let storm=scene11_fixture("Steady rain with zero thunder in 5 seconds")
+    assert storm.issue.is_empty() && storm.events[0].exclude.contains("thunder")
+    provide {std.sys.Host} {
+        let drop=compose9_run("A log falls into a lake with no splashing","",41,3) ?? {assert false;return}
+        assert !drop.sheet.cues.is_empty()
+        for c in drop.sheet.cues {
+            assert c.sound!="Bubble plume" && scene11_source_allowed(c.sound,["splash"],false)
+        }
+        for line in drop.info.phases {assert !line.contains("for splash")}
+    }
+}
+
+test "Scene11 a held pause consumes its own time and a continuous clock spans a marked action" {
+    let a=scene11_fixture("A dog barks once followed by two seconds of absolute silence then a bell rings")
+    assert a.issue.is_empty() && a.events.len()==3
+    assert a.events[1].state=="silence" && a.events[1].end-a.events[1].first==96000
+    assert !scene11_fixture("A bell rings at 2. A gate opens at 4. Total duration 6 seconds.").issue.is_empty()
+    let b=scene11_fixture("A clock ticks while a cat meows at 3 seconds. Total duration 6 seconds.")
+    assert b.issue.is_empty() && b.events[0].end==288000 && b.events[1].first==144000
+    let c=scene11_fixture("A dog barks twice, pauses, and barks three times in 6 seconds.")
+    assert c.issue.is_empty() && c.events.len()==3 && c.events[0].actor==c.events[2].actor
+    assert compose9_count(c.events[0].words)==2 && compose9_count(c.events[2].words)==3
+}

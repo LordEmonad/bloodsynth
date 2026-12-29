@@ -1,5 +1,28 @@
 namespace studio
 
+test "Director capability inventory agrees with the active project and frozen desks" {
+    let catalog = std.json.decode<DirectorCapabilities>(director_capabilities())?
+    let all = catalog.project
+    assert all.signals.len() == 12 && all.operations.len() == 141 && catalog.sounds.len() == 82+sound.model_keys().len()
+    assert catalog.sounds.contains("object.glass") && catalog.sounds.contains("ref.door.shut")
+    assert all.operations.contains("inspect.models") && all.operations.contains("cue.fit") && all.operations.contains("cue.match")
+    assert !catalog.sounds.contains("Sample") && !catalog.sounds.contains("Kit impact")
+    let guide = project_director_guide()
+    assert guide.contains(std.json.encode(all)) && all.max_steps == 96 && all.max_renders == 16
+    let seen = Vec.new<str>()
+    for op in all.operations {
+        assert !seen.contains(op) && !pilot_desk(op).is_empty()
+        assert all.render_operations.contains(op) == pilot_heavy(op)
+        assert !project_capabilities([pilot_desk(op)]).operations.contains(op)
+        seen.push(op.clone())
+    }
+    let limited = project_capabilities(["forge","take"])
+    assert !limited.operations.contains("forge.preset") && !limited.operations.contains("dna.to_forge")
+    assert !limited.operations.contains("director.scene") && limited.operations.contains("cue.add")
+    assert pilot_guide(["forge","take"]).contains(std.json.encode(limited))
+    assert !pilot_unfrozen(PilotStep { op: "rack.unknown" },[])
+}
+
 test "Project Director review labels retain meaningful zeros and complete point lists" {
     let width = PilotStep { op: "forge.set", name: "width", value: 0.28 }
     let name = pilot_label(width)
@@ -12,10 +35,27 @@ test "Project Director review labels retain meaningful zeros and complete point 
 }
 
 test "Project Director offline critique remains read only even when the brief names an effect" {
-    for text in ["Critique the cassette finish", "Review Forge and master", "Measure punch", "Analyze DNA"] {
+    for text in ["Critique the cassette finish", "Review Forge and master", "Measure punch", "Analyze DNA",
+        "What does the cassette finish do?", "Do not change the Forge patch", "Don't change DNA",
+        "Can you explain Rewind?", "Read only, review the cassette finish"] {
         let r = PilotRequest { brief: text.clone(), focus: "rack", variants: true }
         let .Some(p) = pilot_plan(pilot_local(r),0) else { assert false; return }
         assert p.listen == "rack" && p.steps.is_empty() && p.alternatives.is_empty()
+    }
+}
+
+test "Project Director creates the requested scene before finishing it and preserves finish-only requests" {
+    for effect in ["cassette", "rewind", "punch"] {
+        let r = PilotRequest { brief: "A thunderstorm with a $effect finish", focus: "rack", variants: true }
+        let .Some(p) = pilot_plan(pilot_local(r),0) else { assert false; return }
+        assert p.listen == "finish" && p.steps.len() == 4 && p.alternatives.len() == 2
+        assert p.steps[0].op == "director.scene" && p.steps[0].text == "a thunderstorm"
+        assert p.steps[1].op == "finish.input" && p.steps[1].input == "cues"
+        assert p.steps[2].op == "finish.preset" && p.steps[2].name == effect
+        for alt in p.alternatives { assert alt.steps[0].op == "director.scene" && alt.steps[1].input == "cues" }
+        let only = PilotRequest { brief: "$effect finish", focus: "rack" }
+        let .Some(f) = pilot_plan(pilot_local(only),0) else { assert false; return }
+        assert f.steps.len() == 3 && f.steps[0].op == "finish.input" && f.steps[0].input == "rack"
     }
 }
 

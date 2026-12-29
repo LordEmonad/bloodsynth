@@ -1,0 +1,71 @@
+namespace studio
+
+test "Find by WAV keeps the measured take, its native length and editable controls" {
+    let k="field.a.coin-drop-402935"
+    let n=sound.model_frames(k,41)
+    let .Some(reference)=sound.render(sound.Cue {sound:k.clone(),gain_db:-7.0,length:n}) else {assert false;return}
+    let .Some((v,note))=field_example(reference.samples.view_of()) else {assert false;return}
+    assert v.sound==k && v.length==n && v.seed==41 && (v.gain_db+7.0).abs()<0.01
+    assert note.contains("6 auditions") && field_example([]).is_none()
+    let track=Option<CueDesk>.None
+    assert model7_transfer(mut track,v)
+    let .Some(d)=track else {assert false;return}
+    assert d.sheet.cues[0].sound==k && d.sheet.cues[0].gain_db==v.gain_db
+}
+
+test "Field search chooses walking over running, uses whole words, and bounds connected suggestions" {
+    let hits=field_rank(brief_words("recorded footsteps on gravel"),true)
+    assert hits.len()>0 && hits.len()<=8
+    let first=sound.field8_meta(hits[0])
+    assert first.tags.contains("walk") && first.tags.contains("gravel")
+    assert field_rank(brief_words("imaginary intergalactic fruitcake"),true).is_empty()
+    assert !field_hit(" keyboard ","key") && !field_hit(" saucepan ","pan")
+    let guide=field_guide("recorded footsteps on gravel")
+    assert guide.contains(hits[0]) && guide.len()<2400 && !guide.contains("https:")
+    assert field_guide("create ${hits[0]}").contains(hits[0])
+    let result=director_plan(spot_example(),0,"recorded footsteps on gravel",41)
+    assert result.action=="create" && result.sheet.cues[0].sound==hits[0]
+}
+
+test "A recorded gesture survives adverbs and preserves observed count and stop tags" {
+    let base=spot_example()
+    let words=["someone walking slowly on gravel","a power drill spinning up then stopping","a dog barking twice","a coin falling onto a hard floor and bouncing","a cat meowing softly"]
+    let expected=["slow","stop","double","bounce","meow"]
+    for i in 0..words.len() {
+        let r=director_plan(base,0,words[i],41,true)
+        assert r.action=="create" && r.sheet.cues.len()==1
+        let m=sound.field8_meta(r.sheet.cues[0].sound)
+        assert m.id>0 && field_hit(" ${m.tags} ",expected[i])
+    }
+    assert field_rank(brief_words("twice"),true).is_empty()
+    assert field_rank(brief_words("dog barking twice underwater"),true).is_empty()
+    let pair=director_plan(base,0,"power drill then cat meowing",41,true)
+    assert pair.action=="create" && pair.sheet.cues.len()==2
+}
+
+test "Reference match recalls the audited controls and returns to base without changing a sheet" {
+    let b=Sounds {db:SoundIndex {root:""},bank:model7_list(),models:true}
+    b.hits=model7_find(b.bank,"field","references")
+    let found=false
+    for i in 0..b.hits.len() {
+        let entry=b.bank[b.hits[i]]
+        if !entry.key.starts_with("field.") {continue}
+        let .Some(f)=sound.field8_fit(entry.key) else {assert false;return}
+        if !f.changed {continue}
+        model7_choose(mut b,i)
+        let a=b.d.pcm.clone()
+        let .Some(original)=b.patch else {assert false;return}
+        assert field_reference(original) && original.length==entry.frames
+        field_toggle(mut b)
+        let .Some(matched)=b.patch else {assert false;return}
+        assert matched.color==f.color && matched.gain_db==f.gain_db && matched.seed==41
+        assert matched.sound==entry.key && b.d.pcm!=a
+        let .Some(source)=model7_export(matched) else {assert false;return}
+        assert source.contains("field8_play") && source.contains(entry.source) && !source.contains("/Users/")
+        field_toggle(mut b)
+        assert a==b.d.pcm
+        found=true
+        break
+    }
+    assert found
+}

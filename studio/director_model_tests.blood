@@ -4,6 +4,60 @@ priv fn model_wrap(s: str) -> str {
     "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(s)}},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":800}}"
 }
 
+test "Director advertises and enforces the shared length budget even for simultaneous layers" {
+    for metrics in [false,true] {
+        let guide = model_instructions(true,false,metrics)
+        assert guide.contains("2304000") && guide.contains("including overlaps")
+    }
+    let base = spot_example()
+    let layer = ModelLayer { sound: "Rainfall", offset: 0, length: 288000 }
+    let answer = ModelAnswer { ticket: 11, analysis: "Rain bed.", frames: 288000, layers: Vec.filled(8,layer) }
+    let accepted = model_validate(std.json.encode(answer),base,[],true,false,11)
+    assert accepted.ok && accepted.proposal.is_some()
+    answer.layers[0].length -= 127
+    answer.layers.push(ModelLayer { sound: "Rumble", offset: 0, length: 128 })
+    let over = model_validate(std.json.encode(answer),base,[],true,false,11)
+    let .Some(fitted) = over.proposal else { assert false; return }
+    assert over.ok && over.message.contains("Shortened") && fitted.cues[8].length == 128
+    assert fitted.frames == answer.frames && fitted.cues[1].length == 288000
+    let sum = 0u64
+    for c in fitted.cues { sum += c.length }
+    assert sum <= (CueLimits {}).combined_layer_frames
+    answer.layers[0].length -= 1
+    let exact = model_validate(std.json.encode(answer),base,[],true,false,11)
+    assert exact.ok && !exact.message.contains("Shortened")
+    assert !model_validate(std.json.encode(answer),base,["landing"],true,false,11).ok
+    answer.layers[0].length = 288001
+    assert !model_validate(std.json.encode(answer),base,[],true,false,11).ok
+    answer.layers[0].length = 288000
+    answer.layers[1].sound = "Sample"
+    assert !model_validate(std.json.encode(answer),base,[],true,false,11).ok
+}
+
+test "Director fits dense overlapping beds without changing the onset, ending or short details" {
+    let base = spot_example()
+    let answer = ModelAnswer { ticket: 81, analysis: "Passing storm.", frames: 528000 }
+    for i in 0..12 {
+        answer.layers.push(ModelLayer { sound: "Rainfall", offset: i * 18000, length: 288000 })
+    }
+    answer.layers.push(ModelLayer { sound: "Rumble", offset: 274000, length: 254000 })
+    answer.layers.push(ModelLayer { sound: "Impact", offset: 120000, length: 24000 })
+    let result = model_validate(std.json.encode(answer),base,[],true,false,81)
+    let .Some(sheet) = result.proposal else { assert false; return }
+    assert result.ok && sheet.frames == 528000 && sheet.cues.len() == 14 && spot_valid(sheet)
+    assert sheet.cues[12].length == 254000 && sheet.cues[13].length == 24000
+    let sum = 0u64
+    for i in 0..sheet.cues.len() {
+        let c = sheet.cues[i]
+        assert c.at.samples()? == answer.layers[i].offset.to_i64()
+        assert c.sound == answer.layers[i].sound && c.length <= answer.layers[i].length
+        sum += c.length
+    }
+    assert sum <= (CueLimits {}).combined_layer_frames
+    assert !model_validate(std.json.encode(answer),base,[],true,false,82).ok
+    assert !model_validate(std.json.encode(answer),base,[],false,false,81).ok
+}
+
 test "Director model configuration requires explicit model, bounded URL and origin-specific credentials" {
     assert model_config("", "", "example").is_none()
     assert model_config("audio", "", "").is_none()

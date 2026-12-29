@@ -7,6 +7,7 @@ priv fn rackdesk_key(k: u16) -> u64 {
         1 => 3
         14 => 4
         46 => 11
+        11 => 12
         36 | 49 | 76 => 5
         37 => 6
         123 => 80
@@ -19,6 +20,8 @@ priv fn rackdesk_key(k: u16) -> u64 {
 
 priv fn rackdesk_shortcut(k: u16, mods: u64, held: u64, repeated: bool) -> u64 {
     if k == 53 && !repeated { return 1 }
+    let history = desk_history_key(k, mods, held, repeated)
+    if history != 0 { return history }
     if held != 0 { return 0 }
     let chord = mods & 0x1c0000
     if chord != 0 && !(chord == 0x100000 && (k == 31 || k == 1 || k == 14)) { return 0 }
@@ -75,15 +78,25 @@ priv fn rackdesk_arrow(mut d: RackDesk, id: u64) {
 }
 
 priv fn rackdesk_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
-    q.deck.close()
     let last = std.mem.replace(mut q.desks.rack_state, Option<RackDesk>.None)
     let d = move last ?? rackdesk_model()
-    let back = rackdesk_loop(app, win, mut q.deck, mut d)
+    d.bank_hidden = workspace_pref("RackBankHidden")
+    let pending = q.nav.queued.is_some()
+    d.playing = desk_resume(mut q.nav,mut q.deck,2)
+    d.replace_pending = d.playing && pending
+    let linked = if q.desks.session_mix is .Some(mix) { mix.source == 2 && mix.frozen_fx.is_empty() } else { false }
+    let back = rackdesk_loop(app, win, mut q.deck, mut d,mut q.nav,linked)
+    if d.playing {
+        desk_park(mut q.nav,mut q.deck,2,monitor_name(d),d.cursor)
+        if d.replace_pending {
+            if rackdesk_monitor(d) is .Some(pcm) {
+                q.nav.queued = .Some(DeskPrint { pcm:move pcm,restart:rackdesk_retrigger(d) })
+            } else { desk_stop(mut q.nav) }
+        }
+    }
     d.playing = false
     d.replace_pending = false
     d.hover = 0
-    d.cursor = 0
-    if d.held >= 50 && d.held < 56 { rackdesk_render(mut d) }
     d.held = 0
     q.desks.rack_state = .Some(move d)
     back
@@ -104,14 +117,41 @@ priv fn rackdesk_submit(d: RackDesk, mut deck: device.Transport) -> bool needs {
     deck.play_editable(pcm.view_of(), d.looped)
 }
 
-priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackDesk) -> bool
+// Local history belongs to this edit session, including trips through
+// other desks. A changed project starts a new history even with the same name.
+priv fn rackdesk_resume_edits(mut nav: DeskNav,d: RackDesk) -> RackEdits {
+    let key = std.json.encode(project_rack(d))
+    let prior = std.mem.replace(mut nav.rack_history,Option<RackEdits>.None)
+    if prior is .Some(edits) {
+        if edits.key == key { return move edits }
+    }
+    nav.rack_draft = .None
+    RackEdits { key }
+}
+
+priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackDesk,mut nav: DeskNav,linked: bool) -> bool
     needs { Kit, std.sys.Fs, device.Output }
 {
-    let panel = export_plane(Kit.content(win), "Rack. Up and down select instrument. Left and right change pitch. O opens a score. S saves JSON. E exports WAV. M exports MIDI. Space or Return plays or stops. L loops. Escape goes back.")
+    let panel = export_plane(Kit.content(win), "Rack. Up and down select instrument. Left and right change pitch. O opens a score. S saves JSON. E exports WAV. M exports MIDI. Space or Return plays or stops. L loops. Command Z undoes. Shift Command Z redoes. B toggles the bank. Command 3 opens Mix. Escape returns to ${desk_back(nav)}.")
     defer Kit.detach(panel)
-    defer deck.close()
     let watch = DeckWatch {}
     let clock = Kit.process(Kit.process_class())
+    let transport = plane(Kit.content(win),"Preview transport")
+    defer Kit.detach(transport)
+    let owner = 0u64
+    let paint_due = 0.0
+    let bounce_until = 0.0
+    let label = desk_back(nav)
+    let edits = rackdesk_resume_edits(mut nav,d)
+    let draft = std.mem.replace(mut nav.rack_draft,Option<DeskDraft>.None) ?? desk_draft("Rack", "bloodstudio", edits.key)
+    defer {
+        if d.held >= 50 && d.held < 56 { rackdesk_render(mut d) }
+        d.held = 0
+        rackdesk_commit(mut edits,d)
+        edits.key = std.json.encode(project_rack(d))
+        nav.rack_history = .Some(move edits)
+        nav.rack_draft = .Some(move draft)
+    }
     let mode = text_id("kCFRunLoopDefaultMode")
     let width = -1.0
     let height = -1.0
@@ -122,11 +162,20 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
         defer Kit.drain(pool)
         let l = geometry(win, false)
         let active = Kit.key_window(win)
+        let now = Kit.uptime(clock)
+        desk_tick(mut nav,win,active,now)
+        let notice = if now < nav.bounce_until || nav.bounces.task.is_some() { nav.bounce_until } else { 0.0 }
+        if notice != bounce_until { bounce_until = notice; dirty = true }
+        if owner != nav.owner { owner = nav.owner; dirty = true }
         let lost = focused && !active
         focused = active
         if lost || l.w != width || l.h != height {
             if d.held >= 50 && d.held < 56 { rackdesk_render(mut d); dirty = true }
             d.held = 0
+        }
+        if !rackdesk_recover(mut draft, mut edits, d, Kit.uptime(clock)) {
+            d.message = "Could not save Rack recovery. Your session is intact."
+            dirty = true
         }
         if active && d.playing && d.replace_pending && !deck.pending() {
             d.replace_pending = false
@@ -143,27 +192,33 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
             // Ignore the previous print's end marker while the next is queued.
             // The watchdog still enforces the callback timeout and device faults.
             if waiting { t.position = 0 }
-            d.cursor = std.num.min(t.position, d.frames)
+            else { d.cursor = std.num.min(t.position, d.frames) }
             if !active || deck_done(mut watch, t, Kit.uptime(clock)) {
                 deck.close()
                 d.playing = false
                 d.replace_pending = false
                 if active && (t.position < t.length || t.error != 0) { d.message = "Audio device stopped" }
             }
-            dirty = true
+            if !d.playing || now >= paint_due { dirty = true }
         }
-        if dirty || width != l.w || height != l.h {
-            rackdesk_paint(panel, l, d)
+        let redraw = dirty || width != l.w || height != l.h
+        if redraw {
+            rackdesk_paint(panel,l,d,label,nav.monitor.label,if notice != 0.0 { nav.bounce_note.clone() } else { "" })
+        }
+        if redraw || (owner != 0 && now >= paint_due) {
+            monitor_paint(transport,l,nav,true,d.hover == 14)
             Kit.update(app)
             width = l.w
             height = l.h
             dirty = false
+            paint_due = now+0.024
         }
-        let wait = if d.playing { 0.025 } else { 0.1 }
+        let wait = if d.playing || owner != 0 { 0.025 } else { 0.1 }
         let .Some(e) = Kit.next(app, std.u64.MAX, Kit.after(Kit.date_class(), wait), mode, true) else { continue }
         let typ = Kit.event_type(e)
         if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
         if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if desk_event(mut nav,win,e,d.held) { if nav.next != 0 { return true }; continue }
         let id = 0u64
         if typ == 10 {
             if !active { continue }
@@ -171,7 +226,7 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
         } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
             let pt = Kit.location(e)
             if !pt.x.is_finite() || !pt.y.is_finite() { continue }
-            let hit = rackdesk_hit(l, d, pt)
+            let hit = if owner != 0 && inside(monitor_stop(l,true),pt.x,pt.y) { 14u64 } else { rackdesk_hit(l,d,pt) }
             let button = if hit == 11 && typ == 1 || d.held == 11 && typ == 6 { 11u64 } else { 4u64 }
             if export_event(panel, e, typ, hit, d.held, button) is .Some(first) {
                 d.hover = 0
@@ -194,6 +249,7 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
                 if hit == 0 { Kit.dispatch(app, e); continue }
             }
             if d.held >= 50 && d.held < 56 {
+                rackdesk_begin(mut edits, d)
                 let b = rackdesk_box(l, d, d.held)
                 let k = d.held - 50
                 rackdesk_change(mut d, k, (pt.x - b.x) / b.w)
@@ -209,6 +265,20 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
         if id == 0 { continue }
         if id == 1 { return true }
         dirty = true
+        if id == 12 {
+            d.bank_hidden = !d.bank_hidden
+            workspace_save("RackBankHidden",d.bank_hidden)
+            continue
+        }
+        if id == 13 { nav.next = 3; return true }
+        if id == 14 { desk_stop(mut nav); continue }
+        if id == 90 || id == 91 {
+            if !rackdesk_history(mut d, mut edits, id == 91) {
+                d.message = if id == 91 { "Nothing to redo" } else { "Nothing to undo" }
+            } else if d.playing { deck.repeat(d.looped) }
+            continue
+        }
+        if id == 2 || (id >= 6 && id <= 10) || (!d.loaded && id >= 20) { rackdesk_begin(mut edits, d) }
         if id == 6 {
             d.looped = !d.looped
             if d.playing { deck.repeat(d.looped) }
@@ -227,8 +297,13 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
                 continue
             }
             watch = DeckWatch {}
-            d.cursor = 0
-            d.playing = rackdesk_submit(d, mut deck)
+            let position = nav.monitor.phase.position
+            d.playing = linked && monitor_handoff(mut nav,mut deck,3,d.looped,d.frames)
+            d.cursor = if d.playing { position } else { 0u64 }
+            if !d.playing { desk_stop(mut nav) }
+            d.replace_pending = d.playing && deck.pending()
+            if !d.replace_pending { d.playing = rackdesk_submit(d, mut deck) }
+            if !d.playing { deck.close() }
             d.message = if d.playing { "" } else { "Unable to start preview" }
         } else if id == 2 { rackdesk_open(mut d) }
         else if id == 3 || id == 4 { rackdesk_save(mut d, id == 3) }

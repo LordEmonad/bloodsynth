@@ -1,0 +1,210 @@
+/// Both entry points share a native editor. Choosing an example only
+/// changes its text. Starting a job is a separate, explicit action.
+namespace studio
+
+priv const WELCOME12_PROMPTS:[str;8]=[
+    "A glass pane shatters on concrete in 3 seconds.",
+    "Boots cross gravel in 3 seconds.",
+    "A heavy steel airlock closes in 4 seconds.",
+    "Rain against a window in 5 seconds.",
+    "A massive creature roars in a cavern for 4 seconds.",
+    "Rain on a copper roof while a dog barks twice behind a closed door. Total duration 8 seconds.",
+    "Four footsteps on gravel, then a gate creaks open.",
+    "Wind through the trees while a wolf howls twice."
+]
+
+priv const WELCOME12_EDIT:str="Move the second bark half a second later. Keep the rain unchanged."
+
+priv struct Welcome12 {
+    open:bool=false
+    home:bool=false
+    selected:u64=0
+    focus:u64=15
+    held:u64=0
+    hover:u64=0
+    notice:str=""
+}
+
+priv fn welcome12_label(n:u64,home:bool)->str {
+    match n {
+        1=>"Impacts",2=>"Footsteps",3=>"Machines",4=>"Weather",5=>"Creatures",
+        6=>"Behind the door",7=>"At the gate",8=>"In the woods",
+        9=>"Create sound   ↵",10=>if home {"Director    ⌘5"} else {"Edit in Director"},
+        11=>"AI models…",12=>if home {"Instrument    Esc"} else {"Back    Esc"},
+        13=>"Studio    ⌘K",14=>"Open project    ⇧⌘O",_=>"Describe a sound"
+    }
+}
+
+priv fn welcome12_subtitle(n:u64)->str {
+    match n {
+        1=>"Breaking glass",2=>"Boots on gravel",3=>"Steel airlock",4=>"Rain on glass",5=>"A cavern roar",
+        6=>"Rain and two barks",7=>"Steps and a creak",_=>"Wind and a wolf"
+    }
+}
+
+priv fn welcome12_edition(size:u64)->str {
+    if size==0 {"Core    ·    Built-in sounds"}
+    else if size==12587 {"Studio    ·    12,587 recordings"}
+    else if size==1 {"1 recording"}
+    else {"$size recordings"}
+}
+
+priv fn welcome12_available(n:u64,home:bool)->bool {
+    n>=1 && n<=15 && (home || (n!=11 && n!=13 && n!=14))
+}
+
+priv fn welcome12_step(n:u64,back:bool,home:bool)->u64 {
+    let next=n
+    for _ in 0..15 {
+        next=1+(next+if back {13u64} else {0u64})%15
+        if welcome12_available(next,home) {return next}
+    }
+    15
+}
+
+priv fn welcome12_help(w:Welcome12)->str {
+    let item=welcome12_label(w.focus,w.home)
+    let detail=if w.focus>=1 && w.focus<=8 {WELCOME12_PROMPTS[w.focus-1].clone()} else {""}
+    "Offline on this Mac. ${welcome12_edition(sound.field12_size())}. $item. $detail ${w.notice} Tab or Shift Tab moves focus. Return chooses. 1 to 5 load examples, 6 to 8 load editable scenes when outside the text field. Escape closes."
+}
+
+priv fn welcome12_field(field:Id) needs {Kit} {
+    Kit.accessible_label(field,text_id("Describe a sound"))
+    Kit.accessible_help(field,text_id("Return creates a local take. Tab explores examples. Escape closes the introduction."))
+    Kit.placeholder(field,text_id("Try a slow metal door creaking open in an empty hall"))
+    Kit.set_font(field,Kit.font(Kit.font_class(),17.0,0.11))
+}
+
+priv fn welcome12_close(win:Id,field:Id,mut w:Welcome12) needs {Kit} {
+    let _=Kit.responder(win,.None)
+    Kit.hidden(field,true)
+    Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+    w.open=false
+    w.held=0
+    w.hover=0
+}
+
+priv fn welcome12_select(mut w:Welcome12,n:u64,field:Id,win:Id) needs {Kit} {
+    let _=Kit.responder(win,.None)
+    w.selected=n
+    w.focus=15
+    w.notice=if n==6 {"Edit the scene or press Return. The guide will help you move just the second bark."}
+        else if n>5 {"Edit the scene or press Return. The guide will help you revise one event."}
+        else {"Try changing the material, distance or duration. Return creates a local take."}
+    Kit.set_text(field,text_id(WELCOME12_PROMPTS[n-1]))
+    Kit.select_text(field,win)
+}
+
+priv fn welcome12_key(key:u16,mods:u64,focus:u64,home:bool)->u64 {
+    if key==53 {return 12}
+    if key==48 {return 0}
+    if mods&0x1c0000!=0 {
+        if home {
+            if mods&0x1e0000==0x100000 && key==40 {return 13}
+            if mods&0x1e0000==0x100000 && key==31 {return 99}
+            let tool=studio_shortcut(key,mods)
+            if tool==5 {return 10}
+            if tool!=0 {return 100+tool}
+        }
+        return 0
+    }
+    if key==36 || key==76 || (key==49 && focus!=15) {return if focus==15 {9} else {focus}}
+    match key {
+        18=>1,19=>2,20=>3,21=>4,23=>5,22=>6,26=>7,28=>8,_=>0
+    }
+}
+
+// AppKit handles candidate windows, marked text and selection drags.
+// Navigation returns an action to the existing Studio or Director router.
+priv fn welcome12_event(mut w:Welcome12,app:Id,win:Id,field:Id,l:Layout,e:Id)->u64 needs {Kit} {
+    let typ=Kit.event_type(e)
+    let action=0u64
+    if typ==10 {
+        let key=Kit.key(e)
+        let mods=Kit.modifiers(e)
+        if (mods&0x1c0000==0 && key<123 && key!=48 && key!=36 && key!=76 && key!=53) ||
+            (mods&0x100000!=0 && (key==7 || key==9 || key==6)) {
+            w.notice=""
+            w.selected=0
+        }
+        if Kit.editor(field) is .Some(editor) {
+            if Kit.marked(editor) {Kit.dispatch(app,e);return 0}
+            if mods&0x100000!=0 && room_shortcut(field,win,key) {return 0}
+            if key!=48 && key!=36 && key!=76 && key!=53 &&
+                (mods&0x100000==0 || welcome12_key(key,mods,w.focus,w.home)==0) {
+                Kit.dispatch(app,e)
+                return 0
+            }
+        }
+        if key==48 || (w.focus!=15 && key>=123 && key<=126) {
+            let _=Kit.responder(win,.None)
+            w.focus=welcome12_step(w.focus,key==123 || key==126 || (key==48 && mods&0x20000!=0),w.home)
+            if w.focus==15 {Kit.select_text(field,win)}
+            return 0
+        }
+        if Kit.repeat_key(e) {return 0}
+        action=welcome12_key(key,mods,w.focus,w.home)
+        if action==0 {
+            if mods&0x1c0000==0 && w.focus!=15 {w.focus=15;Kit.select_text(field,win)}
+            Kit.dispatch(app,e)
+            return 0
+        }
+    } else if typ==1 || typ==2 || typ==5 || typ==6 {
+        if typ==1 {export_focus(e)}
+        let p=Kit.location(e)
+        if !p.x.is_finite() || !p.y.is_finite() {w.held=0;return 0}
+        let hit=welcome12_hit(l,p,w.home)
+        w.hover=hit
+        let k=Kit.cursor_class()
+        Kit.use_cursor(if hit==0 || hit==15 {Kit.arrow(k)} else {Kit.hand(k)})
+        if typ==1 {
+            w.held=hit
+            if hit==15 {w.focus=15;Kit.dispatch(app,e);return 0}
+            if hit==0 {Kit.dispatch(app,e);return 0}
+            let _=Kit.responder(win,.None)
+            w.focus=hit
+        }
+        if w.held==15 || w.held==0 && typ!=5 {Kit.dispatch(app,e)}
+        if typ==2 {
+            if hit==w.held && hit!=15 {action=hit}
+            w.held=0
+        }
+    } else {Kit.dispatch(app,e)}
+    if action>=1 && action<=8 {welcome12_select(mut w,action,field,win);return 0}
+    if action==9 {
+        let _=Kit.responder(win,.None)
+        let brief=native_text(Kit.get_text(field)).trim()
+        if brief.is_empty() || brief.len()>3000 {
+            w.selected=0
+            w.notice=if brief.is_empty() {"Describe a sound or choose an example below."} else {"Shorten the description to 3,000 UTF-8 bytes."}
+            w.focus=15
+            Kit.select_text(field,win)
+            return 0
+        }
+    }
+    if action!=0 {welcome12_close(win,field,mut w)}
+    action
+}
+
+// Called only on a clean launch. Dismissing the page, opening a file or
+// choosing another tool creates no Director, take, history or preference.
+priv fn welcome12_route(action:u64,brief:str,mut s:Studio,mut work:Workspace,at:f64) {
+    if action==12 {return}
+    if action==13 {act(mut s,.Tools,at);return}
+    if action==14 {select_tool(mut s,12,at);return}
+    if action==99 {s.document=2;return}
+    if action>100 {select_tool(mut s,action-100,at);return}
+    if action<9 || action>11 {return}
+    let c=cue_model()
+    work.desks.direction=.Some(DirectorRoom {source:director_source(c),root:c.root.clone(),prompt:brief.clone(),
+        entrance:action,guide:action==9})
+    select_tool(mut s,5,at)
+}
+
+priv fn welcome12_instrument(p:Panels,win:Id,hidden:bool) needs {Kit} {
+    for view in [p.left,p.right,p.graph,p.bar,p.clock,p.footer,p.sheet] {Kit.hidden(view,hidden)}
+    if hidden {Kit.title(win,text_id("Bloodsynth · Describe a sound"));return}
+    Kit.title(win,text_id("Bloodsynth · Resonant field"))
+    Kit.accessible_label(p.overlay,text_id("Resonant field"))
+    Kit.accessible_help(p.overlay,text_id("Drop a bloodtake file here. Space strikes. Arrow keys move. Press slash for shortcuts."))
+}

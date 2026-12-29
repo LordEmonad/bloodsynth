@@ -1,0 +1,69 @@
+namespace studio
+
+test "Compose recognizes gait, time and subjects independently and refuses an unbounded scene" {
+    assert compose9_count(brief_words("6 boots on wet gravel in three seconds"))==6
+    assert compose9_count(brief_words("drops in four seconds"))==0
+    assert compose9_family(brief_words("running stream through a cave"))=="weather"
+    assert compose9_family(brief_words("a cat walking"))=="creature"
+    assert compose9_run("a metal door in 301 seconds","",41,6).is_none()
+    assert compose9_run("what is a lock?","",41,6).is_none()
+    assert compose9_run("unclassified nonsense","",41,6).is_none()
+    assert compose9_run("a door","",41,6,"/tmp/path").is_none()
+    assert compose9_run("glass then wood then metal then water in 1 second","",41,2).is_none()
+}
+
+test "Compose preserves a deterministic editable print and honest final error in all phases" {
+    provide {std.sys.Host} {
+        let text="Compose 3 boots on gravel then a gate opening then rain in 6 seconds"
+        let .Some(a)=compose9_run(text,"",41,4) else {assert false;return}
+        let .Some(b)=compose9_run(text,"",41,4) else {assert false;return}
+        assert a.sheet.frames==288000 && a.sheet.cues.len()<=16
+        assert a.samples==b.samples && a.samples==spot_mix(a.sheet,".")?
+        assert a.info.design=="compose" && a.info.family=="general"
+        assert a.info.scene.len()==3 && a.info.scene[0].family=="steps" && a.info.scene[0].count==3
+        assert a.info.scene[1].family=="machine" && a.info.scene[2].family=="weather"
+        for event in a.info.scene {assert !event.cues.is_empty() && !event.source.is_empty()}
+        assert a.info.match_after>=0.0 && a.info.match_after<=a.info.match_before
+        assert a.info.phases.len()>=a.sheet.cues.len()
+        // Phases use weighted time. The last bed can begin before 4 s
+        // and play through to the end without another unnecessary onset.
+        let covered=0u64
+        for event in a.info.scene {
+            for c in a.sheet.cues {
+                if !event.cues.contains(c.id) {continue}
+                assert c.at.ticks.to_u64()>=event.first && c.at.ticks.to_u64()+c.length<=event.end
+                covered+=1
+            }
+        }
+        assert covered==a.sheet.cues.len()
+        for i in 0..3 {
+            let active=for frame in i*192000..(i+1)*192000 {if a.samples[frame].abs()>0.001 {break true}} else {false}
+            assert active
+        }
+    }
+}
+
+test "Project Compose honors locks, fixed cut, bounded parameters and one scene per plan" {
+    provide { std.sys.Host,Kit } {
+        let raw=pilot_test_snapshot()
+        let .Some(doc)=project_decode(raw.view_of(),"/private/tmp") else {assert false;return}
+        let notes=Vec.new<str>()
+        let step=PilotStep {op:"director.compose",text:"A dog barking in a courtyard",name:"cut.236967.2",input:"creature",value:1.0}
+        assert !pilot_unfrozen(step,["cues"]) && !pilot_unfrozen(step,["take"])
+        assert !pilot_compose9(mut doc,step,mut notes)
+        doc.work.desks.direction=.None
+        let steps:Vec<PilotStep>=[step.clone(),step.clone()]
+        assert !pilot_resolve_search(mut steps,PilotRequest {brief:step.text.clone()})
+        step.values=[1.0,2.25]
+        assert !pilot_compose9(mut doc,step,mut notes)
+        step.values=[0.75,0.9]
+        assert pilot_compose9(mut doc,step,mut notes)
+        let sheet=pilot_sheet(doc)
+        // A pinned isolated call must not acquire an unsolicited room-tone cue.
+        assert sheet.cues[0].sound==step.name && sheet.cues.len()==1
+        assert sheet.cues[0].environment==2 && sheet.cues[0].room>0.0
+        let .Some(d)=doc.work.desks.direction else {assert false;return}
+        assert d.takes[d.selected].print.samples==spot_mix(sheet,".")?
+        assert notes.len()>2
+    }
+}

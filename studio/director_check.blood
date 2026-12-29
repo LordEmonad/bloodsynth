@@ -1,7 +1,7 @@
 /// Explicit native smoke test. No device, clipboard, model or user session.
 namespace studio
 
-priv fn room_check(app: Id, win: Id) -> bool needs { Kit, std.sys.Fs } {
+priv fn room_check(app: Id, win: Id) -> bool needs { Kit, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let panel = plane(Kit.content(win), "Director check")
     defer Kit.detach(panel)
     let field = room_field(win, "A bright laser")
@@ -36,5 +36,51 @@ priv fn room_check(app: Id, win: Id) -> bool needs { Kit, std.sys.Fs } {
     let replay = spot_mix(t.sheet, c.root) ?? return false
     if replay != t.samples || !review_commit(mut d, mut c) || std.json.encode(c.sheet) == before { return false }
     room_undo(mut d, mut c)
-    std.json.encode(c.sheet) == before && pilot_check(app,win,panel,field)
+    std.json.encode(c.sheet) == before && room_scene_check(app,win,panel,field) && room_continuity_check(app,win,panel,field) && pilot_check(app,win,panel,field)
+}
+
+/// Exercise successive Return submissions with one live AppKit field,
+/// the real worker and the same preview selection as the Play control.
+priv fn room_scene_check(app:Id,win:Id,panel:Id,field:Id)->bool needs {Kit,std.sys.Fs} {
+    let c=cue_model()
+    let before=std.json.encode(c.sheet)
+    let d=DirectorRoom {source:before.clone(),root:c.root.clone()}
+    let clock=Kit.process(Kit.process_class())
+    let mode=text_id("kCFRunLoopDefaultMode")
+    let prompts=["Listen","a ufo picking up a cow in a field at night with crickets and other night sounds",
+        "Boots crunch through gravel","A steel ball bounces on stone","a ufo","a blender",
+        "a ufo picking up a cow. then taking off into space. then experimenting on the cow. then coming back to earth and dropping it back off",
+        "zxxqv zxxqv"]
+    for i in 0..prompts.len {
+        Kit.set_text(field,text_id(prompts[i]))
+        d.prompt=native_text(Kit.get_text(field))
+        let old=d.takes.len()
+        let chosen=d.selected
+        let last=if old>0 {std.json.encode(d.takes[chosen].print.sheet)} else {""}
+        room_control(mut d,mut c,room_key(36,false),Kit.uptime(clock),field)
+        if !d.busy || d.request!=prompts[i] {return false}
+        while d.busy {
+            let _=Kit.next(app,0,Kit.after(Kit.date_class(),0.02),mode,true)
+            let _=room_poll(mut d,Kit.uptime(clock),false)
+        }
+        room_paint(panel,geometry(win,false),d)
+        Kit.update(app)
+        if std.json.encode(c.sheet)!=before || !c.undo.is_empty() {return false}
+        if i+1==prompts.len {
+            return d.status.starts_with("No new take") && d.selected==chosen && old==d.takes.len() &&
+                std.json.encode(d.takes[chosen].print.sheet)==last
+        }
+        if !d.status.is_empty() || d.takes.len()!=std.num.min(5u64,i+1) || d.selected+1!=d.takes.len() {return false}
+        let t=d.takes[d.selected]
+        if i==0 {continue}
+        if t.brief!=prompts[i] || t.print.info.action!="create" || t.print.samples.is_empty() || std.json.encode(t.print.sheet)==last {return false}
+        if i==1 && t.print.info.title!="Spacecraft" {return false}
+        if i==6 && (t.print.info.title!="Spacecraft · 5 actions" || t.print.sheet.frames!=1632000 ||
+            t.print.sheet.cues.len()<=16 || t.print.info.after.clipped!=0) {return false}
+        let pcm=review_audio(t.print,d.comparing)
+        if pcm.is_empty() || pcm.len()!=2*t.print.sheet.frames {return false}
+        let again=spot_mix(t.print.sheet,c.root) ?? return false
+        if again!=t.print.samples {return false}
+    }
+    false
 }

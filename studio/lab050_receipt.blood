@@ -1,0 +1,118 @@
+namespace studio
+
+priv fn panel_begin(mut q: PanelStage) {
+    if !panel_enabled(q,8) { return }
+    q.review = panel_blank(q.practice)
+    q.notice = ""
+    q.loading = true
+    q.page = 0
+}
+
+priv fn panel_step(mut q: PanelStage,root: str) needs { std.sys.Fs } {
+    if !q.loading { return }
+    let end = q.review.results.len()+1
+    if panel_key(root) is .Some(key) {
+        if q.seal == panel_digest(std.json.encode(key)) && panel_advance(root,key,mut q.review,end) {
+            q.loading = end < q.total
+            return
+        }
+    }
+    q.loading = false
+    q.review = panel_blank(q.practice)
+    q.notice = "Cannot reveal this pack. Check the original files and votes."
+}
+
+// Export the displayed snapshot only. Never write to an existing bank.
+// A changed key or ballot forces the owner to reopen the pack.
+priv fn panel_export(mut q: PanelStage,root: str,id: u64,path: str) -> str needs { std.sys.Fs } {
+    if (id != 23 && id != 24) || !panel_enabled(q,id) { return "Complete the review first." }
+    let bad = "The pack changed. Reopen it to review."
+    let key = panel_key(root) ?? return bad
+    if q.seal != panel_digest(std.json.encode(key)) || !panel_advance(root,key,mut q.review,q.total) { return bad }
+    let failed = "Choose a new filename in a writable folder."
+    if !panel_path(path) { return failed }
+    if id == 23 {
+        let raw = std.json.encode_pretty(q.review)
+        if !shot_save_file(path,std.bytes.of_str(raw).view_of()) { return failed }
+        return "Report saved on this Mac."
+    }
+    let bank = bank_new()
+    let count = bank_apply(mut bank,key,q.review) ?? return bad
+    if count == 0 { return "No new targets. Ties and tiny differences teach nothing." }
+    if !bank_publish(path,.None,bank) { return failed }
+    if count == 1 { "New bank saved from one choice." } else { "New bank saved from $count choices." }
+}
+
+priv fn panel_replay(root: str,q: PanelStage,id: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if (id != 27 && id != 28) || !panel_enabled(q,id) { return .None }
+    let key = panel_key(root) ?? return .None
+    if panel_digest(std.json.encode(key)) != q.seal { return .None }
+    let pair = key.pairs[q.page]
+    let prefix = "$root/Listen/${q.page+1}"
+    let print = if id == 27 { panel_pcm("$prefix-A.wav",pair.a) } else { panel_pcm("$prefix-B.wav",pair.b) }
+    let pcm = move print ?? return .None
+    for v in mut pcm { v *= 0.25f32 }
+    .Some(move pcm)
+}
+
+priv fn ballot_meters(m: EarReport,x: f64,y: f64) needs { Kit } {
+    mono(short_number(m.lufs),x+220.0,y,14.5,PAPER,2)
+    mono(short_number(m.true_peak),x+303.0,y,14.5,PAPER,2)
+    mono(pct(m.weight),x+394.0,y,14.5,PAPER,2)
+    mono(pct(m.brightness),x+484.0,y,14.5,PAPER,2)
+    mono(pct(m.width),x+569.0,y,14.5,PAPER,2)
+    mono(pct(m.punch),x+654.0,y,14.5,PAPER,2)
+    mono(pct(m.tail),x+738.0,y,14.5,PAPER,2)
+}
+
+priv fn ballot_receipt(c: Id,l: Layout,q: PanelStage,hover: u64) needs { Kit } {
+    let r = ballot_card(l)
+    let x = r.x+36.0
+    let y = r.y
+    if q.review.results.len() != q.total || q.loading {
+        editorial(if q.loading { "Checking the pack" } else { "Pack complete" },x,y+335.0,40.0)
+        let hint = if q.loading { "Verifying audio and votes    ·    ${q.review.results.len()} of ${q.total} checked" }
+            else if q.practice { "Practice results stay separate from taste profiles and other packs." }
+            else { "Reveal the assignments to compare takes and save a report. Training is optional." }
+        words(hint,x,y+281.0,16.0,0.2,PAPER,false,0)
+        if q.loading {
+            tile(c,row(x,y+217.0,768.0,5.0),2.5,EDGE)
+            let portion = q.review.results.len().to_f64()/q.total.to_f64()
+            if portion > 0.0 { tile(c,row(x,y+217.0,768.0*portion,5.0),2.5,WARM) }
+        } else {
+            words(ballot_status(q),x,y+48.0,14.0,0.2,if q.notice.is_empty() { SUB } else { WARM },false,0)
+            ballot_draw(c,l,q,8,hover)
+        }
+        return
+    }
+    let total = q.review.summary.total
+    let p = q.review.results[q.page]
+    let family = taste_bank_label(panel_index(p.family) ?? 0)
+    let base = if p.candidate_side == "A" { "B" } else { "A" }
+    let decision = if p.winner == "tie" { "Tie" } else if p.winner == "candidate" { "Candidate" } else { "Baseline" }
+    mono("CANDIDATE    ${total.candidate}       BASELINE    ${total.baseline}       TIES    ${total.ties}",x,y+424.0,13.0,MINT,0)
+    mono("CASE VOTES",x+768.0,y+424.0,10.5,SUB,2)
+    box(c,row(x,y+393.0,768.0,1.0),EDGE)
+    words("Case ${p.index}    /    $family",x,y+356.0,19.0,0.28,PAPER,false,0)
+    for id in 25..=28 { ballot_draw(c,l,q,id,hover) }
+    words("$decision    ·    ${p.reason}",x,y+321.0,15.0,0.17,WARM,false,0)
+    tile(c,row(x,y+136.0,768.0,148.0),10.0,0x202026)
+    let h = y+258.0
+    mono("TAKE",x+23.0,h,11.0,SUB,0)
+    mono("LUFS",x+220.0,h,11.0,SUB,2)
+    mono("dBTP",x+303.0,h,11.0,SUB,2)
+    mono("WEIGHT",x+394.0,h,11.0,SUB,2)
+    mono("BRIGHT",x+484.0,h,11.0,SUB,2)
+    mono("WIDTH",x+569.0,h,11.0,SUB,2)
+    mono("PUNCH",x+654.0,h,11.0,SUB,2)
+    mono("TAIL",x+738.0,h,11.0,SUB,2)
+    box(c,row(x+22.0,y+235.0,722.0,1.0),EDGE)
+    words("$base    Baseline",x+23.0,y+210.0,14.0,0.2,PAPER,false,0)
+    words("${p.candidate_side}    Candidate",x+23.0,y+169.0,14.0,0.2,PAPER,false,0)
+    ballot_meters(p.baseline,x,y+210.0)
+    ballot_meters(p.candidate,x,y+169.0)
+    let help = if q.playing != 0 { "Replaying. Press Space to stop." } else if q.practice { "Practice only. Training is disabled." } else { "New bank learns from this pack only." }
+    words(if q.notice.is_empty() { help } else { q.notice.clone() },x,y+48.0,13.0,0.18,SUB,false,0)
+    ballot_draw(c,l,q,23,hover)
+    if !q.practice { ballot_draw(c,l,q,24,hover) }
+}

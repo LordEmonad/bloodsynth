@@ -1,0 +1,112 @@
+/// Explicit, reusable choices. No provider state, private paths or sample
+/// names participate in family and intent matching.
+namespace studio
+
+priv const DESIGN_FAMILIES: [str;5] = ["impact","steps","machine","weather","creature"]
+priv const DESIGN_INTENTS: [str;6] = ["realistic","cinematic","horror","sci-fi","game","minimal"]
+
+pub fn design_family(brief: str) -> str {
+    let s = brief_words(brief)
+    if s.contains(" then ") {
+        let first = s.split(" then ")
+        if !first.is_empty() && !first[0].trim().is_empty() {
+            let f = design_family(first[0])
+            if f != "general" { return f }
+        }
+    }
+    if brief_has(s,"creature|monster|beast|dragon|animal|growl|growling|roar|roaring|howl|snarl|leviathan|vocal tract|kaiju|dinosaur|howling|growls|roars|howls|snarling") { return "creature" }
+    if brief_has(s,"footstep|footsteps|steps|footfall|footfalls|walking|boots|tread|sprint|runner|gait|walk|run|running|walking|sprinting|walks|runs") { return "steps" }
+    if brief_has(s,"machine|mechanical|mechanism|machinery|door|airlock|air lock|vault|hatch|piston|elevator|hydraulic|hinge|gate|latch") { return "machine" }
+    if brief_has(s,"fracture|impact|smash|shattering|shatter|break|breaking|breakage|destruction|demolition|collapse|collision|crash|slam|explosion|blast|falling|dropped|cracks|cracking|shatters") { return "impact" }
+    if brief_has(s,"storm|thunder|thunderstorm|lightning|weather|wind|rain|raining|downpour|gale|squall|rainstorm|drizzle|drizzling|downpour|gust|windy|ambience") { return "weather" }
+    if brief_has(s,"glass|strike|knock|hit|metal|concrete|debris|crack") { return "impact" }
+    "general"
+}
+
+priv fn design_intent(brief: str) -> str {
+    let words = brief_words(brief)
+    if brief_has(words,"horror|scary|haunted|dread|terrifying|ominous|sinister|eerie") { return "horror" }
+    if brief_has(words,"sci fi|science fiction|scifi|alien|futuristic") { return "sci-fi" }
+    if brief_has(words,"game|gameplay|interactive|combat") { return "game" }
+    if brief_has(words,"minimal|minimalist|minimalism|sparse|restrained") { return "minimal" }
+    if brief_has(words,"cinematic|movie|trailer|epic|dramatic|film") { return "cinematic" }
+    if brief_has(words,"realistic|photorealistic|natural|believable|authentic|realism") { return "realistic" }
+    "neutral"
+}
+
+priv fn design_class(sheet: FoleySheet) -> str {
+    let event = act_source(sheet)
+    if !event.is_empty() { return act_family(event) }
+    for cue in sheet.cues {
+        if cue.id != "contact" { continue }
+        let f = design_family(cue.sound)
+        if f != "general" && f != "impact" { return f }
+    }
+    for voice in ["Vocal tract","Growl","Bellow","Footfall","Mechanism","Fracture","Squall","Driving rain","Lightning","Latch"] {
+        for cue in sheet.cues {
+            if cue.sound == voice {
+                if voice == "Bellow" { return "creature" }
+                return design_family(voice)
+            }
+        }
+    }
+    if !sheet.cues.is_empty() { return design_family(sheet.cues[brief_first(sheet)].sound) }
+    "general"
+}
+
+pub fn design_valid(family: str,intent: str) -> bool {
+    let known = false
+    for f in DESIGN_FAMILIES { if family == f { known = true } }
+    for name in DESIGN_INTENTS { if name == intent { return known } }
+    false
+}
+
+priv fn design_targets(mut g: EarGoal,intent: str) {
+    if intent == "cinematic" {
+        if g.weight < 0.0 { g.weight = 0.56; g.at_least |= 1 }
+        if g.width < 0.0 { g.width = 0.31; g.at_least |= 4 }
+        if g.punch < 0.0 { g.punch = 0.51; g.at_least |= 8 }
+    } else if intent == "minimal" || intent == "game" {
+        if g.tail < 0.0 { g.tail = if intent == "game" { 0.18 } else { 0.25 }; g.at_most |= 16 }
+        if g.width < 0.0 && intent == "game" { g.width = 0.38; g.at_most |= 4 }
+    } else if intent == "horror" {
+        if g.brightness < 0.0 { g.brightness = 0.27; g.at_most |= 2 }
+        if g.tail < 0.0 { g.tail = 0.23; g.at_least |= 16 }
+    } else if intent == "sci-fi" && g.width < 0.0 { g.width = 0.32; g.at_least |= 4 }
+}
+
+priv fn design_goal(r: Direction,words: str,n: BriefNumbers,intent: str) -> EarGoal {
+    let g = brief_style(words,n).goal
+    if r.reference is .Some(ref) { return ref }
+    if r.taste is .Some(profile) { g = taste_goal(profile,g) }
+    design_targets(mut g,intent)
+    g
+}
+
+priv fn design_priority(f: str,w: str,t: str) -> Option<u64> {
+    if f == "machine" {
+        if brief_has(w,"ratchet|gears|geared|chain|pawl") { return .Some(2) }
+        if brief_has(w,"hydraulic|airlock|air lock|pressure|pneumatic|piston|hiss") { return .Some(1) }
+        if brief_has(w,"latch|small|catch") { return .Some(0) }
+    } else if f == "weather" {
+        if brief_has(w,"window|inside|indoors|sheltered|pane|roof|cabin") { return .Some(1) }
+        if brief_has(w,"approaching|front|rising|swelling") { return .Some(2) }
+    } else if f == "creature" {
+        if brief_has(w,"echo|call and response|second|pack|answer") { return .Some(2) }
+        if brief_has(w,"massive|giant|deep|big|huge") { return .Some(1) }
+    } else if f == "impact" {
+        if brief_has(w,"debris|cascade|shattering|collapse|falling|breakage") { return .Some(2) }
+        if brief_has(w,"massive|heavy|blast|explosion") { return .Some(1) }
+    } else if f == "steps" {
+        if brief_has(w,"crossing|walk past|passing|left to right|right to left") { return .Some(2) }
+        if brief_has(w,"heavy|boots|stomping") { return .Some(1) }
+    }
+    if t == "minimal" { return .Some(0) }
+    .None
+}
+
+priv fn design_request(r: Direction) -> (str,str) {
+    let f = if r.family.is_empty() { design_family(r.brief) } else { r.family.clone() }
+    let t = if r.intent.is_empty() { design_intent(r.brief) } else { r.intent.clone() }
+    (move f,if t == "neutral" { "realistic" } else { move t })
+}

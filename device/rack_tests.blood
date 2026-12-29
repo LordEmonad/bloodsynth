@@ -39,3 +39,37 @@ test "Rack exchanges prints on block boundaries, fades without allocation and pr
         assert !other.replace_print(second, false)
     }
 }
+
+test "workspace monitor blends the exact first 64 samples across a Rack wrap and preserves every frame" {
+    provide { Output,std.Unsafe } {
+        let first = [0.125f32; 146]
+        let second = [-0.125f32; 146]
+        let c = seed_transport(first,2,128,true,false,true) ?? { assert false; return }
+        defer Output.release(c)
+        let deck = Transport { context:.Some(c),frames:73 }
+        let list = Output.allocate(1,24) ?? { assert false; return }
+        defer Output.release(list)
+        let out = Output.allocate(256,4) ?? { assert false; return }
+        defer Output.release(out)
+        let pcm = std.ffi.MutPtr.from_raw<f32>(out.raw())
+        std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+        let plane = std.ffi.MutPtr.from_raw<Plane>(list.raw()+8)
+        plane.write(Plane { channels:2,bytes:576,data:out.raw() })
+        for _ in 0..2 { assert transport_render(.Some(c),.None,.None,0,72,.Some(list)) == 0 }
+        assert deck.progress().position == 72 && deck.looping()
+        assert deck.replace_print(second,false)
+        plane.write(Plane { channels:2,bytes:1024,data:out.raw() })
+        let allocs = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        assert transport_render(.Some(c),.None,.None,0,128,.Some(list)) == 0
+        assert std.perf.heap_allocs() == allocs && std.perf.buffer_copies() == copies
+        for i in 0..128 {
+            let expected = 0.125f32-0.25f32*std.num.min(64u64,i+1).to_f32()/64.0f32
+            assert pcm.read_at(i*2) == expected && pcm.read_at(i*2+1) == expected
+        }
+        let p = deck.progress()
+        assert p.wraps == 2 && p.position == 54 && p.delivered == 200
+        deck.repeat(false)
+        assert !deck.looping()
+    }
+}

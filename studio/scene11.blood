@@ -1,0 +1,170 @@
+/// An event owns a half-open interval on the sheet clock. Keep the words
+/// the user supplied separate from the expanded words used to design audio.
+/// IDs link concrete sources back to the intent, even across render windows.
+namespace studio
+
+@derive(std.Json)
+pub struct SceneEvent {
+    pub id:str=""
+    pub actor:str=""
+    pub family:str=""
+    pub words:str=""
+    pub first:u64=0
+    pub end:u64=0
+    pub cues:Vec<str>=[]
+    pub room:str=""
+    pub relation:str=""
+    pub parent:str=""
+    pub state:str=""
+    pub count:u64=0
+    pub explicit:bool=false
+    pub exclude:Vec<str>=[]
+    pub notes:Vec<str>=[]
+    pub source:str=""
+    pub material:str=""
+    pub passenger:str=""
+    pub focus:str=""
+    pub anchor:str=""
+    pub cc0:bool=false
+    pub origin:str=""
+    pub prior:str=""
+    pub barrier:str=""
+    pub motion:str=""
+    pub speed_mps:f64=0.0
+    pub distance_m:f64=0.0
+    pub intensity:str=""
+    @std.Json(omit_empty: true) pub coverage:Vec<SceneDetail>=[]
+}
+
+priv struct SceneReading {
+    events:Vec<Phrase10>=[]
+    frames:u64=0
+    issue:str=""
+    cc0:bool=false
+    total:bool=false
+}
+
+priv fn scene11_event(p:Phrase10,i:u64,restricted:bool)->SceneEvent {
+    let e=SceneEvent {id:"event-${i+1}",actor:p.actor.clone(),family:p.family.clone(),words:p.original.trim(),
+        first:p.first,end:p.end,room:p.room.clone(),state:p.state.clone(),explicit:p.marked,exclude:p.exclude.clone(),
+        notes:p.notes.clone(),count:compose9_count(p.words),cc0:restricted,material:compose9_material(p.words),
+        passenger:p.passenger.clone(),relation:p.relation.clone(),focus:if p.bed {"background"} else {"foreground"}}
+    if i>0 {e.parent="event-$i"}
+    e.origin=if p.implied {"inferred"} else {"explicit"}
+    e.prior=p.prior.clone()
+    if p.blocked {
+        e.barrier=if brief_has(p.words,"open door|doorway|ajar") {"open ${p.portal}"} else {p.portal.clone()}
+    } else if brief_has(p.words,"behind a wall|through a wall|through the wall|next room") {e.barrier="wall"}
+    else if brief_has(p.words,"behind glass|through glass|outside the window") {e.barrier="glass"}
+    e.distance_m=range10(p.words)
+    e.speed_mps=velocity11(p.words)
+    let (_,closer,away)=physics11_heading(p.words,(p.end-p.first).to_f64())
+    if !p.pair.is_empty() {e.motion=p.pair.clone()}
+    else if closer || away {e.motion=if closer && away {"passing"} else if closer {"approaching"} else {"receding"}}
+    let curve=arc10_shape(p.words)
+    if curve!=0 {e.intensity=if curve>0 {"rising"} else {"falling"}}
+    else if brief_has(p.words,"soft|quiet|quietly|softly|gentle|light|faint|lightly") {e.intensity="soft"}
+    else if brief_has(p.words,"loud|loudly|forceful|heavy|hard|violent|strong") {e.intensity="strong"}
+    if p.marked {e.anchor="absolute"}
+    if p.fixed_delay {e.anchor="relative"}
+    if p.support && !p.bed {e.focus="support"}
+    if p.family=="rest" {e.focus=p.state.clone();e.count=0}
+    if !p.uncertain.is_empty() {
+        e.coverage.push(SceneDetail {kind:"reference",text:p.uncertain.clone(),status:"estimated",
+            evidence:"Assigned to ${e.actor}",advice:"Use a name or an ordinal for each actor."})
+    }
+    e
+}
+
+// Use the original recording's tags for both a whole take and a derived
+// cut. The same check runs before ranking and after substitution.
+priv fn scene11_aliases(term:str)->str {
+    match term {
+        "thunder"|"thunderstorm"|"lightning"|"thunderclap"=>"thunder|lightning|thunderstorm|thunderstorms|thunderclap|thundering|rumble"
+        "rain"|"rainfall"|"drizzle"=>"rain|raining|rainstorm|rainfall|raindrops|rainy|drizzle|downpour"
+        "wind"|"gusts"|"gale"=>"wind|winds|windy|gale|gust|gusts"
+        "bird"|"birds"|"birdsong"=>"bird|birds|birdsong|avian|chirp|chirps|tweet|owl|crow|sparrow|raven"
+        "insect"|"insects"=>"insect|insects|cricket|crickets|cicada|cicadas|mosquito"
+        "cricket"|"crickets"=>"cricket|crickets"
+        "dog"|"dogs"=>"dog|dogs|puppy|hound|bark|barks|barking"
+        "bark"|"barks"|"barking"=>"bark|barks|barking"
+        "cat"|"cats"=>"cat|cats|kitten|meow|meowing"
+        "footsteps"|"footstep"|"steps"=>"footstep|footsteps|steps|footfall|footfalls|walk|walking|gait"
+        "voice"|"voices"|"speech"|"talking"|"dialogue"=>"voice|voices|speech|talking|conversation|dialogue|speaking|narration|singing"
+        "ambience"|"ambient"|"background"=>"room tone|ambience|ambient|background"
+        "squeak"|"squeaks"|"creak"|"creaks"=>"squeak|squeaks|squeaking|creak|creaks|creaking"
+        "engine"|"engines"=>"engine|engines|motor|motors|idling"
+        "car"|"cars"|"traffic"=>"car|cars|traffic|truck|trucks|roadway|automobile|vehicles"
+        "echo"|"echoes"|"reverb"=>"echo|echoes|reverb|reverberation"
+        "bell"|"bells"=>"bell|bells|chime|chimes"
+        "cow"|"cows"|"moo"|"mooing"=>"cow|cows|cattle|moo|mooing"
+        "music"|"melody"=>"music|musical|song|instrumental|melody"
+        "splash"|"splashes"|"splashing"=>"splash|splashes|splashing"
+        "motor"|"motors"=>"engine|engines|motor|motors"
+        "hum"|"humming"=>"hum|humming|buzz|buzzing"
+        "buzz"|"buzzing"=>"buzz|buzzing|hum"
+        "rattle"|"rattles"|"rattling"=>"rattle|rattles|rattling"
+        "slam"|"slams"|"slamming"=>"slam|slams|slamming|slammed"
+        "knock"|"knocking"|"knocks"=>"knock|knocks|knocking"
+        "chime"|"chimes"=>"bells|bell|chime|chimes"
+        "clank"|"clanks"|"clanking"=>"clank|clanks|clanking|clang|clangs"
+        "crash"|"crashes"=>"crash|crashes|crashing"
+        "siren"|"sirens"=>"siren|sirens|alarm"
+        "gust"|"breeze"=>"wind|winds|windy|gale|gust|gusts|breeze"
+        "water"|"drip"|"drips"=>"water|droplet|drip|drips|dripping"
+        "wings"|"wingbeats"=>"wings|wingbeats|flap|flaps|flapping"
+        "chirp"|"chirps"|"chirping"=>"chirp|chirps|chirping"
+        "rustle"|"rustling"=>"rustle|rustling|rustles"
+        "gravel"|"sand"=>"gravel|grit|pebbles|sand"
+        "claps"|"clapping"=>"clap|claps|clapping|applause"
+        "mechanical"|"machines"=>"mechanical|machine|machines|machinery"
+        "explosion"|"boom"=>"boom|explosion|blast|thunder"
+        _=>term.clone()
+    }
+}
+
+priv fn scene11_forbidden(caption:str,title:str,exclude:Vec<str>)->bool {
+    for term in exclude {
+        let aliases=scene11_aliases(term)
+        if brief_has(title,aliases) || brief_has(caption,aliases) {return true}
+    }
+    false
+}
+
+priv fn scene11_source_allowed(name:str,exclude:Vec<str>,cc0:bool)->bool {
+    if name.starts_with("field.") || name.starts_with("cut.") {
+        let parent=review10_parent(name)
+        let m=sound.field8_meta(parent)
+        if m.id==0 || cc0 && (m.tags.contains(" by3") || parent.starts_with("field.x.") && !m.tags.contains(" cc0")) {return false}
+        if exclude.is_empty() {return true}
+        return !scene11_forbidden(" ${m.tags} "," ${parent.replace("-"," ")} ",exclude)
+    }
+    !scene11_forbidden("",brief_words(name),exclude)
+}
+
+priv fn scene11_dry(p:Phrase10)->bool {
+    for term in p.exclude {
+        if brief_has(" $term ","echo|echoes|reverb|reverberation") {return true}
+    }
+    false
+}
+
+priv fn scene11_check(sheet:FoleySheet,p:Phrase10,cc0:bool)->bool {
+    let dry=scene11_dry(p)
+    for cue in sheet.cues {
+        if dry && cue.room!=0.0 {return false}
+        if !scene11_source_allowed(cue.sound,p.exclude,cc0) {return false}
+    }
+    true
+}
+
+priv fn scene11_record(mut info:DirectionReport,mut e:SceneEvent,sheet:FoleySheet,from:u64) {
+    for j in from..sheet.cues.len() {
+        let c=sheet.cues[j]
+        e.cues.push(c.id.clone())
+        if e.source.is_empty() {e.source=c.sound.clone()}
+    }
+    for s in e.notes {info.phases.push("${e.actor} · $s")}
+    for s in e.exclude {info.phases.push("${e.actor} · exclude $s from events and tagged recordings")}
+    info.scene.push(e.clone())
+}

@@ -1,0 +1,171 @@
+// Seven walking surfaces from cportka/8bit-sfx footstep.js (MIT, Chris Portka).
+namespace sound
+
+priv fn chip7_spray(mut r:u32,n:u64,period:u64,a:f64,atk:f64,rate:f64,gain:f64) -> Vec<f64> {
+    let nz = chip7_noise(mut r,period)
+    let y = Vec.filled<f64>(n,0.0)
+    let prev = 0.0f64
+    for i in 0..n {
+        let t = i.to_f64()/22050.0
+        prev += a*(chip7_next(mut nz)-prev)
+        y[i] = prev*std.num.min(1.0,t/atk)*std.f64.exp(-rate*t)*gain
+    }
+    move y
+}
+
+priv fn chip7_pad(mut y:Vec<f64>,n:u64) {
+    if y.len() < n {
+        y.reserve(n-y.len())
+        while y.len() < n { y.push(0.0) }
+    }
+}
+
+priv fn chip7_mix(mut y:Vec<f64>,x:Vec<f64>,off:u64,g:f64) {
+    chip7_pad(mut y,off+x.len())
+    for i in 0..x.len() { y[i+off] += x[i]*g }
+}
+
+priv fn chip7_step(mut r:u32) -> Vec<f64> {
+    let style = chip7_index(mut r,7)
+    let lo = [0.08f64,0.10,0.05,0.14,0.12,0.16,0.10][style]
+    let hi = [0.18f64,0.24,0.11,0.30,0.28,0.30,0.20][style]
+    let dur = chip7_uniform(mut r,lo,hi)
+    let samples = (dur*22050.0).to_u64()
+    let n = samples.to_f64()
+    let y = Vec.new<f64>()
+    match style {
+        0 => {
+            let period = 1+chip7_index(mut r,2)
+            let a = chip7_uniform(mut r,0.22,0.4)
+            let atk = chip7_uniform(mut r,0.004,0.012)
+            let rate = chip7_uniform(mut r,25.0,45.0)
+            y = chip7_spray(mut r,samples,period,a,atk,rate,1.0)
+            if chip7_uniform(mut r,0.0,1.0) < 0.5 {
+                let off = (chip7_uniform(mut r,0.35,0.6)*n).to_u64()
+                let alpha = chip7_uniform(mut r,0.15,0.3)
+                let decay = chip7_uniform(mut r,35.0,60.0)
+                let gain = chip7_uniform(mut r,0.3,0.55)
+                chip7_mix(mut y,chip7_spray(mut r,samples-off,2,alpha,0.006,decay,gain),off,1.0)
+            }
+        }
+        1 => {
+            y = Vec.filled<f64>(samples,0.0)
+            let a = chip7_uniform(mut r,0.06,0.12)
+            let rate = chip7_uniform(mut r,30.0,50.0)
+            let g = chip7_uniform(mut r,0.5,0.8)
+            chip7_mix(mut y,chip7_spray(mut r,(0.6*n).to_u64(),3,a,0.002,rate,g),0,1.0)
+            let count = 4+chip7_index(mut r,6)
+            for k in 0..count {
+                let off = if k == 0 { 0u64 } else { (chip7_uniform(mut r,0.0,0.75)*n).to_u64() }
+                let length = (22050.0*chip7_uniform(mut r,0.006,0.018)).to_u64()
+                let period = 2+chip7_index(mut r,5)
+                let alpha = chip7_uniform(mut r,0.5,0.85)
+                let decay = chip7_uniform(mut r,150.0,350.0)
+                let gain = chip7_uniform(mut r,0.5,1.0)
+                chip7_mix(mut y,chip7_spray(mut r,length,period,alpha,0.0005,decay,gain),off,1.0)
+            }
+        }
+        2 => {
+            let period = 1+chip7_index(mut r,2)
+            let a = chip7_uniform(mut r,0.55,0.85)
+            let rate = chip7_uniform(mut r,70.0,130.0)
+            y = chip7_spray(mut r,samples,period,a,0.0005,rate,1.0)
+            let f = chip7_midi(70.0+chip7_index(mut r,15).to_f64())
+            let g = chip7_uniform(mut r,0.3,0.5)
+            let duty = [0.125f64,0.25][chip7_index(mut r,2)]
+            let decay = chip7_uniform(mut r,120.0,220.0)
+            let ph = 0.0f64
+            for i in 0..661 {
+                ph += f/22050.0
+                y[i] += g*chip7_square(ph,duty)*std.f64.exp(-decay*i.to_f64()/22050.0)
+            }
+        }
+        3 => {
+            let f0 = chip7_midi(43.0+chip7_index(mut r,15).to_f64())
+            let drift = chip7_uniform(mut r,0.05,0.2)
+            let rate = chip7_uniform(mut r,16.0,30.0)
+            let ratio = chip7_uniform(mut r,2.7,3.4)
+            let g = chip7_uniform(mut r,0.25,0.45)
+            let duty = [0.125f64,0.25][chip7_index(mut r,2)]
+            let decay = chip7_uniform(mut r,50.0,90.0)
+            let ph = 0.0f64
+            let overtone = 0.0f64
+            for i in 0..samples {
+                let t = i.to_f64()/22050.0
+                let f = f0*(1.0-drift*t/dur)
+                ph += f/22050.0
+                overtone += f*ratio/22050.0
+                y.push(chip7_triangle(ph)*std.f64.exp(-rate*t)+g*chip7_square(overtone,duty)*std.f64.exp(-decay*t))
+            }
+            let alpha = chip7_uniform(mut r,0.5,0.8)
+            let click = chip7_uniform(mut r,200.0,320.0)
+            let gain = chip7_uniform(mut r,0.4,0.6)
+            chip7_mix(mut y,chip7_spray(mut r,264,1,alpha,0.0003,click,gain),0,1.0)
+            if chip7_uniform(mut r,0.0,1.0) < 0.6 {
+                let a = chip7_uniform(mut r,0.5,0.8)
+                let level = chip7_uniform(mut r,0.25,0.45)
+                let toe = chip7_spray(mut r,220,1,a,0.0003,300.0,level)
+                chip7_mix(mut y,toe,(chip7_uniform(mut r,0.3,0.55)*n).to_u64(),1.0)
+            }
+        }
+        4 => {
+            let p = 5+chip7_index(mut r,5)
+            let crunch = chip7_noise(mut r,p)
+            let gp = 60+chip7_index(mut r,81)
+            let gate = chip7_noise(mut r,gp)
+            let a = chip7_uniform(mut r,0.35,0.6)
+            let atk = chip7_uniform(mut r,0.015,0.045)
+            let rate = chip7_uniform(mut r,11.0,20.0)
+            let floor = chip7_uniform(mut r,0.15,0.35)
+            let prev = 0.0f64
+            for i in 0..samples {
+                let t = i.to_f64()/22050.0
+                prev += a*(chip7_next(mut crunch)-prev)
+                let g = if chip7_next(mut gate) > 0.0 { 1.0 } else { floor }
+                y.push(prev*g*std.num.min(1.0,t/atk)*std.f64.exp(-rate*t))
+            }
+        }
+        5 => {
+            let period = 2+chip7_index(mut r,3)
+            let a = chip7_uniform(mut r,0.06,0.13)
+            let atk = chip7_uniform(mut r,0.02,0.045)
+            let rate = chip7_uniform(mut r,9.0,16.0)
+            y = chip7_spray(mut r,samples,period,a,atk,rate,1.0)
+            let f0 = chip7_uniform(mut r,chip7_midi(38.0),chip7_midi(46.0))
+            let wob = chip7_uniform(mut r,40.0,90.0)
+            let depth = chip7_uniform(mut r,0.1,0.25)
+            let decay = chip7_uniform(mut r,8.0,14.0)
+            let g = chip7_uniform(mut r,0.4,0.7)
+            let ph = 0.0f64
+            for i in 0..samples {
+                let t = i.to_f64()/22050.0
+                ph += f0*(1.0-0.4*t/dur)*(1.0+depth*std.f64.sin(wob*t))/22050.0
+                y[i] += g*chip7_triangle(ph)*std.num.min(1.0,t/0.03)*std.f64.exp(-decay*t)
+            }
+        }
+        _ => {
+            let period = 1+chip7_index(mut r,2)
+            let a = chip7_uniform(mut r,0.45,0.75)
+            let atk = chip7_uniform(mut r,0.001,0.004)
+            let rate = chip7_uniform(mut r,25.0,45.0)
+            y = chip7_spray(mut r,samples,period,a,atk,rate,1.0)
+            let f0 = chip7_midi(55.0+chip7_index(mut r,11).to_f64())
+            let rise = chip7_uniform(mut r,0.6,1.2)
+            let length = chip7_uniform(mut r,0.04,0.08)
+            let bn = (length*22050.0).to_u64()
+            let g = chip7_uniform(mut r,0.45,0.75)
+            let decay = chip7_uniform(mut r,30.0,55.0)
+            let off = std.num.min(samples-bn,(chip7_uniform(mut r,0.01,0.05)*22050.0).to_u64())
+            let ph = 0.0f64
+            for i in 0..bn {
+                let t = i.to_f64()/22050.0
+                ph += f0*std.f64.pow(2.0,rise*t/length)/22050.0
+                y[off+i] += g*chip7_triangle(ph)*std.f64.exp(-decay*t)
+            }
+        }
+    }
+    chip7_scale(mut y,chip7_uniform(mut r,0.8,0.95))
+    let last = y.len()
+    for i in 0..88 { y[last-1-i] *= (i+1).to_f64()/88.0 }
+    move y
+}

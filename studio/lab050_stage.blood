@@ -1,0 +1,115 @@
+/// No source paths, candidate assignment, or metrics reach the view.
+/// Only a complete pass on each side enables a decision.
+namespace studio
+
+priv struct PanelStage {
+    seal: str = ""
+    index: u64 = 0
+    total: u64 = 0
+    saved: u64 = 0
+    family: str = ""
+    practice: bool = false
+    a: Vec<f32> = []
+    b: Vec<f32> = []
+    heard_a: bool = false
+    heard_b: bool = false
+    playing: u64 = 0
+    progress: f64 = 0.0
+    choice: u64 = 0
+    why: u64 = 0
+    notice: str = ""
+    loading: bool = false
+    page: u64 = 0
+    review: PanelReport = panel_blank(true)
+}
+
+priv fn panel_stage(root: str,expected: str="") -> Option<PanelStage> needs { std.sys.Fs } {
+    let key = panel_key(root) ?? return .None
+    let seal = panel_digest(std.json.encode(key))
+    if !expected.is_empty() && seal != expected { return .None }
+    let q = PanelStage { seal:seal.clone(),practice:key.practice,total:key.pairs.len() }
+    for i in 1..=q.total {
+        if !(std.sys.Fs.exists("$root/Ballots/$i.json") ?? return .None) {
+            if q.index == 0 { q.index = i }
+        } else {
+            if panel_ballot(root,i,seal).is_none() { return .None }
+            q.saved += 1
+        }
+    }
+    if q.index == 0 { return .Some(move q) }
+    let pair = key.pairs[q.index-1]
+    q.family = taste_bank_label(panel_index(pair.family) ?? return .None)
+    let a = panel_pcm("$root/Listen/${q.index}-A.wav",pair.a) ?? return .None
+    let b = panel_pcm("$root/Listen/${q.index}-B.wav",pair.b) ?? return .None
+    let ma = panel_level(a.view_of()) ?? return .None
+    let mb = panel_level(b.view_of()) ?? return .None
+    if (ma.lufs-mb.lufs).abs() > 0.1 { return .None }
+    // Preserve the shared loudness match. Same monitor trim as Studio,
+    // never peak-normalize the individual sides at the device.
+    for v in mut a { v *= 0.25f32 }
+    for v in mut b { v *= 0.25f32 }
+    q.a = move a
+    q.b = move b
+    .Some(move q)
+}
+
+priv fn panel_enabled(q: PanelStage,id: u64) -> bool {
+    if id == 1 { return true }
+    if q.index == 0 {
+        if q.loading || q.total == 0 || q.saved != q.total { return false }
+        if q.review.results.len() != q.total { return id == 8 }
+        if id == 27 || id == 28 { return true }
+        if q.playing != 0 { return false }
+        return id == 23 || (id == 24 && !q.practice) || (id == 25 && q.page > 0) || (id == 26 && q.page+1 < q.total)
+    }
+    if id == 2 || id == 3 { return true }
+    if q.playing != 0 || !q.heard_a || !q.heard_b { return false }
+    if id == 7 { return q.choice >= 4 && q.choice <= 6 && q.why >= 10 && q.why <= 22 }
+    (id >= 4 && id <= 6) || (id >= 10 && id <= 22)
+}
+
+priv fn panel_decide(mut q: PanelStage,id: u64) {
+    if !panel_enabled(q,id) { return }
+    if id >= 4 && id <= 6 { q.choice = id; q.notice = "" }
+    if id >= 10 && id <= 22 { q.why = id; q.notice = "" }
+}
+
+priv fn panel_commit(root: str,q: PanelStage) -> bool needs { std.sys.Fs } {
+    if !panel_enabled(q,7) || !panel_hex(q.seal) { return false }
+    let pick = if q.choice == 4 { "A" } else if q.choice == 5 { "B" } else { "tie" }
+    panel_vote(root,q.index,pick,PANEL_REASONS[q.why-10],q.seal)
+}
+
+priv fn panel_halt(mut q: PanelStage) {
+    q.playing = 0
+    q.progress = 0.0
+}
+
+priv fn panel_tick(mut q: PanelStage,mut watch: DeckWatch,t: device.Progress,active: bool,now: f64) -> bool {
+    if t.length > 0 { q.progress = std.num.clamp(t.position.to_f64()/t.length.to_f64(),0.0,1.0) }
+    if active && !deck_done(mut watch,t,now) { return false }
+    if active && t.length > 0 && t.position == t.length && t.error == 0 && t.energized && !t.muted &&
+        t.delivered >= t.length && watch.drain != 0 && t.callbacks >= watch.drain {
+        if q.playing == 2 { q.heard_a = true }
+        if q.playing == 3 { q.heard_b = true }
+    } else { q.notice = "Playback interrupted. Play again to finish this side." }
+    panel_halt(mut q)
+    true
+}
+
+priv fn panel_shortcut(q: PanelStage,key: u16) -> u64 {
+    match key {
+        53 => 1
+        0 => if q.index == 0 { 27 } else { 2 }
+        11 => if q.index == 0 { 28 } else { 3 }
+        49 => if q.playing != 0 && q.index == 0 { q.playing+25 } else { q.playing }
+        18 => 4
+        19 => 5
+        20 => 6
+        36 | 76 => 7
+        15 => 8
+        123 => if q.index == 0 { 25 } else if q.why <= 10 { 22 } else { q.why-1 }
+        124 => if q.index == 0 { 26 } else if q.why == 0 || q.why == 22 { 10 } else { q.why+1 }
+        _ => 0
+    }
+}

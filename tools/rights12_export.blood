@@ -1,0 +1,149 @@
+/// Every cut is a view on one existing recording. Join at the parent ID
+/// before selecting anything. Do not multiply the number of rights grants.
+namespace tool
+
+priv fn valid_span(f:[str],duration:u64,size:u64)->bool {
+    if f.len!=8 {return false}
+    let first=std.num.parse_u64(f[0]) ?? return false
+    let frames=std.num.parse_u64(f[1]) ?? return false
+    let peak=std.num.parse_u64(f[2]) ?? return false
+    let lift=std.num.parse_f64(f[5]) ?? return false
+    let offset=std.num.parse_u64(f[6]) ?? return false
+    let end=std.num.parse_u64(f[7]) ?? return false
+    first<=duration && frames>=256 && frames<=duration-first && peak<frames && lift.is_finite() && lift>=1.0 && lift<=6.0 && offset<end && end<=size
+}
+
+priv fn intervals(bank:Catalog,data:Vec<str>)->Option<Map<str,str>> needs {std.sys.Stdio} {
+    let cuts=Map.new<str,str>()
+    let seen=Set.new<str>()
+    for i in 0..2 {
+        let name=if i==0 {"cut9_group"} else {"cut10_group"}
+        let total=0u64
+        let rows=groups(data[7+i],name)
+        for row in rows {
+            let entries=row.split(";")
+            let header=entries[0].split(",")
+            if header.len()!=2 || entries.len()<2 {return .None}
+            let id=header[0]
+            let p=bank.rows.get(header[1]) ?? return .None
+            if id!=p.id || (i==1)!=p.key.starts_with("field.x.") || !seen.insert(id.clone()) {return .None}
+            for j in 1..entries.len() {
+                let f=entries[j].split(",")
+                if !valid_span(f.view_of(),p.frames,p.bytes) {
+                    std.sys.Stdio.eprintln("Invalid bounds cut.$id.$j")
+                    return .None
+                }
+                total+=1
+            }
+            cuts.insert(id.clone(),row.clone())
+        }
+        if (i==0 && (rows.len()!=4397 || total!=14718)) || (i==1 && (rows.len()!=5151 || total!=13546)) {return .None}
+    }
+    .Some(move cuts)
+}
+
+priv fn columns()->str {
+    "model\tfamily\tid\tuploader\ttitle\turl\tlicense\tscope\tledger\tfirst_44100\tend_44100\tsource_pcm_blake3\tmeasurements\tframes_48000\tprepared_wav_blake3\tcoefficients_blake3\tmodel_bytes\tcuts\tdecision\tflag\ttags\n"
+}
+
+priv struct Summary {
+    parents:u64=0
+    cuts:u64=0
+    bytes:u64=0
+    frames:u64=0
+    by:u64=0
+    review:u64=0
+    foley:u64=0
+    archive:u64=0
+    extension:u64=0
+    by_cuts:u64=0
+    foley_cuts:u64=0
+    flagged:u64=0
+    people:Set<str> = Set.new()
+    chosen:Set<str> = Set.new()
+}
+
+priv struct Output {
+    keys:str=""
+    full:str=columns()
+    selected:str=columns()
+    excluded:str="model\tid\tdecision\tflag\tledger\tuploader\ttitle\turl\n"
+    cuts:str="cut\tparent\tid\tfirst_48000\tframes_48000\tpeak\tkind\ttone\tlift\tbyte_start\tbyte_end\tdecision\tledger\tlicense\n"
+    starter_cuts:str="cut\tparent\tid\tfirst_48000\tframes_48000\n"
+    notes:str=""
+    report:str=""
+}
+
+priv fn tabulate(mut out:Output,mut stats:Summary,p:Parent,c:Credit,family:str,spans:str) {
+    let id=p.id
+    let key=p.key
+    let owner=cell(c.owner)
+    let title=cell(c.title)
+    let scope=if c.curator {"collection-claim-only"} else {"individual"}
+    let flag=caution(id,c.title,p.tags)
+    let selected=family!="-"
+    let status=decision(c,flag,selected)
+    let cuts=spans.split(";")
+    let count=cuts.len()-1
+    let row="$key\t$family\t$id\t$owner\t$title\t${c.url}\t${c.license}\t$scope\t${c.file}\t${c.first}\t${c.end}\t${c.raw}\t${p.evidence}\t${p.frames}\t${p.wav}\t${p.code}\t${p.bytes}\t$count\t$status\t$flag\t${p.tags}\n"
+    out.full.push(row)
+    let _=stats.people.insert(c.owner.clone())
+    if !flag.is_empty() {stats.flagged+=1}
+    match status {
+        "requires-attribution"=>{stats.by+=1;stats.by_cuts+=count}
+        "curator-only"=>{stats.foley+=1;stats.foley_cuts+=count}
+        "manual-review"=>{stats.review+=1}
+        "starter"=>{
+            stats.parents+=1
+            stats.cuts+=count
+            stats.bytes+=p.bytes
+            stats.frames+=p.frames
+            if c.file=="Archive.md" {stats.archive+=1} else {stats.extension+=1}
+            let _=stats.chosen.insert(c.owner.clone())
+            out.keys.push("$key\n")
+            out.selected.push(row)
+        }
+        _=>()
+    }
+    if status!="starter" {out.excluded.push("$key\t$id\t$status\t$flag\t${c.file}\t$owner\t$title\t${c.url}\n")}
+    for j in 1..cuts.len() {
+        let f=cuts[j].split(",")
+        let brief="cut.$id.$j\t$key\t$id\t${f[0]}\t${f[1]}"
+        out.cuts.push("$brief\t${f[2]}\t${f[3]}\t${f[4]}\t${f[5]}\t${f[6]}\t${f[7]}\t$status\t${c.file}\t${c.license}\n")
+        if status=="starter" {out.starter_cuts.push("$brief\n")}
+    }
+}
+
+priv fn notice(s:Summary)->str {
+    let notes="# Bloodsynth Essential recording credits\n\n"
+    notes.push("${s.parents} performances by ${s.chosen.len()} Freesound uploaders, with ${s.cuts} playable excerpts. See [individual titles, uploaders and source URLs](Essential.tsv) and [the excerpt map](EssentialCuts.tsv). Each excerpt inherits the parent recording. The archived dedication for each recording is [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/). It only covers rights held by the dedicator. No endorsement or warranty is implied.\n\n")
+    notes.push("Selection and labels derive from [FSD50K](https://doi.org/10.5281/zenodo.4060432) by Eduardo Fonseca, Xavier Favory, Jordi Pons, Frederic Font and Xavier Serra. The authors also credit Mercedes Collado, Ceren Can, Rachit Gupta, Javier Arredondo, Gary Avendano and Sara Fernandez for curation. See [the publication](https://doi.org/10.1109/TASLP.2021.3133208). The dataset contributions, including the adapted selection and labels, remain under [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/), including its [terms and warranty disclaimer](https://creativecommons.org/licenses/by/4.0/legalcode).\n\n")
+    notes.push("Bloodsynth selected and trimmed excerpts, adapted names and search tags, converted them to mono at 48 kHz, adjusted levels and encoded synthesis coefficients. Shorter playable cuts select and scale those same performances. Original frame ranges use 44.1 kHz. Prepared ranges use 48 kHz. Starts are inclusive, ends exclusive. A dash for source PCM means that digest was absent from the retained ledger.\n")
+    notes
+}
+
+priv fn tables(bank:Catalog,table:Map<str,Credit>,cuts:Map<str,str>)->Option<Output> needs {std.sys.Stdio} {
+    let wanted=shortlist()
+    let out=Output {}
+    let stats=Summary {}
+    let keys=bank.keys.clone()
+    keys.sort()
+    for key in keys {
+        let p=bank.rows.get(key) ?? return .None
+        let c=table.get(p.id) ?? return .None
+        let family=wanted.get(p.id) ?? "-"
+        let spans=cuts.get(p.id) ?? ""
+        tabulate(mut out,mut stats,p,c,family,spans)
+    }
+    if wanted.len()!=238 || wanted.len()!=stats.parents || stats.by!=3990 || stats.foley!=3230 {
+        std.sys.Stdio.eprintln("Rights partition mismatch. Checked ${stats.parents} candidates, ${stats.by} BY and ${stats.foley} collection-only recordings.")
+        return .None
+    }
+    out.notes=notice(stats)
+    out.report="Bloodsynth 0.12.0 offline archive review\n"
+    out.report.push("${bank.keys.len()} parents, ${stats.people.len()} uploader names, ${bank.size} coefficient bytes. 28264 cuts from ${cuts.len()} parents.\n")
+    out.report.push("${stats.by} CC BY 3.0 recordings (${stats.by_cuts} cuts). ${stats.foley} FoleySet collection-only claims (${stats.foley_cuts} cuts).\n")
+    out.report.push("5367 individual CC0 recordings (${28264-stats.by_cuts-stats.foley_cuts} cuts). ${stats.review} individual CC0 recordings flagged. ${stats.flagged} flags across all groups.\n")
+    out.report.push("Essential has ${stats.parents} parents (${stats.archive} original, ${stats.extension} extended), ${stats.chosen.len()} uploader names, ${stats.cuts} cuts, ${stats.frames} frames at 48000 Hz and ${stats.bytes} coefficient bytes.\n")
+    .Some(move out)
+}

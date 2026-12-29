@@ -1,0 +1,145 @@
+/// Pressure drives two interacting folds. Closure excites a time-varying
+/// tract and a chest cavity. Each exhale has a fresh, deterministic
+/// pressure contour; tract length remains tied to body size.
+namespace sound
+
+priv fn throat_field(mut data: Vec<f32>,c: Cue,phase: u64,total: u64) {
+    let stop = phase+c.length
+    let period = (168000.0+60800.0*c.scale).to_u64()
+    let phrases = 1+(total-1)/period
+    let stride = 1+(total-1)/phrases
+    let nasal = 0.14+0.86*c.wetness
+    let grain = c.roughness
+    let form = std.f64.pow(2.0,1.69*(0.36-c.scale))
+    let root = 38.0+104.0*std.f64.pow(2.0,2.81*(c.pitch-0.5)+0.48*(0.44-c.scale))
+    for n in phase/stride..=(stop-1)/stride {
+        let origin = n*stride
+        let length = std.num.min(total-origin,stride)
+        let key = std.rand.splitmix_word(c.seed,n)
+        let rng = std.rand.seeded(key)
+        let base = root*rng.range_f64(0.89,1.12)
+        let incline = rng.range_f64(0.23,0.42)
+        let bend = rng.range_f64(-0.11,0.19)
+        let lunge = rng.range_f64(0.49,0.72)
+        let break_depth = (0.23+0.42*grain+0.33*c.evolution)*rng.range_f64(0.79,1.0)
+        let rough = 0.16+0.84*grain
+        let tension = 0.0f64
+        let amp = 0.0f64
+        let pulse = 0.0f64
+        let pressure = 0.0f64
+        let side = 0.0f64
+        let band = 0.0f64
+        let chest = PhysicalMode {}
+        physical_tune(mut chest,91.0*form+0.25*root,0.043,0.31)
+        let jaw = [PhysicalMode {};4]
+        let larynx = 0.0f64
+        let flutter = 0.0f64
+        let aperture = 0.0f64
+        let excitation = 0.0f64
+        let breath = 0.0f64
+        let previous = 0.0f64
+        let hum = 0.0f64
+        let period_noise = 0.0f64
+        let cycle = 0u64
+        let wind = 0.0f64
+        let airy = 0.0f64
+        let whistle = 0.0f64
+        let rush = 0.0f64
+        let inner = 0.0f64
+        let false_fold = 0.0f64
+        let chatter = 0.0f64
+        let friction = 0.0f64
+        let grunt = 0.0f64
+        let release = 0.0f64
+        let rasping = PhysicalMode {}
+        let croak = PhysicalMode {}
+        physical_tune(mut rasping,723.0*form,0.009,0.063)
+        physical_tune(mut croak,193.0*form,0.021,0.084)
+        for j in 0..std.num.min(length,stop-origin) {
+            let position = j.to_f64()/length.to_f64()
+            if j%96 == 0 {
+                let front = world_waypoint(key^8931,j,9243)
+                let swell = world_curve(position/incline)*world_curve((1.0-position)/(1.0-incline))
+                let draw = world_curve(position/0.126)*world_curve((1.0-position)/0.27)
+                // A catch interrupts the outflow. Pressure builds against
+                // it and releases into a second, shorter articulation.
+                let catch_air = world_curve(1.0-(position-lunge).abs()/0.12)
+                let pushed = world_curve(1.0-(position-lunge-0.12).abs()/0.15)
+                grunt = world_curve(1.0-(position-0.165).abs()/0.105)
+                let growl = world_waypoint(key^48571,j,1742)
+                let emphasis = draw*(0.43+0.47*swell+0.39*grunt+0.51*pushed)*(1.0-break_depth*catch_air)
+                pressure = (0.28+0.74*c.force)*emphasis*(0.93+rough*(0.28*front+0.22*growl))
+                release = world_curve((position-0.69)/0.23)*world_curve((1.0-position)/0.083)
+                wind = (0.12+0.56*(1.0-draw)+0.31*catch_air)*world_curve((1.0-position)/0.08)
+                let contour = 0.65+0.51*swell+0.17*draw-0.22*position+0.38*grunt+0.24*pushed-0.19*catch_air
+                let tone = contour+bend*position+(0.051+0.15*c.evolution)*front+0.049*growl
+                tension = base*std.num.max(0.22,tone)/48000.0
+                let gap = std.num.clamp(0.08+0.89*c.color*swell+front*0.24+0.27*draw+0.38*grunt-0.34*catch_air,0.0,1.0)
+                // A widening jaw lifts the first formant. The tongue
+                // pulls the second one down independently on the tail.
+                aperture = 0.28+0.34*gap
+                physical_tune(mut jaw[0],form*(239.0+531.0*gap),0.018+0.004*gap,0.43)
+                physical_tune(mut jaw[1],form*(1310.0+360.0*gap-513.0*position),0.015,0.31)
+                physical_tune(mut jaw[2],form*(2230.0+417.0*c.color-223.0*gap),0.009,0.21)
+                physical_tune(mut jaw[3],form*(3220.0+695.0*c.color),0.006,0.14)
+            }
+            let x = rng.range_f64(-1.0,1.0)
+            let y = rng.range_f64(-1.0,1.0)
+            amp += 0.012*(pressure-amp)
+            airy += 0.11*(wind-airy)
+            flutter += 0.002*(x-flutter)
+            false_fold += tension*(0.33+0.21*flutter)
+            if false_fold > 1.0 { false_fold -= 1.0 }
+            let flutter_valve = world_curve(1.0-(2.0*false_fold-1.0).abs())
+            let snarl = 1.0+rough*(flutter_valve-0.5)*(0.71+0.58*c.force)
+            let step = tension*(1.0+rough*(1.15*flutter+period_noise))
+            larynx += step
+            let impact = 0.0f64
+            if larynx >= 1.0 {
+                larynx -= 1.0
+                cycle += 1
+                period_noise = rng.range_f64(-0.29,0.32)
+                let fold = if cycle%2 == 0 { 1.0 } else { 1.0-0.68*rough*c.force }
+                impact = fold*(1.0+rough*period_noise)*snarl
+            }
+            // Finite closure duration limits brightness. Turbulence is
+            // coupled to glottal opening, including the noisy exhale.
+            pulse += (0.15+0.64*aperture)*(impact-pulse)
+            let open = if larynx < aperture { larynx/aperture } else { (1.0-larynx)/(1.0-aperture) }
+            breath += 0.13*(x-breath)
+            let rasp = (0.019+0.090*rough)*(0.23+open)*amp*snarl
+            let air = (x-breath)*(rasp+0.051*airy)+y*0.021*airy
+            excitation += (0.36+0.37*c.color)*(pulse*amp+air-excitation)
+            let throat = 0.0f64
+            for m in 0..4 { throat += physical_tick(mut jaw[m],excitation) }
+            let low = physical_tick(mut chest,amp*(pulse+0.013*breath))
+            band += 0.071*(throat-band)
+            hum += 0.03*(open-hum)
+            side += 0.28*(y-side)
+            let nasal_loss = 0.26*nasal*band
+            // Unvoiced pressure remains audible as the folds stop.
+            rush += 0.19*(x-rush)
+            inner += 0.026*(rush-inner)
+            whistle += 0.47*(y-whistle)
+            if x > 0.997 { chatter = 0.38 }
+            chatter *= 0.991
+            friction += 0.0045*(chatter-friction)
+            let sibilance = 0.28*airy+0.58*amp*rough*(0.33+0.83*flutter_valve)+0.23*release
+            let airflow = (rush-inner)*sibilance*(0.42+friction)
+            let roar = physical_tick(mut croak,airflow)
+            let rasped = physical_tick(mut rasping,airflow*(0.36+0.84*open))
+            let hiss = (whistle-breath)*(0.12*airy+0.05*release+0.1*grain*amp*grunt)
+            let voice = 0.85*throat - nasal_loss + 0.69*low + 0.27*(open-hum)*amp +
+                airflow+0.73*roar+rasped+0.27*hiss+0.26*air
+            previous += 0.0027*(voice-previous)
+            if origin+j >= phase {
+                let index = 2*(origin+j-phase)
+                let edge = world_curve(j.to_f64()/72.0)*world_curve((length-1-j).to_f64()/923.0)
+                let middle = (voice-previous)*edge
+                let width = (side-breath)*edge*(0.03*airy+0.014*amp*grain)
+                data[index] = (middle+width).to_f32()
+                data[index+1] = (middle-width).to_f32()
+            }
+        }
+    }
+}

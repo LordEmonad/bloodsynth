@@ -8,15 +8,26 @@ priv extern service CF {
     fn data(allocator: u64, @ptr data: [u8], length: i64) -> u64 = "CFDataCreate"
     fn parse(allocator: u64, data: u64, options: u64, format: u64, error: u64) -> u64 = "CFPropertyListCreateWithData"
     fn find(ref: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    fn set(ref: u64, key: u64, value: u64) = "CFDictionarySetValue"
+    fn string_type() -> u64 = "CFStringGetTypeID"
+    fn copy_string(allocator: u64, value: u64) -> u64 = "CFStringCreateCopy"
+    fn equal(a: u64, b: u64) -> u8 = "CFEqual"
     fn type_id(ref: u64) -> u64 = "CFGetTypeID"
     fn dict() -> u64 = "CFDictionaryGetTypeID"
     fn number() -> u64 = "CFNumberGetTypeID"
     fn integer(ref: u64, kind: i64, mut value: i64) -> u8 = "CFNumberGetValue"
 }
 
-priv fn save_state(p: u64) -> u64 needs { CF, Native } {
+priv fn save_state(p: u64) -> u64 needs { CF, Native, Presets } {
+    let key = CF.key(0, c"name", 0x08000100)
+    if key == 0 { return 0 }
+    defer CF.release(key)
+    let name = current_name(p)
+    if name == 0 { return 0 }
+    defer CF.release(name)
     let text = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>"#
-    text.push("<key>name</key><string>Bloodsynth</string><key>version</key><integer>0</integer>")
+    text.push("<key>version</key><integer>0</integer>")
+    text.push("<key>bs1.preset</key><integer>${get(p + PRESET)}</integer>")
     text.push("<key>type</key><integer>${0x61756d75u32}</integer><key>subtype</key><integer>${0x4273796eu32}</integer>")
     text.push("<key>manufacturer</key><integer>${0x426c6461u32}</integer>")
     for i in 0..8 { text.push("<key>bs1.$i</key><integer>${get(p + PARAMS + 8 * i)}</integer>") }
@@ -24,7 +35,11 @@ priv fn save_state(p: u64) -> u64 needs { CF, Native } {
     let data = CF.data(0, std.bytes.of_str(text), text.len().to_i64())
     if data == 0 { return 0 }
     defer CF.release(data)
-    CF.parse(0, data, 0, 0, 0)
+    // Parse only our numeric fields. Attach the host's CFString directly
+    // so Unicode, XML punctuation and embedded nulls survive a round trip.
+    let dict = CF.parse(0, data, 1, 0, 0)
+    if dict != 0 { CF.set(dict, key, name) }
+    dict
 }
 
 priv fn read_integer(dict: u64, name: std.ffi.CStr) -> i64 needs { CF } {
@@ -37,7 +52,7 @@ priv fn read_integer(dict: u64, name: std.ffi.CStr) -> i64 needs { CF } {
     n
 }
 
-priv fn load_state(p: u64, dict: u64) -> bool needs { CF, Native } {
+priv fn load_state(p: u64, dict: u64) -> bool needs { CF, Native, Presets } {
     if dict == 0 || CF.type_id(dict) != CF.dict() || read_integer(dict, c"type") != 0x61756d75 ||
         read_integer(dict, c"subtype") != 0x4273796e || read_integer(dict, c"manufacturer") != 0x426c6461 { return false }
     let bits = [0u64; 8]
@@ -47,9 +62,32 @@ priv fn load_state(p: u64, dict: u64) -> bool needs { CF, Native } {
         if n < 0 || n > 0xFFFF_FFFF || !valid_parameter(i.to_u32(), std.f32.from_bits(n.to_u32())) { return false }
         bits[i] = n.to_u64()
     }
-    for i in 0..8 { put(p + PARAMS + 8 * i, bits[i]) }
-    put(p + PRESET, 0)
-    let old = Native.swap(p + USER_NAME, 0, 4)
+    let key = CF.key(0, c"name", 0x08000100)
+    if key == 0 { return false }
+    defer CF.release(key)
+    let title = CF.find(dict, key)
+    if title != 0 && CF.type_id(title) != CF.string_type() { return false }
+    let index = read_integer(dict, c"bs1.preset")
+    let selected = 0u64
+    // Older state has no factory index. A host may also have renamed a
+    // factory patch. Preserve the host's name as a user preset in that case.
+    if index > 0 && index <= 12 {
+        let factory_title = preset_name(index.to_u64()-1)
+        if factory_title == 0 { return false }
+        defer CF.release(factory_title)
+        if title == 0 || CF.equal(factory_title,title) != 0 { selected = index.to_u64() }
+    }
+    let retained = 0u64
+    if selected == 0 && title != 0 {
+        retained = CF.copy_string(0,title)
+        if retained == 0 { return false }
+    }
+    for i in 0..8 {
+        put(p + PARAMS + 8 * i, bits[i])
+        put(p + RECALLED + 8 * i, bits[i])
+    }
+    put(p + PRESET, selected)
+    let old = Native.swap(p + USER_NAME, retained, 4)
     if old != 0 { CF.release(old) }
     put(p + RECALL, get(p + IN) + 1)
     true

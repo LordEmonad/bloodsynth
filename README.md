@@ -1,101 +1,97 @@
 # Bloodsynth
 
-**0.1.0 · Mac preview · Apple silicon · macOS 15+**
+**Sound design, Foley and scoring for Apple silicon Macs** · 0.12.0 · Build 29 · Pre-alpha · macOS 15+
 
-Strike a resonant plate, shape a recording, or turn a sound-design brief into an editable scene. Bloodsynth works offline. The standalone app and the AU, VST3 and CLAP instruments are written in Blood.
+> Rain on a copper roof while a dog barks twice behind a closed door. Total duration 8 seconds.
+
+Bloodsynth turns a brief into sound you can edit. Ask Director to move the second bark half a second later. Play both takes, solo the rain, then open the individual layers and see exactly what moved. The local workflow runs offline without an account.
+
+[First sound](docs/Welcome-0120.md) · [Four listening examples](docs/Showcase.md) · [Build Core](#build-the-mac-app) · [Ten-minute test](docs/Alpha.md) · [What changed](CHANGELOG.md)
+
+![Bloodsynth Core opens with a text field and eight editable examples](docs/screens/Welcome.png)
+
+## Try a first scene
+
+1. [Build Core](#build-the-mac-app) or open your test build. Start at a comfortable volume. Choose **Behind the door**.
+2. Click **Create sound**. When the waveform appears, press **Space**. Listen for the second bark.
+3. Press **Y** outside the text field to load the suggested edit. Read it and press **Return**. Compare **1** and **2**.
+4. Choose **Use take** to work in Cues. Save layers for another session or export a stereo WAV.
+
+In the [Core example](docs/Showcase.md) the second bark moves from 0.724 to 1.224 seconds. The first bark and both rain layers stay put. Different recording editions can produce different results.
+
+## Explore the studio
+
+| Want to… | Start here |
+| --- | --- |
+| Direct a scene and fix an uncertain detail | [Original plan](docs/Understanding-0120.md) · [Scene editing](docs/Scene-0110.md) · [Project Director](docs/Director-project.md) |
+| Perform a sound or design an instrument | [Gestures](WORKFLOWS.md#first-minute-with-the-instrument) · [Forge](docs/Forge.md) · [Voices](docs/Voices.md) |
+| Time a contact to picture and shape the mix | [Cues](docs/Cinema.md) · [Timeline](docs/Timeline.md) · [Score and stems](docs/Score.md) · [Mix](docs/Mix.md) |
+| Use Bloodsynth in another tool | [Bloodshot](docs/Shared-audio.md) · [MIDI and plug-ins](docs/Integration.md) · [Delivery](docs/Delivery.md) |
+
+[Full workflow guide](WORKFLOWS.md) · [First session](docs/Start.md) · [Command-line render](#render-without-a-window) · [Code map](#code-map) · [Contributing](CONTRIBUTING.md)
+
+![Project Director reviewing the Pressure Glass example](docs/screens/Director.png)
+
+## Testing this build
+
+The standalone Mac app is the focus of this pre-alpha. The app, engine, tests and tools are written in Blood. **Core** builds from this checkout. **Essential** and **Full** use separate recording banks. Read [Recording editions](docs/Edition-0120.md) before moving work between them. Connected models are optional and require separate setup.
 
 > [!IMPORTANT]
-> **Early development.** Expect bugs and changes between releases. Work on copies of important projects and keep backups. Test your setup before relying on Bloodsynth for a live show or a deadline.
->
-> Ableton Live, FL Studio, physical MIDI controllers and long sessions still need hands-on testing. See [what we’ve tested](docs/Preview-0100.md) and [how to report a bug](CONTRIBUTING.md#report-a-bug).
+> Use copies of important projects. This build has local signing only. AU, VST3 and CLAP are experimental. DAW recall, physical MIDI latency, independent listening and long sessions still need hands-on testing.
 
-[First session](docs/Start.md) · [Build from source](#build-the-mac-app) · [What changed](CHANGELOG.md) · [Test results](docs/Preview-0100.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Build 29 evidence](docs/Build-29.md) · [Report a bug](CONTRIBUTING.md#report-a-bug) · [License and recording notices](docs/Distribution-0120.md)
 
-![Forge editing the scan curve of Moonlit Glass Pulse](docs/screens/Forge.png)
+<details>
+<summary>Engine capabilities and tested limits</summary>
 
-## Make a sound
 
-Open **Bloodsynth.app**. It starts muted, with history and MIDI input off. Set a comfortable listening level before you press Play. Preview uses your default output even when the instrument is muted. The app never requests microphone access.
+| Area | Mac alpha candidate · 0.12.0 |
+| --- | --- |
+| [Local Director](docs/Scene-0110.md) | Long-scene pilot up to 48 actions and 300 seconds in one request of up to 3,000 UTF-8 bytes. Five families cover impacts, footsteps, machines, weather and creatures. |
+| [Library](docs/Edition-0120.md) | Core has 2,781 models. Essential adds 238 recordings and 548 cuts. The private Full build has 43,632 entries including 12,587 recordings and 28,264 cuts. Director also exposes 82 built-in sounds. |
+| [Timeline](docs/Timeline.md) | 48 kHz sample clock, up to 2 hours per sheet and 512 layers totaling up to 24 hours of clips. Each layer supports four inserts, gain and pan automation and up to 16 overlapping spectral masks. |
+| [Synthesis](docs/Voices.md) | 24 stereo voices, two oscillators and four modulation operators per voice. Subtractive, wavetable, additive and FM/PM modes. [Forge](docs/Forge.md) has 1,000 factory patches. |
+| [Project Director](docs/Director-operations.md) | 141 operations and 12 signals. A 64 KiB plan can contain up to 96 steps including up to 16 expensive renders or transfers. Locks and selection can restrict the available operations. |
+| Integration | AUv2, VST3 and CLAP instruments, MIDI and MPE, a shared [Bloodshot engine](docs/Shared-audio.md), stereo float32 WAV, PCM24, stems, 5.1 and first-order AmbiX. |
 
-- **Play** · Click **Enable sound** and strike the surface, then drag across it. Press **D** to damp it. **H** starts a guided exercise.
-- **Explore** · **⌘7** opens [Forge](docs/Forge.md). Search 1,000 patches, draw a wave or modulation curve and drag the WAV button onto a track. **⌘8** opens [Sound DNA](docs/DNA.md). **⌘9** opens [Finish](docs/Projects.md#finish).
-- **Loop** · Press **⌘2**, then **L** and **Space**. Change the Rack instrument while the loop runs. Drag WAV or MIDI to a track. **Back** returns to the previous workspace.
-- **Save** · **⇧⌘S** saves the studio project. **⌘S** on the main instrument saves a gesture. **Studio → Bounce project** exports the available stems, MIDI, game and film assets.
+The [farm and spacecraft test](docs/Build-27.md#farm-and-spacecraft-test) produced 120 seconds of audio with 166 editable layers in about six seconds on one M3 Pro run. The report includes the exact prompt and listening notes.
 
-Open **Examples / Glasshouse.bloodstudio** with **⇧⌘O** in the developer package. In a source checkout, run the following after building.
-
-```sh
-target/bloodsynth project example target/Glasshouse.bloodstudio
-target/bloodsynth director project run target/Glasshouse.bloodstudio target/PressureGlass \
-  --plan fixtures/Director/PressureGlass.json --bounce
-```
-
-The new folder contains the original focus in `Before.wav`, an editable project and a preview under `1/`, and the available exports under `1/Prints/`. Choose a fresh destination for each run. Try [Freight Lift](fixtures/Director/FreightLift.json) or [Night Wing](fixtures/Director/NightWing.json) next.
-
-## Direct a project
-
-![Project Director reviewing Pressure Glass and its 40 proposed edits](docs/screens/Director.png)
-
-Press **⌘0** to open [Project Director](docs/Director-project.md). Choose **Open plan** for an offline recipe, or try “Forge glass pulse with cassette finish” with **Variations** enabled. Press **1** and **2** to compare the input and proposal. Turn on **From proposal** to build on a result. **Save plan** keeps the whole selected chain. **Use edits** accepts it as a single session change. **⌥⌘Z** undoes it on the instrument.
-
-The [78 operations](docs/Director-operations.md) cover gestures, recordings, synthesis, Rack, expressive MIDI, spatial paths, arrangement, mixing and finishing. Use **⌘5** for [layer-by-layer direction](docs/Director.md), solo, locks and reference matching. **⌘K** opens the [Studio menu](docs/Studio.md).
-
-### Optional models
-
-Local briefs use a [limited English vocabulary](docs/Director-language.md). For open-ended requests, choose **AI models** in either Director editor. [ChatGPT, Claude and Fortytwo](docs/Director-providers.md) use external account tools and receive text, controls and measurements. The separate [audio endpoint](docs/Director-model.md) also receives up to six seconds of the selected signal. Sharing recent project directions is optional and starts off. Each connected request requires an explicit send.
-
-### DAWs, games and film
-
-The [AU](docs/AU.md), [VST3](docs/VST3.md) and [CLAP](docs/CLAP.md) instruments share the 24-voice synth. The standalone editor handles projects and Director. See [recording, MIDI Clock and drag-and-drop](docs/Integration.md). In Cues, press **3** to edit spatial paths, **G** for [game assets, 5.1 and AmbiX](docs/Game.md) or **B** for a layered Bloodshot project.
-
-See the [dependency inventory](docs/release.md#license-inventory-and-operating-system-boundary) and [architecture](docs/Architecture.md).
-
-## Cinema tools
-
-Press **P**, then **7**, **8** or **9** for Core, Foley and Studio. Open [Cues](docs/Cinema.md) with Command-1 to build an effect around a contact. Use Command-2 for the [instrument Rack](docs/Score.md), Command-3 for the [three-bus mixer](docs/Mix.md), and Command-4 for [analysis](docs/Analysis.md). The native app and the `foley`, `score`, `mix` and `analyze` commands run independently of Bloodshot.
-
-## Shape and Arrange
-
-Press **P** on the main instrument or in Source. Choose a model with brackets. Try **4**, **5** or **6** to load a preset, then pin B and try Vary. **/** opens the keyboard guide. Press **1**, **2** and **3** to hear both versions and the difference. **N** opens Arrange. Use **G** there to load a guide, **M** to place the contact, **A** to add an offscreen sound and **E** to print the shot. Playback and live keys use the default output when explicitly requested.
-
-[Cinema checks and Airlock example](docs/Cinema-checks.md) · [Studio walkthrough and shortcuts](docs/Studio.md) · [Timing, sound and G5 checks](docs/G5.md) · [Synth voices](docs/Voices.md) · [G3 evidence](docs/G3.md) · [Sound models](resonance/WORLD.md) · [Signal graphs](engine/G3.md) · [Picture and delivery](docs/Delivery.md) · [Teaching projects](docs/Lessons.md) · [Listening and workflow review](docs/Review.md)
-
-```sh
-target/bloodsynth lessons target/Lessons
-target/bloodsynth lessons verify target/Lessons
-target/bloodsynth print fixtures/crossing.json Bloom target/Source.wav
-target/bloodsynth shape presets
-target/bloodsynth shape preset 16 2 > target/Creature.json
-target/bloodsynth shape render target/Creature.json target/Source.wav target/Creature.wav
-target/bloodsynth shape plan target/Creature.json > target/Graph.json
-target/bloodsynth graph check target/Graph.json
-```
-
-## Catch a sound
-
-1. Press **K** and choose **Enable sound + arm**. If sound is already on, choose **Arm history**. Only the last 60 seconds of the instrument are held in memory.
-2. Play. Try a strike, a slow scrape and a second strike after a pause. Press **K** again. Drag the handles to refine the suggested phrase, or use Undo or Select all. **Esc** returns to the plate while the reservation stays pending.
-3. Press **Return** to save the selected stereo Print and available replay data under `~/Music/Bloodsynth`. Use **K**, then **L** to browse saved takes. Click Verify to check a new render against the saved audio. Use Open in Source to edit the surviving Print.
-4. In **Source**, try **Grains** or solo **Transient**, **Partials** and **Residual**. Press **K** there to save the edited result. A linked take stores the original local file path, a content digest and the applied settings, including the grain seed. A moved or changed original leaves the Print playable.
-
-[Keep and replay](docs/G2.md) · [Sampler and decomposition](resonance/README.md) · [Project recovery](session/README.md) · [Player and listener protocol](docs/players.md)
-
-## First minute
-
-- Click **Enable sound** when ready. Press **H** for a guided strike, slide and damp exercise. Click, drag, then press **D**. Try **Shift-Space** for a firm strike or use **V** to opt into one-finger trackpad input.
-- Choose **1** Bloom, **2** Orbit or **3** Fold. **Return** plays the example. Press **M** to move the stereo pickup or adjust grip, support and roughness. The settings work during playback.
-- **R** starts or stops recording. **Command-L** names a take. **Command-S** saves an editable `.bloodtake`. **Command-O** opens one. A gesture keeps its pressure and motion independently of the instrument.
-- **Command-E** prints 48 kHz stereo float32 with the full modeled tail. **Shift-Command-E** selects PCM24. Both work with live output closed.
-- **I** opens Source. Import a stereo WAV, drag the linked selection, nudge either edge by one frame, reverse, pan, bypass or undo. **B** on the main instrument opens a blind comparison. In Material with a changed fit, compare that fit to the original.
-- **Play in Source or Compare requests sound on the default output even with the main instrument muted.** Escape stops the preview and returns to the plate.
-
-[Studio controls](studio/README.md) · [Source and timing](session/README.md) · [Release audit](docs/release.md) · [Roadmap](docs/roadmap.csv)
+</details>
 
 ## Build the Mac app
 
+Begin in a fresh copy of the source. Core needs no field recordings. The preparation step builds a local availability table and empty recording slots. Run it once per checkout. To build with supplied recordings follow [recording editions](docs/Edition-0120.md). Native tests on the full archive can use tens of gigabytes of cache.
+
 Use Apple silicon, Xcode Command Line Tools and [Blood 0.0.23](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af). The workspace pins the compiler. The verified build reports compiler `#d1b78d0b` and standard store `#ce5d0f30`. All build dependencies are in the workspace or the pinned toolchain. Named AI providers use external OpenCode v2 at runtime. Claude also requires Claude Code. Neither tool is bundled. With the matching compiler and store installed, run from the repository root in a new terminal.
 
+<details>
+<summary>Install the pinned Apple silicon compiler in a fresh checkout</summary>
+
+This uses the same compiler archive and SHA-256 as the [Mac workflow](.github/workflows/mac-core.yml). Skip it if Blood and its matching standard store are already installed.
+
 ```sh
+(
+  set -eu
+  mkdir -p .toolchain
+  mkdir .toolchain/bin
+  archive=.toolchain/blood-0.0.23-macos-arm64.tar.gz
+  curl --fail --show-error --location --retry 3 --proto '=https' --tlsv1.2 \
+    https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz \
+    --output "$archive"
+  printf '%s  %s\n' f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 "$archive" | shasum -a 256 -c -
+  tar -xzf "$archive" -C .toolchain/bin
+  chmod +x .toolchain/bin/blood
+  test -s .toolchain/bin/std-store/sysroot.k2
+  .toolchain/bin/blood --version
+)
+```
+
+</details>
+
+Build and smoke-test Core from the repository root. This keeps the development app under `target/.builds.noindex`. If you already have a Bloodsynth session open, leave it running and skip the final `open` command.
+
+```sh
+set -e
 if [ -x "$PWD/.toolchain/bin/blood" ]; then
   export PATH="$PWD/.toolchain/bin:$PATH"
 fi
@@ -103,11 +99,25 @@ export BLOOD_CACHE_DIR="$HOME/Library/Caches/Bloodsynth/blood-0.0.23"
 export BLOOD_OFFLINE=1
 mkdir -p -m 700 "$BLOOD_CACHE_DIR"
 mkdir -p target
+if [ ! -e target/Bloodsynth.app ] && [ ! -L target/Bloodsynth.app ]; then
+  mkdir -p target/.builds.noindex/Development/Bloodsynth.app
+  ln -s .builds.noindex/Development/Bloodsynth.app target/Bloodsynth.app
+fi
+realpath target/Bloodsynth.app
+case "$(realpath target/Bloodsynth.app)" in
+  "$PWD"/target/*.noindex/*) ;;
+  *) echo 'Use a private development bundle under target in a .noindex folder.' >&2; exit 1 ;;
+esac
 blood --version
+if [ ! -d sound/records12 ]; then blood run --release tools/pack12.blood -- prepare; fi
 blood build bloodsynth.main --release -o target/bloodsynth
 blood build bundle.main --release -o target/bundle
 target/bundle
+codesign --force --sign - target/Bloodsynth.app
+codesign --verify --strict target/Bloodsynth.app
 target/bloodsynth --version
+target/bloodsynth sound edition
+target/Bloodsynth.app/Contents/MacOS/Bloodsynth --smoke
 open target/Bloodsynth.app
 ```
 
@@ -115,9 +125,19 @@ The local developer bundle has no distribution signing or notarization. The igno
 
 ## Verify the build
 
+Run these checks on any edition. The [Mac Core workflow](.github/workflows/mac-core.yml) also prints a gesture, reproduces the two Director takes and audits the packaged app. It has no recording packs or account credentials.
+
 ```sh
 blood check
 blood lint
+blood test sound --engine native --release -k Edition12 -k 'Gesture keys expose' -k 'Gesture engine runs'
+blood test studio --engine native --release -k Edition12 -k Feedback12 -k 'Welcome ' -k 'Guide follows' -k Coverage12
+target/bloodsynth director new "A glass pane shatters in three seconds" target/FirstGlass --seed 41 --passes 6
+```
+
+The remaining qualification checks use the private Full archive and a logged-in desktop. Some regression tests require specific recordings and stored reference outputs. See the [release procedure](docs/release.md).
+
+```sh
 blood test --engine native
 blood test --engine native --release
 target/Bloodsynth.app/Contents/MacOS/Bloodsynth --smoke
@@ -129,6 +149,7 @@ blood build studio.main --release -o target/studio
 blood build audit.main --release -o target/audit
 target/picture
 target/studio --window-check
+target/studio --workspace-check
 target/studio --bench-check > target/trials.json
 cmp fixtures/listening.json target/trials.json
 target/audit target/bloodsynth target/bundle target/studio target/device target/picture target/audit target/Bloodsynth.app/Contents/MacOS/Bloodsynth
@@ -170,6 +191,7 @@ The first request commits revision r18. Retrying it yields identical output and 
 | [app](app) | Studio launch, headless commands and cross-package replay tests |
 | [studio](studio) | AppKit instrument, projects, Forge, Sound DNA, Finish, Shape, Director, Cues, History and Source editing |
 | [resonance](resonance) | Modal percussion, pressure, mounting, linked sampler, grains and spectral separation |
+| [sound](sound/README.md) | Shared Foley and World voices for Bloodsynth and the optional Bloodshot source build |
 | [engine](engine) | Reference stereo driver, bounded queues, emergency silence, clock and impulse oracle |
 | [device](device) | Core Audio discovery, live output, rolling program history, replay, armed duplex API and muted checks |
 | [session](session) | Linked PCM edits, signed time, marked attack placement, immutable revisions and recovery |
@@ -177,7 +199,7 @@ The first request commits revision r18. Retrying it yields identical output and 
 | [picture](picture) | Timed PNG decoding and a native H.264 SDR decode, cancel and restart probe |
 | [audit](audit) and [bundle](bundle) | Package, linker map and direct dependency checks, local app packaging and generated Mac icon |
 
-All Bloodsynth application code, tests and project tools are written in Blood. Blood calls macOS frameworks directly. The system libraries and compiler remain external. The roadmap puts Bloodline integration after standalone 1.0.
+All Bloodsynth application code, tests and project tools are written in Blood. Blood calls macOS frameworks directly. The system libraries and compiler remain external. [Bloodline integration](docs/Roadmap.md#after-standalone-10) stays on the roadmap for after standalone 1.0.
 
 ## License
 

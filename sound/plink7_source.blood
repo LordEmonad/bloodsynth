@@ -1,0 +1,179 @@
+// Plinkfx layer synthesis. Adapted in Blood from Maximilian Feix (MIT, 2026).
+namespace sound
+
+@derive(Copy)
+priv struct Plink7Filter {
+    s1: f64 = 0.0
+    s2: f64 = 0.0
+    hz: f64
+    ratio: f64
+    k: f64
+    mode: u64
+}
+
+priv fn plink7_filter(hz:f64,last:f64,scale:f64,q:f64,mode:u64) -> Plink7Filter {
+    Plink7Filter { hz:hz*scale,ratio:if last > 0.0 { last/hz } else { 1.0 },k:1.0/q,mode:mode }
+}
+
+priv fn plink7_tick(mut f:Plink7Filter,x:f64,u:f64,track:f64) -> f64 {
+    let hz = f.hz*track*(if f.ratio != 1.0 { std.f64.pow(f.ratio,u) } else { 1.0 })
+    let g = std.f64.tan(std.f64.PI*std.num.clamp(hz,10.0,21600.0)/48000.0)
+    let a = 1.0/(1.0+g*(g+f.k))
+    let b = g*a
+    let v = x-f.s2
+    let band = a*f.s1+b*v
+    let low = f.s2+b*f.s1+g*b*v
+    f.s1 = 2.0*band-f.s1
+    f.s2 = 2.0*low-f.s2
+    if f.mode == 0 { low } else if f.mode == 1 { f.k*band } else { x-f.k*band-low }
+}
+
+priv fn plink7_frac(p:f64) -> f64 { p-std.f64.floor(p) }
+
+priv fn plink7_blep(p:f64,dt:f64) -> f64 {
+    if p < dt {
+        let a = p/dt
+        return 2.0*a-a*a-1.0
+    }
+    if p > 1.0-dt {
+        let b = (p-1.0)/dt
+        return b*b+2.0*b+1.0
+    }
+    0.0
+}
+
+priv fn plink7_square(p:f64,dt:f64,duty:f64) -> f64 {
+    let v = if p < duty { 1.0f64 } else { -1.0 }
+    v+plink7_blep(p,dt)-plink7_blep(plink7_frac(p+1.0-duty),dt)
+}
+
+// All oscillators consume the same seeded white noise clock even
+// when only a few moments of the noise are audible.
+priv fn plink7_layer(mut dst: Vec<f32>,l: Plink7Layer,take: Plink7Take) {
+    let a = std.num.max(l.a,0.001)
+    let d = l.d*take.stretch
+    let duration = a+l.h+d
+    let sweep = if l.sweep == 0.0 { duration } else { l.sweep }
+    let start = (l.at*48000.0).round().to_u64()
+    let n = std.num.min((duration*48000.0).round().to_u64(),dst.len()-start)
+    let f0 = l.freq*take.pitch
+    let drive = 1.0+l.drive
+    let correction = 1.0/std.f64.tanh(drive)
+    let exp_end = std.f64.exp(l.shape)
+    let filters = Vec.new<Plink7Filter>()
+    if l.lp > 0.0 { filters.push(plink7_filter(l.lp,l.lp_to,take.filter,l.q,0)) }
+    if l.bp > 0.0 { filters.push(plink7_filter(l.bp,l.bp_to,take.filter,l.q,1)) }
+    if l.hp > 0.0 { filters.push(plink7_filter(l.hp,l.hp_to,take.filter,l.q,2)) }
+    let formants = Vec.new<Plink7Filter>()
+    for hz in l.formant { formants.push(plink7_filter(hz,0.0,take.filter,8.0,1)) }
+    let wave = match l.wave {
+        "triangle" => 1u64
+        "saw" => 2
+        "square" => 3
+        "pluck" => 4
+        "noise" => 5
+        "pink" => 6
+        "brown" => 7
+        "crunch" => 8
+        "modal" => 9
+        "metal" => 10
+        _ => 0
+    }
+    let seed = take.seed
+    let ph = [0.0f64;8]
+    for k in 0..8 { ph[k] = plink7_noise(mut seed) }
+    let metal = [1.0f64,1.483,1.8,2.546,2.63,3.897]
+    let modes = [1.0f64,2.756,5.404,8.933]
+    let count = if l.modes.is_empty() { 4u64 } else { std.num.min(l.modes.len(),8u64) }
+    let delay = Vec.filled<f32>(if wave == 4 { n+1 } else { 0 },0.0)
+    let phase = 0.0f64
+    let mod_phase = 0.0f64
+    let b0 = 0.0f64
+    let b1 = 0.0f64
+    let b2 = 0.0f64
+    let held = 0.0f64
+    for i in 0..n {
+        let t = i.to_f64()/48000.0
+        let f = f0
+        if l.to > 0.0 {
+            let x = std.num.min(1.0,t/sweep)
+            let p = if l.curve != 1.0 { 1.0-std.f64.pow(1.0-x,l.curve) } else { x }
+            f *= std.f64.pow(l.to/l.freq,p)
+        }
+        if !l.arp.is_empty() {
+            let k = (t/l.arp_rate).to_u64()
+            let slot = if l.cycle { k%l.arp.len() } else { std.num.min(k,l.arp.len()-1) }
+            f *= std.f64.pow(2.0,l.arp[slot]/12.0)
+        }
+        if !l.vib.is_empty() { f *= std.f64.pow(2.0,l.vib[1]*std.f64.sin(TAU*l.vib[0]*t)/12.0) }
+        let dt = f/48000.0
+        let p = phase
+        if !l.fm.is_empty() {
+            let tau = if l.fm.len() == 3 && l.fm[2] > 0.0 { l.fm[2] } else { 9.0 }
+            p = plink7_frac(p+l.fm[1]*std.f64.exp(-t/tau)*std.f64.sin(TAU*mod_phase)/TAU)
+            mod_phase = plink7_frac(mod_phase+dt*l.fm[0])
+        }
+        let w = 2.0*plink7_noise(mut seed)-1.0
+        let s = 0.0f64
+        match wave {
+            1 => { s = 1.0-4.0*(plink7_frac(p+0.25)-0.5).abs() }
+            2 => { s = 2.0*p-1.0-plink7_blep(p,dt) }
+            3 => { s = plink7_square(p,dt,l.duty) }
+            4 => {
+                let k = i.to_f64()-48000.0/f
+                s = w
+                if k >= 1.0 {
+                    let j = k.to_u64()
+                    let frac = k-j.to_f64()
+                    s = l.blend*((1.0-frac)*(delay[j].to_f64()+delay[j-1].to_f64())+
+                        frac*(delay[j+1].to_f64()+delay[j].to_f64()))*l.damp
+                }
+                delay[i] = s.to_f32()
+            }
+            5 => { s = w }
+            6 => {
+                b0 = 0.99765*b0+w*0.099046
+                b1 = 0.963*b1+w*0.2965164
+                b2 = 0.57*b2+w*1.0526913
+                s = (b0+b1+b2+w*0.1848)*0.25
+            }
+            7 => { b0 = (b0+0.02*w)/1.02; s = b0*3.5 }
+            8 => { if phase+dt >= 1.0 || i == 0 { held = w }; s = held }
+            9 => {
+                for k in 0..count {
+                    let ratio = if l.modes.is_empty() { modes[k] } else { l.modes[k] }
+                    ph[k] = plink7_frac(ph[k]+dt*ratio)
+                    if dt*ratio < 0.5 {
+                        s += std.f64.sin(TAU*ph[k])*std.f64.exp(-t*ratio*4.0/std.num.max(1.0/48000.0,d))/(k+1).to_f64()
+                    }
+                }
+            }
+            10 => {
+                for k in 0..6 {
+                    let increment = dt*metal[k]
+                    ph[k] = plink7_frac(ph[k]+increment)
+                    if increment < 0.5 { s += plink7_square(ph[k],increment,0.5) }
+                }
+                s /= 6.0
+            }
+            _ => { s = std.f64.sin(TAU*p) }
+        }
+        phase = plink7_frac(phase+dt)
+        let track = if l.kt != 0.0 { std.f64.pow(f/f0,l.kt) } else { 1.0 }
+        let u = i.to_f64()/n.to_f64()
+        for filter in mut filters { s = plink7_tick(mut filter,s,u,track) }
+        if !formants.is_empty() {
+            let v = 0.0f64
+            for filter in mut formants { v += plink7_tick(mut filter,s,u,track) }
+            s = v
+        }
+        if t < a { s *= t/a }
+        else if t >= a+l.h && d > 0.0 {
+            let fraction = std.num.clamp((t-a-l.h)/d,0.0,1.0)
+            if l.shape < 0.0 { s *= (std.f64.exp(l.shape*fraction)-exp_end)/(1.0-exp_end) }
+            else { s *= std.f64.pow(1.0-fraction,l.shape) }
+        }
+        if l.drive != 0.0 { s = std.f64.tanh(s*drive)*correction }
+        dst[start+i] = (dst[start+i].to_f64()+s*l.gain*take.gain).to_f32()
+    }
+}

@@ -1,0 +1,102 @@
+/// A press on one fader changes the residual for every overlapping cue.
+/// Recheck adjacent foregrounds against the exact previous print before
+/// accepting a measured improvement in the target layer.
+namespace studio
+
+priv fn hearing11_neighbors(sheet:FoleySheet,samples:Vec<f32>,target:u64,start:u64,end:u64,original:[f32])->str {
+    for i in 0..sheet.cues.len() {
+        let c=sheet.cues[i]
+        if i==target || !hearing11_lead(i,c.id,false) {continue}
+        let tick=judge9_origin(c,sheet)
+        if tick<0 || c.length>STORY10_WINDOW {return "Cannot compare neighbor"}
+        let at=tick.to_u64()
+        let stop=at+c.length
+        if at>=end || stop<=start {continue}
+        if stop>sheet.frames {return "Incomplete neighbor"}
+        let solo=sound.layer(spot_cue(c),[]) ?? return "Cannot replay neighbor"
+        let gain=audio.db_to_lin(c.gain_db.to_f32())
+        let b=hearing11_measure(samples.view_of()[(2*at)..(2*stop)],solo.samples.view_of(),gain,at)
+        if !hearing11_masked(b) {continue}
+        let before=samples.slice(at*2,stop*2)
+        for j in std.num.max(start,at)..std.num.min(end,stop) {
+            before[2*(j-at)]=original[2*(j-start)]
+            before[2*(j-at)+1]=original[2*(j-start)+1]
+        }
+        let a=hearing11_measure(before.view_of(),solo.samples.view_of(),gain,at)
+        if !hearing11_masked(a) || b.margin<a.margin-0.8 {return "Would cover ${c.id}"}
+    }
+    ""
+}
+
+// Reduce a short supporting layer only if it overlaps the foreground's
+// strongest interval. Never duck another actor, a persistent bed, a
+// picture mark or an entire long section to free one brief contact.
+priv fn hearing11_competitor(sheet:FoleySheet,e:SceneEvent,at:u64)->Option<u64> {
+    let high=0.000001
+    let choice=Option<u64>.None
+    for id in e.cues {
+        let i=hearing11_index(sheet,id) ?? continue
+        if hearing11_lead(i,id,false) || !judge9_timed(id) {continue}
+        let c=sheet.cues[i]
+        let t=judge9_origin(c,sheet)
+        if t<0 || c.length>96000 || c.gain_db< -48.0 {continue}
+        let start=t.to_u64()
+        if start>=at+1440 || start+c.length<=at {continue}
+        let solo=sound.layer(spot_cue(c),[]) ?? continue
+        let gain=audio.db_to_lin(c.gain_db.to_f32())
+        let power=0.0
+        for j in std.num.max(at,start)..std.num.min(start+c.length,at+1440) {
+            let a=(solo.samples[2*(j-start)]*gain).to_f64()
+            let b=(solo.samples[2*(j-start)+1]*gain).to_f64()
+            power+=a*a+b*b
+        }
+        if power>high {choice=.Some(i);high=power}
+    }
+    choice
+}
+
+priv fn hearing11_trial(sheet:FoleySheet,mut samples:Vec<f32>,target:u64,index:u64,step:f64,
+    base:EarReport,ceiling:f64)->Option<(EarTrial,EarReport)> {
+    let c=sheet.cues[index]
+    let lead=sheet.cues[target]
+    let tick=judge9_origin(c,sheet)
+    let pos=judge9_origin(lead,sheet)
+    if tick<0 || pos<0 || c.length>STORY10_WINDOW || lead.length>STORY10_WINDOW {return .None}
+    let start=tick.to_u64()
+    let end=start+c.length
+    let at=pos.to_u64()
+    let stop=at+lead.length
+    if end>sheet.frames || stop>sheet.frames {return .None}
+    let next=sheet.clone()
+    next.cues[index].gain_db+=step
+    if !spot_valid(next) {return .None}
+    let solo=sound.layer(spot_cue(lead),[]) ?? return .None
+    let original=samples.slice(start*2,end*2)
+    let candidate=hearing11_region(next,start,end) ?? return .None
+    let a=hearing11_measure(samples.view_of()[(2*at)..(2*stop)],solo.samples.view_of(),audio.db_to_lin(lead.gain_db.to_f32()),at)
+    for j in 0..candidate.len() {samples[start*2+j]=candidate[j]}
+    let gain=audio.db_to_lin(next.cues[target].gain_db.to_f32())
+    let b=hearing11_measure(samples.view_of()[(2*at)..(2*stop)],solo.samples.view_of(),gain,at)
+    // Band margins compare ratios, so a louder overall audition cannot
+    // make this score better. A local reject is never played or retained.
+    let reason=if !hearing11_masked(a) {"Masking not confirmed on replay"}
+        else if b.margin<a.margin+0.95 || b.hidden>a.hidden+0.03 {"No clear local improvement"}
+        else if hearing11_masked(b) {"Still masked after the change"}
+        else {hearing11_neighbors(next,samples,target,start,end,original.view_of())}
+    let report=base.clone()
+    let result="Local test"
+    if reason.is_empty() {
+        if ear_measure(samples.view_of()) is .Some(check) {
+            reason=hearing11_gate(base,check,ceiling)
+            report=check.clone()
+            result="Full test"
+        } else {reason="Could not remeasure"}
+    }
+    if !reason.is_empty() {
+        for j in 0..original.len() {samples[start*2+j]=original[j]}
+    }
+    let action="${a.at/48} ms · $result · Unmask ${lead.id} · ${c.id} ${short_number(step)} dB · margin ${short_number(a.margin)} → ${short_number(b.margin)} dB"
+    let t=EarTrial {action:move action,accepted:reason.is_empty(),reason:move reason,
+        score:std.num.max(0.0,-b.margin),lufs:report.lufs,true_peak:report.true_peak}
+    .Some((move t,move report))
+}

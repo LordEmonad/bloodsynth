@@ -1,0 +1,199 @@
+/// Level history and translation on the complete print. The 5 ms history
+/// is private and bounded. Only coarse normalized measurements leave it.
+namespace studio
+
+@derive(Copy)
+priv struct ListeningBlock {
+    energy: f64 = 0.0
+    left: f64 = 0.0
+    peak: f64 = 0.0
+    frame: u64 = 0
+}
+
+priv fn listening_loss(power: f64) -> f64 {
+    if power <= 1.0e-12 { return 120.0 }
+    if power >= 1.0 { return 0.0 }
+    -10.0*std.f64.log10(power)
+}
+
+priv fn listening_boundary(samples: [f32],block: u64,threshold: f64,back: bool) -> u64 {
+    let first = block*LISTENING_HOP
+    let end = std.num.min(first+LISTENING_HOP,samples.len/2)
+    for j in 0..(end-first) {
+        let i = if back { end-1-j } else { first+j }
+        let x = std.num.max(samples[2*i].abs(),samples[2*i+1].abs())
+        if x.to_f64() >= threshold { return if back { i+1 } else { i } }
+    }
+    first
+}
+
+// Positive energy changes, mean-centred and normalized over full history.
+// Restrict lag to 100 ms..2 seconds and at least three available cycles.
+// A single onset followed by quiet is never evidence of a repeated loop.
+priv fn listening_repeat(mut p: ListeningPrint,blocks: Vec<ListeningBlock>,first: u64,last: u64) {
+    if p.transients < 3 || last-first < 60 { return }
+    let count = (last-first+2)/2
+    let rise = Vec.with_capacity<f64>(count)
+    let sum = 0.0
+    let previous = 0.0f64
+    for j in 0..count {
+        let i = first+2*j
+        let e = blocks[i].energy+(if i < last { blocks[i+1].energy } else { 0.0 })
+        let v = std.f64.sqrt(e)
+        let slope = std.num.max(0.0,v-previous)
+        rise.push(slope)
+        sum += slope
+        previous = v
+    }
+    let mean = sum/count.to_f64()
+    let variance = 0.0
+    for v in mut rise {
+        v -= mean
+        variance += v*v
+    }
+    if variance <= 0.0 { return }
+    let maximum = std.num.min(200u64,p.frames/1440)
+    for lag in 10..=maximum {
+        if lag*3 > count+1 { break }
+        let cross = 0.0
+        for j in lag..count { cross += rise[j]*rise[j-lag] }
+        let score = ear_unit(cross/variance)
+        if score > 0.15 && score > p.repetition {
+            p.repetition = score
+            p.period_frames = lag*480
+        }
+    }
+}
+
+// Bin power relative to the actual onset, not the containing 5 ms block.
+// Only rescan PCM where a boundary intersects a block. A very short hit
+// should keep its shape if the editor adds a few samples of preroll.
+priv fn listening_envelope(mut p: ListeningPrint,samples: [f32],blocks: Vec<ListeningBlock>,first: u64,last: u64) {
+    let span = p.end_frame-p.onset_frame
+    let total = 0.0f64
+    for i in first..=last {
+        let begin = std.num.max(i*LISTENING_HOP,p.onset_frame)
+        let stop = std.num.min((i+1)*LISTENING_HOP,p.end_frame)
+        let slot = (begin-p.onset_frame)*16/span
+        if stop-begin == LISTENING_HOP && (stop-1-p.onset_frame)*16/span == slot {
+            p.envelope[slot] += blocks[i].energy
+            total += blocks[i].energy
+        } else {
+            for j in begin..stop {
+                let l = samples[j*2].to_f64()
+                let r = samples[j*2+1].to_f64()
+                let energy = l*l+r*r
+                p.envelope[(j-p.onset_frame)*16/span] += energy
+                total += energy
+            }
+        }
+    }
+    for v in mut p.envelope { v = ear_unit(v/total) }
+}
+
+priv fn listening_time(mut p: ListeningPrint,blocks: Vec<ListeningBlock>,first: u64,last: u64,total: f64) {
+    let peak = p.peak_frame/LISTENING_HOP
+    let strongest = 0.0f64
+    let post = 0.0f64
+    let late = 0.0f64
+    let attack = 0.0f64
+    let active = 0.0f64
+    let spread = 0.0f64
+    let modulation = 0.0f64
+    let previous = std.f64.sqrt(blocks[first].energy)
+    for i in first..=last {
+        let b = blocks[i]
+        active += b.energy
+        strongest = std.num.max(strongest,b.energy)
+        if i >= peak { post += b.energy }
+        if i >= peak+15 { late += b.energy }
+        if i+1 >= peak && i < peak+2 { attack += b.energy }
+        if b.energy > 0.0 {
+            let pan = 1.0-2.0*b.left/b.energy
+            spread += b.energy*(pan-p.balance)*(pan-p.balance)
+        }
+        let level = std.f64.sqrt(b.energy)
+        modulation += (level-previous)*(level-previous)
+        previous = level
+    }
+    p.movement = ear_unit(std.f64.sqrt(spread/total))
+    p.roughness = ear_unit(std.f64.sqrt(modulation/active))
+    p.punch = ear_unit(attack/active)
+    p.tail = ear_unit(late/post)
+    p.attack_ms = (p.peak_frame-p.onset_frame).to_f64()/48.0
+    let end = p.peak_frame
+    let remaining = 0.0f64
+    for j in 0..=(last-peak) {
+        let i = last-j
+        remaining += blocks[i].energy
+        if remaining >= 0.05*post {
+            end = std.num.min(p.end_frame,(i+1)*LISTENING_HOP)
+            break
+        }
+    }
+    p.decay_ms = (end-p.peak_frame).to_f64()/48.0
+    let prior = 0.0f64
+    let allow = first
+    for i in first..=last {
+        let b = blocks[i]
+        if i >= allow && b.energy >= strongest*0.0025 && b.energy > 3.5*prior {
+            p.transients += 1
+            if p.attacks.len() < 64 { p.attacks.push(b.frame) }
+            allow = i+9
+        }
+        prior = std.num.max(b.energy,prior*0.80)
+    }
+    listening_repeat(mut p,blocks,first,last)
+}
+
+/// Analyze finite interleaved stereo. Accept exactly 1..6,000,000 frames,
+/// the same range and sample ceiling used by the Director loudness meter.
+pub fn listening_print(samples: [f32]) -> Option<ListeningPrint> {
+    if samples.len == 0 || samples.len%2 != 0 || samples.len > 2*LISTENING_FRAMES { return .None }
+    let n = samples.len/2
+    let blocks = Vec.with_capacity<ListeningBlock>((n+LISTENING_HOP-1)/LISTENING_HOP)
+    let p = ListeningPrint { frames:n,bands:Vec.filled<f64>(8,0.0),envelope:Vec.filled<f64>(16,0.0) }
+    let left = 0.0f64
+    let right = 0.0f64
+    let cross = 0.0f64
+    let peak = 0.0f64
+    let first = 0u64
+    while first < n {
+        let b = ListeningBlock {}
+        let side = 0.0
+        let end = std.num.min(first+LISTENING_HOP,n)
+        for i in first..end {
+            let l = samples[2*i].to_f64()
+            let r = samples[2*i+1].to_f64()
+            if !l.is_finite() || !r.is_finite() || l.abs() > 65536.0 || r.abs() > 65536.0 { return .None }
+            b.left += l*l
+            side += r*r
+            cross += l*r
+            let v = std.num.max(l.abs(),r.abs())
+            if v > b.peak { b.peak = v; b.frame = i }
+        }
+        b.energy = b.left+side
+        left += b.left
+        right += side
+        if b.peak > peak { peak = b.peak; p.peak_frame = b.frame }
+        blocks.push(b)
+        first = end
+    }
+    if peak == 0.0 { p.silent = true; return .Some(move p) }
+    let total = left+right
+    p.balance = std.num.clamp((right-left)/total,-1.0,1.0)
+    p.width = std.f64.sqrt(ear_unit((std.f64.sqrt(left*right)-cross)/total))
+    p.mono_loss_db = listening_loss(0.5+cross/total)
+    let threshold = peak*0.001
+    let begin = 0u64
+    let last = blocks.len()-1
+    while blocks[begin].peak < threshold { begin += 1 }
+    while blocks[last].peak < threshold { last -= 1 }
+    p.onset_frame = listening_boundary(samples,begin,threshold,false)
+    p.end_frame = listening_boundary(samples,last,threshold,true)
+    listening_envelope(mut p,samples,blocks,begin,last)
+    listening_time(mut p,blocks,begin,last,total)
+    listening_spectrum(mut p,samples,blocks,begin,last,peak)
+    if !listening_valid(p) { return .None }
+    .Some(move p)
+}

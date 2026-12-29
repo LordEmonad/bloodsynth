@@ -1,0 +1,55 @@
+/// Work entirely in the private proposal. Only named project signals or
+/// layers can become targets. No paths, recordings or fitted keys in notes.
+namespace studio
+
+priv fn match8_target(doc:LoadedStudio,d:CueDesk,index:u64,s:PilotStep)->Option<Vec<f32>> needs {std.sys.Fs} {
+    if s.input!="layer" {
+        if !s.name.is_empty() || s.input.is_empty() {return .None}
+        return pilot_scene_clip(doc,s,sound.MAX_LENGTH)
+    }
+    if s.name.is_empty() || !s.values.is_empty() {return .None}
+    let id=pilot_scene_index(d.sheet,PilotStep {op:"cue.select",text:s.name.clone()}) ?? return .None
+    if id==index {return .None}
+    let v=d.sheet.cues[id]
+    let start=(spot_first(v) ?? return .None)-d.sheet.start
+    if start<0 || start.to_u64()+v.length>d.sheet.frames || v.length>sound.MAX_LENGTH {return .None}
+    let pages=TimelinePages {}
+    timeline_segment(d,start.to_u64(),v.length,.Some(id),mut pages)
+}
+
+priv fn match8_value(x:f64)->str { "${(x*100000.0).round()/100000.0}" }
+
+priv fn match8_step(mut doc:LoadedStudio,s:PilotStep,mut log:Vec<str>)->bool needs {std.sys.Fs} {
+    if s.op!="cue.match" || !pilot_scene_integer(s.value,0.0,24.0) || s.setup.is_some() {return false}
+    let .Some(active)=doc.work.desks.session_cues else {return false}
+    let index=pilot_scene_index(active.sheet,s) ?? return false
+    let v=active.sheet.cues[index]
+    if !v.body.is_empty() || !v.edge.is_empty() || v.length>sound.MAX_LENGTH {return false}
+    if doc.work.desks.direction is .Some(room) && room.locks.contains(v.id) {return false}
+    let target=match8_target(doc,active,index,s) ?? return false
+    let r=sound.match8_refine(target.view_of(),spot_cue(v),s.value.to_u64()) ?? return false
+    if r.accepted>0 {
+        // Keep the editor's ID and rational clock, including non-sample
+        // picture scales, and preserve every timeline strip and spatial path.
+        let d=active.clone()
+        let changed=v.clone()
+        changed.color=r.cue.color
+        changed.force=r.cue.force
+        changed.gain_db=r.cue.gain_db
+        changed.pitch=r.cue.pitch
+        changed.scale=r.cue.scale
+        changed.roughness=r.cue.roughness
+        changed.wetness=r.cue.wetness
+        changed.obstruction=r.cue.obstruction
+        changed.room=r.cue.room
+        d.sheet.cues[index]=move changed
+        if !timeline_valid(d.sheet,d.timeline) || (try game_layout(d.sheet,d.layout)).is_err() {return false}
+        doc.work.desks.session_cues=.Some(move d)
+    }
+    let a=r.before
+    let b=r.after
+    log.push("Layer $index · ${r.note} · kept ${r.accepted}/${r.attempts} · ${r.vetoes} vetoed")
+    log.push("Pre-FX error ${match8_value(a.error)} → ${match8_value(b.error)} · shape ${match8_value(a.shape)} → ${match8_value(b.shape)} · validation ${match8_value(a.validation)} → ${match8_value(b.validation)}")
+    log.push("Relative level ${short_number(a.level_db)} → ${short_number(b.level_db)} dB · ${b.note}")
+    true
+}

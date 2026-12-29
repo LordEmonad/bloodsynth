@@ -1,0 +1,80 @@
+namespace studio
+
+test "Rack edit history treats one drag as one revision, preserves preview and forgets abandoned redo" {
+    assert rackdesk_shortcut(6, 0x100000, 0, false) == 90
+    assert rackdesk_shortcut(6, 0x120000, 0, false) == 91
+    assert rackdesk_shortcut(6, 0x100000, 52, false) == 0
+    assert rackdesk_shortcut(6, 0x100000, 0, true) == 0
+    assert rackdesk_shortcut(6, 0x180000, 0, false) == 0
+    let d = rackdesk_model()
+    let initial_wav = d.wav.clone()
+    let edits = RackEdits { key: std.json.encode(project_rack(d)) }
+    d.held = 50
+    d.playing = true
+    for x in [0.0f64, 0.5, 0.8] {
+        rackdesk_begin(mut edits, d)
+        rackdesk_change(mut d, 0, x)
+        rackdesk_commit(mut edits, d)
+    }
+    assert edits.undo.is_empty() && !rackdesk_history(mut d, mut edits, false)
+    d.held = 0
+    rackdesk_render(mut d)
+    rackdesk_commit(mut edits, d)
+    let altered = d.wav.clone()
+    assert edits.undo.len() == 1 && altered != initial_wav
+    rackdesk_begin(mut edits, d)
+    d.looped = true
+    rackdesk_commit(mut edits, d)
+    assert rackdesk_history(mut d, mut edits, false) && d.playing && d.replace_pending && !d.looped
+    assert rackdesk_history(mut d, mut edits, false) && d.pitch == 42 && d.wav == initial_wav
+    assert !rackdesk_history(mut d, mut edits, false)
+    assert rackdesk_history(mut d, mut edits, true) && d.wav == altered && d.playing
+    rackdesk_begin(mut edits, d)
+    rackdesk_commit(mut edits, d)
+    assert edits.redo.len() == 1
+    rackdesk_begin(mut edits, d)
+    rackdesk_action(mut d, 63)
+    rackdesk_commit(mut edits, d)
+    assert edits.redo.is_empty() && !rackdesk_history(mut d, mut edits, true)
+    for _ in 0..40 {
+        rackdesk_begin(mut edits, d)
+        d.looped = !d.looped
+        rackdesk_commit(mut edits, d)
+    }
+    assert edits.undo.len() == 32
+}
+
+test "Rack idle recovery preserves imported tracks, scratch, loop and exact offline audio after debounce" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp", "rack-recovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let d = rackdesk_model()
+        let edits = RackEdits { key: std.json.encode(project_rack(d)) }
+        let draft = DeskDraft { root: temp.path().clone(), stem: "Rack", ext: "bloodstudio",
+            key: edits.key.clone(), saved: edits.key.clone() }
+        assert rackdesk_recover(mut draft, mut edits, d, 1.0) && draft.serial == 0
+        rackdesk_begin(mut edits, d)
+        d.score = rackdesk_sketch(d)
+        d.score.tracks[0].pan = 0.71
+        d.looped = true
+        d.playing = true
+        rackdesk_action(mut d, 8)
+        d.held = 51
+        assert rackdesk_recover(mut draft, mut edits, d, 2.0) && draft.serial == 0
+        d.held = 0
+        assert rackdesk_recover(mut draft, mut edits, d, 3.0) && draft.serial == 0
+        assert rackdesk_recover(mut draft, mut edits, d, 3.8) && draft.serial == 0
+        assert rackdesk_recover(mut draft, mut edits, d, 4.0) && draft.serial == 1
+        let .Some(doc) = project_read("${temp.path()}/Rack v1.bloodstudio", "") else { assert false; return }
+        let .Some(restored) = doc.work.desks.rack_state else { assert false; return }
+        assert restored.looped && restored.loaded && !restored.playing && !restored.replace_pending
+        assert restored.wav == d.wav && restored.steps == d.steps
+        assert std.json.encode(project_rack(restored)) == edits.key
+        assert doc.work.desks.session_mix.is_none() && doc.audio.is_none()
+        d.cursor = 99
+        d.hover = 10
+        assert rackdesk_recover(mut draft, mut edits, d, 19.0) && draft.serial == 1
+        assert rackdesk_history(mut d, mut edits, false) && !d.loaded
+        assert rackdesk_history(mut d, mut edits, true) && d.loaded && d.wav == restored.wav
+    }
+}

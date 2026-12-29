@@ -1,0 +1,204 @@
+// Mechanical effects from cportka/8bit-sfx mech.js, MIT, 2026 Chris Portka.
+namespace sound
+
+priv fn chip7_len(seconds:f64) -> u64 { (22050.0*seconds).to_u64() }
+priv fn chip7_span(mut r:u32,a:f64,b:f64) -> u64 { chip7_len(chip7_uniform(mut r,a,b)) }
+
+priv fn chip7_burst(mut r:u32,n:u64,p:u64,rate:f64,g:f64) -> Vec<f64> {
+    let noise = chip7_noise(mut r,p)
+    let y = Vec.filled<f64>(n,0.0)
+    for i in 0..n { y[i] = chip7_next(mut noise)*std.f64.exp(-rate*i.to_f64()/22050.0)*g }
+    move y
+}
+
+priv fn chip7_ring(mut y:Vec<f64>,off:u64,n:u64,f:f64,d:f64,rate:f64,g:f64) {
+    chip7_pad(mut y,off+n)
+    let phase = 0.0f64
+    for i in 0..n {
+        phase += f/22050.0
+        let value = if d == 0.0 { chip7_triangle(phase) } else { chip7_square(phase,d) }
+        y[off+i] += g*value*std.f64.exp(-rate*i.to_f64()/22050.0)
+    }
+}
+
+priv fn chip7_tick(mut r:u32,hz:f64,g:f64,latch:bool) -> Vec<f64> {
+    if latch {
+        let n = chip7_span(mut r,0.008,0.018)
+        let p = 1+chip7_index(mut r,2)
+        let y = chip7_burst(mut r,n,p,250.0,g)
+        chip7_ring(mut y,0,441,hz,0.125,180.0,g*0.6)
+        return move y
+    }
+    let n = chip7_span(mut r,0.004,0.009)
+    let y = chip7_burst(mut r,n,1,400.0,g)
+    chip7_ring(mut y,0,330,hz,0.125,250.0,g*0.7)
+    move y
+}
+
+priv fn chip7_mech(mut r:u32) -> Vec<f64> {
+    let style = chip7_index(mut r,8)
+    let y = Vec.new<f64>()
+    let phase = 0.0f64
+    match style {
+        0 => {
+            let n = chip7_span(mut r,0.45,1.1)
+            let base = chip7_uniform(mut r,250.0,750.0)
+            let drift = chip7_uniform(mut r,-0.4,0.7)
+            let duty = [0.25f64,0.5][chip7_index(mut r,2)]
+            let size = chip7_span(mut r,0.012,0.035)
+            let left = 0u64
+            let f = base
+            let amp = 0.0f64
+            let target = 0.0f64
+            for i in 0..n {
+                let t = i.to_f64()/n.to_f64()
+                if left == 0 {
+                    left = size+chip7_index(mut r,size+1)
+                    f = base*std.f64.pow(2.0,drift*t)*chip7_uniform(mut r,0.82,1.22)
+                    target = if chip7_uniform(mut r,0.0,1.0) < 0.18 { 0.0 } else { chip7_uniform(mut r,0.5,1.0) }
+                }
+                left -= 1
+                amp += (target-amp)*0.01
+                phase += f/22050.0
+                let env = std.num.min(1.0,t*6.0)*std.num.min(1.0,(1.0-t)*4.0)
+                y.push(chip7_square(phase,duty)*amp*env*0.8)
+            }
+        }
+        1 => {
+            let dur = chip7_uniform(mut r,0.18,0.42)
+            let n = chip7_len(dur)
+            let f0 = chip7_uniform(mut r,90.0,160.0)
+            let f1 = chip7_uniform(mut r,30.0,55.0)
+            let rate = chip7_uniform(mut r,9.0,16.0)
+            for i in 0..n {
+                let t = i.to_f64()/22050.0
+                phase += (f0+(f1-f0)*std.num.min(1.0,t/(dur*0.6)))/22050.0
+                y.push(chip7_triangle(phase)*std.f64.exp(-rate*t))
+            }
+            let size = (n.to_f64()*chip7_uniform(mut r,0.3,0.6)).to_u64()
+            let p = 4+chip7_index(mut r,6)
+            let decay = chip7_uniform(mut r,30.0,60.0)
+            let gain = chip7_uniform(mut r,0.5,0.9)
+            chip7_mix(mut y,chip7_burst(mut r,size,p,decay,gain),0,1.0)
+            if chip7_uniform(mut r,0.0,1.0) < 0.5 {
+                let reps = 1+chip7_index(mut r,3)
+                for k in 0..reps {
+                    let off = (n.to_f64()*chip7_uniform(mut r,0.35,0.9)).to_u64()
+                    let hold = 3+chip7_index(mut r,4)
+                    chip7_mix(mut y,chip7_burst(mut r,661,hold,80.0,0.3*std.f64.pow(0.6,k.to_f64())),off,1.0)
+                }
+            }
+        }
+        2 => {
+            let a = chip7_uniform(mut r,1400.0,2600.0)
+            y = chip7_tick(mut r,a,0.9,true)
+            let gap = chip7_span(mut r,0.04,0.12)
+            let b = chip7_uniform(mut r,900.0,1800.0)
+            chip7_mix(mut y,chip7_tick(mut r,b,0.7,true),gap,1.0)
+            let off = gap+chip7_span(mut r,0.05,0.1)
+            let dur = chip7_uniform(mut r,0.12,0.3)
+            let fb = chip7_uniform(mut r,400.0,900.0)
+            let sw = chip7_uniform(mut r,0.1,0.6)
+            let vib = chip7_uniform(mut r,18.0,40.0)
+            chip7_pad(mut y,off)
+            for i in 0..chip7_len(dur) {
+                let t = i.to_f64()/22050.0
+                phase += fb*std.f64.pow(2.0,sw*t/dur)*(1.0+0.05*std.f64.sin(TAU*vib*t))/22050.0
+                y.push(0.55*chip7_square(phase,0.5)*std.num.min(1.0,t*40.0)*std.f64.exp(-4.0*t))
+            }
+        }
+        3 => {
+            let off = chip7_span(mut r,0.05,0.15)
+            let p = 2+chip7_index(mut r,3)
+            y = chip7_burst(mut r,off,p,6.0,0.35)
+            for i in 0..off { y[i] *= (i+1).to_f64()/off.to_f64() }
+            let f0 = chip7_uniform(mut r,70.0,130.0)
+            let n = chip7_span(mut r,0.12,0.22)
+            let rate = chip7_uniform(mut r,18.0,30.0)
+            for i in 0..n {
+                let t = i.to_f64()/22050.0
+                phase += f0*(1.0-0.4*std.num.min(1.0,t*12.0))/22050.0
+                y.push(chip7_square(phase,0.5)*std.f64.exp(-rate*t))
+            }
+            let hold = 5+chip7_index(mut r,5)
+            chip7_mix(mut y,chip7_burst(mut r,661,hold,90.0,0.8),off,1.0)
+        }
+        4 => {
+            let f = chip7_uniform(mut r,1800.0,3200.0)
+            y = chip7_tick(mut r,f,1.0,false)
+            if chip7_uniform(mut r,0.0,1.0) < 0.6 {
+                let fr = f*chip7_uniform(mut r,1.1,1.4)
+                let click = chip7_tick(mut r,fr,0.8,false)
+                chip7_mix(mut y,click,chip7_span(mut r,0.03,0.09),1.0)
+            }
+            for _ in 0..661 { y.push(0.0) }
+        }
+        5 => {
+            let hits = 4+chip7_index(mut r,6)
+            let spacing = chip7_uniform(mut r,0.045,0.09)
+            let f = chip7_uniform(mut r,500.0,1100.0)
+            let t0 = 0.0f64
+            for k in 0..hits {
+                let off = chip7_len(t0)
+                let g = 0.9*std.f64.pow(0.82,k.to_f64())*chip7_uniform(mut r,0.7,1.0)
+                let n = chip7_span(mut r,0.015,0.03)
+                let p = 2+chip7_index(mut r,4)
+                chip7_mix(mut y,chip7_burst(mut r,n,p,120.0,g),off,1.0)
+                let hz = f*chip7_uniform(mut r,0.9,1.1)
+                chip7_ring(mut y,off,882,hz,0.25,70.0,g*0.5)
+                chip7_ring(mut y,off,882,hz*1.02,0.25,70.0,g*0.4)
+                t0 += spacing*chip7_uniform(mut r,0.6,1.4)
+            }
+            for _ in 0..441 { y.push(0.0) }
+        }
+        6 => {
+            let count = 5+chip7_index(mut r,8)
+            let spacing = chip7_uniform(mut r,0.05,0.11)
+            let accel = chip7_uniform(mut r,0.94,1.02)
+            let f = chip7_uniform(mut r,180.0,380.0)
+            let t0 = 0.02f64
+            for _ in 0..count {
+                let off = chip7_len(t0)
+                let p = 3+chip7_index(mut r,4)
+                chip7_mix(mut y,chip7_burst(mut r,264,p,200.0,0.85),off,1.0)
+                chip7_ring(mut y,off,661,f*2.0,0.5,120.0,0.6)
+                t0 += spacing
+                spacing *= accel
+            }
+            if chip7_uniform(mut r,0.0,1.0) < 0.6 {
+                for i in 0..y.len() {
+                    let t = i.to_f64()/y.len().to_f64()
+                    phase += f*0.35/22050.0
+                    y[i] += 0.25*chip7_triangle(phase)*std.num.min(1.0,t*8.0)*std.num.min(1.0,(1.0-t)*6.0)
+                }
+            }
+            for _ in 0..441 { y.push(0.0) }
+        }
+        _ => {
+            let dur = chip7_uniform(mut r,0.3,0.8)
+            y = Vec.filled<f64>(chip7_len(dur+0.08),0.0)
+            let hits = 6+chip7_index(mut r,9)
+            for _ in 0..hits {
+                let off = chip7_span(mut r,0.0,dur)
+                let f = chip7_uniform(mut r,1200.0,3400.0)
+                let f2 = f*chip7_uniform(mut r,1.01,1.06)
+                let n = chip7_span(mut r,0.03,0.08)
+                let g = chip7_uniform(mut r,0.35,0.8)
+                chip7_ring(mut y,off,n,f,0.125,chip7_uniform(mut r,40.0,90.0),g)
+                chip7_ring(mut y,off,n,f2,0.125,chip7_uniform(mut r,40.0,90.0),0.8*g)
+                chip7_mix(mut y,chip7_burst(mut r,132,1,300.0,g*0.7),off,1.0)
+            }
+        }
+    }
+    chip7_pad(mut y,2205)
+    while y.len() > 26460 { let _ = y.pop() ?? 0.0 }
+    chip7_block(mut y,0.995)
+    let n = y.len()
+    for i in 0..88 {
+        let g = i.to_f64()/88.0
+        y[i] *= g
+        y[n-1-i] *= g
+    }
+    chip7_scale(mut y,chip7_uniform(mut r,0.75,0.95))
+    move y
+}

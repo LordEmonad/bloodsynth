@@ -1,0 +1,102 @@
+/// Up to 48 energy-stratified Hann windows. Sample by cumulative energy
+/// to retain short hits among long silences without a full spectrogram.
+namespace studio
+
+priv const LISTENING_FFT: u64 = 2048
+
+priv struct ListeningSpectrum {
+    window: Vec<f32>
+    re: Vec<f32>
+    im: Vec<f32>
+    power: Vec<f64>
+    small: f64 = 0.0
+}
+
+priv fn listening_window(mut s: ListeningSpectrum,samples: [f32],center: u64,peak: f64,weight: f64) {
+    let half = LISTENING_FFT/2
+    let energy = 0.0
+    for j in 0..LISTENING_FFT {
+        let pos = center+j
+        if pos < half || pos >= samples.len/2+half {
+            s.re[j] = 0.0
+            s.im[j] = 0.0
+        } else {
+            let i = 2*(pos-half)
+            let w = s.window[j].to_f64()/peak
+            let l = w*samples[i].to_f64()
+            let r = w*samples[i+1].to_f64()
+            s.re[j] = l.to_f32()
+            s.im[j] = r.to_f32()
+            energy += l*l+r*r
+        }
+    }
+    if energy <= 0.0 { return }
+    audio.fft_radix2_inplace(mut s.re,mut s.im,LISTENING_FFT)
+    let norm = weight/(energy*LISTENING_FFT.to_f64())
+    for k in 0..=half {
+        let z = (LISTENING_FFT-k)%LISTENING_FFT
+        let a = s.re[k].to_f64()
+        let b = s.im[k].to_f64()
+        let c = s.re[z].to_f64()
+        let d = s.im[z].to_f64()
+        let factor = if k == z { 0.5*norm } else { norm }
+        s.power[k] += (a*a+b*b+c*c+d*d)*factor
+        // Real = L, imaginary = R. Unpack the mid channel for an
+        // approximate mono speaker with a 230 Hz to 6.5 kHz pass band.
+        let real = 0.5*(a+c+b+d)
+        let imag = 0.5*(b-d+c-a)
+        let hz = k.to_f64()*48000.0/LISTENING_FFT.to_f64()
+        let sq = hz*hz
+        let high = sq/(sq+230.0*230.0)
+        let low = 6500.0*6500.0/(sq+6500.0*6500.0)
+        s.small += (real*real+imag*imag)*factor*high*high*low*low
+    }
+}
+
+priv fn listening_spectrum(mut p: ListeningPrint,samples: [f32],blocks: Vec<ListeningBlock>,first: u64,last: u64,peak: f64) {
+    let s = ListeningSpectrum { window:audio.hann_window(LISTENING_FFT),
+        re:Vec.filled<f32>(LISTENING_FFT,0.0),im:Vec.filled<f32>(LISTENING_FFT,0.0),
+        power:Vec.filled<f64>(LISTENING_FFT/2+1,0.0) }
+    let total = 0.0f64
+    for i in first..=last { total += blocks[i].energy }
+    let count = std.num.min(48u64,last-first+1)
+    let seen = 0.0f64
+    let index = 0u64
+    for i in first..=last {
+        seen += blocks[i].energy
+        let prev = index
+        while index < count && seen*count.to_f64() >= total*(index.to_f64()+0.5) { index += 1 }
+        if index > prev {
+            listening_window(mut s,samples,blocks[i].frame,peak,(index-prev).to_f64())
+        }
+    }
+    let sum = 0.0f64
+    for e in s.power { sum += e }
+    if sum <= 0.0 { return }
+    let edges = [90.0f64,250.0,500.0,1200.0,2500.0,5000.0,9000.0]
+    let band = 0u64
+    let cumulative = 0.0f64
+    for i in 0..s.power.len() {
+        let hz = i.to_f64()*48000.0/LISTENING_FFT.to_f64()
+        let share = s.power[i]/sum
+        while band < edges.len() && hz >= edges[band] { band += 1 }
+        p.bands[band] += share
+        p.centroid_hz += hz*share
+        if cumulative < 0.90 { p.rolloff_hz = hz }
+        cumulative += share
+        if hz >= 2500.0 && hz < 6000.0 { p.harshness += share }
+        else if hz >= 6000.0 && hz < 10000.0 { p.harshness += 0.38*share }
+        // Local excess in a three-bin peak above its flanks. A repeated
+        // high-Q mode can dominate the mix even with irregular timing.
+        if hz >= 115.0 && hz < 4000.0 {
+            let center = s.power[i-1]+s.power[i]+s.power[i+1]
+            let floor = 0.5*(s.power[i-4]+s.power[i-3]+s.power[i-2]+s.power[i+2]+s.power[i+3]+s.power[i+4])
+            let excess = ear_unit((center-floor)/sum)
+            if excess > p.ring { p.ring = excess; p.ring_hz = hz }
+        }
+    }
+    for v in mut p.bands { v = ear_unit(v) }
+    p.centroid_hz = std.num.clamp(p.centroid_hz,0.0,24000.0)
+    p.harshness = ear_unit(p.harshness)
+    p.small_loss_db = listening_loss(s.small/sum)
+}

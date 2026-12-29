@@ -1,0 +1,254 @@
+/// Whole-word retrieval over the compiled field captions. Keep browsing,
+/// local briefs and the connected prompt on exactly the same identifiers.
+namespace studio
+
+priv fn field_terms(s:str)->Vec<str> {
+    let parts=Vec.new<str>()
+    for w in s.split(" ") {
+        if w.len()<3 || brief_digit(w.byte(0)) {continue}
+        let word=match w {
+            "create"|"make"|"generate"|"play"|"give"|"want"|"add"|"sound"|"sounds"|"effect"|"with"|"like"|"very"|"the"|"and"|"then"|"from"|"that"|"into"|"for"|"its"|"this"|"real"|"field"|"recording"|"recorded"|"realistic"|"natural"|"sample"|"reference"|"library"|"seconds"|"second"|"model"|"closeup"|"please"|"using"|"foley"|"new" => ""
+            "someone"|"somebody"|"person"|"onto"|"old"|"softly"|"gently"|"quietly"|"loudly" => ""
+            "feet"|"footsteps"|"steps"|"footfall"|"footfalls" => "footstep"
+            "twice"|"two"|"double" => "double"
+            "three"|"thrice" => "triple"
+            "four" => "quadruple"
+            "slowly" => "slow"
+            "quickly"|"rapidly" => "fast"
+            "meowing"|"meows" => "meow"
+            "spinning"|"spins" => "spin"
+            "stopping"|"stops" => "stop"
+            "splattering"|"splatters" => "splatter"
+            "bouncing"|"bounces" => "bounce"
+            "dropping"|"drops" => "drop"
+            "falling"|"falls" => if brief_has(s,"coin|coins|keys") {"drop"} else {w.clone()}
+            "floor"|"surface"|"hard" => if brief_has(s,"falling|drops|dropping|drop") && brief_has(s,"coin|coins|keys") {""} else {w.clone()}
+            "walking"|"walks" => "walk"
+            "running"|"runs" => "run"
+            "boiling" => "boil"
+            "pebbles" => "gravel"
+            "louder"|"quieter"|"lighter"|"darker"|"warmer"|"brighter"|"slower"|"faster"|"nearby"|"distant"|"use"|"some"|"just"|"short"|"longer"|"dry"|"one"|"take"|"near"|"far"|"left"|"right"|"background" => ""
+            "jingling"|"jingles" => "jingle"
+            "coins" => "coin"
+            "keys" => "key"
+            "doors" => "door"
+            "closing"|"closes"|"shuts"|"shutting"|"shut" => "close"
+            "opening"|"opens" => "open"
+            "slams"|"slamming" => "slam"
+            "barks"|"barking" => "bark"
+            "dogs" => "dog"
+            "cars" => "car"
+            "starting"|"starts" => "start"
+            "breaking"|"breaks" => "break"
+            "knocking"|"knocks" => "knock"
+            "rattling" => "rattle"
+            "splashing" => "splash"
+            "wooden" => "wood"
+            "crinkling" => "crinkle"
+            "tearing" => "tear"
+            _ => w.clone()
+        }
+        if word.is_empty() {continue}
+        let unseen=for t in parts {if t==word {break false}} else {true}
+        if unseen {parts.push(move word)}
+        if parts.len()==12 {break}
+    }
+    parts
+}
+
+priv fn field_hit(s:str,w:str)->bool {
+    if s.contains(" $w ") {return true}
+    match w {
+        "close"=>s.contains(" closing ") || s.contains(" shut ")
+        "open"=>s.contains(" opening ")
+        "key"=>s.contains(" keys ")
+        "walk"=>s.contains(" walking ")
+        "run"=>s.contains(" running ")
+        "boil"=>s.contains(" boiling ")
+        "gravel"=>s.contains(" pebbles ")
+        "coin"=>s.contains(" coins ")
+        "jingle"=>s.contains(" jingling ") || s.contains(" jangling ")
+        "footstep"=>s.contains(" walk ") || s.contains(" footsteps ")
+        "bark"=>s.contains(" barking ")
+        "meow"=>s.contains(" meowing ")
+        "drop"=>s.contains(" dropping ")
+        "spin"=>s.contains(" spinning ")
+        "bounce"=>s.contains(" bouncing ")
+        "break"=>s.contains(" breaking ") || s.contains(" shatter ")
+        "knock"=>s.contains(" knocking ")
+        "crinkle"=>s.contains(" paper crumple ") || s.contains(" crinkling ")
+        "start"=>s.contains(" starting ")
+        _=>false
+    }
+}
+
+priv fn field_rank(s:str,strict:bool)->Vec<str> {
+    let terms=field_terms(s)
+    let out=Vec.new<str>()
+    if terms.is_empty() {return out}
+    let scores=Vec.filled<u64>(8,0)
+    let walk=brief_has(s,"steps|footsteps|walking|walk") && !brief_has(s,"running|run|fast")
+    let single=brief_has(s,"single|one")
+    let surface=brief_has(s,"floor|surface|ground|table")
+    let engine=brief_has(s,"motor|engine|car") && brief_has(s,"starting|start|starts")
+    let soft=brief_has(s,"quiet|quietly|softly|soft|gently")
+    let isolate=!brief_has(s,"background|noise|noisy|ambience|ambient|crowd|voice")
+    for key in sound.field8_names() {
+        let m=sound.field8_meta(key)
+        if !bank11_eligible(key,m.tags) {continue}
+        let caption=" ${m.tags} "
+        let primary=" ${key[8..key.len()].clone().replace("-"," ")} "
+        let hits=0u64
+        let names=0u64
+        let subject=false
+        for w in terms {
+            if field_hit(primary,w) {names+=1}
+            else if !field_hit(caption,w) {continue}
+            hits+=1
+            if w!="open" && w!="close" && w!="start" && w!="stop" && w!="slam" && w!="break" && w!="single" && w!="double" && w!="triple" && w!="quadruple" && w!="sequence" && w!="small" && w!="hard" && w!="soft" && w!="long" && w!="short" && w!="light" && w!="low" && w!="high" && w!="loud" && w!="fast" && w!="slow" {subject=true}
+        }
+        if !subject || strict && hits!=terms.len() {continue}
+        let score=hits*10000+names*1000+200-key.len()
+        // Favor an observed action over a shorter title. A tag cannot
+        // replace a missing subject, or outweigh a whole additional word.
+        if isolate && (caption.contains(" noise ") || caption.contains(" voice ")) {score=score.saturating_sub(1700)}
+        if isolate && caption.contains(" isolated ") {score+=90}
+        if soft && caption.contains(" soft ") {score+=240}
+        if engine && !brief_has(s,"crank|cranking|fails|failed") && caption.contains(" complete ") {score+=740}
+        if surface && caption.contains(" surface ") {score+=480}
+        if surface && caption.contains(" container ") {score=score.saturating_sub(550)}
+        if walk && caption.contains(" walk ") {score+=635}
+        if single && caption.contains(" single ") {score+=405}
+        if score<=scores[7] {continue}
+        let slot=0u64
+        while slot<out.len() && scores[slot]>=score {slot+=1}
+        if out.len()<8 {out.push("")}
+        let last=out.len()-1
+        while last>slot {
+            scores[last]=scores[last-1]
+            out[last]=out[last-1].clone()
+            last-=1
+        }
+        scores[slot]=score
+        out[slot]=key.clone()
+    }
+    out
+}
+
+priv fn field_guide(brief:str)->str {
+    if model7_normal(brief) is .Some(key) && key.starts_with("cut.") {
+        let cut=sound.cut9_info(key)
+        return "\nEditable recording cut $key · ${cut.kind}, ${cut.tone}, ${cut.frames} frames, peak near ${cut.peak}. Source ${cut.parent}, first frame ${cut.first}. Start at pitch 0.5, seed 41. Leave headroom."
+    }
+    let keys:Vec<str>=if model7_normal(brief) is .Some(k) && k.starts_with("field.") {[k.clone()]} else {field_rank(brief_words(brief),false)}
+    if keys.is_empty() {return ""}
+    let message="\nReal recordings in Blood. Suggested keys are listed with native frame count and measured starting controls [gain dB,color,force]. Use pitch 0.5 and seed 41 for the reference, allow headroom for layers."
+    let shown=0u64
+    for k in keys {
+        let m=sound.field8_meta(k)
+        let v=sound.field8_fit(k) ?? continue
+        message.push("\n$k  ${m.frames}  [${v.gain_db},${v.color},${v.force}]")
+        if shown==0 {message.push(" · ${report10_field(k)}")}
+        if shown<6 {
+            let options=sound.cut9_for(k)
+            for i in 0..std.num.min(2u64,options.len()) {
+                if shown==6 {break}
+                let cut=sound.cut9_info(options[i])
+                message.push("\n  ${options[i]}  ${cut.kind} ${cut.tone}, ${cut.frames} frames, peak near ${cut.peak}")
+                shown+=1
+            }
+        }
+    }
+    message
+}
+
+priv fn field_calibrate(mut c:SpotSound) {
+    let fit=sound.field8_fit(c.sound) ?? return
+    c.color=fit.color
+    c.force=fit.force
+    c.gain_db+=fit.gain_db
+}
+
+priv fn field_button(l:Layout)->Rect {
+    row(l.w-164.0,128.0,140.0,32.0)
+}
+
+/// Local example search. Keep the active instrument intact on cancellation
+/// or failure. Retain only the editable result, never a path to the target.
+priv fn field_example(pcm:[f32])->Option<(SpotSound,str)> {
+    if pcm.len>2880000 {return .None}
+    let hit=sound.nearest8_find(pcm,41) ?? return .None
+    let r=sound.match8_refine(pcm,hit.cue,6) ?? return .None
+    let sheet=sound_sheet([r.cue.clone()],r.cue.length) ?? return .None
+    let note="Closest of ${hit.rendered} auditions in ${hit.searched} recordings   ·   Error ${match8_value(r.before.error)} → ${match8_value(r.after.error)}   ·   ${r.accepted} edits"
+    .Some((sheet.cues[0].clone(),move note))
+}
+
+priv fn field_by_wav(mut b:Sounds,fields:[Id;4]) needs {Kit,std.sys.Fs} {
+    let src=source_pick(true) ?? return
+    let wave=lab_input(src) ?? {b.d.message="Choose a clear mono or stereo sound up to 30 seconds.";return}
+    let .Some((v,message))=field_example(wave.view_of()) else {
+        b.d.message="No comparison available. Try an isolated, audible sound up to 30 seconds."
+        return
+    }
+    Kit.set_text(fields[0],text_id(v.sound))
+    b.section=5
+    sounds_search(mut b,fields)
+    if b.selected>=b.bank.len() || b.bank[b.selected].key!=v.sound {return}
+    model7_preview(mut b,v.clone())
+    b.d.message=message.clone()
+}
+
+priv fn field_reference(c:SpotSound)->bool {
+    c.pitch==0.5 && c.seed==41 && c.color==0.73 && c.force==0.7 && c.gain_db==0.0 && c.room==0.0 &&
+        c.obstruction==0.0 && c.scale==0.5 && c.roughness==0.5 && c.wetness==0.0
+}
+
+priv fn field_toggle(mut b:Sounds) {
+    let .Some(v)=b.patch else {return}
+    let fit=sound.field8_fit(v.sound) ?? return
+    if !fit.changed {b.d.message="Director kept the original synthesis after testing three adjustments.";return}
+    let original=(model7_sheet(v.sound,41) ?? return).cues[0].clone()
+    if field_reference(v) {
+        field_calibrate(mut original)
+        b.d.message="Director match · calibrated against the source at seed 41"
+    } else {
+        b.d.message="Base synthesis · seed 41"
+    }
+    model7_preview(mut b,move original)
+}
+
+priv fn field_export(c:SpotSound)->Option<str> {
+    if !sound.valid(spot_cue(c)) {return .None}
+    let cut=sound.cut9_info(c.sound)
+    let key=if cut.frames>0 {cut.parent.clone()} else {c.sound.clone()}
+    let m=sound.field8_meta(key)
+    let credit=sound.field10_attribution(key)
+    if credit.is_empty() {return .None}
+    let origin=if !key.starts_with("field.r.") && !m.tags.contains("foleyset") {"FSD50K, Fonseca et al. https://doi.org/10.5281/zenodo.4060432"} else {"FoleySet, Wang and Lerch https://zenodo.org/records/20735877"}
+    let src="namespace instrument\n\n/// $credit\n/// $origin (curation CC BY 4.0 https://creativecommons.org/licenses/by/4.0/)\n/// Excerpt, mono at 48 kHz, peak adjusted, quantized cosine coefficients.\n/// Requires Bloodsynth 0.10 sound and audio. No recording path or library lookup.\n"
+    if cut.frames>0 {
+        src.push("/// Parent $key, prepared frames [${cut.first}, ${cut.first+cut.frames}).\n")
+    }
+    src.push(model11_instrument(c))
+    if cut.frames>0 {
+        let code=sound.cut9_coefficients(c.sound) ?? return .None
+        src.push("    sound.cut9_play(cue,\"$code\",${cut.frames},${cut.lift})\n}\n")
+    } else {
+        let code=sound.field8_coefficients(c.sound) ?? return .None
+        src.push("    sound.field8_play(cue,\"$code\",${m.frames})\n}\n")
+    }
+    .Some(move src)
+}
+
+priv fn field_calibration(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    if args.len<2 || args.len>3 {return 2}
+    let f=sound.field8_fit(args[1]) ?? return 1
+    if args.len==3 {
+        let v=(model7_sheet(args[1],41) ?? return 1).cues[0].clone()
+        field_calibrate(mut v)
+        if !match8_write(args[2],spot_cue(v)) {return 1}
+    }
+    std.sys.Stdio.write_out("${std.json.encode(f)}\n")?
+    0
+}

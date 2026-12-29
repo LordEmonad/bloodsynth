@@ -76,6 +76,18 @@ priv fn float_output(f: [u64]) -> bool {
     flags & 7u32 == 1 && word(f, 6) == stride && word(f, 4) == stride
 }
 
+// DefaultOutput can report MaximumFramesPerSlice in device frames, then
+// request the same duration in client frames. A 480-frame 24 kHz period
+// needs 882 frames at 44.1 kHz or 960 at 48 kHz. Keep the absolute guard
+// and never shrink the advertised bound when the client rate is lower.
+priv fn client_limit(cap: u32, client: f64, device_hz: f64) -> u32 {
+    if !valid_rate(device_hz) || !valid_rate(client) || device_hz >= client { return cap }
+    let scaled = cap.to_f64()*client/device_hz
+    if scaled >= LIMIT.to_f64() { return LIMIT }
+    let whole = scaled.to_u32()
+    if whole.to_f64() < scaled { whole+1 } else { whole }
+}
+
 priv fn inspect_unit(unit: u64, mut r: Run) needs { Output } {
     let v: [u64; 5] = [0u64; 5]
     let bytes = 4u32
@@ -100,6 +112,10 @@ priv fn inspect_unit(unit: u64, mut r: Run) needs { Output } {
     r.channels = word(v, 7)
     r.stage = "integral client rate"
     if r.hz < 8000.0 || r.hz > 384000.0 || r.hz != r.hz.floor() { return }
+    bytes = 40u32
+    if Output.read(unit, 8, 2, 0, mut v, mut bytes) == 0 && bytes == 40 {
+        r.cap = client_limit(r.cap, r.hz, std.f64.from_bits(v[0]))
+    }
     r.ready = true
 }
 

@@ -1,0 +1,218 @@
+/// Deterministic pattern search. All competitors in a round hear the same
+/// starting point. Only the best safe improvement survives. No processing
+/// on an audio thread, no hidden EQ or limiter on the winning samples.
+namespace studio
+
+pub const EAR_SEARCH_MAX: u64 = 96
+
+priv struct SearchTake {
+    sheet: FoleySheet
+    pcm: Vec<f32>
+    meter: EarReport
+    heard: ListeningPrint
+    score: f64
+    distance: f64
+    trial: u64 = 0
+}
+
+priv fn search_loss(m: EarReport,g: EarGoal,p: ListeningPrint,distance: f64,natural: bool,
+    sheet: FoleySheet,translation: bool,phone: bool) -> f64 {
+    let loss = ear_score(m,g)
+    if distance >= 0.0 { loss += 18.0*distance }
+    // Do not turn a repeated alarm or a mechanical rhythm into "noise"
+    // unless the user actually asks to soften repetition.
+    if natural {
+        // Compare against the original placement and material assumptions.
+        // Changing a dial must never move a contact outside the test.
+        loss += 0.35*listening_physics(sheet,p).len().to_f64()
+        loss += 1.4*p.repetition + 0.8*std.num.max(0.0,p.harshness-0.45)
+        loss += 0.04*std.num.max(0.0,p.mono_loss_db-4.0)
+    }
+    if translation {
+        loss += 0.28*std.num.max(0.0,p.mono_loss_db-1.0)
+        if phone { loss += 0.23*std.num.max(0.0,p.small_loss_db-4.0) }
+    }
+    loss
+}
+
+priv fn search_veto(old: SearchTake,m: EarReport,p: ListeningPrint,d: f64,g: EarGoal) -> str {
+    if p.silent || m.peak <= -119.9 { return "Silent candidate" }
+    if m.clipped > old.meter.clipped { return "More clipped samples" }
+    if m.true_peak > std.num.max(g.ceiling,old.meter.true_peak)+0.00001 { return "Peak ceiling" }
+    if m.clicks > old.meter.clicks { return "More abrupt steps" }
+    if m.dc > std.num.max(0.005,old.meter.dc)+0.00001 { return "Higher DC offset" }
+    if m.correlation < std.num.min(-0.1,old.meter.correlation)-0.00001 ||
+        p.mono_loss_db > std.num.max(6.0,old.heard.mono_loss_db)+0.01 { return "Worse mono cancellation" }
+    if d > old.distance+0.00001 { return "Farther from reference" }
+    if g.lufs == 0.0 && old.meter.lufs > -70.0 && m.lufs <= -70.0 { return "Below loudness gate" }
+    ""
+}
+
+priv fn search_move(best: SearchTake,profile: Vec<EarLayer>,g: EarGoal,free: Vec<u64>,
+    cycle: u64,slot: u64,radius: f64,natural: bool,matching: bool,mut label: str) -> Option<FoleySheet>
+{
+    let r = best.meter
+    let a = best.sheet
+    if slot < 4 {
+        let mode = if slot == 2 { 3u64 } else if slot == 3 { 2u64 } else { slot }
+        label = ear_action(mode)
+        let next = ear_candidate(a,profile,r,g,mode,radius) ?? return .None
+        // Contacts and duration are fixed in a search, including risers.
+        for i in 0..next.cues.len() { next.cues[i].length = a.cues[i].length }
+        if !spot_valid(next) { return .None }
+        return .Some(move next)
+    }
+    let out = a.clone()
+    let i = free[(cycle+(slot-4)/2)%free.len()]
+    let dir = if slot%2 == 0 { 1.0 } else { -1.0 }
+    let sign = dir*radius
+    let family = ((slot-4)/2+cycle)%5
+    let item = a.cues[i]
+    let db = ear_trim(r,g)
+    if family == 0 {
+        label = "Rebalance layer $i"
+        out.cues[i].gain_db = std.num.clamp(item.gain_db+db+sign*2.4,-96.0,6.0)
+    } else if family == 1 {
+        label = "Attack and color on layer $i"
+        out.cues[i].color = ear_unit(item.color+sign*0.13)
+        out.cues[i].force = ear_unit(item.force+sign*0.09)
+    } else if family == 2 && (g.width >= 0.0 || matching || natural) {
+        label = "Stereo separation"
+        for j in free {
+            if profile[j].center { continue }
+            let c = a.cues[j]
+            let side = if c.pan < 0.0 || (c.pan == 0.0 && j%2 == 1) { -1.0 } else { 1.0 }
+            out.cues[j].pan = std.num.clamp(c.pan+side*sign*0.19,-1.0,1.0)
+        }
+    } else if family == 3 && (natural || matching || g.tail >= 0.0) {
+        label = "Reflections and distance loss on layer $i"
+        out.cues[i].room = ear_unit(item.room+sign*0.17)
+        out.cues[i].obstruction = ear_unit(item.obstruction+sign*0.06)
+    } else if (natural || matching) && item.body.is_empty() {
+        label = "Surface motion and texture on layer $i"
+        out.cues[i].evolution = ear_unit(item.evolution+sign*0.22)
+        out.cues[i].roughness = ear_unit(item.roughness+sign*0.16)
+    } else {
+        label = "Layer $i excitation"
+        out.cues[i].force = ear_unit(item.force+sign*0.18)
+    }
+    if !spot_valid(out) { return .None }
+    .Some(move out)
+}
+
+priv fn search_key(sheet: FoleySheet) -> str {
+    let data = std.bytes.of_str(std.json.encode(sheet))
+    std.enc.hex_32(std.hash.blake3(data.view_of()))
+}
+
+priv fn ear_explore(sheet: FoleySheet,root: str,mix: TimelineMix,g: EarGoal,profile: Vec<EarLayer>,
+    passes: u64,work: u64,reference: Option<ListeningPrint>,intent: str,move samples: Vec<f32>,move before: EarReport,
+    family: str,style: str,fit:Option<CreativeFit> = .None)
+    -> Option<EarResult> needs { std.sys.Fs }
+{
+    let natural = natural_request(intent)
+    let first = listening_print(samples.view_of()) ?? return .None
+    let distance = ear_ref_distance(first,reference)
+    let translate = translation_request(intent)
+    let phone = brief_has(brief_words(intent),"small speakers|small speaker|phone speaker|phone speakers")
+    let placement = first.balance
+    let initial = search_loss(before,g,first,distance,natural,sheet,translate,phone)
+    if !family.is_empty() {
+        let review = critical_measured(samples.view_of(),first,.Some(sheet.clone()),family,style) ?? return .None
+        initial = design_loss(before,g,first,reference,review)
+        if fit is .Some(target) { initial += performance_loss(samples.view_of(),sheet,family,style,target) ?? return .None }
+    }
+    // A tonal request is not permission to fade the main event away.
+    // Steer the editable gains back towards the input. Always compare
+    // with that fixed starting point so small slips cannot accumulate.
+    let hold = g.lufs == 0.0 && before.lufs >= -60.0 && before.lufs <= -6.0 && before.true_peak <= g.ceiling
+    let steering = g
+    if hold { steering.lufs = before.lufs }
+    let best = SearchTake { sheet:sheet.clone(),pcm:move samples,meter:before.clone(),heard:move first,score:initial,distance }
+    let free = Vec.new<u64>()
+    for i in 0..profile.len() { if !profile[i].fixed { free.push(i) } }
+    let trials = Vec.new<EarTrial>()
+    let accepted = 0u64
+    let stale = 0u64
+    let cycle = 0u64
+    let radius = 1.0
+    let seen = Set.new<str>()
+    seen.insert(search_key(sheet))
+    // At most 900 seconds of combined source + output duration. The
+    // estimate includes linked media decoding and all muted layers.
+    let cap = std.num.min(passes,std.num.max(1u64,43200000u64/std.num.max(work,1u64)))
+    let stop = ""
+    if free.is_empty() { stop = "No audible unlocked layers to change." }
+    else if best.heard.silent { stop = "The draft is silent. Check sources and routing." }
+    else if passes == 0 { stop = "Measure only. Search disabled." }
+    while trials.len() < cap && stop.is_empty() {
+        if best.score <= 0.004 { stop = "Measured targets reached."; break }
+        let winner = Option<SearchTake>.None
+        let low = best.score
+        let start = trials.len()
+        let repair = if fit.is_some() && delivery_error(best.pcm.view_of()) > 0.0 { 2u64 } else { 0u64 }
+        for k in 0..14+repair {
+            if trials.len() >= cap || trials.len()-start >= 8 { break }
+            let name = ""
+            let candidate = if k < repair { delivery_trial(best,k,radius,mut name) }
+                else { search_move(best,profile,steering,free,cycle,k-repair,radius,natural,reference.is_some() || translate,mut name) }
+            let .Some(option) = candidate else { continue }
+            if fit.is_some() { environment_follow(mut option,.Some(sheet.clone())) }
+            let key = search_key(option)
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            let wave = director_mix(option,root,mix) ?? return .None
+            let meter = ear_measure(wave.view_of()) ?? return .None
+            let heard = listening_print(wave.view_of()) ?? return .None
+            let d = ear_ref_distance(heard,reference)
+            let score = search_loss(meter,g,heard,d,natural,sheet,translate,phone)
+            if !family.is_empty() {
+                let review = critical_measured(wave.view_of(),heard,.Some(option.clone()),family,style) ?? return .None
+                score = design_loss(meter,g,heard,reference,review)
+                if fit is .Some(target) { score += performance_loss(wave.view_of(),option,family,style,target) ?? return .None }
+            }
+            let reason = search_veto(best,meter,heard,d,g)
+            if translate && (heard.balance-placement).abs() > 0.15 && reason.is_empty() {
+                reason = "Shifted stereo placement"
+            }
+            if translate && phone && heard.small_loss_db > best.heard.small_loss_db + 0.02 && reason.is_empty() {
+                reason = "Weaker small-speaker estimate"
+            }
+            if hold {
+                let drift = (meter.lufs-before.lufs).abs()
+                if drift > 1.0 && reason.is_empty() { reason = "More than 1 LU from starting level" }
+                score += 0.08*drift
+            }
+            let eligible = reason.is_empty() && score+0.001 < best.score
+            if reason.is_empty() { reason = if eligible { "Another trial scored better" } else { "No measurable gain" } }
+            let trial = trials.len()
+            trials.push(EarTrial { action:move name,score,lufs:meter.lufs,true_peak:meter.true_peak,
+                distance:d,accepted:false,reason:move reason })
+            if eligible && score < low {
+                low = score
+                winner = .Some(SearchTake { sheet:move option,pcm:move wave,meter:move meter,heard:move heard,score,distance:d,trial })
+            }
+        }
+        cycle += 1
+        if winner is .Some(won) {
+            best = move won
+            trials[best.trial].accepted = true
+            trials[best.trial].reason = "Best safe improvement in round $cycle"
+            accepted += 1
+            stale = 0
+            radius = std.num.max(0.12,radius*0.90)
+        } else {
+            stale += 1
+            radius *= 0.5
+            if stale >= 3 { stop = "Three rounds without a safer improvement. Kept the best render." }
+        }
+    }
+    let attempts = trials.len()
+    if stop.is_empty() {
+        stop = if cap < passes { "Stopped at the audio work limit ($cap of $passes requested trials)." }
+            else { "Used the $passes-trial budget." }
+    }
+    let summary = "Kept $accepted of $attempts trials · ${short_number(before.lufs)} → ${short_number(best.meter.lufs)} LUFS · ${short_number(best.meter.true_peak)} dBTP"
+    .Some(EarResult { sheet:move best.sheet,samples:move best.pcm,before:move before,after:move best.meter,
+        attempts,accepted,summary,trials:move trials,stop:move stop,match_before:distance })
+}

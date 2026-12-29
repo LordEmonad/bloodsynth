@@ -3,20 +3,56 @@ namespace bloodsynth
 priv fn foley_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  foley bloodshot FILE NEW_DIR          Layered HD60 project and separate stereo WAVs\n")?
     std.sys.Stdio.write_out("  foley list | example                  Available cues or a layered impact as JSON\n")?
+    std.sys.Stdio.write_out("  foley cathedral [SEED]                Editable storm with a strike at 12 seconds\n")?
+    std.sys.Stdio.write_out("  foley world SOUND [SECONDS]           World voice as editable cue JSON, 1 to 7200 s\n")?
+    std.sys.Stdio.write_out("  foley hybrid SOUND LEAF.wav           Blend a World voice with a sibling recording\n")?
+    std.sys.Stdio.write_out("  foley quality [SEED]                  Measure synthetic voices and scenes twice as JSON\n")?
+    std.sys.Stdio.write_out("  foley compare NEW_DIR [SEED]          Blind level-matched rain, impact and room pairs\n")?
     std.sys.Stdio.write_out("  foley spot CONTACTS.json SOUND        Convert timed contacts into an editable cue sheet\n")?
     std.sys.Stdio.write_out("  foley check FILE | print FILE NEW.wav   Validate or print unmastered stereo\n")?
+    std.sys.Stdio.write_out("  foley master FILE NEW.wav             Aim for -18 LUFS, ceiling -1.5 dBTP, JSON proof\n")?
+    std.sys.Stdio.write_out("  foley finish FILE FX.json NEW.wav     Apply a saved Finish preset and report levels\n")?
 }
 
 priv fn foley_command(args: Vec<str>) -> str needs { std.sys.Fs }
     fails { UsageFault, std.sys.IoError }
 {
+    if args.len() < 2 { fail UsageFault.Option }
     if args.len() == 2 && args[1] == "list" {
         let list = Vec.new<str>()
         for i in 0..studio.SPOT_COUNT { list.push(studio.spot_name(i)) }
         return std.json.encode_pretty(list)
     }
     if args.len() == 2 && args[1] == "example" { return std.json.encode_pretty(studio.spot_example()) }
-    if args.len() < 3 || args.len() > 4 { fail UsageFault.Option }
+    if args[1] == "cathedral" && args.len() <= 3 {
+        let seed = if args.len() == 3 { number(args, 2) ?? fail UsageFault.Number } else { 41u64 }
+        return std.json.encode_pretty(studio.world_cathedral(seed))
+    }
+    let finish = args[1] == "finish" && args.len() == 5
+    if args.len() < 3 || (args.len() > 4 && !finish) { fail UsageFault.Option }
+    if args[1] == "compare" {
+        let (_,draw) = std.sys.Fs.temp_seed("foley")
+        let seed = if args.len() == 4 { number(args,3)? } else { draw }
+        return foley_compare(args[2],seed)?
+    }
+    if args[1] == "world" || args[1] == "hybrid" {
+        let linked = args[1] == "hybrid"
+        if !studio.world_voice(args[2]) || (linked && args.len() != 4) { fail UsageFault.Option }
+        let sheet = studio.director_plan(studio.spot_example(), 0, args[2], 41).sheet
+        if sheet.cues.len() != 1 || sheet.cues[0].sound != args[2] { fail UsageFault.Option }
+        if linked {
+            if args[3].is_empty() { fail UsageFault.Option }
+            sheet.cues[0].body = args[3].clone()
+        }
+        else if args.len() == 4 {
+            let seconds = number(args, 3) ?? fail UsageFault.Number
+            if seconds < 1 || seconds > studio.SPOT_CLIP/48000 { fail UsageFault.Number }
+            sheet.frames = seconds * 48000
+            sheet.cues[0].length = sheet.frames
+        }
+        if !studio.spot_valid(sheet) { fail UsageFault.Option }
+        return std.json.encode_pretty(sheet)
+    }
     let raw = evidence_text(args[2]) ?? fail UsageFault.NotRegular
     if args[1] == "spot" && args.len() == 4 {
         let observations = std.json.decode<Vec<session.Evidence>>(raw) ?? fail UsageFault.Option
@@ -24,7 +60,8 @@ priv fn foley_command(args: Vec<str>) -> str needs { std.sys.Fs }
     }
     let check = args[1] == "check" && args.len() == 3
     let shot = args[1] == "bloodshot" && args.len() == 4
-    if !shot && !check && (args[1] != "print" || args.len() != 4) { fail UsageFault.Option }
+    let master = args[1] == "master" && args.len() == 4
+    if !finish && !master && !shot && !check && (args[1] != "print" || args.len() != 4) { fail UsageFault.Option }
     let sheet = std.json.decode<studio.FoleySheet>(raw) ?? fail UsageFault.Option
     // A bare filename can have an empty parent. Resolve it before joining
     // sibling samples so "cues.json" and "./cues.json" behave identically.
@@ -34,13 +71,11 @@ priv fn foley_command(args: Vec<str>) -> str needs { std.sys.Fs }
         if !studio.export_shot(sheet, root, args[3]) { fail UsageFault.Option }
         return "Exported ${sheet.cues.len()} HD60 layers to ${args[3]}/edit.json"
     }
-    let samples = studio.spot_mix(sheet, root) ?? fail UsageFault.Option
-    let peak = 0.0f32
-    for v in samples.view_of() { peak = std.num.max(peak, v.abs()) }
-    if !check {
-        let wav = resonance.stereo_wave(samples.view_of(), 48000) ?? fail UsageFault.Option
-        pcm_save(args[3], wav.view_of())?
-    }
+    if !check && std.sys.Fs.exists(args[args.len()-1])? { fail UsageFault.Option }
+    if finish { return studio.spot_finish(sheet,root,args[3],args[4]) ?? fail UsageFault.Option }
+    if master { return studio.spot_master(sheet,root,args[3]) ?? fail UsageFault.Option }
+    let output: Option<str> = if check { .None } else { .Some(args[3].clone()) }
+    let peak = studio.spot_print(sheet,root,output) ?? fail UsageFault.Option
     let status = if check { "Checked" } else { "Printed" }
     let safety = if peak > 1.0 { "   Above unity. Reduce gain before playback." } else { "" }
     "$status ${sheet.cues.len()} cues    48000 Hz    start ${sheet.start}    frames ${sheet.frames}    peak $peak$safety"
@@ -48,6 +83,15 @@ priv fn foley_command(args: Vec<str>) -> str needs { std.sys.Fs }
 
 priv fn foley_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() < 2 || args[1] == "--help" { foley_help()?; return 0 }
+    if args[1] == "quality" {
+        if args.len() > 3 || (args.len() == 3 && (try number(args, 2)).is_err()) {
+            std.sys.Stdio.eprintln("Use foley quality with an optional unsigned integer seed.")
+            return 2u8
+        }
+        let report = foley_quality(number(args, 2) ?? 41u64)
+        std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n")?
+        return if report.failed == 0 { 0u8 } else { 1u8 }
+    }
     let result = foley_command(args) catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot publish this WAV. Choose a new writable path."); return 1u8 }
         UsageFault.NotRegular => { std.sys.Stdio.eprintln("Use a regular UTF-8 cue or contacts file up to 1 MiB."); return 1u8 }

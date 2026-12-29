@@ -5,6 +5,7 @@ namespace studio
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 priv struct ProjectDirection {
+    scoped:bool=false
     prompt: str
     layer: u64
     selected: u64
@@ -12,6 +13,9 @@ priv struct ProjectDirection {
     locks: Vec<str>
     source: str
     reference: Option<EarGoal>
+    reference_print: Option<ListeningPrint> = .None
+    acoustics: Option<AcousticScene> = .None
+    preference: Option<CreativeMemory> = .None
     takes: Vec<ProjectReview> = []
 }
 
@@ -24,10 +28,11 @@ priv struct ProjectReview {
 }
 
 priv fn project_director(d: DirectorRoom, mut data: Vec<u8>) -> Option<ProjectDirection> {
-    let p = ProjectDirection { prompt: d.prompt.clone(), layer: d.layer, selected: d.selected, seed: d.seed,
-        locks: d.locks.clone(), source: d.source.clone(), reference: d.reference }
+    let p = ProjectDirection { scoped:true,prompt: d.prompt.clone(), layer: d.layer, selected: d.selected, seed: d.seed,
+        acoustics:d.acoustics.clone(),preference:d.preference.clone(),
+        locks: d.locks.clone(), source: d.source.clone(), reference: d.reference,reference_print:d.reference_print.clone() }
     for t in d.takes {
-        if !project_pcm(mut data, t.print.samples) || !project_pcm(mut data, t.print.original) { return .None }
+        if !project_pcm(mut data, t.print.samples,2*STORY10_LIMIT) || !project_pcm(mut data, t.print.original,2*STORY10_LIMIT) { return .None }
         p.takes.push(ProjectReview { sheet: t.print.sheet.clone(), info: t.print.info.clone(),
             name: t.name.clone(), brief: t.brief.clone() })
     }
@@ -38,18 +43,24 @@ priv fn project_undirect(p: ProjectDirection, b: [u8], mut pos: u64) -> Option<D
     if p.takes.len() > 5 || p.locks.len() > 512 || p.seed < 41 || p.seed > 1000000000 ||
         p.selected >= std.num.max(1u64, p.takes.len()) || p.prompt.len() > 65536 || p.layer >= 512 { return .None }
     if p.reference is .Some(g) { if !g.valid() { return .None } }
+    if p.acoustics is .Some(a) && !environment_valid(a) { return .None }
+    if p.preference is .Some(m) && !memory_valid(m,m.family,m.intent) { return .None }
+    if p.reference_print is .Some(print) { if p.reference.is_none() || print.silent || !listening_valid(print) { return .None } }
     let d = DirectorRoom { prompt: p.prompt.clone(), seed: p.seed, locks: p.locks.clone(),
-        reference: p.reference, source: p.source.clone() }
+        acoustics:p.acoustics.clone(),preference:p.preference.clone(),
+        reference: p.reference, reference_print:p.reference_print.clone(),source: p.source.clone() }
     let count = 0u64
     for t in p.takes {
         if !spot_valid(t.sheet) || t.name.len() > 128 || t.brief.len() > 65536 { return .None }
-        let samples = project_samples(b, mut pos, SHOT_MAX) ?? return .None
-        let original = project_samples(b, mut pos, SHOT_MAX) ?? return .None
+        let samples = project_samples(b, mut pos, STORY10_LIMIT) ?? return .None
+        let original = project_samples(b, mut pos, STORY10_LIMIT) ?? return .None
         count += samples.len() + original.len()
-        if samples.len() != t.sheet.frames * 2 || count > 36000000 { return .None }
+        if samples.len() != t.sheet.frames * 2 || count > DIRECTOR_RESIDENT { return .None }
         let trace = director_trace(samples)
         let first = director_trace(original)
         let print = Directed { sheet: t.sheet.clone(), info: t.info.clone(), samples: move samples, original: move original }
+        let _ = take_strips(print) ?? return .None
+        let _ = game_layout(print.sheet,print.info.spatial) ?? return .None
         d.takes.push(ReviewTake { saved: true, print: move print, brief: t.brief.clone(), name: t.name.clone(),
             trace: move trace, first: move first })
     }
@@ -85,11 +96,21 @@ priv fn project_assets(d: Desks) -> Option<Vec<str>> {
 
 // Gather each root separately. A Director A/B take can still refer to the
 // previous media directory after the user loads a new sheet in Cues.
-priv fn project_embed(root: str, file: str, mut bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+priv fn project_embed(root: str, file: str, mut bytes: Vec<u8>, sample: bool = false) -> bool needs { std.sys.Fs } {
     if root.is_empty() { return false }
     let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root,file),session.PCM_MAX_BYTES) ?? return false
     let s = session.Source.take(std.bytes.Bytes.into_vec(move data)) ?? return false
-    s.frames() <= s.rate().to_u64()*60 && project_put(mut bytes, s.original_bytes())
+    timeline_archive_source(s,sample) && project_put(mut bytes, s.original_bytes())
+}
+
+priv fn project_recording(d: Desks, name: str) -> bool {
+    let .Some(c) = d.session_cues else { return false }
+    let found = false
+    for v in c.sheet.cues {
+        if name == v.edge || (name == v.body && v.sound != "Sample") { return false }
+        if name == v.body { found = true }
+    }
+    found
 }
 
 priv fn project_media(d: Desks, mut h: ProjectHeader, mut bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
@@ -99,7 +120,7 @@ priv fn project_media(d: Desks, mut h: ProjectHeader, mut bytes: Vec<u8>) -> boo
         root = c.root.clone()
         if !project_leaves(c.sheet,mut h.media) { return false }
         for file in h.media {
-            if !used.insert(file.ascii_lower_str()) || !project_embed(root,file,mut bytes) { return false }
+            if !used.insert(file.ascii_lower_str()) || !project_embed(root,file,mut bytes,project_recording(d,file)) { return false }
         }
     }
     let active = h.media.len()
@@ -179,7 +200,7 @@ priv fn project_materialize(cache: str, digest: str, names: Vec<str>, waves: Vec
     .None
 }
 
-priv fn project_unmedia(mut d: Desks, names: Vec<str>, b: [u8], mut pos: u64, cache: str, digest: str) -> bool needs { std.sys.Fs } {
+priv fn project_unmedia(mut d: Desks, names: Vec<str>, b: [u8], mut pos: u64, cache: str, digest: str,embedded: bool = false) -> bool needs { std.sys.Fs } {
     let expected = project_assets(d) ?? return false
     let unique = Set.new<str>()
     for name in expected { if !unique.insert(name.ascii_lower_str()) { return false } }
@@ -187,16 +208,30 @@ priv fn project_unmedia(mut d: Desks, names: Vec<str>, b: [u8], mut pos: u64, ca
     if names.is_empty() { return pos == b.len }
     if d.session_cues.is_none() { return false }
     let waves = Vec.new<ProjectWave>()
+    let media = Vec.new<RenderMedia>()
     // Check every sample and the exact end of the payload before doing any
     // filesystem work. The offsets borrow the original verified image.
-    for _ in names {
+    for name in names {
         let first = pos + 8
         let wave = project_get(b, mut pos, session.PCM_MAX_BYTES) ?? return false
         let input = session.Source.take(move wave) ?? return false
-        if input.frames() > input.rate().to_u64()*60 { return false }
+        if !timeline_archive_source(input,project_recording(d,name)) { return false }
+        if embedded {
+            // Hold just the original bytes. A converter per attachment can
+            // cost more memory than all the short clips in an archive.
+            let blob = Vec.with_capacity<u8>(pos-first)
+            blob.push_bytes(b[first..pos])
+            media.push(RenderMedia { name:name.clone(),bytes:move blob })
+        }
         waves.push(ProjectWave { first, end: pos })
     }
     if pos != b.len { return false }
+    if embedded {
+        let .Some(c) = std.mem.replace(mut d.session_cues,Option<CueDesk>.None) else { return false }
+        c.media = move media
+        d.session_cues = .Some(move c)
+        return true
+    }
     if cache.is_empty() { return true }
     let dir = project_materialize(cache,digest,names,waves,b) ?? return false
     if std.mem.replace(mut d.session_cues, Option<CueDesk>.None) is .Some(old) { let c = move old; c.root = dir.clone(); d.session_cues = .Some(move c) }

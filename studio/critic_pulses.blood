@@ -1,0 +1,71 @@
+/// The loudest sample of a wet street may be rain. Find shorter body
+/// rises independently. Never label a detected rise as a known footstep.
+namespace studio
+
+priv fn critic_gait(v:Vec<CriticalBand>,centres:Vec<u64>,peak:f64) -> f64 {
+    if centres.len() < 4 { return 0.0 }
+    let interval = 0.0f64
+    let squared = 0.0f64
+    let loud = 0.0f64
+    let spread = 0.0f64
+    for i in 0..centres.len() {
+        let at = centres[i]
+        let level = critic_difference(critic_range(v,at,at+5).foot,peak,peak*0.000001)
+        loud += level
+        spread += level*level
+        if i == 0 { continue }
+        let delta = (at-centres[i-1]).to_f64()
+        interval += delta
+        squared += delta*delta
+    }
+    let n = centres.len().to_f64()
+    let avg = interval/(n-1.0)
+    let jitter = std.f64.sqrt(std.num.max(0.0,squared/(n-1.0)-avg*avg))/avg
+    let variation = std.f64.sqrt(std.num.max(0.0,spread/n-(loud/n)*(loud/n)))
+    ear_unit(1.0-jitter/0.12)*ear_unit(1.0-variation/3.8)
+}
+
+priv fn critic_pulses(v:Vec<CriticalBand>,peak:f64,mut r:CriticalReview) {
+    if v.len() < 48 { return }
+    let first = 0u64
+    let strongest = 0.0f64
+    let sum = 0.0f64
+    let weight = 0.0f64
+    let centres = Vec.new<u64>()
+    let at = 0u64
+    let floor = peak*0.000001
+    for j in 0..v.len()-10 {
+        let w = critic_range(v,j,j+5)
+        if w.foot < 0.001*peak { continue }
+        let lead = critic_range(v,j.saturating_sub(24),j.saturating_sub(1))
+        let tail = critic_range(v,j+10,j+34)
+        let env = std.num.max(lead.foot,tail.foot)
+        let bed = std.num.max(lead.power,tail.power)
+        if w.foot < 2.0*env || w.power < 1.24*bed { continue }
+        let band = critic_difference(w.foot,env,floor)
+        let total = critic_difference(w.power,bed,floor)
+        let rise = std.num.min(18.0,0.68*band+0.32*total)
+        if strongest == 0.0 || j-first >= 36 {
+            if strongest > 0.0 {
+                sum += strongest*strongest
+                weight += strongest
+                r.pulses += 1
+                if strongest >= 5.0 { centres.push(at) }
+            }
+            first = j
+            strongest = rise
+            at = j
+        } else if rise > strongest {
+            strongest = rise
+            at = j
+        }
+    }
+    if strongest > 0.0 {
+        r.pulses += 1
+        sum += strongest*strongest
+        weight += strongest
+        if strongest >= 5.0 { centres.push(at) }
+    }
+    if weight > 0.0 { r.pulse_db = sum/weight }
+    r.stride_lock = critic_gait(v,centres,peak)
+}

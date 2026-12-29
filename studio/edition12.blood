@@ -1,0 +1,84 @@
+/// Evaluate recording dependencies before attempting a project restore.
+/// Never open a referenced file, run a provider or print private directions.
+namespace studio
+
+@derive(std.Json)
+priv struct Edition12 {
+    edition:str
+    recordings:u64
+    cuts:u64
+    by3:u64
+    required:Vec<str>=[]
+    missing:Vec<str>=[]
+    linked_audio:bool=false
+}
+
+priv fn edition12_key(mut report:Edition12,key:str)->bool {
+    if !key.starts_with("field.") && !key.starts_with("cut.") {return true}
+    if key.len()>90 || report.required.len()>8192 {return false}
+    for c in key.chars() {
+        if c!='.' && c!='-' && !(c>='0' && c<='9') && !(c>='a' && c<='z') {return false}
+    }
+    if report.required.contains(key) {return true}
+    report.required.push(key.clone())
+    if !sound.model_valid(key) {report.missing.push(key.clone())}
+    true
+}
+
+priv fn edition12_sheet(mut report:Edition12,sheet:FoleySheet)->bool {
+    if sheet.cues.len()>sound.MAX_CUES || sheet.schema!=1 {return false}
+    for cue in sheet.cues {
+        if !edition12_key(mut report,cue.sound) {return false}
+        if !cue.body.is_empty() || !cue.edge.is_empty() {report.linked_audio=true}
+        if cue.printed_from is .Some(keys) {
+            if keys.len()>sound.MAX_CUES {return false}
+            for key in keys {
+                if !key.starts_with("field.") || !edition12_key(mut report,key) {return false}
+            }
+        }
+    }
+    true
+}
+
+priv fn edition12_project(mut report:Edition12,bytes:[u8])->bool {
+    let h=project_header12(bytes) ?? return false
+    if h.cues is .Some(cues) {
+        if !edition12_sheet(mut report,cues.sheet) {return false}
+        if cues.previous is .Some(prev) {
+            if !edition12_sheet(mut report,prev.sheet) {return false}
+        }
+    }
+    if h.direction is .Some(direction) {
+        if direction.takes.len()>5 {return false}
+        for t in direction.takes {if !edition12_sheet(mut report,t.sheet) {return false}}
+    }
+    true
+}
+
+priv fn edition12_notice(bytes:[u8])->str {
+    let r=Edition12 {edition:"",recordings:0,cuts:0,by3:0}
+    if !edition12_project(mut r,bytes) || r.missing.is_empty() {return "Invalid project. Current session preserved."}
+    "Missing ${r.missing.len()} library sounds · open in the original edition or export WAV there. Session preserved."
+}
+
+priv fn edition12_check(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    if args.len>2 {return 2}
+    let count=0u64
+    for key in sound.field8_names() {
+        if sound.field8_meta(key).tags.contains(" by3") {count+=1}
+    }
+    let r=Edition12 {edition:sound.field12_id(),recordings:sound.field12_size(),cuts:sound.cut9_names().len(),by3:count}
+    if args.len==2 {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(args[1],PROJECT_MAX)?
+        let ok=if raw.len()>=8 && std.bytes.eq(raw.view_of()[0..8],std.bytes.of_str("BSSTUDIO").view_of()) {
+            edition12_project(mut r,raw.view_of())
+        } else if raw.len()<=PROJECT_JSON {
+            let text=raw.to_str() ?? return 1
+            let sheet=std.json.decode<FoleySheet>(text) ?? return 1
+            edition12_sheet(mut r,sheet)
+        } else {false}
+        if !ok {std.sys.Stdio.eprintln("Expected a saved Studio document or cue sheet.");return 1}
+    }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(r)}\n")?
+    if r.missing.is_empty() {0u8} else {1u8}
+}

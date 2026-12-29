@@ -1,0 +1,70 @@
+/// Audit each compiled definition against exactly the row used by fieldpack8.
+/// Pass first stride budget. An extra subject key writes the three listening files.
+namespace tool
+
+priv fn snr(a:[f32],b:[f32])->f64 {
+    if a.len!=b.len {return -999.0}
+    let signal=0.0
+    let err=0.0
+    for j in 0..a.len/2 {
+        let v=a[j*2].to_f64()
+        let delta=v-b[j*2].to_f64()
+        signal+=v*v
+        err+=delta*delta
+    }
+    4.342944819*std.f64.ln(signal/std.num.max(1e-15,err))
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()<3 || args.len()>4 {return 2}
+        let start=std.num.parse_u64(args[0]) ?? return 2
+        let stride=std.num.parse_u64(args[1]) ?? return 2
+        let budget=std.num.parse_u64(args[2]) ?? return 2
+        if stride==0 || start>=stride || budget>5 {return 2}
+        let ledger=std.sys.Fs.read_text("bank.tsv") ?? return 1
+        let number=0u64
+        let total=0u64
+        for line in ledger.lines() {
+            if line.is_empty() {continue}
+            number+=1
+            if (number-1)%stride!=start {continue}
+            let cols=line.split("\t")
+            if cols.len()!=10 {return 1}
+            let k=cols[0]
+            if args.len()==4 && args[3]!=k {continue}
+            let meta=sound.field8_meta(k)
+            if meta.id!=number || meta.source!=cols[2] || meta.tags!=cols[3] {std.sys.Stdio.eprintln("Index mismatch $k");return 1}
+            let bytes=std.sys.Fs.read_regular_bounded_nofollow(cols[1],3200000)?
+            if std.enc.hex_32(std.hash.blake3(bytes.view_of()))!=cols[5] {std.sys.Stdio.eprintln("Audio changed $k");return 1}
+            let wave=audio.decode_wav(bytes.view_of()) ?? return 1
+            let target=sound.field8_target(wave.samples.view_of()) ?? return 1
+            let cue=sound.Cue {sound:k.clone(),gain_db:0.0,length:meta.frames}
+            let result=sound.match8_refine(target.view_of(),cue,budget) ?? {std.sys.Stdio.eprintln("Match failed $k");return 1}
+            let a=result.before
+            let b=result.after
+            let v=result.cue
+            let after=sound.render(v) ?? return 1
+            let ratio=snr(target.view_of(),after.samples.view_of())
+            let raw=std.num.parse_f64(cols[8]) ?? return 1
+            let pick=result.accepted>0 && ratio>=raw
+            let best=if pick {v.clone()} else {cue.clone()}
+            let win=if pick {b.clone()} else {a.clone()}
+            if win.error>a.error || win.validation>a.validation+1e-7 || win.peak_db>0.0 {std.sys.Stdio.eprintln("Regression $k");return 1}
+            let final=if pick {ratio} else {raw}
+            let improved=if pick {1u64} else {0u64}
+            std.sys.Stdio.write_out("$number\t$k\t${meta.frames}\t$raw\t$final\t${a.error}\t${win.error}\t${a.validation}\t${win.validation}\t${a.shape}\t${win.shape}\t${a.level_db}\t${win.level_db}\t${win.attack}\t${win.tail}\t${win.spectrum}\t${win.envelope}\t${win.offset_ms}\t${win.peak_db}\t${result.attempts}\t${result.accepted}\t$improved\t${best.gain_db}\t${best.color}\t${best.force}\n")?
+            if args.len()==4 {
+                let base=sound.render(cue) ?? return 1
+                let tuned=sound.render(best) ?? return 1
+                let original=audio.Buffer {sample_rate:48000,samples:move target}
+                std.sys.Fs.write("$k-1.wav",audio.encode_wav_f32(original) ?? return 1)?
+                std.sys.Fs.write("$k-2.wav",audio.encode_wav_f32(base) ?? return 1)?
+                std.sys.Fs.write("$k-3.wav",audio.encode_wav_f32(tuned) ?? return 1)?
+            }
+            total+=1
+        }
+        if total>0 {0u8} else {1u8}
+    }
+}

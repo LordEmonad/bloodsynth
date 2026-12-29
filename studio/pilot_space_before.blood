@@ -1,0 +1,90 @@
+namespace studio
+
+priv fn pilot_pause_intent(r: PilotRequest) -> bool {
+    let s = brief_words(r.brief)
+    pilot_generated(r) && !pilot_readonly(s,r.brief) && brief_has(s,"quiet before|pause before|dip before|make space before|contrast before")
+}
+
+priv fn pilot_pause_plan(doc: LoadedStudio,r: PilotRequest) -> str {
+    let .Some(c) = doc.work.desks.session_cues else { return "" }
+    let bed = r.only ?? return ""
+    let found = Option<u64>.None
+    let explicit = false
+    let words = brief_words(r.brief)
+    for i in 0..c.sheet.cues.len() {
+        if i == bed || !pilot_mask_audible(c,i) { continue }
+        let fg = c.sheet.cues[i]
+        let named = brief_has(words,brief_words(fg.sound).trim()) || brief_has(words,brief_words(fg.id).trim())
+        if named && !explicit { found = .None; explicit = true }
+        if named != explicit { continue }
+        if found.is_some() { found = .Some(999) } else { found = .Some(i) }
+    }
+    let target = found ?? return ""
+    if target >= c.sheet.cues.len() { return "" }
+    std.json.encode(PilotPlan { listen:"cues",note:"Leave breathing room before layer $target. Keep the contact untouched.",
+        steps:[PilotStep { op:"director.contrast",index:bed,values:[target.to_f64()] }] })
+}
+
+// Compare the last 200 ms before contact with the first 200 ms after it.
+// All trials edit the same bed on independent copies, including its old mix.
+priv fn pilot_pause_run(mut doc: LoadedStudio,step: PilotStep,listen: str,mut notes: Vec<str>,mut resolved: Vec<PilotStep>)
+    -> str needs { std.sys.Fs }
+{
+    if listen != "cues" || !timbre_args(step,"ka") || step.values.len() != 1 || !pilot_scene_integer(step.values[0],0.0,511.0) {
+        return "Use Cues and name a bed and one foreground layer."
+    }
+    let .Some(d) = doc.work.desks.session_cues else { return "Open a cue sheet first." }
+    let bed = step.index
+    let fg = step.values[0].to_u64()
+    if fg == bed || !pilot_mask_audible(d,bed) || !pilot_mask_audible(d,fg) { return "Choose separate audible layers." }
+    if timeline_get(d,bed).masks.len() > 13 { return "Need three free regions on the bed." }
+    let tick = (d.sheet.cues[fg].at.samples() ?? return "Invalid contact.")-d.sheet.start
+    let c = d.sheet.cues[bed]
+    let origin = (spot_first(c) ?? return "Invalid bed.")-d.sheet.start
+    let pre = std.num.min(19200i64,std.num.min(tick,tick-origin))
+    if pre < 9600 || tick+9600 > d.sheet.frames.to_i64() || tick > origin+c.length.to_i64() { return "Need 200 ms on both sides and a continuous lead-in." }
+    let start = (tick-pre).to_u64()
+    let frames = pre.to_u64()+9600
+    let mid = pre.to_u64()*2
+    let pages = TimelinePages {}
+    let base = timeline_segment(d,start,frames,.None,mut pages) ?? return "Cannot render the original."
+    let meter = ear_measure(base.view_of()) ?? return "Cannot meter the original."
+    let before = ear_measure(base.view_of()[mid-19200..mid]) ?? return "No lead-in."
+    let contact = ear_measure(base.view_of()[mid..mid+19200]) ?? return "No contact."
+    if before.rms < -60.0 || contact.rms < -60.0 { return "No audible lead-in or contact." }
+    let prior = contact.rms-before.rms
+    if prior > 15.0 { return "This contact already has strong contrast." }
+    let winner = Vec.new<PilotStep>()
+    let best = 0.0
+    let extra = 0.0
+    for depth in [2.5f64,5.0,8.0] {
+        let candidate = CueDesk { root:d.root.clone(),sheet:d.sheet.clone(),timeline:d.timeline.clone(),selected:bed }
+        let steps = Vec.new<PilotStep>()
+        for k in 0..3 {
+            let left = (tick-origin-pre+k.to_i64()*1200).to_f64()/c.length.to_f64()
+            let right = (tick-origin-1440-k.to_i64()*480).to_f64()/c.length.to_f64()
+            let s = PilotStep { op:"timeline.spectrum",index:bed,values:[left,right,40.0,18000.0],value:-depth/3.0 }
+            if !pilot_timeline(mut candidate,s) { return "Cannot stage the contrast envelopes." }
+            steps.push(move s)
+        }
+        let pcm = timeline_segment(candidate,start,frames,.None,mut pages) ?? return "Cannot audition this dip."
+        let after = ear_measure(pcm.view_of()) ?? return "Cannot measure the trial."
+        let lead = ear_measure(pcm.view_of()[mid-19200..mid]) ?? return "Cannot measure the lead-in."
+        let hit = ear_measure(pcm.view_of()[mid..mid+19200]) ?? return "Cannot measure the return."
+        let gain = hit.rms-lead.rms-prior
+        let risk = pilot_mask_risk(meter,after)
+        if (contact.rms-hit.rms).abs() > 0.01 { risk = "contact changed" }
+        if gain < 0.5 { risk = "too little contrast" }
+        let comment = if risk.is_empty() { "" } else { " Rejected for $risk." }
+        notes.push("Dip −${short_number(depth)} dB · contrast gain ${short_number(gain)} dB.$comment")
+        let utility = std.num.min(gain,3.0)-depth*0.12
+        if risk.is_empty() && utility > best { best = utility; winner = move steps; extra = gain }
+    }
+    if winner.is_empty() { return "No safe improvement before the contact. Leave the ambience alone." }
+    for s in winner {
+        if !pilot_scene(mut doc,s) { return "Cannot replay the dip." }
+        resolved.push(s.clone())
+    }
+    notes.push("Pre-contact contrast ${short_number(prior)} → ${short_number(prior+extra)} dB. Three reversible regions on layer $bed, recovering before layer $fg at sample $tick.")
+    ""
+}

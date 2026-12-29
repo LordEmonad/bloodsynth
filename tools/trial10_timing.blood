@@ -1,0 +1,188 @@
+/// Independent challenge diagnostics. Only stereo print samples enter the
+/// detector. No source tags, cue positions or Director scores are needed.
+namespace tool
+
+priv fn expected(id:str)->u64 {
+    match id {
+        "020"|"021"|"028"|"059"=>1
+        "002"|"071"|"120"|"161"|"162"|"191"=>2
+        "001"|"038"|"041"|"090"|"099"|"166"=>3
+        "023"|"047"=>4
+        "068"=>5
+        "054"=>6
+        _=>0
+    }
+}
+
+priv fn direction(id:str)->str {
+    match id {
+        "121"|"129"|"150"|"160"=>"rise"
+        "142"|"149"=>"fall"
+        _=>""
+    }
+}
+
+priv struct Pulse {
+    narrow:u64
+    nominal:u64
+    broad:u64
+    times:str
+    spacing:u64
+    spread:u64
+    shift:f64
+}
+
+priv struct TimingCounts {
+    measured:u64=0
+    exact:u64=0
+    stable:u64=0
+    weather:u64=0
+    aligned:u64=0
+    low:u64=0
+    high:u64=0
+    church:u64=0
+    booth:u64=0
+}
+
+/// A peak must rise 6 dB from a preceding trough within 100 ms. Keep
+/// the stronger of two maxima falling inside a 100 ms separation.
+priv fn peak_bins(smoothed:Vec<f64>,floor:f64)->Vec<u64> {
+    let out=Vec.new<u64>()
+    for i in 0..smoothed.len() {
+        let h=smoothed[i]
+        if h<=0.0 || h<floor {continue}
+        if i>0 && smoothed[i-1]>=h {continue}
+        if i+1<smoothed.len() && smoothed[i+1]>h {continue}
+        let low=if i<10 {0.0} else {h}
+        if i>=10 {for k in (i-10)..i {low=std.num.min(low,smoothed[k])}}
+        if low>0.25*h {continue}
+        if !out.is_empty() && i-out[out.len()-1]<10 {
+            let last=out.len()-1
+            if h>smoothed[out[last]] {out[last]=i}
+        } else {out.push(i)}
+    }
+    out
+}
+
+priv fn percentile_bin(energy_bins:Vec<f64>,mass:f64)->u64 {
+    let sum=0.0
+    for i in 0..energy_bins.len() {
+        sum+=energy_bins[i]
+        if sum>=mass {return i}
+    }
+    energy_bins.len()
+}
+
+priv fn pulses(w:audio.Buffer)->Option<Pulse> {
+    if w.sample_rate!=48000 || w.frames()<4800 || !w.all_finite() {return .None}
+    let n=(w.frames()+479)/480
+    let raw=Vec.new<f64>()
+    let total=0.0
+    let early=0.0
+    let late=0.0
+    let side=n/10
+    for i in 0..n {
+        let e=0.0
+        for j in (i*960)..std.num.min(w.samples.len(),(i+1)*960) {
+            let x=w.samples[j].to_f64()
+            e+=x*x
+        }
+        if i>=side && i<4*side {early+=e}
+        if i>=n-4*side && i<n-side {late+=e}
+        raw.push(e)
+        total+=e
+    }
+    if total<=1e-16 || !total.is_finite() {return .None}
+    let smooth=Vec.new<f64>()
+    let peak=0.0
+    for i in 0..n {
+        let value=raw[i]
+        if i>0 {value+=raw[i-1]}
+        if i+1<n {value+=raw[i+1]}
+        peak=std.num.max(peak,value)
+        smooth.push(value)
+    }
+    let first=percentile_bin(raw,total*0.10)
+    let last=percentile_bin(raw,total*0.90)
+    let shift=to_db(late/total)-to_db(early/total)
+    let main=peak_bins(smooth,peak*0.01584893192461)
+    let spacing=if main.len()<2 {0u64} else {(main[1]-main[0])*10}
+    let times=""
+    for i in 0..main.len() {
+        if i>0 {times.push("|")}
+        times.push("${main[i]*10}")
+    }
+    .Some(Pulse {
+        narrow:peak_bins(smooth,peak*0.06309573444802).len()
+        nominal:main.len()
+        broad:peak_bins(smooth,peak*0.003981071705535).len()
+        times:move times
+        spacing:spacing
+        spread:(last-first)*10
+        shift:shift
+    })
+}
+
+priv fn timing_row(id:str,p:Pulse,mut counts:TimingCounts)->str {
+    let target=expected(id)
+    let aim=direction(id)
+    let label="control"
+    if target>0 {
+        label="$target"
+        counts.measured+=1
+        if p.nominal==target {
+            counts.exact+=1
+            if p.narrow==target && p.broad==target {counts.stable+=1}
+        }
+    }
+    if !aim.is_empty() {
+        label=aim.clone()
+        counts.weather+=1
+        if (aim=="rise" && p.shift>=3.0) || (aim=="fall" && p.shift<= -3.0) {counts.aligned+=1}
+    }
+    if id=="007" {counts.low=p.spacing}
+    if id=="008" {counts.high=p.spacing}
+    if id=="020" {counts.church=p.spread}
+    if id=="021" {counts.booth=p.spread}
+    "$label\t${p.narrow}\t${p.nominal}\t${p.broad}\t${p.times}\t${p.spacing}\t${p.spread}\t${p.shift}"
+}
+
+priv fn measured_ms(n:u64)->str {
+    if n==0 {"—"} else {"$n"}
+}
+
+priv fn timing_report(label:str,c:TimingCounts)->str {
+    "| $label | ${c.measured}/20 | ${c.exact}/20 | ${c.stable}/20 | ${c.weather}/6 | ${c.aligned}/6 | ${measured_ms(c.low)} / ${measured_ms(c.high)} | ${measured_ms(c.church)} / ${measured_ms(c.booth)} |\n"
+}
+
+priv fn timing(rows:Vec<str>,root:str,out:str,baseline:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    if baseline.is_empty() {return 2}
+    let table="print\tid\tgoal\tpeaks_12db\tpeaks_18db\tpeaks_24db\tpeak_times_ms\tfirst_gap_ms\tenergy_width_ms\tlate_vs_early_db\n"
+    let msg="# Timing heard in the waveform\n\nThe detector uses stereo energy. It has no access to cue positions, source descriptions or Director scores. Counts include unavailable takes in the denominator.\n\n| Print | Counted | Exact at 18 dB | Exact at all three thresholds | Weather measured | Expected change ≥3 dB | First gap 007 / 008 in ms | Energy width 020 / 021 in ms |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+    let failed=false
+    for label in ["baseline","original","take"] {
+        let stats=TimingCounts {}
+        for row in rows {
+            let id=row.split("\t")[0].clone()
+            if expected(id)==0 && direction(id).is_empty() && id!="007" && id!="008" {continue}
+            let folder=if label=="baseline" {baseline} else {root}
+            let file=if label=="original" {"Original"} else {"Take"}
+            let wave=read_wav("$folder/$id/$file.wav")
+            let value=if wave is .Some(w) {pulses(w)} else {Option<Pulse>.None}
+            if value is .Some(p) {
+                table.push("$label\t$id\t${timing_row(id,p,mut stats)}\n")
+            } else {
+                table.push("$label\t$id\tunavailable\t\t\t\t\t\t\t\n")
+                if label!="baseline" {failed=true}
+            }
+        }
+        msg.push(timing_report(label,stats))
+    }
+    msg.push("\n[Timing measurements](Timing.tsv) give one row per relevant request and print. The nominal detector uses peaks within 18 dB of the maximum of a 30 ms sliding stereo energy sum, measured every 10 ms. A 6 dB rise is required from a preceding trough within 100 ms, with silence before the clip. Peaks closer than 100 ms are merged in favor of the louder peak. A stable count also holds at 12 and 24 dB. Peaks can include echoes or multiple parts of a single action. Quiet events, overlapping events and rapid hits may be missed.\n\n")
+    msg.push("The six weather changes compare equally sized early and late windows at approximately 10–40% and 60–90% of the whole print. A fade or a quiet tail can dominate this number. First gap uses the first two nominal peaks. A higher drop at 008 should give a longer gap than 007 for comparable impacts. Energy width spans the 10th to 90th percentile of cumulative energy. The church at 020 should spread more energy over time than the booth at 021. Zero or unmeasurable intervals show as a dash. An accidental noise can meet a target. Verify each inference by ear.\n")
+    msg.push(CREDITS)
+    std.sys.write_text("$out/Timing.tsv",table)?
+    std.sys.write_text("$out/README.md",msg)?
+    std.sys.Stdio.write_out(msg)?
+    if failed {1u8} else {0u8}
+}

@@ -1,0 +1,170 @@
+/// The sparse mix is keyed by stable cue IDs. Original cue sheets and their
+/// timing remain valid on their own. Strip automation follows clip duration.
+namespace studio
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TimelineFx {
+    kind: u64 = 0
+    amount: f64 = 0.5
+    bypass: bool = false
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TimelineMask {
+    start: f64
+    end: f64
+    low: f64
+    high: f64
+    db: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TimelineStrip {
+    id: str
+    mute: bool = false
+    solo: bool = false
+    gain: Vec<f64> = []
+    pan: Vec<f64> = []
+    fx: Vec<TimelineFx> = [TimelineFx {}, TimelineFx {}, TimelineFx {}, TimelineFx {}]
+    masks: Vec<TimelineMask> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TimelineMix {
+    strips: Vec<TimelineStrip> = []
+}
+
+priv fn timeline_dirty(d: CueDesk) -> bool {
+    if d.timeline_saved.is_empty() { return !d.timeline.strips.is_empty() }
+    d.timeline_saved != std.json.encode(d.timeline)
+}
+
+priv fn timeline_curve_ok(values: Vec<f64>) -> bool {
+    if values.len() == 1 || values.len() > 33 { return false }
+    for a in values { if !a.is_finite() || a < 0.0 || a > 1.0 { return false } }
+    true
+}
+
+priv fn timeline_strip_ok(s: TimelineStrip) -> bool {
+    if s.fx.len() != 4 || !timeline_curve_ok(s.gain) || !timeline_curve_ok(s.pan) || s.masks.len() > 16 { return false }
+    for effect in s.fx {
+        if effect.kind > 6 || !effect.amount.is_finite() || effect.amount < 0.0 || effect.amount > 1.0 { return false }
+    }
+    for m in s.masks {
+        if !m.start.is_finite() || !m.end.is_finite() || !m.low.is_finite() || !m.high.is_finite() ||
+            !m.db.is_finite() || m.start < 0.0 || m.start >= m.end || m.end > 1.0 || m.low < 0.0 ||
+            m.low >= m.high || m.high > 24000.0 || m.db < -72.0 || m.db > 12.0 { return false }
+    }
+    true
+}
+
+priv fn timeline_valid(sheet: FoleySheet, mix: TimelineMix) -> bool {
+    if mix.strips.len() > sheet.cues.len() { return false }
+    for i in 0..mix.strips.len() {
+        let s = mix.strips[i]
+        if !timeline_strip_ok(s) { return false }
+        for k in 0..i { if mix.strips[k].id == s.id { return false } }
+        let present = for c in sheet.cues { if c.id == s.id { break true } } else { false }
+        if !present { return false }
+    }
+    true
+}
+
+priv fn timeline_retain(mut d: CueDesk) {
+    let prior = std.mem.replace(mut d.timeline, TimelineMix {})
+    for s in prior.strips {
+        for c in d.sheet.cues {
+            if s.id == c.id { d.timeline.strips.push(s.clone()); break }
+        }
+    }
+}
+
+priv fn timeline_get(d: CueDesk, index: u64) -> TimelineStrip {
+    let id = d.sheet.cues[index].id
+    for s in d.timeline.strips { if s.id == id { return s.clone() } }
+    TimelineStrip { id: id.clone() }
+}
+
+priv fn timeline_put(mut d: CueDesk, move s: TimelineStrip) {
+    let empty = !s.mute && !s.solo && s.gain.is_empty() && s.pan.is_empty() && s.masks.is_empty() &&
+        s.fx.len() == 4 && (for fx in s.fx { if fx.kind != 0 || fx.amount != 0.5 || fx.bypass { break false } } else { true })
+    for k in 0..d.timeline.strips.len() {
+        if d.timeline.strips[k].id != s.id { continue }
+        if empty { let _ = d.timeline.strips.remove(k) ?? return }
+        else { d.timeline.strips[k] = move s }
+        return
+    }
+    if !empty { d.timeline.strips.push(move s) }
+}
+
+priv fn timeline_solo(d: CueDesk) -> bool {
+    for s in d.timeline.strips { if s.solo { return true } }
+    false
+}
+
+priv fn timeline_value(values: Vec<f64>, x: f64) -> f64 {
+    if values.is_empty() { return 0.5 }
+    let p = std.num.clamp(x, 0.0, 1.0) * (values.len() - 1).to_f64()
+    let a = p.to_u64()
+    if a + 1 >= values.len() { return values[a] }
+    values[a] + (values[a + 1] - values[a]) * (p - a.to_f64())
+}
+
+// Crossing several control points in one pointer event still writes a
+// continuous line. An entire held drag occupies a single history slot.
+priv fn timeline_draw(mut values: Vec<f64>, from: u64, to: u64, y: f64) {
+    if values.len() != 33 {
+        let points = Vec.new<f64>()
+        for j in 0..33 { points.push(timeline_value(values, j.to_f64() / 32.0)) }
+        values = move points
+    }
+    let v = std.num.clamp(y, 0.0, 1.0)
+    if from == to { values[to] = v; return }
+    let old = values[from]
+    for j in std.num.min(from, to)..=std.num.max(from, to) {
+        let t = (j.to_f64() - from.to_f64()) / (to.to_f64() - from.to_f64())
+        values[j] = old + (v - old) * t
+    }
+}
+
+priv fn timeline_kind(name: str) -> Option<u64> {
+    let names = ["off", "lowpass", "highpass", "drive", "echo", "width", "compress"]
+    for i in 0..names.len() { if name == names[i] { return .Some(i) } }
+    .None
+}
+
+// The same bounds gate UI, decoded projects and model proposals. Do not
+// mutate a strip until the complete operation has passed validation.
+priv fn pilot_timeline(mut d: CueDesk, p: PilotStep) -> bool {
+    if d.selected >= d.sheet.cues.len() || !p.input.is_empty() || !p.value.is_finite() { return false }
+    let s = timeline_get(d, d.selected)
+    if p.op == "timeline.mute" || p.op == "timeline.solo" {
+        if !p.name.is_empty() || !p.values.is_empty() || (p.value != 0.0 && p.value != 1.0) { return false }
+        if p.op == "timeline.mute" { s.mute = p.value == 1.0 } else { s.solo = p.value == 1.0 }
+    } else if p.op == "timeline.fx" {
+        let k = timeline_kind(p.name) ?? return false
+        if p.values.len() > 2 || p.value < 0.0 || p.value > 1.0 { return false }
+        let slot = if p.values.is_empty() { 0.0 } else { p.values[0] }
+        let skip = if p.values.len() < 2 { 0.0 } else { p.values[1] }
+        if !slot.is_finite() || slot < 0.0 || slot > 3.0 || slot.floor() != slot || (skip != 0.0 && skip != 1.0) { return false }
+        s.fx[slot.to_u64()] = if k == 0 { TimelineFx {} } else { TimelineFx { kind: k, amount: p.value, bypass: skip == 1.0 } }
+    } else if p.op == "timeline.automation" {
+        if p.value != 0.0 || p.values.len() < 2 || !timeline_curve_ok(p.values) { return false }
+        if p.name == "gain" { s.gain = p.values.clone() }
+        else if p.name == "pan" { s.pan = p.values.clone() }
+        else { return false }
+    } else if p.op == "timeline.spectrum" {
+        if !p.name.is_empty() || p.values.len() != 4 { return false }
+        s.masks.push(TimelineMask { start: p.values[0], end: p.values[1], low: p.values[2], high: p.values[3], db: p.value })
+    } else if p.op == "timeline.clear" {
+        if !p.name.is_empty() || !p.values.is_empty() || p.value != 0.0 { return false }
+        s = TimelineStrip { id: d.sheet.cues[d.selected].id.clone() }
+    } else { return false }
+    if !timeline_strip_ok(s) { return false }
+    timeline_put(mut d, move s)
+    true
+}

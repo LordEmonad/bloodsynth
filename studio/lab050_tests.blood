@@ -1,0 +1,218 @@
+namespace studio
+
+priv fn panel_fixture(root: str) -> bool needs { std.sys.Fs } {
+    let x = cinema.synthesize_sine_stereo(48000,0.75,86.0,0.4)
+    let y = cinema.synthesize_sine_stereo(48000,0.75,4800.0,0.06)
+    let z = cinema.synthesize_sine_stereo(48000,0.75,530.0,0.3)
+    dir_audio(root,"PrivateA.wav",x.samples) && dir_audio(root,"PrivateB.wav",y.samples) &&
+        dir_audio(root,"PrivateC.wav",z.samples)
+}
+
+priv fn panel_fixture_pack(root: str,practice: bool) -> bool needs { std.sys.Fs,Kit } {
+    let files: Vec<str> = ["machine","$root/PrivateA.wav","$root/PrivateB.wav",
+        "creature","$root/PrivateC.wav","$root/PrivateA.wav"]
+    panel_pack("$root/Review",files.view_of(),practice)
+}
+
+test "Lab blind assignment verifies real loudness, refuses early reveal, keeps immutable ballots and excludes ties" {
+    provide { std.sys.Host,Kit } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","lab-pair")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.path()
+        let root = "$path/Review"
+        assert panel_fixture(path)
+        let original = std.sys.Fs.read("$path/PrivateA.wav")?
+        assert panel_fixture_pack(path,false)
+        assert !panel_fixture_pack(path,false) && std.sys.Fs.read("$path/PrivateA.wav")? == original
+        let key = panel_key(root) ?? { assert false; return }
+        let blind = std.sys.Fs.read_text("$root/Listen/Ballot.txt")?
+        assert !blind.contains("PrivateA") && !blind.contains("candidate") && !blind.contains("baseline")
+        assert panel_review(root,key).is_none() && lab_summary(root).is_none()
+        assert !panel_vote(root,0,"A","weight") && !panel_vote(root,3,"B","width")
+        assert !panel_vote(root,1,"other","brightness") && !panel_vote(root,1,"A","inject")
+        let pick = if key.pairs[0].candidate_a { "A" } else { "B" }
+        assert panel_vote(root,1,pick,"brightness")
+        assert !panel_vote(root,1,"tie","other") && lab_summary(root).is_none()
+        let status = panel_pending(root) ?? { assert false; return }
+        assert status.contains("[2]") && !status.contains("candidate")
+        let locked = panel_stage(root) ?? { assert false; return }
+        panel_begin(mut locked)
+        assert !locked.loading && !panel_enabled(locked,8) && !panel_enabled(locked,23)
+        assert panel_vote(root,2,"tie","similar")
+        let review = panel_review(root,key) ?? { assert false; return }
+        let stage = panel_stage(root) ?? { assert false; return }
+        assert panel_enabled(stage,8) && !panel_enabled(stage,23)
+        panel_begin(mut stage)
+        panel_step(mut stage,root)
+        assert stage.loading && !panel_enabled(stage,23) && !panel_enabled(stage,24)
+        panel_step(mut stage,root)
+        assert !stage.loading && panel_enabled(stage,23) && panel_enabled(stage,24)
+        assert !panel_enabled(stage,25) && panel_enabled(stage,26)
+        assert panel_replay(root,stage,panel_shortcut(stage,0)) is .Some(_)
+        assert panel_replay(root,stage,panel_shortcut(stage,11)) is .Some(_)
+        stage.playing = 3
+        assert !panel_enabled(stage,23) && !panel_enabled(stage,26) && panel_shortcut(stage,49) == 28
+        panel_halt(mut stage)
+        let frame = layout(960.0,640.0,false)
+        for id in [1u64,23,24,26,27,28] {
+            assert ballot_hit(frame,stage,middle(ballot_button(frame,id))) == id
+        }
+        assert std.json.encode(review) == std.json.encode(stage.review)
+        let text = panel_export(mut stage,root,23,"$path/Review.json")
+        assert text.contains("saved") && std.sys.Fs.read_text("$path/Review.json")? == std.json.encode_pretty(review)
+        let notice = panel_export(mut stage,root,24,"$path/Bank.json")
+        assert notice.contains("saved") && family_profile("$path/Bank.json","machine") is .Some(_)
+        assert !panel_export(mut stage,root,23,"$path/Bank.json").contains("saved")
+        assert !panel_export(mut stage,root,24,"$path/Review.json").contains("saved")
+        assert review.results.len() == 2 && review.results[0].winner == "candidate"
+        let result = review.results[0]
+        assert result.baseline.brightness < result.candidate.brightness
+        assert (result.baseline.lufs-result.candidate.lufs).abs() < 0.1
+        assert result.baseline.true_peak <= -2.0 && result.candidate.true_peak <= -2.0
+        assert review.summary.case_ballots == 2 && review.summary.total.candidate == 1
+        assert review.summary.total.ties == 1 && review.summary.total.decisive == 1
+        assert review.summary.total.candidate_fraction_of_decisive == .Some(1.0)
+        assert review.summary.families[1].candidate_fraction_of_decisive.is_none()
+        let safe = lab_summary(root) ?? { assert false; return }
+        for token in ["Private","/","votes","run","candidate_side","pick","hash","B.wav","A.wav",key.run.clone(),key.pairs[0].a.source.clone()] {
+            assert !safe.contains(token)
+        }
+        assert safe.contains("unverified") && safe.contains("machine") && safe.contains("brightness")
+        let dup: Vec<str> = [root.clone(),root.clone()]
+        assert panel_total(dup.view_of()).is_none()
+        std.sys.write_text("$root/Listen/1-A.wav","changed")?
+        assert panel_replay(root,stage,27).is_none()
+        assert lab_summary(root).is_none() && panel_review(root,key).is_none()
+    }
+}
+
+test "Family bank uses stated reasons, pins and source fingerprints and exports a standalone profile" {
+    provide { std.sys.Host,Kit } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","lab-bank")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.path()
+        let root = "$path/Review"
+        let file = "$path/Bank.json"
+        let single = "$path/Taste.json"
+        assert panel_fixture(path) && panel_fixture_pack(path,false)
+        let key = panel_key(root) ?? { assert false; return }
+        let pick = if key.pairs[0].candidate_a { "A" } else { "B" }
+        let set: Vec<str> = ["lab","set",file.clone(),"machine","weight","0.2"]
+        assert bank_command(set.view_of()).is_some()
+        let train: Vec<str> = ["lab","train",file.clone(),root.clone()]
+        assert bank_command(train.view_of()).is_none()
+        assert panel_vote(root,1,pick,"brightness") && panel_vote(root,2,"tie","similar")
+        assert bank_command(train.view_of()).is_some()
+        let p = family_profile(file,"machine") ?? { assert false; return }
+        assert p.votes == 1 && p.weight == 0.2 && p.brightness > 0.5 && p.manual == 1 && p.width == -1.0
+        assert family_profile(file,"impact").is_none() && family_profile(file,"creature").is_none()
+        let saved = std.sys.Fs.read(file)?
+        assert bank_command(train.view_of()).is_some() && std.sys.Fs.read(file)? == saved
+        let publish: Vec<str> = ["lab","export",file.clone(),"machine",single.clone()]
+        assert bank_command(publish.view_of()).is_some() && bank_command(publish.view_of()).is_none()
+        assert taste_load(single) == .Some(p)
+        let clear: Vec<str> = ["lab","clear",file.clone(),"machine"]
+        assert bank_command(clear.view_of()).is_some() && family_profile(file,"machine").is_none()
+        std.sys.write_text(file,"Unrelated")?
+        assert bank_command(set.view_of()).is_none() && std.sys.Fs.read_text(file)? == "Unrelated"
+    }
+}
+
+test "Practice sessions cannot count, share or train. Duplicate and invalid packs leave no destination" {
+    provide { std.sys.Host,Kit } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","lab-fixture")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.path()
+        let root = "$path/Review"
+        assert panel_fixture(path)
+        let files: Vec<str> = ["machine","$path/PrivateA.wav","$path/PrivateB.wav",
+            "steps","$path/PrivateB.wav","$path/PrivateA.wav"]
+        assert !panel_pack(root,files.view_of(),false) && !std.sys.Fs.exists(root)?
+        files[5] = "$path/PrivateC.wav"
+        files[3] = "bad-family"
+        assert !panel_pack(root,files.view_of(),false) && !std.sys.Fs.exists(root)?
+        assert panel_fixture_pack(path,true)
+        assert panel_vote(root,1,"A","realism") && panel_vote(root,2,"B","texture")
+        let key = panel_key(root) ?? { assert false; return }
+        let review = panel_review(root,key) ?? { assert false; return }
+        assert review.summary.provenance.contains("Practice")
+        let bank = bank_new()
+        let roots: Vec<str> = [root.clone()]
+        assert lab_summary(root).is_none() && panel_total(roots.view_of()).is_none()
+        assert bank_train(mut bank,root).is_none()
+    }
+}
+
+test "Native ballot requires full device progress, resumes cleanly and detects a replaced pack" {
+    provide { std.sys.Host,Kit } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","lab-native")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.path()
+        let root = "$path/Review"
+        assert panel_fixture(path) && panel_fixture_pack(path,true)
+        assert ballot_root("$root/Listen/Ballot.txt") == .Some(root.clone())
+        assert ballot_root("$root/Private.noindex/Ballot.txt").is_none()
+        let q = panel_stage(root) ?? { assert false; return }
+        assert q.index == 1 && q.saved == 0 && q.total == 2 && q.practice && q.family == "Machine"
+        for v in q.a { assert v.abs() < 0.251f32 }
+        for v in q.b { assert v.abs() < 0.251f32 }
+        let watch = DeckWatch {}
+        q.playing = 2
+        let t = device.Progress { position:100,length:100,delivered:100,energized:true,callbacks:10 }
+        assert !panel_tick(mut q,mut watch,t,true,0.0)
+        assert panel_tick(mut q,mut watch,t,true,1.5)
+        assert !q.heard_a && q.playing == 0
+        q.playing = 2
+        assert panel_tick(mut q,mut watch,t,false,1.6) && !q.heard_a
+        for id in [2u64,3] {
+            assert panel_enabled(q,id)
+            q.playing = id
+            watch = DeckWatch {}
+            t.callbacks = 10
+            assert !panel_tick(mut q,mut watch,t,true,1.7)
+            assert !panel_enabled(q,4) && !panel_commit(root,q)
+            t.callbacks = 12
+            assert panel_tick(mut q,mut watch,t,true,1.8)
+        }
+        assert q.heard_a && q.heard_b
+        panel_decide(mut q,panel_shortcut(q,19))
+        assert !panel_enabled(q,7)
+        panel_decide(mut q,panel_shortcut(q,124))
+        assert q.why == 10 && q.choice == 5 && panel_enabled(q,7)
+        for w in [960.0f64,1320.0] {
+            let l = layout(w,640.0,false)
+            for i in 1..=22 {
+                if i == 8 || i == 9 { continue }
+                let r = ballot_button(l,i)
+                assert r.x >= 0.0 && r.y >= 0.0 && r.x+r.w <= l.w && r.y+r.h <= l.h
+                assert ballot_hit(l,q,middle(r)) == i
+            }
+        }
+        let seal = q.seal.clone()
+        q.seal = panel_digest("a different pack")
+        assert !panel_commit(root,q) && panel_stage(root,q.seal).is_none()
+        q.seal = seal
+        assert panel_commit(root,q) && !panel_commit(root,q)
+        let next = panel_stage(root,q.seal) ?? { assert false; return }
+        assert next.index == 2 && next.saved == 1 && next.family == "Creature"
+        assert !next.heard_a && !next.heard_b && next.why == 0 && next.choice == 0
+        assert panel_vote(root,2,"tie","similar")
+        let done = panel_stage(root,q.seal) ?? { assert false; return }
+        assert done.index == 0 && done.saved == 2 && !panel_enabled(done,2)
+        panel_begin(mut done)
+        panel_step(mut done,root)
+        panel_step(mut done,root)
+        assert panel_enabled(done,23) && !panel_enabled(done,24)
+        assert !panel_export(mut done,root,24,"$path/Practice.json").contains("saved")
+        assert !std.sys.Fs.exists("$path/Practice.json")?
+        let vote = panel_ballot(root,1,q.seal) ?? { assert false; return }
+        assert vote.pick == "B" && vote.reason == "weight"
+        let changed = panel_stage(root,q.seal) ?? { assert false; return }
+        panel_begin(mut changed)
+        panel_step(mut changed,root)
+        std.sys.write_text("$root/Ballots/1.json","invalid")?
+        panel_step(mut changed,root)
+        assert !changed.loading && changed.review.results.is_empty() && !panel_enabled(changed,23)
+        assert !panel_export(mut done,root,23,"$path/Rev.json").contains("saved")
+    }
+}

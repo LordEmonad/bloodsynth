@@ -1,0 +1,161 @@
+/// Offline Foley printing. All clocks are 48 kHz and all state belongs to
+/// one cue. The real-time preview uses the finished buffer.
+namespace sound
+
+pub fn world_voice(sound: str) -> bool {
+    let .Some(kind) = kind(sound) else { return false }
+    kind >= 55 && kind < COUNT
+}
+
+pub fn world_curve(u: f64) -> f64 {
+    let x = std.num.clamp(u, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+// A recording and the generated layer share the same zero and the same
+// release. Drive the synthetic layer's amplitude from the source's transient
+// envelope in between the two endpoints. Do not repeat a short source.
+priv fn world_blend(mut data: Vec<f32>, src: [f32], c: Cue, start: u64 = 0, span: u64 = 0) {
+    let n = std.num.min(if span == 0 { c.length } else { span }, src.len / 2)
+    let x = c.blend
+    let cross = 4.0 * x * (1.0 - x)
+    let env = 0.0
+    let bed = 0.0
+    let taper = std.num.min(192.0, n.to_f64() * 0.25)
+    for i in 0..c.length {
+        let j = start+i
+        let gate = if j < n {
+            std.num.min(1.0, j.to_f64() / 12.0) * std.num.min(1.0, (n - j - 1).to_f64() / taper)
+        } else { 0.0 }
+        let a = if j < n { src[2*j].to_f64() * gate } else { 0.0 }
+        let b = if j < n { src[2*j+1].to_f64() * gate } else { 0.0 }
+        let power = std.num.max(a.abs(), b.abs())
+        env += (if power > env { 0.023f64 } else { 0.00048f64 }) * (power - env)
+        bed += 0.00012 * (env - bed)
+        let edge = std.num.clamp((env - bed) / (0.05 + bed), -0.45, 0.86)
+        let gain = (1.0 - x) * (1.0 + cross * edge)
+        data[2*i] = (data[2*i].to_f64() * gain + x * a).to_f32()
+        data[2*i+1] = (data[2*i+1].to_f64() * gain + x * b).to_f32()
+    }
+}
+
+priv fn world_render(c: Cue, id: u64, src: [f32], sustain: bool = false, start: u64 = 0, span: u64 = 0) -> audio.Buffer {
+    if id >= 68 { return physical_texture(c,id,src,start,span) }
+    let data = Vec.filled<f32>(2 * c.length, 0.0)
+    if id == 59 || id == 66 { world_fracture(mut data, c, id) }
+    else if id >= 60 && id <= 65 { world_material(mut data, c, id) }
+    else { world_weather(mut data, c, id, sustain) }
+    if c.evolution > 0.0 {
+        if id == 65 { world_bronze(mut data,c) }
+        if id == 66 { world_strokes(mut data,c) }
+        if id == 55 { world_drops(mut data,c) }
+    }
+    let bed = id <= 58 || id == 67
+    let attack = std.num.min(c.length.to_f64() * 0.15, if bed { 4800.0 } else if id == 66 { 2.0 } else { 12.0 })
+    let release = std.num.min(c.length.to_f64() * 0.3, if bed { 12480.0 } else { 2400.0 })
+    // The added nominal and tierce pairs can reinforce each other in
+    // reflective rooms. Leave headroom before feeding the return paths.
+    let gain = (0.25 + c.force * 0.80) * (if id == 65 { 1.0-0.65*c.evolution } else { 1.0 })
+    let dc = [0.0f64; 2]
+    for i in 0..c.length {
+        let density = if id == 55 && !sustain { 0.36 + 0.64 * world_curve(2.14 * i.to_f64() / c.length.to_f64()) } else { 1.0 }
+        let gate = gain * density * world_curve(i.to_f64() / attack) * world_curve((c.length - 1 - i).to_f64() / release)
+        for k in 0..2 {
+            let p = 2 * i + k
+            let s = data[p].to_f64()
+            dc[k] += 0.0017 * (s - dc[k])
+            let wave = (s - dc[k]) * gate
+            data[p] = (wave / std.f64.sqrt(1.0 + wave * wave)).to_f32()
+        }
+    }
+    if src.len > 0 && c.blend > 0.0 { world_blend(mut data, src, c, start, span) }
+    cinema.position(mut data[0..(2 * c.length)], c.pan, 1.0)
+    audio.Buffer { sample_rate: 48000, samples: move data }
+}
+
+// Distance is relative to a reference mic at 1 m. Soften free-field loss
+// for cinematic scale. The cue already marks arrival, so only reflections
+// are delayed. An obstruction shadows the direct path more than the room.
+priv fn world_listen(mut data: Vec<f32>, c: Cue, phase:u64, duration:u64) {
+    let span = c.distance_m - 1.0
+    let stop = c.obstruction
+    let wet = c.room
+    let direct = (1.0 - 0.76 * stop) / std.f64.sqrt(1.0 + 0.19 * span)
+    let damp = 1.0 / (1.0 + 0.022 * span + 12.0 * stop * stop)
+    let space = 0.34 + 0.70 * wet
+    let field = wet * (1.0 - 0.43 * stop) / std.f64.sqrt(1.0 + 0.036 * span)
+    let taps = [(1031.0 * space).to_u64(), (1669.0 * space).to_u64(), (2357.0 * space).to_u64(), (3083.0 * space).to_u64()]
+    let ring = Vec.filled<f64>(if wet > 0.0 { 4 * 4096 } else { 0 }, 0.0)
+    let mix = [0.0f64; 4]
+    let feedback = [0.0f64; 4]
+    let rt = 0.22 + 4.4 * wet * wet
+    for j in 0..4 { feedback[j] = std.f64.exp(-6.907755279 * taps[j].to_f64() / (48000.0 * rt)) }
+    let air = [0.0f64; 2]
+    let wall = [0.0f64; 2]
+    let taper = std.num.min(0.17 * c.length.to_f64(), 96.0 + 4824.0 * wet)
+    for i in 0..c.length {
+        if c.motion is .Some(m) {
+            let (range,shadow)=motion_space(m,c,phase+i,duration)
+            stop=shadow
+            direct=(1.0-0.76*stop)/std.f64.sqrt(1.0+0.19*range)
+            damp=1.0/(1.0+0.022*range+12.0*stop*stop)
+            field=wet*(1.0-0.43*stop)/std.f64.sqrt(1.0+0.036*range)
+        }
+        for k in 0..2 {
+            air[k] += damp * (data[i*2+k].to_f64() - air[k])
+            wall[k] += (1.0 - 0.86 * stop) * (air[k] - wall[k])
+        }
+        let l = direct * wall[0]
+        let r = direct * wall[1]
+        if wet > 0.0 {
+            // Four unequal reflection paths with orthogonal scattering.
+            // Frequency-dependent loss shortens the high-frequency decay.
+            for j in 0..4 {
+                let back = ring[j * 4096 + i % taps[j]]
+                mix[j] += (0.64 - 0.27 * stop) * (back - mix[j])
+            }
+            let mean2 = (mix[0] + mix[1] + mix[2] + mix[3]) * 0.5
+            for j in 0..4 {
+                let excite = if j < 2 { air[j] } else { -air[3 - j] }
+                ring[j * 4096 + i % taps[j]] = excite * 0.36 + feedback[j] * (mean2 - mix[j])
+            }
+            l += field * (mix[0] - 0.76 * mix[2] + 0.32 * mix[1])
+            r += field * (mix[1] - 0.76 * mix[3] + 0.32 * mix[0])
+        }
+        let fade = world_curve((c.length - 1 - i).to_f64() / taper)
+        data[2*i] = (l * fade).to_f32()
+        data[2*i+1] = (r * fade).to_f32()
+    }
+}
+
+priv fn world_finish(mut data: Vec<f32>, c: Cue, id: u64, phase: u64, base_seed: u64, span: u64, flowing: bool = false) {
+    let seed = if span > 0 || flowing { base_seed } else { c.seed }
+    let duration = if flowing { 0u64 } else if span > 0 { span } else { c.length }
+    if (id < 68 || (c.interaction > 0 && (id != MODEL_ID || !modal7_valid(c.sound)))) &&
+        (c.surface > 0 || c.interaction > 0 || c.scale != 0.5 || c.roughness != 0.5 || c.wetness > 0.0) {
+        world_contact(mut data,c,id,phase,seed)
+    }
+    if c.dc_filter ?? false {
+        // Short excerpts can cut through a subsonic pressure movement.
+        // Reject it before attenuation, Doppler and secondary reflections.
+        let memory=[0.0f64;2]
+        let alpha=1.0-std.f64.exp(-TAU*16.0/48000.0)
+        for i in 0..data.len() {
+            let x=data[i].to_f64()
+            memory[i%2]+=alpha*(x-memory[i%2])
+            data[i]=(x-memory[i%2]).to_f32()
+        }
+    }
+    if c.motion is .Some(m) {
+        if c.evolution > 0.0 {
+            let still=c.clone()
+            still.travel=0.0
+            world_motion(mut data,still,seed,phase,duration)
+        }
+        motion_pass(mut data,c,m,phase)
+    } else if c.evolution > 0.0 || c.travel != 0.0 { world_motion(mut data,c,seed,phase,duration) }
+    if id == 66 && phase == 0 { world_shock(mut data, c) }
+    if c.environment >= 8 { room_diffuse(mut data,c,phase,duration) }
+    else if c.environment > 0 { world_reflect(mut data,c,phase,duration) }
+    else if c.room > 0.0 || c.obstruction > 0.0 || c.distance_m > 1.0 || c.motion.is_some() { world_listen(mut data,c,phase,duration) }
+}

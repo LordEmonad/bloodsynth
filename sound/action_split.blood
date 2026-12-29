@@ -1,0 +1,79 @@
+/// Crack propagation, load transfer and fragment flight. The crack stops in
+/// the workpiece. A shatter continues into separate ballistic trajectories.
+namespace sound
+
+priv fn split_field(mut data: Vec<f32>,c: Cue,phase: u64,shatter: bool) {
+    let b = physical_surface(c,if shatter { 3u64 } else { 1u64 })
+    let wood = c.surface == 1 || c.surface == 15 || (!shatter && c.surface == 0)
+    let glass = c.surface == 3 || c.surface == 14 || (shatter && c.surface == 0)
+    let mass = 0.46+1.8*c.scale
+    let speed = 0.76+2.4*c.force
+    let energy = mass*speed*speed*0.5
+    let drive = 0.23+0.13*std.f64.sqrt(energy)
+    let damp = (1.0-0.48*c.wetness)*(if wood { 0.48 } else { 1.0f64 })
+    let body = if glass { 846.0f64 } else { b.hz }
+    let base = body*std.f64.pow(2.0,1.35*(c.pitch-0.46))/std.f64.sqrt(mass)
+    let rough = std.num.min(1.0,0.16+c.roughness*0.48+b.grains*0.51)
+    let front = std.rand.seeded(std.rand.splitmix_word(c.seed,6011))
+    let ring = damp*(0.13*mass+0.16*b.decay)
+    // The remaining plate loses energy as neighbouring bonds break.
+    let contact = if glass { 0.33 } else if wood { 0.59 } else { 0.77f64 }
+    impact_exciter(mut data,phase,0,c,b,c.seed,base,ring,drive*contact,0.0,rough)
+    let tension = 1.0f64
+    let at = 0u64
+    let count = 4+(b.hardness*4.0+c.force*6.0+c.roughness*7.0).to_u64()
+    for i in 0..count {
+        let bond = front.range_f64(0.67,1.46)
+        let interval = if shatter { 0.0021f64 } else { 0.0111 }
+        at += (48000.0*interval*bond*(0.37+mass)*(1.5-tension)/(speed*b.hardness+0.12)).to_u64()
+        let freq = base*(if wood { 2.7 } else { 1.36f64 })*front.range_f64(0.74,2.45)
+        let pan = (1.0-tension)*front.range_f64(-0.62,0.62)
+        let gain = drive*tension*bond*(if glass { 0.55f64 } else { 0.48 })
+        impact_exciter(mut data,phase,at,c,b,std.rand.splitmix_word(c.seed,i+919),freq,
+            damp*(0.043+0.068*tension),gain,pan,0.29+0.55*rough)
+        if glass {
+            let spall = 0.45*gain
+            let chip = front.range_f64(2.4,5.8)*base
+            let jump = front.range_f64(40.0,1868.0).to_u64()
+            impact_exciter(mut data,phase,at+jump,c,b,c.seed^(3066+i),chip,
+                0.018+0.021*tension,spall,pan+0.12,0.84)
+        }
+        tension *= front.range_f64(0.81,0.98)
+    }
+    if !shatter {
+        // A final low-amplitude settle marks the partly attached piece.
+        impact_exciter(mut data,phase,at+1341,c,b,c.seed^883,0.72*base,ring,0.13*drive,0.16,0.76)
+        return
+    }
+    let n = 16+(std.f64.sqrt(energy)*(9.0+12.0*c.roughness)).to_u64()
+    let scale = 2.09*drive/std.f64.sqrt(n.to_f64())
+    for k in 0..n {
+        let key = std.rand.splitmix_word(c.seed,k+809)
+        let r = std.rand.seeded(key)
+        let width = r.range_f64(0.09,0.57)
+        let compliance = b.rebound*(1.0-0.6*c.wetness)*r.range_f64(0.71,0.99)
+        let height = r.range_f64(0.009,0.55)*mass
+        let launch = r.range_f64(-0.73,0.54)*speed
+        let velocity = std.f64.sqrt(launch*launch+19.62*height)
+        let time = (48000.0*(launch+velocity)/9.81).to_u64()
+        let delay = r.range_f64(0.0,at.to_f64()).to_u64()
+        let when = time+delay
+        let side = r.range_f64(-0.92,0.92)
+        let size = width*width
+        let pitch = std.num.min(10800.0,base/(0.113+size*(if wood { 5.36f64 } else { 1.49 })))
+        let decay = damp*(0.044+0.18*width+0.069*b.decay)
+        let grit = if glass { 0.26+0.19*rough } else { 0.57+0.38*rough }
+        // A bright ringing chip is released before its first landing.
+        if glass {
+            impact_exciter(mut data,phase,delay,c,b,key,pitch,0.38*decay,scale*0.52,side*0.38,grit)
+        }
+        for j in 0..5 {
+            if when >= phase+c.length || velocity < 0.13 { break }
+            let gain = scale*velocity*std.f64.sqrt(size)*0.43
+            impact_exciter(mut data,phase,when,c,b,std.rand.splitmix_word(key,j),pitch,decay,
+                gain,side*(0.67+0.08*j.to_f64()),grit)
+            velocity *= compliance
+            when += (96000.0*velocity/9.81).to_u64()
+        }
+    }
+}

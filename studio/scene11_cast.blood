@@ -1,0 +1,359 @@
+/// Resolve who can perform each action before looking up recordings. A room
+/// is shared through the sequence. Barriers and passengers travel with actors.
+namespace studio
+
+priv fn scene11_room(w:str)->str {
+    let words=w.trim().split(" ")
+    let name=""
+    for word in words {
+        if brief_has(" $word ","booth|closet|wardrobe|cave|cavern|mine|canyon|tunnel|underpass|corridor|cathedral|atrium|hangar|church|station|stairwell|castle|temple|hall|hallway|warehouse|barn|chamber|garage|shop|workshop|factory|kitchen|bathroom|cellar|basement|shed|alley|street|city|courtyard|rooftop|forest|woods|garden|jungle|field|park|cabin|house|bedroom|attic|outdoors|inside|outside|room") {name=word.clone()}
+    }
+    if brief_has(w,"open air|open field|outside into the open") {return "outdoors"}
+    name
+}
+
+priv fn scene11_portal(w:str)->str {
+    for item in ["door","gate","window","shutter","hatch"] {
+        for prefix in ["behind a","behind the","behind","outside the","through a","through the","through","behind a closed","behind the closed","closed","shut"] {
+            if w.contains(" $prefix $item ") {return item.clone()}
+        }
+    }
+    ""
+}
+
+priv fn scene11_animal(s:str)->bool {
+    brief_has(" $s ","dog|puppy|hound|wolf|wolves|cat|kitten|horse|pony|cow|goat|sheep|pig|duck|owl|owls|bird|raven|ravens|crow|crows|frog|eagle|lion|tiger|bear|fox|donkey|hen|rooster|monster|dragon|beast|snake|goose|deer|gull|gulls|seagull|seagulls|mosquito|mosquitoes|insect|bee|bees|fly|wasp|squirrel|mouse|rat|bat|beetle|parrot|sparrow|mule")
+}
+
+priv fn scene11_vehicle(s:str)->bool {
+    brief_has(" $s ","van|truck|car|motorcycle|motorbike|tractor|sedan|jeep|bus|helicopter|plane|drone|boat|ship|train|winch|crane|pump|generator|compressor|drill|engine|motor|machine|spacecraft|chainsaw|sander|grinder|mower")
+}
+
+priv fn scene11_compatible(p:Phrase10,w:str)->bool {
+    let kind=p.kind
+    if brief_has(w,"comes closer|approaches|moves closer|moves away|retreats|gets closer|gets further") &&
+        brief_has(" $kind ","door|gate|window|latch|valve|shutter|hatch") {return false}
+    if brief_has(w,"barks|barking|bark|yaps|yips") {return brief_has(" $kind ","dog|puppy|hound|wolf")}
+    if brief_has(w,"meows|purrs|meow") {return kind=="cat" || kind=="kitten"}
+    if brief_has(w,"moo|moos|moos again") {return kind=="cow"}
+    if brief_has(w,"bleats|bleating|bleat|baas") {return kind=="goat" || kind=="sheep"}
+    if brief_has(w,"caws|caw") {return brief_has(" $kind ","crow|crows|raven|ravens|bird|birds")}
+    if brief_has(w,"hoots|hoot") {return brief_has(" $kind ","owl|owls|bird|birds")}
+    if brief_has(w,"croaks|croak") {return brief_has(" $kind ","frog|frogs|toad")}
+    if brief_has(w,"quacks|honks|squawks|chirps|coos|squeals") {return scene11_animal(kind)}
+    if brief_has(w,"hooves|whinnies|neighs|gallops|canters|snorts") {return brief_has(" $kind ","horse|pony|cow|deer|pig|goat|sheep|donkey")}
+    if brief_has(w,"paws|growls|roars|howls|flaps|hisses|breathes|snarls|chirps|hoots") {return scene11_animal(kind)}
+    if brief_has(w,"revving|starts|restarts|carries|cuts out|shuts down|lands|raises|lowers|lifts|drives|idles|stalls|brakes|releases|engine|takes off") {
+        if brief_has(w,"lands|takes off") && brief_has(" $kind ","bird|hawk|sparrow|raven|crow|owl|duck|eagle") {return true}
+        return scene11_vehicle(kind)
+    }
+    if brief_has(w,"opens|closes|latches|locks|slams|unlocks|swings") {return brief_has(" $kind ","gate|door|window|latch|valve|hatch|drawer|shutter|box|jar|bottle|lift|elevator|locker|flap|cabinet")}
+    if brief_has(w,"bounces|rolls|shatters|splinters|hits|tumbles") {return p.family=="impact"}
+    if brief_has(w,"runs|walks|trots|jogs") {return p.family=="steps" || scene11_animal(kind)}
+    if brief_has(w,"fades|fade|fade away|recedes|dying away|vanishes|disappears|gets louder|gets quieter|settles down|continues|resumes|quiets|stops|slows|slows down|gets closer|gets further|moves closer|moves away|further away|retreats|speeds up|trails off|fades back in|repeats|grows louder|quieter|louder|returns|hurries|hesitates|settles|speeds up|slows down") {return true}
+    phrase10_continuation(p.family,w) || brief_has(w,"again|same|its|their|she|he|they|other|comes closer|returns|repeats")
+}
+
+priv fn scene11_name(w:str,kind:str)->str {
+    for marker in [" named "," called "] {
+        if w.contains(marker) {
+            let name=w.split(marker)[1].trim().split(" ")[0]
+            if !name.is_empty() {return "$kind $name"}
+        }
+    }
+    if brief_has(w,"another|second $kind|other $kind|different $kind|new $kind|larger $kind|smaller $kind|bigger $kind|younger $kind|older $kind|deeper $kind") {return "$kind 2"}
+    kind.clone()
+}
+
+priv fn scene11_state(w:str)->str {
+    if brief_has(w,"kills|switches off|switch off|cuts out|stalls|shuts down|stops|stopping|dies|shut down|powers off|fades out|turns off") {return "stopped"}
+    if brief_has(w,"releases|lets go|puts down|drops off|sets down|ejects|spits out|dispenses") || brief_has(w,"drops") && brief_has(w,"machine|loader|robot|conveyor") {return "released"}
+    if brief_has(w,"lowers|lowering|descends") {return "lowering"}
+    if brief_has(w,"lifts|picks up|pulls up|raises|hoists|carries|abducts|takes aboard") {return "carrying"}
+    if brief_has(w,"opens|opening|swings open|open|unlocks") {return "open"}
+    if brief_has(w,"slam|slams|shuts|closes|closing|swings shut|locks") {return "closed"}
+    if brief_has(w,"shatters|breaks|splinters|cracks") {return "broken"}
+    if brief_has(w,"restarts|starts|powers on|fires up|ignition") {return "started"}
+    if brief_has(w,"idles|idle|idling|hovers|stationary") {return "idle"}
+    if brief_has(w,"approaches|travels|drives|passes|past|walks|runs|sprints|recedes|accelerates|pulls away|brakes|gets closer|comes closer|moves|bolts|flies|gallops|trots|pass each other|retreats") {return "moving"}
+    if brief_has(w,"continues|throughout|continuous|keeps going|in the background") {return "continuous"}
+    ""
+}
+
+priv fn scene11_passenger(w:str,carrier:str)->str {
+    for token in w.trim().split(" ") {
+        if token==carrier {continue}
+        if scene11_animal(token) || brief_has(" $token ","crate|box|barrel|car|person|child|robot|load|container|passenger|van|truck|boulder|log|cage|pallet|suitcase|package|hook|bottle|carton|can|cup|bag|coffee|coin|parcel|packet") {return token.clone()}
+        if brief_has(" $token ","calf|cattle|bull|cows") {return "cow"}
+    }
+    ""
+}
+
+// Body traits survive a return. Keep the floor, room, timing and vocal
+// count local to each action, so a brass bell can move from wood to stone.
+priv fn scene11_traits(prev:Phrase10,current:str)->str {
+    let before=" ${prev.words.split(" ${prev.kind} ")[0].trim()} "
+    let traits=""
+    for group in ["young|old|small|large|tiny|big|huge|massive|heavy|lightweight|little",
+        "brass|bronze|steel|iron|tin|metal|wood|wooden|glass|rubber|ceramic|silver|plastic|copper|clay|concrete",
+        "electric|automatic|pneumatic|diesel|gasoline|hydraulic|manual"] {
+        if !brief_has(before,group) || brief_has(current,group) {continue}
+        for name in group.split("|") {
+            if before.contains(" $name ") {traits.push("$name ");break}
+        }
+    }
+    traits
+}
+
+priv fn scene11_cast(mut r:SceneReading,main:str,catalog:bool) {
+    let location=""
+    let home=""
+    let ground=""
+    let openings=Map.new<str,str>()
+    let carrier=""
+    let payload=""
+    for i in 0..r.events.len() {
+        let p=r.events[i].clone()
+        let w=p.words.clone()
+        if brief_has(w,"leave just|leave only|all that remains") {
+            let kind=phrase10_actor(w)
+            for j in 0..i {
+                if r.events[j].kind==kind && r.events[j].bed {
+                    p.notes.push("Keep ${r.events[j].actor} alone")
+                    w=" hold the quiet "
+                    break
+                }
+            }
+        }
+        if w.trim()=="quiet" || brief_has(w,"silence|silent pause|dead quiet|hold the quiet|hold for a beat|hold quiet|pause|a beat of quiet|nothing else|just quiet") && !brief_has(w,"boots|footsteps|hesitate|hesitates|stops|pauses|clicks|barks|ring|rings") {
+            p.family="rest"
+            p.state=if brief_has(w,"silence|silent pause|dead quiet") {"silence"} else {"quiet"}
+            p.actor=p.state.clone()
+            p.weight=if brief_has(w,"beat|brief") {660u64} else {1200u64}
+            p.room=location.clone()
+            r.events[i]=move p
+            continue
+        }
+        let actor=phrase10_actor(w)
+        let named=scene11_name(w,actor)
+        if !actor.is_empty() && named==actor && !brief_has(w,"same|first|original|it|its|they") {
+            let reply=brief_has(w,"answers|replies|responds|answers back|calls back|responds from")
+            let large=brief_has(w,"deep|large|giant|big|huge|heavy")
+            let small=brief_has(w,"small|lightweight|tiny|little|young")
+            for j in 0..i {
+                let earlier=r.events[j]
+                if earlier.actor!=actor {continue}
+                if reply || large && brief_has(earlier.words,"small|tiny|little|young") ||
+                    small && brief_has(earlier.words,"deep|large|giant|big|huge|heavy") {named="$actor 2"}
+                break
+            }
+        }
+        let stage=story10_stage(w)
+        let carried= !carrier.is_empty() && !payload.is_empty()
+        if carried && scene11_animal(payload) && (actor.is_empty() || actor==payload) &&
+            brief_has(w,"barks|moos|bleats|squeals|growls|chirps|hoots|croaks|squawks|neighs|snorts|meows|hisses|roars|whinnies|howls|clucks") {
+            actor=payload.clone()
+            named=payload.clone()
+            if !w.contains(" $actor ") {w=" $actor ${w.trim()} ";p.implied=true}
+        }
+        if carried && brief_has(w,"hook releases|cable releases|load releases|clamp releases|rope releases|line releases") {
+            actor=carrier.split(" ")[0].clone()
+            named=carrier.clone()
+            w=" $actor ${w.trim()} "
+            p.implied=true
+            p.notes.push("Release on $carrier")
+        }
+        let prior=Option<u64>.None
+        let first_named=brief_has(w,"the former|the first one|first one|original one")
+        let second_named=brief_has(w,"the latter|the second one|second one")
+        let implied=actor.is_empty() || first_named || second_named || brief_has(w,"it|its|she|he|they|other one") ||
+            (actor=="engine" && brief_has(w,"the engine|its engine|kills|restarts|shuts down")) ||
+            (actor=="hooves" || actor=="paws") || brief_has(w,"lifts|carries|lowers|drops off|releases") && actor==payload
+        let craft=sky10_match(w)
+        let next_stage= !stage.is_empty() || sky10_lift(w)
+        if !craft && next_stage && i>0 && r.events[i-1].kind=="spacecraft" &&
+            (implied || actor==payload || brief_has(w,"alien|aliens|laboratory|ufo|ship")) {craft=true}
+        if craft {
+            actor="spacecraft"
+            named=actor.clone()
+            if !sky10_match(w) {w=" spacecraft $w"}
+            p.stage=stage.clone()
+            if sky10_lift(w) {
+                ground=""
+                if brief_has(w,"field|meadow|pasture|farm") {ground.push("field ")}
+                if brief_has(w,"night|midnight|dusk|nighttime") {ground.push("night ")}
+                if brief_has(w,"crickets|cricket") {ground.push("crickets ")}
+            }
+            if stage=="release" {w.push(ground)}
+        } else if i>0 {
+            // An explicit name outranks a plausible action by a nearer
+            // actor, including when both are on the same beat.
+            for k in 0..i {
+                let j=i-1-k
+                let label=r.events[j].actor.split(" ")
+                if label.len()>1 && label[1]!="2" && w.contains(" ${label[1]} ") {
+                    prior=.Some(j)
+                    break
+                }
+            }
+            let alternatives=Vec.new<str>()
+            let implicit=implied && prior.is_none()
+            for k in 0..i {
+                let j=i-1-k
+                let earlier=r.events[j]
+                if earlier.family=="rest" {continue}
+                if first_named && earlier.actor.ends_with(" 2") || second_named && !earlier.actor.ends_with(" 2") {continue}
+                let same=brief_has(w,"same|first|original") && actor==earlier.kind && !earlier.actor.ends_with(" 2")
+                if same || (implied && scene11_compatible(earlier,w)) || (!implied && named==earlier.actor) {
+                    if prior.is_none() {prior=.Some(j)}
+                    if !implicit {break}
+                    if !alternatives.contains(earlier.actor) {alternatives.push(earlier.actor.clone())}
+                    if alternatives.len()>=2 {break}
+                }
+            }
+            if alternatives.len()>1 {
+                p.uncertain="${alternatives[0]} or ${alternatives[1]}"
+                p.notes.push("Ambiguous speaker or source · ${p.uncertain}")
+            }
+            if prior is .Some(j) {
+                let prev=r.events[j]
+                actor=prev.kind.clone()
+                named=prev.actor.clone()
+                if brief_has(w,"the other|another one") && prev.actor=="$actor 2" {named=actor.clone()}
+                else if brief_has(w,"the other|another one") {named="$actor 2"}
+                if !actor.is_empty() && !w.contains(" $actor ") {
+                    p.implied=true
+                    w=" $actor $w"
+                    p.notes.push("Resolved the action to $named")
+                }
+                if first_named || second_named {
+                    w=w.replace(" first one "," ").replace(" second one "," ").replace(" original one "," ")
+                }
+                if prev.actor==named && !brief_has(w,"splashes|submerges|dives") {
+                    let traits=scene11_traits(prev,w)
+                    if !traits.is_empty() {w=" $traits${w.trim()} "}
+                }
+                if brief_has(w,"fade away|fades away|fade out|fades out|dies away|recedes|disappears") {
+                    w.push("receding ")
+                    if prev.family=="steps" {
+                        w.push(if brief_has(prev.words,"gallop|gallops|canters") {"galloping hooves "} else if brief_has(prev.words,"sprints|runs|rushes") {"running footsteps "} else {"walking footsteps "})
+                    }
+                }
+                if prev.state=="broken" && brief_has(w,"same|again|it") && brief_has(w,"shatters|breaks") {
+                    r.issue="$named is already broken. Name another object for action ${i+1}."
+                    return
+                }
+            }
+        }
+        if actor.is_empty() && !(catalog && i==0) && !compose9_ok(w) && (i!=0 || main.is_empty()) {
+            if r.events.len()>1 {
+                // Preserve both the unsupported clause and its place on
+                // the clock. Never supply an unrelated generic hit.
+                p.actor="unresolved"
+                p.family="rest"
+                p.state="unresolved"
+                p.weight=620
+                p.room=location.clone()
+                r.events[i]=move p
+                continue
+            }
+            r.issue="I don’t recognize the source of action ${i+1}, “${p.original}”. Name the object and its action."
+            return
+        }
+        if scene11_vehicle(actor) {
+            if brief_has(w,"kills|cuts the|turns off|switches off") {w.push("shuts down ")}
+            if brief_has(w,"restarts") {w.push("starts ")}
+            if brief_has(w,"pulls away|drives off") {w.push("accelerates drives away ")}
+            if brief_has(w,"jams|snags|binds|seizes") {w.push("stalls under load ")}
+            else if brief_has(w,"bites into|digs into|strains") {w.push("accelerates under load ")}
+        }
+        if (actor=="lift" || actor=="elevator") && brief_has(w,"opens|closes|open|close|slams|swings|shuts|slides") &&
+            !brief_has(w,"door|doors") {w.push("automatic door ")}
+        if actor=="can" && compose9_material(w).is_empty() {w.push("metal ")}
+        if actor=="flap" && brief_has(w,"opens|closes|slaps|shuts|swings") {w.push("hatch ")}
+        if brief_has(w,"splashes") && !brief_has(w,"splash") {
+            w.push("splash ")
+            if !brief_has(w,"water|lake|pool|river") {w.push("water ")}
+        }
+        if brief_has(" $actor ","mosquito|bee|wasp|beetle|insect|fly") {w=w.replace(" leaves "," flies away receding ")}
+        if brief_has(w,"crows|ravens|seagulls") && brief_has(w,"trade calls|call|answer|cry|caw") {w.push("caws ")}
+        p.family=if i==0 && !main.is_empty() {main.clone()} else if craft || scene11_vehicle(actor) { "machine" } else {compose9_family(w)}
+        if prior is .Some(j) {
+            if brief_has(w,"fade away|fades away|fade out|fades out|dies away|recedes|disappears|gets louder|gets quieter") {p.family=r.events[j].family.clone()}
+        }
+        if scene11_animal(actor) && brief_has(w,"barks|barking|growls|snorts|howls|chirps|calls|caws|moos|bleats|whinnies|meows|squeals|clucks|hoots|purrs|croak|croaks|cries|buzzes|hisses") && !craft {p.family="creature"}
+        if scene11_animal(actor) && brief_has(w,"its hooves|its paws|trots|gallops|walks|steps") && !brief_has(w,"barks|snorts|growls|howls|chirps") {p.family="steps"}
+        if actor.is_empty() {actor=p.family.clone();named=p.family.clone();p.implied=true}
+        p.kind=actor.clone()
+        p.actor=named.clone()
+        p.state=scene11_state(w)
+        if !carried && p.state=="released" && !craft && p.family=="machine" {
+            p.passenger=scene11_passenger(w,actor)
+        }
+        if scene11_vehicle(actor) && (p.state=="carrying" || craft && sky10_lift(w)) {
+            let load=scene11_passenger(w,actor)
+            if !load.is_empty() {payload=load.clone();carrier=named.clone()}
+        }
+        if carried && actor==payload && !craft {p.notes.push("Aboard $carrier")}
+        if named==carrier && !payload.is_empty() {
+            p.passenger=payload.clone()
+            if (stage=="laboratory" || stage=="release") && !w.contains(" $payload ") {w.push("$payload ")}
+            if p.state=="released" || craft && stage=="release" {p.state="released";payload="";carrier=""}
+        }
+        let place=scene11_room(w)
+        if craft && (stage=="laboratory" || stage=="launch") {place="cabin"}
+        if craft && (stage=="return" || stage=="release") && place.is_empty() {
+            place=if ground.contains("field") {"field"} else {"outdoors"}
+        }
+        let homeward= !home.is_empty() && brief_has(w,"back home|returns home|back inside|back in the same room|original room|back into the room|in the first room")
+        if homeward {location=home.clone()}
+        else if !place.is_empty() {
+            if home.is_empty() {home=place.clone()}
+            location=place.clone()
+        } else if prior is .Some(j) {
+            let old=r.events[j].room
+            if !old.is_empty() && !craft && !brief_has(w,"comes inside|enters|crosses|walks in|steps inside|carried into|moves to|follows|comes out|joins|comes through|here") {
+                location=old.clone()
+            }
+        }
+        if place.is_empty() && !home.is_empty() && location=="outside" &&
+            brief_has(w,"behind a door|behind the door|closed door|through a door") && home!="outside" {
+            location=home.clone()
+            p.notes.push("Heard through the door in $location")
+        }
+        p.room=location.clone()
+        if scene11_animal(actor) && !brief_has(" $actor ","mosquito|bee|insect|fly|gull|gulls|owl|bird|crow|raven|eagle|parrot|wasp|sparrow|seagull") &&
+            brief_has(w,"comes closer|approaches|moves away|moves closer|walks away|walks in|comes through|runs away|bolts|dashes") &&
+            !brief_has(w,"barks|growls|howls|chirps|calls|squeals|meows|roars|screams|snorts|whinnies|neighs|purrs|moos|wings|flaps") {
+            p.family="steps"
+            if brief_has(w,"bolts|dashes") {w.push("running away ")}
+            else if brief_has(w,"comes closer|approaches|moves closer") {w.push("approaching ")}
+            else {w.push("receding ")}
+        }
+        if brief_has(" $actor ","door|gate|window|hatch|shutter") {
+            if p.state=="open" || p.state=="closed" {openings.insert("$location/$actor",p.state.clone())}
+        } else if !scene11_portal(w).is_empty() {
+            p.portal=scene11_portal(w)
+            p.blocked=true
+            if !brief_has(w,"behind|open|ajar|doorway") {w.push("muffled ")}
+        } else if prior is .Some(j) {
+            let prev=r.events[j]
+            if prev.blocked && !brief_has(w,"outside|enters|inside|away from the door|comes through|crosses") {
+                p.portal=prev.portal.clone()
+                let open=(openings.get("$location/${p.portal}") ?? "closed")=="open"
+                if !brief_has(w,"doorway|open door|unobstructed|clear") {w.push(if open {"doorway "} else {"behind a closed ${p.portal} "})}
+                p.blocked=true
+            }
+        }
+        for j in 0..i {
+            if r.events[j].actor==p.actor {p.repeat+=1;p.prior="event-${j+1}"}
+        }
+        p.words=move w
+        p.weight=phrase10_duration(p.family,p.words)
+        p.bed=brief_has(p.words,"throughout|continuously|continuous|continues|keep playing|all the way|entire scene|whole scene|in the background|keeps falling|keeps running|never stops") ||
+            (p.state=="idle" || p.state=="carrying" && brief_has(p.words,"helicopter|chopper|plane|aircraft|drone|ship|boat|truck|van")) && p.family=="machine" && !craft
+        r.events[i]=move p
+    }
+    for p in r.events {if p.family!="rest" {return}}
+    r.issue="Name at least one sound and its action, such as a door opening."
+}

@@ -1,0 +1,186 @@
+/// FoleyKit nature_water.py, 93951bea420d. Separate entry impact, air
+/// cavity closure, white water and droplets that fall back after the crest.
+namespace sound
+
+priv fn f7_tide(seed:u64,i:u64,spacing:f64,rise:f64,fall:f64,back:bool) -> f64 {
+    let period = f7_sec(spacing)
+    let offset = 0.18*world_waypoint(seed,i,period)
+    let frac = (i%period).to_f64()/period.to_f64()+0.29+offset
+    let t = spacing*(frac-std.f64.floor(frac))
+    let crest = f7_sq(std.num.min(1.0,t/rise))
+    let swell = crest*std.f64.exp(-std.num.max(0.0,t-rise)/fall)
+    let prev = std.f64.exp(-(t+spacing-rise)/fall)
+    let level = 0.79+0.21*world_waypoint(seed^197,i,period)
+    if back { return level*world_curve((t-rise)/0.15)*swell*world_curve((spacing-t)/0.25) }
+    level*std.num.max(swell,prev)
+}
+
+priv fn f7_plop(mut p:F7,b:F7Block,at:u64,freq:f64,rise:f64,dur:f64,gain:f64,mud:bool=false) {
+    let n = f7_sec(dur)
+    let rng = std.rand.seeded(b.seed^at)
+    let filter = F7Band {}
+    f7_tune(mut filter,if mud { 870.0 } else { 3990.0 },0.93)
+    let pan = rng.range_f64(-0.29,0.29)
+    if at >= b.end || at+n <= p.first { return }
+    for i in 0..std.num.min(n,b.end-at) {
+        let u = i.to_f64()/n.to_f64()
+        let t = i.to_f64()/48000.0
+        let a = TAU*t*freq*p.pitch*(1.0+0.5*rise*u)
+        let cavity = std.f64.sin(a)+(if mud { 0.3*std.f64.sin(2.1*a) } else { 0.0 })
+        let pop = f7_band(mut filter,rng.range_f64(-1.0,1.0))*std.f64.exp(-t/(if mud { 0.004 } else { 0.001 }))
+        let env = world_curve(t/(if mud { 0.006 } else { 0.0015 }))*world_curve((1.0-u)/0.28)
+        f7_write(mut p,b,at+i,gain*(env*cavity*std.f64.exp(-3.0*u)+0.44*pop),pan)
+    }
+}
+
+priv fn f7_water(mut p:F7,b:F7Block,id:str) {
+    let f = p.force
+    let rng = std.rand.seeded(b.seed^90)
+    match id {
+        "river" => {
+            f7_air(mut p,b,499.0,501.0,0.37,.Gale,400.0,0.6,0.73)
+            f7_air(mut p,b,45.0,220.0,0.16)
+            f7_spray(mut p,b,.Bubble,150.0+250.0*f,250.0,900.0,15.0,40.0,0.14,.Flat,0.05,0.4)
+        }
+        "rapids" => {
+            f7_air(mut p,b,200.0,9000.0,0.25,.Flat,0.0,3.0)
+            f7_air(mut p,b,45.0,300.0,0.16)
+            f7_spray(mut p,b,.Tick,20.0+30.0*f,600.0,4000.0,30.0,120.0,0.24,.Flat,0.20)
+            f7_spray(mut p,b,.Bubble,300.0+300.0*f,300.0,1500.0,10.0,30.0,0.14,.Flat,0.05,0.5)
+        }
+        "waterfall" => {
+            f7_air(mut p,b,36.0,400.0,0.19+0.14*f)
+            f7_air(mut p,b,150.0,10000.0,0.29)
+            f7_air(mut p,b,5000.0,17000.0,0.09)
+            f7_spray(mut p,b,.Bubble,600.0,200.0,900.0,15.0,40.0,0.085,.Flat,0.05,0.4)
+        }
+        "trickle" => {
+            f7_air(mut p,b,1199.0,1201.0,0.47,.Gale,800.0,1.2,0.85)
+            f7_spray(mut p,b,.Bubble,300.0+300.0*f,600.0,2200.0,10.0,30.0,0.106,.Flat,0.05,0.4)
+            f7_spray(mut p,b,.Tick,800.0,1000.0,5500.0,3.0,9.0,0.092,.Gale)
+        }
+        "fountain" => {
+            f7_air(mut p,b,600.0,9000.0,0.15+0.12*f)
+            f7_air(mut p,b,57.0,350.0,0.12)
+            f7_spray(mut p,b,.Bubble,400.0,700.0,2500.0,10.0,30.0,0.13,.Flat,0.05,0.5)
+            f7_spray(mut p,b,.Tick,40.0+60.0*f,300.0,1500.0,3.0,10.0,0.19,.Flat,0.1)
+        }
+        "dripping_tap" => {
+            f7_air(mut p,b,80.0,600.0,0.009)
+            let at = b.at+f7_sec(rng.range_f64(0.055,0.19))
+            while at < b.end {
+                let hz = rng.range_f64(1100.0,1500.0)
+                let sec = rng.range_f64(0.020,0.028)
+                f7_plop(mut p,b,at,hz,0.6,sec,rng.range_f64(0.60,0.91))
+                f7_plop(mut p,b,at+1059,hz,0.6,sec,0.13)
+                f7_plop(mut p,b,at+2673,hz,0.6,sec,0.072)
+                at += f7_sec((0.95-0.4*f)*rng.range_f64(0.85,1.15))
+            }
+        }
+        "bubbling_mud" => {
+            let at = b.at+f7_sec(rng.range_f64(0.0,0.12))
+            while at < b.end {
+                f7_plop(mut p,b,at,rng.range_f64(90.0,220.0),-0.10,rng.range_f64(0.06,0.14),rng.range_f64(0.16,0.56),true)
+                at += 1+f7_sec(-std.f64.ln(rng.range_f64(0.0001,1.0))/(3.0+6.0*f))
+            }
+            f7_spray(mut p,b,.Bubble,80.0,250.0,700.0,15.0,30.0,0.11,.Flat,0.05,0.15)
+            f7_air(mut p,b,3000.0,12000.0,0.03)
+        }
+        "lake_lapping" => {
+            f7_air(mut p,b,399.0,401.0,0.39,.Lake,750.0+900.0*f,0.38,0.92)
+            f7_air(mut p,b,2000.0,11000.0,0.21,.Lake)
+            f7_spray(mut p,b,.Tick,2000.0,2000.0,7000.0,1.0,4.0,0.067,.Lake,0.05)
+            f7_spray(mut p,b,.Bubble,200.0,400.0,1500.0,10.0,30.0,0.074,.Lake,0.05,0.3)
+            f7_spray(mut p,b,.Thud,3.0,160.0,320.0,90.0,122.0,0.33,.Lake,0.4)
+        }
+        "calm_sea" | "rocky_shore" | "stormy_sea" => {
+            let rocky = id == "rocky_shore"
+            let storm = id == "stormy_sea"
+            let shape:F7Shape = if rocky { .Shore } else if storm { .Storm } else { .Surf }
+            let back:F7Shape = if rocky { .Stones } else if storm { .Storm } else { .Foam }
+            f7_air(mut p,b,279.0,281.0,0.51,shape,800.0+1200.0*f,0.3,0.8)
+            f7_air(mut p,b,2600.0,13000.0,0.34,shape)
+            f7_air(mut p,b,34.0,140.0,0.40,shape)
+            f7_spray(mut p,b,.Tick,3000.0,2500.0,8000.0,2.0,5.0,0.08,back,0.05)
+            if rocky || storm { f7_air(mut p,b,150.0,8000.0,if rocky { 0.24 } else { 0.35 },shape,0.0,3.0) }
+            if rocky { f7_spray(mut p,b,.Tick,900.0,1200.0,6000.0,2.0,6.0,0.24,.Stones,0.05) }
+            if storm {
+                f7_air(mut p,b,299.0,301.0,0.27,.Gale,700.0,0.3,1.05)
+                f7_air(mut p,b,42.0,200.0,0.22)
+            }
+        }
+        "boat_lapping" => {
+            let hull = rng.range_f64(160.0,240.0)
+            f7_air(mut p,b,200.0,2500.0,0.078)
+            f7_air(mut p,b,250.0,2500.0,0.24,.Boat)
+            f7_air(mut p,b,hull-1.0,hull+1.0,0.46,.Boat,0.0,0.1,6.0)
+            f7_air(mut p,b,hull*2.3-1.0,hull*2.3+1.0,0.23,.Boat,0.0,0.1,8.0)
+            f7_spray(mut p,b,.Tick,7.0,700.0,2000.0,20.0,40.0,0.34,.Boat,0.27)
+            f7_spray(mut p,b,.Bubble,600.0,300.0,1500.0,15.0,35.0,0.15,.Boat,0.10,0.15)
+        }
+        "underwater" => {
+            f7_air(mut p,b,33.0,300.0,0.58,.Gale)
+            f7_air(mut p,b,80.0,600.0,0.18)
+            f7_spray(mut p,b,.Bubble,6.0+12.0*f,180.0,600.0,25.0,45.0,0.29,.Flat,0.1,0.5)
+        }
+        "wave_crash" => {
+            f7_air(mut p,b,299.0,301.0,0.62,.Wave,900.0+1200.0*f,0.7,0.82)
+            f7_air(mut p,b,150.0,9000.0,0.22+0.24*f,.Break)
+            f7_air(mut p,b,30.0,150.0,0.43,.Wave)
+            f7_spray(mut p,b,.Tick,4000.0,2000.0,5000.0,4.0,10.0,0.084,.Wash,0.05)
+        }
+        "water_drop" | "pebble_plop" => {
+            if b.at != 0 { return }
+            let pebble = id == "pebble_plop"
+            let hz = if pebble { rng.range_f64(380.0,480.0) } else { rng.range_f64(800.0,1000.0) }
+            f7_hit(mut p,.Crack,0.0,5310.0,0.002,if pebble { 0.63 } else { 0.39 })
+            let delay = if pebble { 240u64 } else { 96u64 }
+            let rise = if pebble { 1.0f64 } else { 0.7f64 }
+            let sec = if pebble { 0.040f64 } else { 0.035f64 }
+            f7_plop(mut p,b,delay,hz,rise,sec,0.97)
+            f7_plop(mut p,b,delay+1529,hz,rise,sec,0.16)
+            f7_plop(mut p,b,delay+3571,hz,rise,sec,0.069)
+            if pebble { f7_spray(mut p,b,.Bubble,60.0,900.0,2400.0,8.0,20.0,0.11,.Spray,0.05,0.5) }
+        }
+        "bubbles_rising" => {
+            f7_spray(mut p,b,.Bubble,80.0+120.0*f,200.0,900.0,15.0,40.0,0.34,.Rising,0.1,0.5)
+            f7_air(mut p,b,58.0,250.0,0.16,.Rising)
+        }
+        "paddle_stroke" => {
+            if b.at == 0 { f7_plop(mut p,b,106,150.0,2.33,0.05,0.42) }
+            f7_air(mut p,b,400.0,5000.0,0.27,.Spray,0.0,7.0)
+            f7_spray(mut p,b,.Bubble,1500.0,900.0,4000.0,4.0,15.0,0.18,.Spray,0.05,0.8)
+            f7_air(mut p,b,499.0,501.0,0.36+0.24*f,.Paddle,1200.0,7.0,1.34)
+            f7_spray(mut p,b,.Bubble,200.0,200.0,900.0,15.0,40.0,0.10,.Paddle,0.10,0.40)
+            f7_spray(mut p,b,.Bubble,40.0,700.0,2000.0,12.0,25.0,0.25,.Drips,0.10,0.6)
+            f7_spray(mut p,b,.Tick,300.0,1000.0,3500.0,2.0,4.0,0.19,.Drips)
+        }
+        "big_splash" => {
+            f7_air(mut p,b,33.0,140.0,0.48,.Logs)
+            f7_air(mut p,b,250.0,8000.0,0.28+0.16*f,.Logs)
+            f7_spray(mut p,b,.Bubble,600.0,200.0,1000.0,15.0,40.0,0.13,.Logs,0.10,0.40)
+            f7_spray(mut p,b,.Tick,2500.0,1500.0,5000.0,3.0,8.0,0.18,.Fall,0.10)
+        }
+        _ => {
+            let puddle = id == "puddle_splash"
+            let size = 0.65+0.7*p.mass
+            if b.at == 0 {
+                if puddle {
+                    f7_hit(mut p,.Thump,0.001,135.0,0.03,1.31)
+                    f7_hit(mut p,.Crack,0.001,2300.0,0.012,1.11)
+                } else {
+                    f7_plop(mut p,b,f7_sec(0.04*size),120.0/size,2.75,0.06*size,0.34)
+                }
+            }
+            f7_air(mut p,b,54.0,200.0+200.0/size,0.36,.Spray)
+            f7_air(mut p,b,400.0,6000.0,0.47,.Spray,0.0,7.0)
+            f7_air(mut p,b,320.0,2800.0,0.17,.Fall,0.0,4.0)
+            let rate = if puddle { 4000.0f64 } else { 3000.0f64 }
+            f7_spray(mut p,b,.Bubble,rate,900.0,4000.0,4.0,15.0,0.10,.Spray,0.05,0.8)
+            f7_spray(mut p,b,.Tick,rate*0.6,1350.0,6000.0,2.0,4.0,0.17,.Spray,0.05)
+            if !puddle { f7_spray(mut p,b,.Bubble,400.0,300.0/std.f64.sqrt(size),1400.0,10.0,30.0,0.20,.Spray,0.10,0.5) }
+            f7_spray(mut p,b,.Bubble,if puddle { 400.0 } else { 250.0*size },700.0,3000.0,4.0,15.0,0.13,.Fall,0.05,0.8)
+            f7_spray(mut p,b,.Tick,310.0,1000.0,4500.0,2.0,4.0,0.22,.Fall,0.05)
+        }
+    }
+}

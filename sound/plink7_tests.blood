@@ -1,0 +1,59 @@
+namespace sound
+
+test "PlinkFX bank resolves 251 self-contained designs and 21 filterable categories" {
+    let names = plink7_presets()
+    assert names.len() == 251
+    let cats = Set.new<str>()
+    let used = Set.new<str>()
+    for key in names {
+        assert plink7_valid(key) && used.insert(key.clone())
+        let group = plink7_category(key)
+        assert !group.is_empty() && group != "jingle"
+        let _ = cats.insert(group.clone())
+        let duration = plink7_frames(key)
+        assert duration >= 128 && duration <= MAX_LENGTH
+        let .Some(audio) = plink7_render(key,Cue { sound:key.clone(),length:duration,seed:41 },0,0) else { assert false; return }
+        assert audio.frames() == duration && audio.sample_rate == 48000
+        let peak = 0.0f32
+        for x in audio.samples {
+            assert x.is_finite()
+            peak = std.num.max(peak,x.abs())
+        }
+        assert peak > 0.001 && peak < 1.0
+        assert audio.samples[0] == 0.0 && audio.samples[2*duration-1] == 0.0
+    }
+    assert cats.len() == 21
+    for unknown in ["plink.", "plink.doorclosE", "plink.levelUp", "plink.musicBox","doorClose"] {
+        assert !plink7_valid(unknown) && plink7_frames(unknown) == 0 && plink7_category(unknown) == ""
+        assert plink7_render(unknown,Cue { sound:"Tap" },0,0).is_none()
+    }
+}
+
+test "PlinkFX pages preserve the onset and loop clock on a late seek" {
+    for key in ["plink.stepWood","plink.rainLoop","plink.doorClose","plink.bowTwang"] {
+        let n = if key == "plink.rainLoop" { 151000u64 } else { 16000 }
+        let c = Cue { sound:key.clone(),seed:std.u64.MAX,length:n,scale:0.71,pitch:0.41,color:0.65,pan:-0.3 }
+        let .Some(all) = plink7_render(key,c,0,n) else { assert false; return }
+        let phase = if n > 16000 { 142000u64 } else { 4597 }
+        c.length = n-phase
+        let .Some(part) = plink7_render(key,c,phase,n) else { assert false; return }
+        for i in 0..part.samples.len() { assert part.samples[i] == all.samples[phase*2+i] }
+    }
+}
+
+test "PlinkFX variants are deterministic, obey force and pan, reject invalid ranges" {
+    let key = "plink.stepMetal"
+    let c = Cue { sound:key.clone(),length:14400,seed:0,pan:1.0 }
+    let .Some(a) = plink7_render(key,c,0,0) else { assert false; return }
+    let .Some(b) = plink7_render(key,c,0,0) else { assert false; return }
+    c.seed = 42
+    let .Some(v) = plink7_render(key,c,0,0) else { assert false; return }
+    assert a.samples == b.samples && a.samples != v.samples
+    for i in 0..c.length { assert a.samples[i*2] == 0.0 }
+    c.force = 0.0
+    let .Some(silent) = plink7_render(key,c,0,0) else { assert false; return }
+    for x in silent.samples { assert x == 0.0 }
+    assert plink7_render(key,c,1,c.length).is_none()
+    c.pitch = 1.1
+    assert plink7_render(key,c,0,0).is_none()
+}

@@ -1,0 +1,46 @@
+namespace studio
+
+// Use the same unmodified gate as analyze. A quiet-window jump can be
+// an intentional entrance, so retain that candidate and compare alternatives.
+priv fn delivery_error(pcm:[f32]) -> f64 {
+    let wave = audio.Buffer { sample_rate:48000,samples:pcm.to_vec() }
+    let q = cinema.analyze_audio_qa(wave,cinema.AudioGateConfig {},cinema.AudioQaConfig {})
+    let cost = if q.hf_floor_ok { 0.0f64 } else { 1.25 }
+    if !q.lufs_ok { cost += 1.0 }
+    if !q.edge_ok || !q.clicks_ok { cost += 2.0 }
+    cost
+}
+
+// Keep the performer, action, onset, direction and requested surface intact.
+// Rebalance the supporting layers or change the source's articulation.
+// No noise padding, hidden processing, or modification of rendered samples.
+priv fn delivery_trial(best:SearchTake,slot:u64,radius:f64,mut label:str) -> Option<FoleySheet> {
+    let next = best.sheet.clone()
+    if next.cues.is_empty() { return .None }
+    let rain = next.cues[0].sound == "Lightning"
+    let feet = next.cues[0].sound == "Walk" || next.cues[0].sound == "Run"
+    if rain && best.meter.lufs < -24.0 {
+        label = "Support the strike with the surrounding storm"
+        next.cues[0].gain_db -= (if slot == 0 { 1.8f64 } else { 3.0 })*radius
+        for i in 1..next.cues.len() {
+            if next.cues[i].id == "gust" { next.cues[i].gain_db = std.num.min(6.0,next.cues[i].gain_db+5.0*radius) }
+        }
+    } else if feet {
+        label = "Vary the weight transfer and soften the sole"
+        next.cues[0].evolution = brief_clip(next.cues[0].evolution+(if slot == 0 { 0.23f64 } else { -0.27 })*radius)
+        next.cues[0].pitch = brief_clip(next.cues[0].pitch+(if slot == 0 { 0.057f64 } else { -0.074 })*radius)
+        next.cues[0].color *= 1.0-0.26*radius
+        next.cues[0].wetness *= 1.0-0.23*radius
+    } else {
+        let dip = if slot == 0 { 4.5f64 } else { 8.5 }
+        label = "Soften the release and overlapping textures"
+        if slot == 1 { next.cues[0].color *= 1.0-0.31*radius; next.cues[0].roughness *= 0.77 }
+        for i in 1..next.cues.len() {
+            let id = next.cues[i].id
+            if id.starts_with("phase-") || id.starts_with("acoustic-return-") { continue }
+            next.cues[i].gain_db = std.num.max(-96.0,next.cues[i].gain_db-dip*radius)
+        }
+    }
+    if !spot_valid(next) { return .None }
+    .Some(move next)
+}

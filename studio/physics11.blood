@@ -1,0 +1,135 @@
+/// Assign a number to one role only. brief_words splits "m/s" into
+/// separate words, so the denominator must be read before "at 5 m" is
+/// allowed to become a listener distance.
+namespace studio
+
+priv struct Measure11 {
+    kind:str=""
+    value:f64=0.0
+}
+
+priv fn physics11_measure(words:Vec<str>,i:u64,fall:bool)->Measure11 {
+    if i==0 || i>=words.len() {return Measure11 {}}
+    let x=kinetic10_quantity(words[i-1]) ?? return Measure11 {}
+    let unit=words[i]
+    let following=if i+1<words.len() {words[i+1]} else {""}
+    let per=if i+2<words.len() && following=="per" {words[i+2]} else {following}
+    if unit=="mph" || unit=="miles" && per=="hour" {return Measure11 {kind:"mps",value:x*0.44704}}
+    if unit=="kph" || unit=="kmh" {return Measure11 {kind:"mps",value:x/3.6}}
+    if unit=="mps" {return Measure11 {kind:"mps",value:x}}
+    if unit=="rpm" || unit=="bpm" {return Measure11 {kind:unit.clone(),value:x}}
+    if brief_has(" $unit ","kg|kilograms|kilogram|kilos|kilo") {return Measure11 {kind:"kg",value:x}}
+    if brief_has(" $unit ","g|gram|grams") {return Measure11 {kind:"kg",value:x*0.001}}
+    if brief_has(" $unit ","pounds|pound|lbs|lb") {return Measure11 {kind:"kg",value:x*0.45359237}}
+    let scale:f64=match unit {
+        "km"|"kilometer"|"kilometre"|"kilometers"|"kilometres"=>1000.0
+        "m"|"meter"|"metre"|"meters"|"metres"=>1.0
+        "cm"|"centimeters"|"centimetres"|"centimeter"|"centimetre"=>0.01
+        "ft"|"foot"|"feet"=>0.3048
+        "yd"|"yard"|"yards"=>0.9144
+        _=>return Measure11 {}
+    }
+    let v=x*scale
+    if brief_has(" $per ","s|sec|second|seconds") {return Measure11 {kind:"mps",value:v}}
+    if brief_has(" $per ","h|hr|hour") {return Measure11 {kind:"mps",value:v/3600.0}}
+    let before=if i>=2 {words[i-2]} else {""}
+    let distance=brief_has(" $following ","away|distant|out|back|distance|behind|ahead|apart") ||
+        brief_has(" $before ","at|distance|mic|microphone|range|listener") || before=="from" && !fall
+    Measure11 {kind:if distance {"range"} else {"m"},value:v}
+}
+
+priv fn physics11_falling(s:str)->bool {
+    brief_has(s,"drops|dropping|dropped|drop|fall|falls|falling|bounce|bounces|rolls|jumps|thrown|tossed|tumbles|lands|height")
+}
+
+priv fn velocity11(s:str)->f64 {
+    kinetic10_unit(s,"mps")
+}
+
+priv fn physics11_stair(s:str)->bool {
+    if !brief_has(s,"steps|stairs|staircase|treads|stairway") || !brief_has(s,"down|downward|downwards|along") {return false}
+    if brief_has(s,"walker|boots|heels|shoes|footsteps|footfalls|climbs|walks|walk|running|runs|stomps|descends") {return false}
+    brief_has(s,"falls|falling|drop|dropped|drops|bouncing|bounces|ricochets|tumbles|tumble|tumbling|rolls|rolling|rebound|rebounds|clatters|skips|hops")
+}
+
+// Step length grows with speed. Separate little paws, cantering hooves
+// and human strides. A stated metronome marking takes precedence.
+priv fn physics11_period(s:str)->u64 {
+    let bpm=kinetic10_unit(s,"bpm")
+    if bpm>0.0 {return (60000.0/std.num.clamp(bpm,30.0,300.0)).to_u64()}
+    let v=velocity11(s)
+    if v==0.0 {return 0}
+    let stride=if brief_has(s,"cat|kitten|paws|dog|puppy|fox") {std.num.clamp(0.073+0.123*v,0.08,0.8)}
+        else if brief_has(s,"horse|pony|deer|hooves|gallop|gallops|galloping") {std.num.clamp(0.36+0.141*v,0.48,1.94)}
+        else {std.num.clamp(0.40+0.223*v,0.46,2.23)}
+    std.num.clamp(1000.0*stride/v,106.0,2000.0).to_u64()
+}
+
+priv fn physics11_limit(m:Measure11,storm:bool)->str {
+    if m.kind.is_empty() {return ""}
+    let x=m.value
+    if !x.is_finite() {return "Use a finite physical quantity."}
+    match m.kind {
+        "kg" if x<0.001 || x>1000.0=>"Specify a mass between 1 g and 1,000 kg."
+        "m" if x<0.01 || x>30.0=>"Specify a drop from 1 cm to 30 m. For listener distance, say “m away”."
+        "mps" if x<=0.0 || x>120.0=>"Use a travel speed above zero and up to 120 m/s."
+        "bpm" if x<30.0 || x>300.0=>"Specify a pace from 30 to 300 bpm."
+        "rpm" if x<1.0 || x>30000.0=>"Specify a shaft speed from 1 to 30,000 rpm."
+        "range" if storm && (x<1.0 || x>3800.0)=>"Place thunder between 1 and 3,800 m away."
+        "range" if !storm && (x<1.0 || x>200.0)=>"Place the source between 1 and 200 m away."
+        _=>""
+    }
+}
+
+priv fn physics11_issue(words:str)->str {
+    let tokens=words.trim().split(" ")
+    let fall=physics11_falling(words)
+    let storm=storm10(words)
+    let press=brief_has(words,"press|piston|stamper|stamping") && !brief_has(words,"button|engine|switch|keys")
+    for i in 0..tokens.len() {
+        let value=kinetic10_quantity(tokens[i]) ?? continue
+        if i+1<tokens.len() {
+            let m=physics11_measure(tokens,i+1,fall)
+            if !m.kind.is_empty() {
+                let err=physics11_limit(m,storm)
+                if !err.is_empty() {return err}
+                continue
+            }
+            if physics11_reserved(tokens[i+1]) {continue}
+        }
+        if i>0 && brief_has(" ${tokens[i-1]} ","cc|take|track|layer|version|action|phase|number") {continue}
+        if !value.is_finite() || value>12.0 {return "Use up to twelve contacts per action, or split the performance."}
+        if press && value>4.0 {return "Use one to four complete press cycles per action."}
+    }
+    ""
+}
+
+priv fn physics11_reserved(unit:str)->bool {
+    brief_time_factor(unit)>0.0 || brief_has(" $unit ","min|mins|minute|minutes|hours|hour|db|lufs|dbtp|semitones|degrees|hz|khz|percent|frames|frame|sample|samples")
+}
+
+priv fn physics11_count(s:str)->u64 {
+    let words=s.trim().split(" ")
+    let fall=physics11_falling(s)
+    let count=0u64
+    for i in 0..words.len() {
+        let w=words[i]
+        if i+1<words.len() && physics11_reserved(words[i+1]) {continue}
+        if w=="once" {return 1}
+        if w=="twice" {return 2}
+        if w=="thrice" {return 3}
+        if i>0 && brief_has(" ${words[i-1]} ","cc|take|track|layer|version|action|phase|number") {continue}
+        if !physics11_measure(words,i+1,fall).kind.is_empty() {continue}
+        let value=kinetic10_quantity(w) ?? continue
+        if value>=1.0 && value<=12.0 && std.f64.round(value)==value {
+            if i+1<words.len() && words[i+1]=="times" {return value.to_u64()}
+            if count==0 {count=value.to_u64()}
+        }
+    }
+    if count>0 {return count}
+    if brief_has(s,"pair of boots|pair of shoes|pair of feet|pair of heels|pair of paws|pair of hooves") {return 0}
+    if brief_has(s,"double|pair|couple") {return 2}
+    if brief_has(s,"triple") {return 3}
+    if brief_has(s,"single") {return 1}
+    0
+}

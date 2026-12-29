@@ -1,0 +1,106 @@
+/// Resolve the two roles before editing. Only the bed is writable. A
+/// foreground lock is compatible with using that signal as a reference.
+namespace studio
+
+priv fn pilot_mask_intent(r: PilotRequest) -> bool {
+    if !pilot_generated(r) { return false }
+    let words = brief_words(r.brief)
+    if pilot_readonly(words,r.brief) || brief_has(words,"new|create|replace|generate|build|add|record|remove|delete|less clear") { return false }
+    brief_has(words,"steps|footsteps|footfalls|footstep|footfall") &&
+        brief_has(words,"clearer|audible|more distinct|more clearly|hear|cut through|unmask|stand out|bring out|intelligible|less masked|more present|clear up|bring forward")
+}
+
+priv fn pilot_mask_audible(c: CueDesk,i: u64) -> bool {
+    if i >= c.sheet.cues.len() { return false }
+    let strip = timeline_get(c,i)
+    !strip.mute && (!timeline_solo(c) || strip.solo)
+}
+
+priv fn pilot_mask_feet(c: CueDesk) -> Option<u64> {
+    let found = Option<u64>.None
+    for i in 0..c.sheet.cues.len() {
+        let cue = c.sheet.cues[i]
+        if cue.interaction != 6 && !brief_has(brief_words(cue.sound),"steps|footsteps|footfalls|footstep|footfall") &&
+            !brief_has(brief_words(cue.id),"steps|footsteps|footfalls|footstep|footfall") { continue }
+        if !pilot_mask_audible(c,i) { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn pilot_mask_scope(doc: LoadedStudio,mut r: PilotRequest) -> str {
+    let .Some(c) = doc.work.desks.session_cues else { return "Open a cue sheet with footsteps and a background layer." }
+    let .Some(foot) = pilot_mask_feet(c) else { return "Need one audible footsteps layer. Check mute and solo or specify a foreground index in a director.unmask plan." }
+    if r.only.is_none() {
+        let bed = pilot_rain_index(doc) ?? return "Use the layer arrows to select the background that covers the footsteps."
+        r.only = .Some(bed)
+    }
+    if r.only == .Some(foot) { return "Select the competing background. The footsteps stay untouched." }
+    if r.focus == "gesture" && r.provider.is_empty() { r.focus = "cues" }
+    if r.locks.contains("take") { return "Director operations are frozen. Check the Take lock." }
+    ""
+}
+
+priv fn pilot_mask_plan(doc: LoadedStudio,r: PilotRequest) -> str {
+    let .Some(c) = doc.work.desks.session_cues else { return "" }
+    let bed = r.only ?? return ""
+    let foot = pilot_mask_feet(c) ?? return ""
+    std.json.encode(PilotPlan { listen:r.focus.clone(),note:"Reveal footsteps on layer $foot by making space in layer $bed during their overlap. Keep the original performance.",
+        steps:[PilotStep { op:"director.unmask",index:bed,value:foot.to_f64() }] })
+}
+
+priv fn pilot_mask_requested(doc: LoadedStudio,r: PilotRequest,steps: Vec<PilotStep>) -> bool {
+    let .Some(c) = doc.work.desks.session_cues else { return false }
+    let foot = pilot_mask_feet(c) ?? return false
+    let bed = r.only ?? return false
+    let found = false
+    for s in steps {
+        if s.op.starts_with("inspect.") || s.op.starts_with("deliver.") { continue }
+        if found || s.op != "director.unmask" || s.index != bed || s.value != -1.0 && s.value != foot.to_f64() { return false }
+        found = true
+    }
+    found
+}
+
+@derive(Copy)
+priv struct PilotMaskSpan {
+    bed: u64
+    target: u64
+    at: u64
+    frames: u64
+    origin: u64
+}
+
+priv fn pilot_mask_overlap(d: CueDesk,bed: u64,target: u64,start: u64,end: u64) -> Option<PilotMaskSpan> {
+    if bed == target || !pilot_mask_audible(d,bed) || !pilot_mask_audible(d,target) { return .None }
+    let a = d.sheet.cues[bed]
+    let b = d.sheet.cues[target]
+    let x = (spot_first(a) ?? return .None) - d.sheet.start
+    let y = (spot_first(b) ?? return .None) - d.sheet.start
+    let at = std.num.max(start.to_i64(),std.num.max(x,y))
+    let stop = std.num.min(end.to_i64(),std.num.min(x+a.length.to_i64(),y+b.length.to_i64()))
+    if stop < at+2048 { return .None }
+    let frames = std.num.min(8*48000u64,(stop-at).to_u64())
+    .Some(PilotMaskSpan { bed,target,at:at.to_u64(),frames,origin:(at-x).to_u64() })
+}
+
+// Auto-detection deliberately fails on ambiguous layers. An explicit zero
+// selects foreground 0, distinct from an omitted value, decoded as -1.
+priv fn pilot_mask_span(doc: LoadedStudio,s: PilotStep,listen: str) -> Option<PilotMaskSpan> {
+    let .Some(d) = doc.work.desks.session_cues else { return .None }
+    if !timbre_args(s,"kv") || !pilot_scene_integer(s.value,-1.0,511.0) { return .None }
+    if listen != "cues" && !(listen == "finish" && doc.work.finish is .Some(f) && f.input == 4) { return .None }
+    let start = pilot_offset(doc,listen)
+    let end = if pilot_excerpt(doc,listen) { std.num.min(start+PILOT_WINDOW,d.sheet.frames) } else { d.sheet.frames }
+    if s.value >= 0.0 { return pilot_mask_overlap(d,s.index,s.value.to_u64(),start,end) }
+    if pilot_mask_feet(d) is .Some(i) { return pilot_mask_overlap(d,s.index,i,start,end) }
+    let found = Option<PilotMaskSpan>.None
+    for i in 0..d.sheet.cues.len() {
+        if pilot_mask_overlap(d,s.index,i,start,end) is .Some(span) {
+            if found.is_some() { return .None }
+            found = .Some(span)
+        }
+    }
+    found
+}

@@ -1,0 +1,93 @@
+/// Secondary contact contrast, recoil texture and the slower pulse in a
+/// call are measured separately. None of these requires a source stem.
+namespace studio
+
+priv fn critic_details(v:Vec<CriticalBand>,peak:f64,s:FoleySheet,mut r:CriticalReview) {
+    let floor = peak*0.000001
+    let worst = 40.0f64
+    for c in s.cues {
+        if c.gain_db < -36.0 || c.fade_in > 1200 { continue }
+        if !listening_hit(c) && c.sound != "Clatter" && c.sound != "Latch" && c.sound != "Fracture" { continue }
+        let t = c.at.samples() ?? continue
+        if t < s.start || t >= s.start+s.frames.to_i64() { continue }
+        let frame = (t-s.start).to_u64()
+        if frame < r.focus_frame+2640 || frame+1680 > s.frames { continue }
+        let at = frame/240
+        let prior = critic_range(v,at-9,at)
+        let crest = 0.0f64
+        for i in at..at+6 {
+            let b = critic_range(v,i,i+2)
+            crest = std.num.max(crest,b.power+2.0*b.presence)
+        }
+        // Do not call a tiny noise-floor fluctuation a perfectly clear hit.
+        let relative = critic_difference(crest,std.num.max(0.0001*peak,prior.power+2.0*prior.presence),floor)
+        if relative < worst {
+            worst = relative
+            r.detail_frame = frame
+            r.detail_db = relative
+        }
+    }
+}
+
+// 1 ms stereo power, autocorrelation of rising envelope over 240 ms,
+// 7..67 ms lags. Average the best match per active window. This is
+// evidence of mechanical pulsing, never a species or exact pitch claim.
+priv fn critic_voicing(pcm:[f32],peak:f64) -> f64 {
+    if pcm.len < 23040 { return 0.0 }
+    let trace = Vec.filled<f64>(240,0.0)
+    let total = 0.0f64
+    let amount = 0.0f64
+    let start = 0u64
+    while start+23040 <= pcm.len {
+        let average = 0.0f64
+        let last = 0.0f64
+        let energy = 0.0f64
+        for i in 0..240 {
+            let index = start+i*96
+            let power = 0.0f64
+            for j in index..index+96 {
+                let x = pcm[j].to_f64()
+                power += x*x
+            }
+            let env = std.f64.sqrt(power)
+            trace[i] = if i == 0 { 0.0 } else { std.num.max(0.0,env-last) }
+            average += trace[i]
+            energy += power
+            last = env
+        }
+        start += 23040
+        if energy < 0.15*peak { continue }
+        let variance = 0.0f64
+        for x in mut trace { x -= average/240.0; variance += x*x }
+        if variance <= energy*0.00001 { continue }
+        let best = 0.0f64
+        for lag in 7..68 {
+            let cross = 0.0f64
+            for i in lag..240 { cross += trace[i]*trace[i-lag] }
+            best = std.num.max(best,cross/variance)
+        }
+        let weight = std.f64.sqrt(energy/peak)
+        total += weight
+        amount += weight*best
+    }
+    if total <= 0.0 { return 0.0 }
+    ear_unit(amount/total)
+}
+
+// Sustained changes across half-second regions in a weather bed. Ignore
+// entrance/exit silence. Keep actual gaps inside the active span.
+priv fn critic_flow(v:Vec<CriticalBand>,p:ListeningPrint,peak:f64) -> f64 {
+    if p.end_frame-p.onset_frame < 48000 { return 0.0 }
+    let first = p.onset_frame/240
+    let end = (p.end_frame+239)/240
+    let low = peak
+    let high = 0.0f64
+    let j = first
+    while j+100 <= end {
+        let energy = critic_range(v,j,j+100).power
+        low = std.num.min(low,energy)
+        high = std.num.max(high,energy)
+        j += 50
+    }
+    critic_difference(high,low,peak*0.000001)
+}

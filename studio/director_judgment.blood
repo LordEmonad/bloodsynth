@@ -1,0 +1,105 @@
+/// Keep subjective targets separate from signal measurements. Text-only
+/// transports get numerical summaries, never a reference path or waveform.
+namespace studio
+
+priv fn translation_request(intent: str) -> bool {
+    brief_has(brief_words(intent),"small speakers|phone speaker|small speaker|phone speakers|mono compatibility|better in mono|translate to mono")
+}
+
+priv fn natural_request(intent: str) -> bool {
+    let words = brief_words(intent)
+    brief_has(words,"more organic|more natural|more realistic|natural variation|less repetitive|less mechanical|more believable")
+}
+
+priv fn ear_measure_notes(p: ListeningPrint,sheet: Option<FoleySheet>) -> Vec<str> {
+    let notes: Vec<str> = [listening_summary(p)]
+    for issue in listening_warnings(p) { notes.push(issue.clone()) }
+    if sheet is .Some(c) {
+        for issue in listening_physics(c,p) {
+            if notes.len() >= 12 { break }
+            notes.push(issue.clone())
+        }
+    }
+    move notes
+}
+
+priv fn ear_ref_distance(p: ListeningPrint,reference: Option<ListeningPrint>) -> f64 {
+    if reference is .Some(target) { return listening_distance(p,target) }
+    -1.0
+}
+
+priv fn director_context(pcm: [f32],sheet: FoleySheet,g: EarGoal,reference: Option<ListeningPrint>,passes: u64) -> str {
+    let .Some(p) = listening_print(pcm) else { return "" }
+    let notes = ear_measure_notes(p,.Some(sheet.clone()))
+    let summary = "Local search budget $passes. Target (-1 means unset) ${std.json.encode(g)}. Evidence ${std.json.encode(notes)}."
+    if critical_measured(pcm,p,.Some(sheet.clone()),design_class(sheet),"neutral") is .Some(c) {
+        summary.push(" Local critic ${c.family} · ${std.json.encode(c.notes)}.")
+    }
+    if reference is .Some(target) {
+        summary.push(" Reference distance ${listening_distance(p,target)} (0 closest). Target bands low to high ${std.json.encode(target.bands)}. Actual ${std.json.encode(p.bands)}. Target attack/decay ms ${short_number(target.attack_ms)}/${short_number(target.decay_ms)}.")
+    }
+    move summary
+}
+
+priv fn ear_goal_notes(g: EarGoal,m: EarReport) -> Vec<str> {
+    let notes = Vec.new<str>()
+    let goals = [g.weight,g.brightness,g.width,g.punch,g.tail]
+    let values = [m.weight,m.brightness,m.width,m.punch,m.tail]
+    let names = ["Weight","Brightness","Width","Punch","Tail"]
+    let bits = [1u32,2,4,8,16]
+    for i in 0..5 {
+        let gap = ear_gap(g,bits[i],goals[i],values[i])
+        if gap.abs() <= 0.025 { continue }
+        let direction = if gap > 0.0 { "below" } else { "above" }
+        let hint = match i {
+            0 => "Check the low body against the attack."
+            1 => "Compare the upper edge at equal loudness."
+            2 => "Check the sides and the mono fold."
+            3 => "Compare the onset with the sustaining layers."
+            _ => "Listen to the space after the last contact."
+        }
+        notes.push("${names[i]} ${pct(values[i])} is $direction ${pct(goals[i])}. $hint")
+    }
+    if g.lufs != 0.0 && (m.lufs-g.lufs).abs() > 0.5 && m.lufs > -70.0 {
+        let note = if m.true_peak + g.lufs - m.lufs > g.ceiling { " Raising gain alone would exceed the ceiling." } else { "" }
+        notes.push("${short_number(m.lufs)} LUFS against a target of ${short_number(g.lufs)}.$note")
+    }
+    move notes
+}
+
+priv fn director_judge(mut info: DirectionReport,pcm: [f32],sheet: Option<FoleySheet>,reference: Option<ListeningPrint>) {
+    let .Some(p) = listening_print(pcm) else { return }
+    info.judgment = ear_measure_notes(p,sheet)
+    if info.family.is_empty() { info.family = if sheet is .Some(s) { design_class(s) } else { "general" } }
+    if info.intent.is_empty() { info.intent = "neutral" }
+    if info.action == "critique" {
+        let action = if sheet is .Some(s) { act_source(s) } else { "" }
+        if council_review(pcm,sheet,info.family,info.intent,action) is .Some(panel) {
+            info.performance = action
+            info.dissent = panel.rejected
+            for note in panel.notes { info.judgment.push(note.clone()) }
+            info.council = .Some(move panel)
+        }
+    }
+    if critical_measured(pcm,p,sheet,info.family,info.intent) is .Some(c) {
+        for note in c.notes { info.judgment.push(note.clone()) }
+        info.critical = .Some(move c)
+    }
+    info.match_after = ear_ref_distance(p,reference)
+    if info.match_after >= 0.0 {
+        if info.match_before < 0.0 { info.match_before = info.match_after }
+        let from = short_number(100.0*info.match_before)
+        let to = short_number(100.0*info.match_after)
+        info.judgment.push("Reference distance $from → $to on a 0–100 scale. Lower is closer.")
+    }
+    if info.action != "critique" && !p.silent {
+        for line in ear_goal_notes(info.goal,info.after) { info.judgment.push(line.clone()) }
+        if info.attempts > 0 && info.accepted == 0 {
+            info.judgment.push("No trial improved the objective safely. Kept the starting draft.")
+        }
+        if info.after.lufs > -70.0 && info.before.lufs > -70.0 && (info.after.lufs-info.before.lufs).abs() > 1.0 {
+            info.judgment.push("Level changed by ${short_number(info.after.lufs-info.before.lufs)} LU. Match levels before judging tone.")
+        }
+    }
+    info.heard = .Some(move p)
+}

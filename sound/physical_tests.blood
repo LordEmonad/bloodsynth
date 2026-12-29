@@ -1,0 +1,179 @@
+/// Synthetic 48 kHz stimuli. Test the pre-fader source and separately
+/// exercise the world stages, not a particular mastering target.
+namespace sound
+
+priv fn field_energy(b: audio.Buffer,start: u64,stop: u64) -> f64 {
+    let sum = 0.0f64
+    for i in (2*start)..(2*stop) {
+        let x = b.samples[i].to_f64()
+        sum += x*x
+    }
+    sum
+}
+
+test "Physical voices keep their dry source clock at arbitrary cuts and across a second exhale" {
+    let names = ["Fracture","Footfall","Mechanism","Squall","Vocal tract","Stress crack","Shatter","Walk","Run",
+        "Gate open","Gate close","Drizzle","Downpour","Throat growl","Roar","Howl"]
+    for id in 68..84 {
+        assert name(id) == names[id-68] && world_voice(name(id)) && generated(id)
+        let c = Cue { sound:name(id),length:233097,surface:15,wetness:0.73,seed:391 }
+        let .Some(whole) = layer(c,[]) else { assert false; return }
+        for first in [81u64,14321,35111,102932,188599,225410] {
+            let part = c.clone()
+            part.seed = std.rand.splitmix_word(c.seed,first)
+            part.length = std.num.min(25309u64,c.length-first)
+            let .Some(section) = layer(part,[],first,c.seed,c.length) else { assert false; return }
+            for j in 0..part.length*2 {
+                assert section.samples[j].to_bits() == whole.samples[first*2+j].to_bits()
+            }
+        }
+        let short = c.clone()
+        short.length = 128
+        let .Some(last) = layer(short,[],1000000000000,c.seed,18446744073709551615) else { assert false; return }
+        assert last.frames() == 128 && last.all_finite()
+    }
+}
+
+test "Fracture fragments and bolt release arrive later than the initial strike" {
+    for voice in ["Fracture","Mechanism"] {
+        let c = Cue { sound:voice.clone(),length:92000,force:0.8,scale:0.76,surface:3 }
+        let .Some(a) = layer(c,[]) else { assert false; return }
+        assert field_energy(a,0,512) > 0.1 && field_energy(a,11000,39000) > 0.01
+        c.surface = 1
+        let .Some(w) = layer(c,[]) else { assert false; return }
+        assert a.samples != w.samples
+        c.wetness = 1.0
+        let .Some(d) = layer(c,[]) else { assert false; return }
+        assert field_energy(w,15000,31900) != field_energy(d,15000,31900)
+    }
+}
+
+test "Pace changes the number of stances without restarting the first heel" {
+    let c = Cue { sound:"Footfall",pitch:0.0,length:48000,surface:15,seed:42 }
+    let .Some(slow) = layer(c,[]) else { assert false; return }
+    c.pitch = 1.0
+    let .Some(fast) = layer(c,[]) else { assert false; return }
+    assert field_energy(slow,0,1000) > 0.001 && field_energy(fast,0,1000) > 0.001
+    assert field_energy(fast,15800,23200) > 4.0*field_energy(slow,15800,23200)
+    c.surface = 10
+    let .Some(gravel) = layer(c,[]) else { assert false; return }
+    assert gravel.samples != fast.samples
+}
+
+test "Rain density changes the pressure field and tract length changes a breath" {
+    let c = Cue { sound:"Squall",length:64000,wetness:0.0 }
+    let .Some(wind) = layer(c,[]) else { assert false; return }
+    c.wetness = 0.94
+    let .Some(wet) = layer(c,[]) else { assert false; return }
+    assert field_energy(wet,0,c.length) > field_energy(wind,0,c.length)
+    c.sound = "Vocal tract"
+    c.scale = 0.21
+    let .Some(short) = layer(c,[]) else { assert false; return }
+    c.scale = 0.93
+    let .Some(long) = layer(c,[]) else { assert false; return }
+    assert short.samples != long.samples && field_energy(short,900,19000) > 1.0
+    c.roughness = 0.03
+    let .Some(soft) = layer(c,[]) else { assert false; return }
+    assert long.samples != soft.samples
+}
+
+test "All physical voices obey recording replacement and reject missing media" {
+    let silence = audio.Buffer { sample_rate:48000,samples:Vec.filled<f32>(16384,0.0) }
+    let bank = [Recording { name:"take",audio:move silence }]
+    for id in 68..84 {
+        let c = Cue { sound:name(id),length:24000,surface:13,interaction:6,body:"take",blend:1.0 }
+        assert render(c).is_none()
+        let .Some(a) = render_with(c,bank) else { assert false; return }
+        assert field_energy(a,0,c.length) == 0.0
+        c.blend = 0.3
+        let .Some(b) = render_with(c,bank) else { assert false; return }
+        assert field_energy(b,0,c.length) > 0.001
+    }
+}
+
+test "Physical voices stay finite at opposing bounds and use the signed mix clock" {
+    for id in 68..84 {
+        for hi in [0.0f64,1.0] {
+            let c = Cue { sound:name(id),length:33100,at:-171,scale:hi,wetness:hi,
+                force:1.0-hi,pitch:1.0-hi,color:hi,roughness:hi,surface:14,evolution:hi,travel:-1.0,
+                distance_m:1.0+199.0*hi,environment:8,room:1.0,seed:18446744073709551615 }
+            let .Some(a) = render(c) else { assert false; return }
+            let .Some(b) = mix([c.clone()],640) else { assert false; return }
+            assert a.all_finite() && b.all_finite() && field_energy(a,0,c.length) > 0.0
+            for j in 0..1280 { assert a.samples[342+j] == b.samples[j] }
+        }
+    }
+}
+
+priv fn tread_balance(b: audio.Buffer,start: u64,stop: u64) -> f64 {
+    let energy = 0.0f64
+    for i in start..stop {
+        let l = b.samples[i*2].to_f64()
+        let r = b.samples[i*2+1].to_f64()
+        energy += l*l-r*r
+    }
+    energy
+}
+
+test "Wet boards change the contact and centered walkers travel in either direction" {
+    let c = Cue { sound:"Footfall",length:168000,surface:15,force:0.62,pitch:0.47,seed:952,pan:0.0,travel:1.0 }
+    let .Some(dry) = layer(c,[]) else { assert false; return }
+    c.wetness = 0.92
+    let .Some(wet) = layer(c,[]) else { assert false; return }
+    assert wet.samples != dry.samples
+    assert tread_balance(wet,0,56000) > 0.0 && tread_balance(wet,112000,c.length) < 0.0
+    c.travel = -1.0
+    let .Some(back) = layer(c,[]) else { assert false; return }
+    assert tread_balance(back,0,56000) < 0.0 && tread_balance(back,112000,c.length) > 0.0
+}
+
+test "Attached plate settles before the free fragments and latch settles before the moving leaf" {
+    let c = Cue { sound:"Stress crack",length:71000,surface:14,seed:41,force:0.8,scale:0.59 }
+    let .Some(plate) = layer(c,[]) else { assert false; return }
+    c.sound = "Shatter"
+    let .Some(shards) = layer(c,[]) else { assert false; return }
+    assert field_energy(plate,0,5000) > 0.01
+    assert field_energy(shards,24000,60000) > 0.001+field_energy(plate,24000,60000)
+    c.surface = 4
+    c.sound = "Gate open"
+    let .Some(open) = layer(c,[]) else { assert false; return }
+    c.sound = "Gate close"
+    let .Some(close) = layer(c,[]) else { assert false; return }
+    assert field_energy(close,0,4000) > 0.01
+    assert field_energy(open,27000,38000) > 0.001+field_energy(close,27000,38000)
+}
+
+test "The first running stride returns while the walking foot is still swinging" {
+    let c = Cue { sound:"Walk",length:96000,pitch:0.47,surface:15,seed:42,scale:0.5 }
+    let .Some(walk) = layer(c,[]) else { assert false; return }
+    c.sound = "Run"
+    let .Some(run) = layer(c,[]) else { assert false; return }
+    assert field_energy(run,16400,28500) > 0.01+4.0*field_energy(walk,16400,28500)
+}
+
+test "Rain reacts to the surface and the retained water" {
+    for id in 79..81 {
+        let c = Cue { sound:name(id),length:95000,surface:13,seed:211,wetness:0.0 }
+        let .Some(tin) = layer(c,[]) else { assert false; return }
+        c.surface = 15
+        let .Some(wood) = layer(c,[]) else { assert false; return }
+        c.wetness = 0.78
+        let .Some(wet) = layer(c,[]) else { assert false; return }
+        assert tin.samples != wood.samples && wet.samples != wood.samples
+    }
+}
+
+test "A roar spends its pressure earlier than a growl or an extended howl" {
+    let c = Cue { sound:"Roar",length:95000,seed:105,force:0.8 }
+    let .Some(roar) = layer(c,[]) else { assert false; return }
+    let ratio = field_energy(roar,5000,24000)/field_energy(roar,62000,81000)
+    for id in [81u64,83] {
+        c.sound = name(id)
+        let .Some(b) = layer(c,[]) else { assert false; return }
+        assert ratio > field_energy(b,5000,24000)/field_energy(b,62000,81000)
+        c.scale = 0.15
+        let .Some(small) = layer(c,[]) else { assert false; return }
+        assert small.samples != b.samples
+        c.scale = 0.5
+    }
+}

@@ -1,6 +1,6 @@
 # Bloodsynth CLAP for Apple silicon
 
-Use a native Apple silicon host with [CLAP 1.x](https://github.com/free-audio/clap) support on macOS 15 or later. Add the folder containing `Bloodsynth.clap` to the host’s scan paths, or place the bundle in `~/Library/Audio/Plug-Ins/CLAP/`. Rescan and insert Bloodsynth on an instrument track. Local builds are ad hoc signed. Installation and a DAW session are separate steps.
+[Developer build 0.3.0, build 18](Plugin-030.md) reports sample conversion latency to the host. Use a native Apple silicon host with [CLAP 1.x](https://github.com/free-audio/clap) support on macOS 15 or later. Add the folder containing `Bloodsynth.clap` to the host’s scan paths, or place the bundle in `~/Library/Audio/Plug-Ins/CLAP/`. Rescan and insert Bloodsynth on an instrument track. Local builds are ad hoc signed. Installation and a DAW session are separate steps.
 
 Open the fixed 580 × 374 point Cocoa editor and choose a sound from **Load preset**. The twelve starting sounds change the engine, color, motion, drive, release and stereo spread together. Output, beat pulse and bypass keep their previous settings. All nine parameters are also available through the host’s parameter panel and persist in versioned session state.
 

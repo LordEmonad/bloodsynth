@@ -1,0 +1,239 @@
+namespace studio
+
+priv struct TastePanel {
+    profile: TasteProfile = TasteProfile {}
+    epoch: u64 = 1
+    active: bool = false
+    share: bool = false
+    open: bool = false
+    reset: bool = false
+    dirty: bool = false
+    axis: u64 = 0
+    notice: str = ""
+    label: str = ""
+    family: u64 = 0
+    confirm_bank: bool = false
+}
+
+priv struct TasteVote {
+    epoch: u64 = 0
+    prefer_b: bool = false
+    before: TasteProfile = TasteProfile {}
+    after: TasteProfile = TasteProfile {}
+}
+
+priv fn taste_any(p: TasteProfile) -> bool {
+    p.weight >= 0.0 || p.brightness >= 0.0 || p.width >= 0.0 || p.punch >= 0.0 || p.tail >= 0.0
+}
+
+// A named account receives effective goals only on the explicitly
+// armed send. A measured reference supplies all five targets already.
+priv fn taste_selected(d: DirectorRoom,remote: bool) -> Option<TasteProfile> {
+    if !d.taste.active || (remote && (!d.taste.share || !d.remote || !director_provider(d.picker.active))) || d.reference.is_some() || !taste_any(d.taste.profile) { return .None }
+    .Some(d.taste.profile)
+}
+
+// One Send may include all of its explicitly selected review rounds.
+// Project workers receive the numeric controls, never a profile path.
+priv fn taste_project(mut d: DirectorRoom,remote: bool) -> Option<EarGoal> {
+    let selected = taste_selected(d,remote)
+    if remote { d.taste.share = false }
+    let profile = selected ?? return .None
+    .Some(taste_goal(profile,EarGoal { lufs:0.0 }))
+}
+
+// Both rooms can share the open working copy. Consent stays in the
+// originating room and is never carried across a workspace switch.
+priv fn taste_local(p: TastePanel) -> TastePanel {
+    let t = p.clone()
+    t.open = false
+    t.reset = false
+    t.confirm_bank = false
+    t.share = false
+    t.notice = ""
+    move t
+}
+
+priv fn taste_sync(mut w: Workspace,p: TastePanel) {
+    let prior = std.mem.replace(mut w.desks.direction,Option<DirectorRoom>.None)
+    if prior is .Some(room) {
+        room.taste = taste_local(p)
+        w.desks.direction = .Some(move room)
+    }
+}
+
+priv fn taste_depth(n: u64) -> u64 {
+    match n { 0 => 6, 6 => 12, 12 => 32, 32 => 64, 64 => 96, _ => 0 }
+}
+
+priv fn taste_vote(mut d: DirectorRoom,prefer_b: bool) {
+    if d.busy || d.selected >= d.takes.len() { return }
+    if d.solo { d.status = "Leave Solo to compare the complete A and B takes before voting."; return }
+    let t = d.takes[d.selected]
+    let old = t.vote
+    let prior = d.taste.profile
+    if old.epoch == d.taste.epoch {
+        if prior != old.after { d.status = "Already learned from this pair. Edit the targets in Profile."; return }
+        if old.prefer_b == prefer_b { d.status = "Already counted this preference. Open Profile to edit."; return }
+        prior = old.before
+    }
+    // Re-measure the actual prints, including after a project restore.
+    // Never use unverified embedded report values as training input.
+    let a = ear_measure(t.print.original.view_of()) ?? { d.status = "Choose a take with both A and B audio."; return }
+    let b = ear_measure(t.print.samples.view_of()) ?? { d.status = "Choose a take with both A and B audio."; return }
+    let next = taste_learn(prior,a,b,prefer_b) ?? {
+        d.status = "No change. Compare audible takes with a two-point difference on an unpinned control."
+        return
+    }
+    d.takes[d.selected].vote = TasteVote { epoch:d.taste.epoch,prefer_b,before:prior,after:next }
+    d.taste.profile = next
+    d.taste.active = true
+    d.taste.share = false
+    d.taste.dirty = true
+    d.status = "Preferred ${if prefer_b { "B" } else { "A" }}   ·   Profile updated locally. Open Profile to review or save."
+}
+
+priv fn taste_path(save: bool,title: str="Director taste.json") -> Option<str> needs { Kit } {
+    let chooser = if save { Kit.save_panel(Kit.save_panel_class()) } else { Kit.open_panel(Kit.open_class()) }
+    let panel = chooser ?? return .None
+    Kit.file_types(panel,Kit.array_one(Kit.array_class(),text_id("json")))
+    if save { Kit.save_name(panel,text_id(title)) }
+    if Kit.save_modal(panel) != 1 { return .None }
+    let url = Kit.save_url(panel) ?? return .None
+    if !Kit.is_file(url) { return .None }
+    if Kit.host_of(url) is .Some(host) {
+        if !native_text(host).is_empty() && native_text(host) != "localhost" { return .None }
+    }
+    let name = Kit.path_of(url) ?? return .None
+    .Some(native_text(name))
+}
+
+priv fn taste_update(mut t: TastePanel,i: u64,x: f64) {
+    if i >= 5 { return }
+    let next = taste_adjust(t.profile,taste_axis(i),x) ?? return
+    t.axis = i
+    t.reset = false
+    t.confirm_bank = false
+    if next == t.profile { return }
+    t.profile = next
+    t.active = taste_any(next)
+    t.share = false
+    t.dirty = true
+    t.notice = if x < 0.0 { "Cleared. Future votes can set this target." } else { "Pinned. Votes will leave this target alone." }
+}
+
+priv fn taste_bank_label(index: u64) -> str {
+    ["Impact","Steps","Machine","Weather","Creature"][index%5].clone()
+}
+
+// Import a snapshot, never an ongoing link. Future edits and saves
+// cannot replace the bank. The provider needs a fresh sharing choice.
+priv fn taste_import(mut t: TastePanel,path: str) needs { std.sys.Fs } {
+    t.share = false
+    t.confirm_bank = false
+    let name = taste_bank_label(t.family)
+    let p = family_profile(path,PANEL_FAMILIES[t.family%5]) ?? {
+        t.notice = "No $name targets found. Choose a valid bank or try another family. Current profile retained."
+        return
+    }
+    t = TastePanel { profile:p,active:true,open:true,epoch:t.epoch+1,family:t.family,
+        label:"$name · Bank snapshot",notice:"Loaded $name only. Save as a profile to keep your edits. The bank stays unchanged." }
+}
+
+priv fn taste_control(mut d: DirectorRoom,id: u64) needs { Kit,std.sys.Fs } {
+    if id != 5 { d.taste.reset = false }
+    if id != 8 { d.taste.confirm_bank = false }
+    if id == 1 {
+        d.taste.open = false
+        d.hover = 0
+        d.held = 0
+        return
+    }
+    if id == 2 {
+        if !taste_any(d.taste.profile) { d.taste.notice = "Set a target, vote on a pair or open a profile first."; return }
+        d.taste.active = !d.taste.active
+        d.taste.share = false
+        d.taste.notice = if d.taste.active { "Active for local searches." } else { "Bypassed. Your targets are kept." }
+    } else if id == 3 || id == 4 {
+        let path = taste_path(id == 4) ?? return
+        if id == 4 {
+            if !taste_save(path,d.taste.profile) { d.taste.notice = "Choose a new filename or a valid profile. Other files are protected."; return }
+            d.taste.notice = "Saved a local profile."
+        } else {
+            let profile = taste_load(path) ?? { d.taste.notice = "Unable to read a Director taste profile. Current targets retained."; return }
+            d.taste.profile = profile
+            d.taste.active = taste_any(profile)
+            d.taste.share = false
+            d.taste.epoch += 1
+            d.taste.notice = "Loaded. Edit the targets or bypass them for this session."
+        }
+        d.taste.label = std.path.file_name(path) ?? "Profile"
+        d.taste.dirty = false
+    } else if id == 5 {
+        if !d.taste.reset {
+            d.taste.reset = true
+            d.taste.notice = "Click Reset again to clear the working profile. Saved files stay intact."
+            return
+        }
+        d.taste = TastePanel { open:true,dirty:true,epoch:d.taste.epoch+1,notice:"Profile cleared. Save explicitly to replace a saved copy." }
+    } else if id == 6 {
+        if !d.remote || !director_provider(d.picker.active) || !d.taste.active || d.reference.is_some() {
+            d.taste.notice = "Choose a connected text model, enable targets and clear any reference."
+            return
+        }
+        d.taste.share = !d.taste.share
+        d.taste.notice = if d.taste.share { "The next Send may include effective numerical targets." } else { "Personal targets stay local." }
+    } else if id == 7 {
+        d.taste.family = (d.taste.family+1)%5
+        d.taste.share = false
+        let family = taste_bank_label(d.taste.family)
+        d.taste.notice = "Load bank will import $family. The current targets are still in place."
+    } else if id == 8 {
+        d.taste.share = false
+        if d.taste.dirty && !d.taste.confirm_bank {
+            d.taste.confirm_bank = true
+            d.taste.notice = "Choose Replace to load over unsaved targets, or Save as to keep this profile first."
+            return
+        }
+        d.taste.confirm_bank = false
+        let path = taste_path(false) ?? { d.taste.notice = "Current profile retained."; return }
+        taste_import(mut d.taste,path)
+    } else if id >= 20 && id < 25 { taste_update(mut d.taste,id-20,-1.0) }
+}
+
+priv fn taste_event(mut d: DirectorRoom,l: Layout,typ: u64,e: Id) needs { Kit,std.sys.Fs } {
+    let action = 0u64
+    if typ == 10 {
+        let key = Kit.key(e)
+        if Kit.repeat_key(e) && key < 123 { return }
+        if key == 53 || key == 36 || key == 76 { action = 1 }
+        if key == 126 || key == 125 { d.taste.axis = (d.taste.axis+if key == 125 { 1u64 } else { 4u64 })%5 }
+        if key == 123 || key == 124 {
+            let i = d.taste.axis
+            let x = taste_value(d.taste.profile,i)
+            let u = if x < 0.0 { 0.5 } else { x }
+            taste_update(mut d.taste,i,std.num.clamp(u+if key == 124 { 0.01 } else { -0.01 },0.0,1.0))
+        }
+        if key == 51 { action = 20+d.taste.axis }
+        if key == 3 { action = 7 }
+        if key == 11 { action = 8 }
+    } else {
+        let p = Kit.location(e)
+        if !p.x.is_finite() || !p.y.is_finite() { return }
+        let hit = taste_hit(l,p)
+        d.hover = hit
+        let k = Kit.cursor_class()
+        Kit.use_cursor(if hit == 0 { Kit.arrow(k) } else if hit >= 10 && hit < 15 { Kit.horizontal(k) } else { Kit.hand(k) })
+        if typ == 1 { d.held = hit }
+        if d.held >= 10 && d.held < 15 && (typ == 1 || typ == 2 || typ == 6) {
+            let b = taste_box(l,d.held)
+            let x = std.num.clamp((p.x-b.x-6.0)/(b.w-12.0),0.0,1.0)
+            taste_update(mut d.taste,d.held-10,(x*100.0).round()/100.0)
+        }
+        if typ == 2 {
+            if hit == d.held { action = hit }
+            d.held = 0
+        }
+    }
+    if action != 0 { taste_control(mut d,action) }
+}

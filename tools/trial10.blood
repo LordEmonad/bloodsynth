@@ -1,0 +1,373 @@
+/// Offline audit for the frozen Director 0.10 challenge. This tool uses
+/// the audio package only. Neither the app nor a provider can run here.
+namespace tool
+
+priv const REQUESTS: str="074017b6a9471cc044f4a51876606729f484e184166f9a587f90ba9bdf72eb34"
+priv const COLUMNS: str="id\tfamily\tstatus\telapsed_s\treel_frame\tframes\tduration_s\tlayers\tmodels\trecordings\tcuts\tattempts\taccepted\tchange\tgain_free_residual\tsample_peak_dbfs\ttrue_peak_dbtp\tintegrated_lufs\trms_dbfs\tdc_offset\tclipped_samples\tclick_flags\tcanonical_audio_blake3\tparent_set\tmodel_set\tchosen_family\tloss_before\tloss_after\tpassed\tstereo_correlation\toriginal_passed\toriginal_true_peak_dbtp\toriginal_integrated_lufs\toriginal_clipped_samples\toriginal_click_flags\toriginal_audio_blake3"
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct At {
+    ticks:i64
+    scale:u32
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Layer {
+    id:str
+    at:At
+    sound:str
+    length:u64
+    color:f64
+    force:f64
+    pitch:f64
+    pan:f64
+    gain_db:f64
+    seed:u64
+    body:str
+    edge:str
+    distance_m:f64
+    obstruction:f64
+    room:f64
+    blend:f64
+    surface:u64
+    interaction:u64
+    scale:f64
+    roughness:f64
+    wetness:f64
+    environment:u64
+    travel:f64
+    evolution:f64
+    fade_in:u64
+    fade_out:u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Sheet {
+    schema:u64
+    start:i64
+    frames:u64
+    cues:Vec<Layer>
+}
+
+@derive(Copy,std.Json)
+priv struct Print {
+    frames:u64
+}
+
+@derive(std.Json)
+priv struct Log {
+    original:Print
+    after:Print
+    model:str
+    attempts:u64
+    accepted:u64
+    revision:u64
+    design:str
+    family:str
+    match_before:f64
+    match_after:f64
+}
+
+priv struct Trial {
+    take:audio.Buffer
+    original:audio.Buffer
+    sheet:Sheet
+    review:Log
+}
+
+priv struct Tally {
+    read:u64=0
+    multi:u64=0
+    compound:u64=0
+    recording:u64=0
+    many:u64=0
+    cuts:u64=0
+    layers:u64=0
+    level:u64=0
+    altered:u64=0
+    same:u64=0
+    changed:u64=0
+    aligned:u64=0
+    rejected:u64=0
+    safe:u64=0
+    initially_safe:u64=0
+    improved:u64=0
+    worsened:u64=0
+    silent:u64=0
+    full:u64=0
+    sharp:u64=0
+    true_limit:u64=0
+    frames:u64=0
+    voices:Vec<str>=[]
+    records:Vec<str>=[]
+    arrangements:Vec<str>=[]
+    groups:Vec<str>=[]
+    hashes:Vec<str>=[]
+    elapsed:Vec<f64>=[]
+}
+
+priv fn add_once(mut v:Vec<str>,k:str) {
+    if !v.contains(k) {v.push(k.clone())}
+}
+
+priv fn recording(key:str)->Option<str> {
+    let id=if key.starts_with("cut.") {
+        let parts=key.split(".")
+        if parts.len()!=3 || (std.num.parse_u64(parts[2]) ?? 0)<1 {return .None}
+        parts[1].clone()
+    } else if key.starts_with("field.r.") || key.starts_with("field.a.") || key.starts_with("field.x.") {
+        let parts=key.split("-")
+        if parts.len()<2 {return .None}
+        parts[parts.len()-1].clone()
+    } else {return .None}
+    let n=std.num.parse_u64(id) ?? return .None
+    if n==0 || "$n"!=id {return .None}
+    .Some(move id)
+}
+
+priv fn chosen(id:str)->bool {
+    match id {
+        "006"|"031"|"048"|"072"|"093"|"118"|"133"|"157"|"166"|"194"=>true
+        _=>false
+    }
+}
+
+priv fn stamp(frames:u64)->str {
+    let minutes=frames/2880000
+    let seconds=frames/48000%60
+    let tenths=frames/4800%10
+    if seconds<10 {"$minutes:0$seconds.$tenths"} else {"$minutes:$seconds.$tenths"}
+}
+
+priv fn read_wav(file:str)->Option<audio.Buffer> needs {std.sys.Fs} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,8000000) ?? return .None
+    // Local prints use a leading stereo fmt chunk. Reject mono even
+    // though the general decoder can duplicate a mono input to stereo.
+    if bytes.len()<24 || std.bytes.load_u16_le(bytes.view_of(),22)!=2u16 {return .None}
+    let wav=audio.decode_wav(bytes.view_of()) ?? return .None
+    if wav.sample_rate!=48000 || !wav.all_finite() || wav.frames()<128 || wav.frames()>960000 {return .None}
+    .Some(move wav)
+}
+
+priv fn read_text(file:str)->Option<str> needs {std.sys.Fs} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,2097152) ?? return .None
+    .Some(bytes.to_str() ?? return .None)
+}
+
+priv fn read_trial(dir:str)->Option<Trial> needs {std.sys.Fs} {
+    let take=read_wav("$dir/Take.wav") ?? return .None
+    let original=read_wav("$dir/Original.wav") ?? return .None
+    let sheet=std.json.decode<Sheet>(read_text("$dir/Cues.json") ?? return .None) ?? return .None
+    let review=std.json.decode<Log>(read_text("$dir/Review.json") ?? return .None) ?? return .None
+    if sheet.schema!=1 || sheet.cues.is_empty() || sheet.cues.len()>16 || sheet.frames!=take.frames() || !review.model.is_empty() || review.accepted>review.attempts {return .None}
+    if review.original.frames!=original.frames() || review.after.frames!=take.frames() || review.family.contains("\r") {return .None}
+    if review.design!="compose" || review.revision!=41 || review.attempts>6 || review.family.contains("\t") || review.family.contains("\n") {return .None}
+    for c in sheet.cues {
+        let k=c.sound
+        if !c.body.is_empty() || !c.edge.is_empty() || c.id.is_empty() || c.id.contains("\t") || c.id.contains("\n") || c.id.contains("\r") {return .None}
+        if k.is_empty() || k.len()>1024 || k.contains("\t") || k.contains("\n") || k.contains("\r") || k.contains("|") {return .None}
+        if (k.starts_with("cut.") || k.starts_with("field.")) && recording(k).is_none() {return .None}
+    }
+    .Some(Trial {take:move take,original:move original,sheet:move sheet,review:move review})
+}
+
+/// Relative RMS difference after fitting the best nonnegative gain.
+/// A changed length cannot be explained by gain alone.
+priv fn residual(before:[f32],after:[f32])->f64 {
+    if before.len!=after.len {return 1.0}
+    let aa=0.0
+    let bb=0.0
+    let ab=0.0
+    for i in 0..before.len {
+        let a=before[i].to_f64()
+        let b=after[i].to_f64()
+        aa+=a*a
+        bb+=b*b
+        ab+=a*b
+    }
+    if aa<=1e-18 || bb<=1e-18 || ab<=0.0 {return 1.0}
+    let gain=ab/aa
+    let diff=0.0
+    for i in 0..before.len {
+        let d=after[i].to_f64()-gain*before[i].to_f64()
+        diff+=d*d
+    }
+    std.f64.sqrt(diff/bb)
+}
+
+priv fn append(mut out:audio.Buffer,source:audio.Buffer) {
+    for v in source.samples {out.samples.push(v)}
+    // Exactly 600 ms of digital silence per boundary, including the final one.
+    for _ in 0..57600 {out.samples.push(0.0)}
+}
+
+priv fn reel(file:str,piece:audio.Buffer)->bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    if piece.frames()==0 {return true}
+    let wave=audio.encode_wav_f32(piece) ?? return false
+    std.sys.Fs.write(file,wave)?
+    true
+}
+
+priv fn analyze(trial:Trial,mut stats:Tally,mut blind:Vec<str>,id:str)->Option<str> {
+    let wave=trial.take
+    let qa=audio.analyze_qa(wave,-20.0,6.0,-1.0)
+    if !qa.peak_dbfs.is_finite() || !qa.rms_dbfs.is_finite() || !qa.true_peak_dbtp.is_finite() || !qa.integrated_lufs.is_finite() {return .None}
+    let pcm=audio.encode_wav_f32(wave) ?? return .None
+    let hash=std.enc.hex_32(std.hash.blake3(pcm.view_of()))
+    let voices=Vec.new<str>()
+    let parents=Vec.new<str>()
+    let cuts=0u64
+    for c in trial.sheet.cues {
+        add_once(mut voices,c.sound)
+        add_once(mut stats.voices,c.sound)
+        if c.sound.starts_with("cut.") {cuts+=1}
+        if recording(c.sound) is .Some(parent) {
+            add_once(mut parents,parent)
+            add_once(mut stats.records,parent)
+        }
+    }
+    voices.sort()
+    parents.sort()
+    let names=std.text.join(voices,"|")
+    let ids=std.text.join(parents,"|")
+    add_once(mut stats.arrangements,names)
+    if !ids.is_empty() {add_once(mut stats.groups,ids)}
+    add_once(mut stats.hashes,hash)
+    let x=trial.original.samples.view_of()
+    let y=wave.samples.view_of()
+    let same=x==y
+    let old=if same {qa} else {audio.analyze_qa(trial.original,-20.0,6.0,-1.0)}
+    let original_hash=if same {hash.clone()} else {
+        let bytes=audio.encode_wav_f32(trial.original) ?? return .None
+        std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+    }
+    blind.push("$hash\t$id")
+    if old.passed {stats.initially_safe+=1}
+    if old.passed && !qa.passed {stats.worsened+=1}
+    if !old.passed && qa.passed {stats.improved+=1}
+    let r=if same {0.0} else {residual(x,y)}
+    let change=if same {"same"} else if r<=0.00001 {"gain"} else {"shape"}
+    if same {stats.same+=1} else if r<=0.00001 {stats.level+=1} else {stats.altered+=1}
+    stats.read+=1
+    stats.frames+=wave.frames()
+    stats.layers+=trial.sheet.cues.len()
+    if trial.sheet.cues.len()>1 {stats.multi+=1}
+    if voices.len()>1 {stats.compound+=1}
+    if parents.len()>0 {stats.recording+=1}
+    if parents.len()>1 {stats.many+=1}
+    if cuts>0 {stats.cuts+=1}
+    if trial.review.accepted>0 {stats.changed+=1}
+    if qa.rms_dbfs< -60.0 {stats.silent+=1}
+    if qa.clipped_samples>0 {stats.full+=1}
+    if qa.click_count>0 {stats.sharp+=1}
+    if qa.true_peak_dbtp> -1.0 {stats.true_limit+=1}
+    if qa.passed {stats.safe+=1}
+    let values="${qa.frames}\t${qa.frames.to_f64()/48000.0}\t${trial.sheet.cues.len()}\t${voices.len()}\t${parents.len()}\t$cuts\t${trial.review.attempts}\t${trial.review.accepted}\t$change\t$r"
+    values.push("\t${qa.peak_dbfs}\t${qa.true_peak_dbtp}\t${qa.integrated_lufs}\t${qa.rms_dbfs}\t${qa.dc_offset}\t${qa.clipped_samples}\t${qa.click_count}\t$hash\t$ids\t$names")
+    values.push("\t${trial.review.family}\t${trial.review.match_before}\t${trial.review.match_after}")
+    values.push("\t${qa.passed}\t${qa.stereo_correlation}\t${old.passed}\t${old.true_peak_dbtp}\t${old.integrated_lufs}\t${old.clipped_samples}\t${old.click_count}\t$original_hash")
+    .Some(move values)
+}
+
+priv fn summary(s:Tally)->str {
+    let duration=s.frames.to_f64()/48000.0
+    let report="# Director 0.10 challenge · 200 requests\n\n"
+    report.push("## Technical review\n\nRead ${s.read} of 200 results. Missing or invalid folders count as unsuccessful requests. The measurements cover the folders read. Listen before drawing any conclusions about realism.\n\n")
+    report.push("| Measurement | Result |\n| --- | ---: |\n")
+    report.push("| Inferred family matches intended group | ${s.aligned} |\n")
+    report.push("| Missing or invalid | ${s.rejected} |\n| Seconds of final sound | $duration |\n| Distinct canonical WAVs | ${s.hashes.len()} |\n")
+    report.push("| Total cue events | ${s.layers} |\n| Takes with multiple events | ${s.multi} |\n| Takes using distinct model keys together | ${s.compound} |\n| Distinct model keys | ${s.voices.len()} |\n| Distinct unordered model sets | ${s.arrangements.len()} |\n")
+    report.push("| Takes using recordings | ${s.recording} |\n| Takes using two or more parent recordings | ${s.many} |\n| Distinct source recordings | ${s.records.len()} |\n| Distinct nonempty recording sets | ${s.groups.len()} |\n| Takes using slices | ${s.cuts} |\n")
+    report.push("| Takes reporting accepted edits | ${s.changed} |\n| Unchanged audio | ${s.same} |\n| Changed only in level within tolerance | ${s.level} |\n| Changed beyond a level adjustment | ${s.altered} |\n")
+    report.push("| Takes below −60 dBFS RMS | ${s.silent} |\n| Takes with clipped samples | ${s.full} |\n| Takes above −1 dBTP | ${s.true_limit} |\n| Takes flagged for steep edges | ${s.sharp} |\n| Takes passing combined audio checks | ${s.safe} |\n")
+    report.push("| Initial prints passing combined checks | ${s.initially_safe} |\n| Failed initially and passed after edits | ${s.improved} |\n| Passed initially and failed after edits | ${s.worsened} |\n")
+    if !s.elapsed.is_empty() {
+        let times=s.elapsed.clone()
+        times.sort()
+        report.push("| Timed commands | ${times.len()} |\n| Median wall time in seconds | ${(times[times.len()/2]+times[(times.len()-1)/2])*0.5} |\n| Longest wall time in seconds | ${times[times.len()-1]} |\n")
+    }
+    report.push("\n[Measurements](Metrics.tsv) cover stereo 48 kHz results. The combined check uses −20 ± 6 LUFS and a −1 dB true peak ceiling plus the native channel, DC, clipping and edge checks. Sharp attacks can trigger an edge flag. The residual measures RMS difference after matching one positive gain, divided by final RMS. A ratio at most 0.00001 counts as a level change, with different lengths counted as a shape change. The comparison uses Original.wav and Take.wav. A change does not by itself indicate an improvement.\n\n")
+    report.push("The model sets ignore performance controls, order and repetition. The recording sets merge every slice with its parent Freesound ID. A layer in the score can be masked or inaudible. Distinct files and source sets do not establish perceptual novelty.\n\n")
+    report
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()<3 || args.len()>5 {
+            std.sys.Stdio.eprintln("Supply the frozen Briefs.tsv, a Takes directory and a fresh output directory. Append --split to export solo sheets instead, or a folder of solo renders for recombination. Use --compare or --timing followed by baseline Takes for version pairs or independent timing checks. To join listening reviews, replace Takes with its parent and append --ratings followed by the notes directory.")
+            return 2
+        }
+        let input=std.sys.Fs.read_regular_bounded_nofollow(args[0],160000)?
+        if std.enc.hex_32(std.hash.blake3(input.view_of()))!=REQUESTS {
+            std.sys.Stdio.eprintln("The challenge file differs from the frozen set.")
+            return 2
+        }
+        let rows=(input.to_str() ?? return 2).trim().split("\n")
+        if rows.len()!=200 {return 2}
+        let root=args[1]
+        let out=args[2]
+        if args.len()==5 && args[3]!="--compare" && args[3]!="--ratings" && args[3]!="--timing" {return 2}
+        std.sys.Fs.create_dir_mode(out,448u32)?
+        if args.len()==5 && args[3]=="--ratings" {return ratings(rows,root,out,args[4])?}
+        if args.len()==5 && args[3]=="--timing" {return timing(rows,root,out,args[4])?}
+        if args.len()==5 {return comparisons(rows,root,out,args[4])?}
+        if args.len()==4 {return stems(rows,root,out,args[3])?}
+        let stats=Tally {}
+        let metrics="$COLUMNS\n"
+        let quick=audio.Buffer.silent(48000,0)
+        let family=audio.Buffer.silent(48000,0)
+        let index=""
+        let picks=""
+        let blind=Vec.new<str>()
+        for i in 0..200 {
+            let cols=rows[i].split("\t")
+            if cols.len()!=4 || (std.num.parse_u64(cols[0]) ?? 0)!=i+1 {return 2}
+            let id=cols[0]
+            let label=cols[1]
+            if i%40==0 {
+                family=audio.Buffer.silent(48000,0)
+                index.push("## [${label}](${label}.wav)\n\n| ID | Time | Request | Listen for |\n| --- | ---: | --- | --- |\n")
+            }
+            let dir="$root/$id"
+            let elapsed=std.num.parse_f64((read_text("$dir/Seconds.txt") ?? "").trim()) ?? -1.0
+            let time=if elapsed>=0.0 && elapsed.is_finite() {stats.elapsed.push(elapsed);"$elapsed"} else {""}
+            let trial=read_trial(dir)
+            let result=if trial is .Some(t) {analyze(t,mut stats,mut blind,id)} else {Option<str>.None}
+            if result is .Some(row) && trial is .Some(t) {
+                if t.review.family==label {stats.aligned+=1}
+                metrics.push("$id\t$label\tread\t$time\t${family.frames()}\t$row\n")
+                index.push("| [$id](../Takes/$id/Take.wav) | ${stamp(family.frames())} | ${cols[2]} | ${cols[3]} |\n")
+                if chosen(id) {
+                    picks.push("- ${stamp(quick.frames())} · [$id](../Takes/$id/Take.wav) · ${cols[2]}\n")
+                    append(mut quick,t.take)
+                }
+                append(mut family,t.take)
+            } else {
+                stats.rejected+=1
+                metrics.push("$id\t$label\tmissing\t$time")
+                for _ in 4..COLUMNS.split("\t").len() {metrics.push("\t")}
+                metrics.push("\n")
+                index.push("| $id | Missing | ${cols[2]} | ${cols[3]} |\n")
+                if chosen(id) {picks.push("- $id · missing\n")}
+            }
+            if i%40==39 {
+                if !reel("$out/$label.wav",family)? {return 1}
+                index.push("\n")
+            }
+        }
+        if !reel("$out/Sampler.wav",quick)? {return 1}
+        let report=summary(stats)
+        report.push("## [Ten preselected requests](Sampler.wav)\n\nTwo per family, selected before playback. Reels keep the original 48 kHz samples with 0.6 seconds of silence after every take. Times below are minutes and seconds. Missing outputs are skipped.\n\nUse [the unlabeled set](Blind) for an initial impression, then check [the requests](BlindKey.tsv). Compare [twenty level-matched pairs](Pairs.md) separately.\n\n$picks\n$index")
+        report.push(CREDITS)
+        if !masked(blind,rows,root,out)? {return 1}
+        let count=pairs(rows,root,out,"")?
+        std.sys.write_text("$out/Metrics.tsv",metrics)?
+        std.sys.write_text("$out/README.md",report)?
+        std.sys.Stdio.write_out("Read ${stats.read}/200. ${stats.compound} combined models. ${stats.many} combined recordings. ${stats.rejected} unavailable.\n")?
+        if stats.rejected==0 && count==20 {0u8} else {1u8}
+    }
+}

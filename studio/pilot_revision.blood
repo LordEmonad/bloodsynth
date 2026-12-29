@@ -1,0 +1,135 @@
+/// Local conversational edits are relative to the *selected* branch. No
+/// oscillator, layer or effect is recreated by a request for less of it.
+namespace studio
+
+priv fn pilot_readonly(words: str, text: str) -> bool {
+    brief_question(words,text) || brief_has(words,"inspect|listen|measure|dont|do not|never|no changes|no edits")
+}
+
+priv fn pilot_dial(mut steps: Vec<PilotStep>, desk: str, key: str, value: f64) {
+    steps.push(PilotStep { op: "$desk.set", name: key.clone(), value })
+}
+
+priv fn pilot_revision(doc: LoadedStudio, r: PilotRequest) -> Option<PilotPlan> {
+    let s = brief_words(r.brief)
+    if pilot_readonly(s,r.brief) || brief_has(s,"start over|new|replace|create|preset|cassette|rewind|punch finish|layer|layers|cue|cues|refine|rain|thunder|source|recording|morph") { return .None }
+    let desk = r.focus
+    for name in ["forge","finish","dna"] { if name != desk && brief_has(s,name) { return .None } }
+    let tone: f64 = if brief_has(s,"darker|warmer|less bright|softer highs") { -0.2 }
+        else if brief_has(s,"brighter|more sparkle|more highs") { 0.2 } else { 0.0 }
+    let width: f64 = if brief_has(s,"wider|more stereo|open it up") { 0.22 }
+        else if brief_has(s,"narrower|less stereo|tighter stereo") { -0.22 } else { 0.0 }
+    let space: f64 = if brief_has(s,"drier|less echo|less reverb|closer|shorter tail|tighter tail") { -0.28 }
+        else if brief_has(s,"wetter|more echo|more reverb|longer tail") { 0.28 } else { 0.0 }
+    let strength: f64 = if brief_has(s,"slightly|a little|a bit|subtly") { 0.5 } else { 1.0 }
+    let steps = Vec.new<PilotStep>()
+    if desk == "forge" && doc.work.desks.forge is .Some(f) {
+        let m = f.book.patch.macros
+        if tone != 0.0 { pilot_dial(mut steps,desk,"tone",ear_unit(m[0]+tone*strength)) }
+        if width != 0.0 { pilot_dial(mut steps,desk,"width",ear_unit(m[2]+width*strength)) }
+        if space != 0.0 {
+            pilot_dial(mut steps,desk,"echo",ear_unit(m[5]+space*strength))
+            pilot_dial(mut steps,desk,"space",ear_unit(m[6]+space*strength))
+        }
+    } else if desk == "dna" && doc.work.dna.patch is .Some(p) {
+        let m = p.controls
+        if tone != 0.0 { pilot_dial(mut steps,desk,"brightness",std.num.clamp(m.brightness+tone*strength,-1.0,1.0)) }
+        if width != 0.0 { pilot_dial(mut steps,desk,"width",ear_unit(m.width+width*strength)) }
+        if space != 0.0 { pilot_dial(mut steps,desk,"decay",std.num.clamp(m.decay+space*strength,0.25,3.0)) }
+    } else if desk == "finish" && doc.work.finish is .Some(f) {
+        let k = f.knobs
+        if tone != 0.0 {
+            pilot_dial(mut steps,desk,"high",ear_unit(k[2]+tone*strength))
+            pilot_dial(mut steps,desk,"low",ear_unit(k[0]-tone*strength))
+        }
+        if width != 0.0 { pilot_dial(mut steps,desk,"width",ear_unit(k[8]+width*strength)) }
+        if space != 0.0 { pilot_dial(mut steps,desk,"echo",ear_unit(k[7]+space*strength)) }
+        if brief_has(s,"less effect|more subtle|dial it back") { pilot_dial(mut steps,desk,"wet",ear_unit(k[9]-0.2*strength)) }
+        if brief_has(s,"more effect|stronger effect") { pilot_dial(mut steps,desk,"wet",ear_unit(k[9]+0.2*strength)) }
+    }
+    if steps.is_empty() { return .None }
+    .Some(PilotPlan { note: "Adjusted the current ${pilot_title(desk)} controls in place.", listen: desk.clone(), steps: move steps })
+}
+
+// Weight each accepted round once per control, favouring recent decisions.
+// A child's parent may be pending review. Never treat it as an acceptance.
+priv fn pilot_preference(history: Vec<PilotMemo>, pending: u64, desk: str, name: str) -> Option<f64> {
+    let total: f64 = 0.0
+    let weight: f64 = 0.0
+    for i in 0..history.len().saturating_sub(pending) {
+        let value = Option<f64>.None
+        for op in history[i].steps {
+            if op.op == "$desk.preset" || desk == "dna" && (op.op == "dna.demo" || op.op == "dna.analyze") { value = .None }
+            if op.op == "$desk.set" && op.name == name && unit_dial(op.value) { value = .Some(op.value) }
+        }
+        if value is .Some(v) {
+            total = 0.6*total + v
+            weight = 0.6*weight + 1.0
+        }
+    }
+    if weight == 0.0 { return .None }
+    .Some(total/weight)
+}
+
+priv fn pilot_personalize(mut p: PilotPlan, doc: LoadedStudio, r: PilotRequest, mut report: PilotReport) {
+    if !r.learn || !r.provider.is_empty() || !pilot_generated(r) || p.steps.is_empty() ||
+        brief_has(brief_words(r.brief),"exactly|keep|preserve|preset|brighter|darker|warmer|narrower|wider|wet|dry|less|more|shorter|longer") { return }
+    let desk = p.listen
+    if r.locks.contains(desk) { return }
+    let keys = Vec.new<str>()
+    if desk == "finish" { keys = ["wet","width","echo"] }
+    if desk == "forge" { keys = ["tone","width","space","echo"] }
+    if desk == "dna" { keys = ["morph","width"] }
+    for key in keys {
+        let .Some(mean) = pilot_preference(doc.work.pilot,r.pending,desk,key) else { continue }
+        let value = (mean*1000.0).round()/1000.0
+        pilot_dial(mut p.steps,desk,key,value)
+        report.learned.push("${pilot_title(desk)} $key ${pct(value)}")
+    }
+    if !report.learned.is_empty() { p.note.push(" Applied local preferences from this project.") }
+}
+
+// Contrast multiple independent dimensions while keeping sync, source
+// material, and any frozen layers intact. Every edit is explicit on replay.
+priv fn pilot_contrast(mut p: PilotPlan, layers: Vec<u64>) {
+    if p.steps.is_empty() { return }
+    let desk = p.listen
+    for close in [true,false] {
+        let steps = p.steps.clone()
+        let note = ""
+        if desk == "finish" {
+            note = if close { "Close and dry. Reduce the effect, tighten the image and remove repeats." }
+                else { "Deep space. Spread the sides, increase the effect and cross-feed a longer tail." }
+            pilot_dial(mut steps,desk,"wet",if close { 0.34 } else { 0.92 })
+            pilot_dial(mut steps,desk,"width",if close { 0.29 } else { 0.84 })
+            pilot_dial(mut steps,desk,"echo",if close { 0.0 } else { 0.48 })
+        } else if desk == "forge" {
+            note = if close { "Muted strike. A fast filter fall, short body and dry centre." }
+                else { "Wide bloom. Open the filter slowly and carry the body into an echo." }
+            let filter: Vec<f64> = if close { [0.88f64,0.29,0.2,0.08] } else { [0.13f64,0.34,0.87,0.7] }
+            let gain: Vec<f64> = if close { [0.9f64,0.42,0.08,0.0] } else { [0.03f64,0.45,1.0,0.71,0.0] }
+            steps.push(PilotStep { op: "forge.draw", name: "filter", values: filter })
+            steps.push(PilotStep { op: "forge.draw", name: "volume", values: gain })
+            pilot_dial(mut steps,desk,"width",if close { 0.1 } else { 0.81 })
+            pilot_dial(mut steps,desk,"echo",if close { 0.0 } else { 0.51 })
+            pilot_dial(mut steps,desk,"space",if close { 0.0 } else { 0.66 })
+        } else if desk == "dna" {
+            note = if close { "Transient detail. Emphasise the attack, shorten the decay and narrow the image." }
+                else { "Slow wash. Soften the attack, stretch the decay and spread the image." }
+            pilot_dial(mut steps,desk,"transient",if close { 1.7 } else { 0.28 })
+            pilot_dial(mut steps,desk,"decay",if close { 0.53 } else { 1.7 })
+            pilot_dial(mut steps,desk,"width",if close { 0.16 } else { 0.94 })
+        } else if desk == "cues" && !layers.is_empty() {
+            note = if close { "Near detail. Brighten the unlocked layers, add impact and draw them towards centre." }
+                else { "Distant wash. Soften the edges and spread the unlocked layers across the field." }
+            for n in 0..layers.len() {
+                let i = layers[n]
+                let sign: f64 = if n%2 == 0 { 1.0 } else { -1.0 }
+                steps.push(PilotStep { op: "cue.set", index: i, name: "pan", value: sign*(if close { 0.08 } else { 0.68 }) })
+                steps.push(PilotStep { op: "cue.set", index: i, name: "color", value: if close { 0.82 } else { 0.23 } })
+                steps.push(PilotStep { op: "cue.set", index: i, name: "force", value: if close { 0.81 } else { 0.41 } })
+            }
+        } else { return }
+        p.alternatives.push(PilotOption { note, listen: desk.clone(), steps: move steps })
+    }
+}

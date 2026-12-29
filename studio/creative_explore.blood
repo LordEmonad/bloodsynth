@@ -1,0 +1,192 @@
+/// A search over arrangements followed by a search over their controls.
+/// Keep one distinct voice arrangement in each of three roles. Ranking
+/// uses measured work, and is meaningful only within the current brief.
+namespace studio
+
+@derive(std.Json)
+pub struct DesignRating {
+    pub name: str
+    pub sketch: u64
+    pub loss: f64
+    pub layers: u64
+    pub kept: bool = false
+    pub reason: str = ""
+}
+
+priv struct DesignDraft {
+    sheet: FoleySheet
+    loss: f64
+    sketch: u64
+    shape: str
+}
+
+priv fn design_loss(m: EarReport,goal: EarGoal,h: ListeningPrint,ref: Option<ListeningPrint>,crit: CriticalReview) -> f64 {
+    let loss = ear_score(m,goal)+crit.loss*1.65
+    if ref is .Some(target) { loss += 18.0*listening_distance(h,target) }
+    if h.silent || m.lufs <= -70.0 { loss += 100.0 }
+    if m.clipped > 0 { loss += 90.0 }
+    loss + std.num.max(0.0,h.mono_loss_db-4.0)*0.32
+}
+
+priv fn design_mix(r: Direction,sheet: FoleySheet) -> Option<TimelineMix> {
+    if r.timeline.is_empty() { return .Some(TimelineMix {}) }
+    let mix = std.json.decode<TimelineMix>(r.timeline) ?? return .None
+    .Some(director_strips(sheet,mix))
+}
+
+priv fn design_draft(r: Direction,words: str,n: BriefNumbers,f: str,t: str,g: EarGoal,k: u64,actions:Vec<str>,model:Option<str> = .None)
+    -> Option<DesignDraft> needs { std.sys.Fs }
+{
+    let opening = if f == "weather" && actions.len() > 1 { " ${act_segments(words)[0]} " } else { words.clone() }
+    let sheet = if model is .Some(key) {model7_sketch(key,k,n,words,r.seed) ?? return .None}
+        else {design_arrange(f,t,opening,k,n,r.seed) ?? return .None}
+    let shape = if model is .Some(key) {model7_design_title(key,k)}
+        else {performance_stage(mut sheet,words,f,t,k,actions) ?? return .None}
+    let target = if k < 3 { Option<AcousticFingerprint>.None } else { r.capture.clone() }
+    if !environment_apply(mut sheet,r.space,target) { return .None }
+    if actions.len() > 1 && f == "steps" { performance_cross(mut sheet,actions) }
+    let mix = design_mix(r,sheet) ?? return .None
+    let raw = director_mix(sheet,r.root,mix) ?? return .None
+    let first = ear_measure(raw.view_of()) ?? return .None
+    if first.lufs <= -70.0 { return .None }
+    // Calibrate through explicit layer gains. Verify the result by rendering
+    // the sheet again. A top fader at +6 dB constrains the whole group.
+    let gain = ear_trim(first,g)
+    for cue in sheet.cues { gain = std.num.min(gain,6.0-cue.gain_db) }
+    for c in mut sheet.cues { c.gain_db = std.num.clamp(c.gain_db+gain,-96.0,6.0) }
+    let wave = director_mix(sheet,r.root,mix) ?? return .None
+    let m = ear_measure(wave.view_of()) ?? return .None
+    let heard = listening_print(wave.view_of()) ?? return .None
+    let review = critical_measured(wave.view_of(),heard,.Some(sheet.clone()),f,t) ?? return .None
+    let loss = design_loss(m,g,heard,r.reference_print,review)
+    loss += performance_loss(wave.view_of(),sheet,f,t,act_fit(r,actions[0])) ?? return .None
+    if !loss.is_finite() || m.lufs <= -70.0 || m.clipped > 0 || m.true_peak > g.ceiling+0.02 { return .None }
+    .Some(DesignDraft { sheet:move sheet,loss,sketch:k,shape:move shape })
+}
+
+priv fn design_finish(r: Direction,f: str,t: str,g: EarGoal,card: DesignDraft,actions:Vec<str>) -> Option<Directed> needs { std.sys.Fs } {
+    let sheet = card.sheet
+    let mix = design_mix(r,sheet) ?? return .None
+    let original = director_mix(sheet,r.root,mix) ?? return .None
+    let k = card.sketch
+    let library=sound.model_valid(sheet.cues[0].sound)
+    let title = if library {card.shape.clone()} else {design_label(f,k)}
+    let take = ear_refine_mix(sheet,r.root,g,[],r.passes,mix,r.reference_print,"Deep refine",f,t,.Some(act_fit(r,actions[0]))) ?? return .None
+    let info = DirectionReport { action:"create",title:title.clone(),family:f.clone(),intent:t.clone(),design:design_description(f,k),
+        message:if sheet.cues.len()==1 {"1 layer · $f · $t"} else {"${sheet.cues.len()} layers · $f · $t"}, original:take.before.clone(),before:take.before.clone(),
+        after:take.after.clone(),revision:r.seed,goal:g,attempts:take.attempts,accepted:take.accepted,
+        trials:move take.trials,match_before:take.match_before,feedback:take.summary.clone(),flags:pilot_flags(take.after) }
+    if take.after.clipped > 0 || take.after.true_peak > g.ceiling+0.02 || take.after.lufs <= -70.0 { return .None }
+    director_judge(mut info,take.samples.view_of(),.Some(take.sheet.clone()),r.reference_print)
+    let crit = info.critical ?? return .None
+    let heard = info.heard ?? return .None
+    info.design_loss = design_loss(take.after,g,heard,r.reference_print,crit)
+    if !performance_notes(mut info,take.samples.view_of(),take.sheet,r,actions) { return .None }
+    if library {
+        info.performance=model7_label(sheet.cues[0].sound)
+        let tick=sheet.cues[0].at.samples() ?? return .None
+        info.phases=["${info.performance} at ${short_number(tick.to_f64()/48.0)} ms"]
+    }
+    if !card.shape.is_empty() { info.design = "${card.shape}." }
+    if actions.len() > 1 { info.design = std.text.join(info.phases," → ") }
+    let preference = design_priority(f,brief_words(r.brief),t)
+    if !library && preference is .Some(role) {
+        if role != k%3 { info.design_loss += 1.35 }
+        else { info.design.push(" The brief favors this arrangement.") }
+    }
+    if !take.stop.is_empty() { info.judgment.push(take.stop.clone()) }
+    .Some(Directed { sheet:move take.sheet,original:move original,samples:move take.samples,info:move info })
+}
+
+pub fn director_explore(request: Direction) -> Option<Vec<Directed>> needs { std.sys.Fs } {
+    let r = request.clone()
+    if r.budget != 6 && r.budget != 24 && r.budget != 108 { return .None }
+    if !r.locks.is_empty() || r.model || !r.provider.is_empty() || !r.selection.is_empty() || r.passes > EAR_SEARCH_MAX ||
+        r.seed > 1000000000 || r.brief.trim().is_empty() || r.brief.len() > 3000 || r.brief.contains("\0") { return .None }
+    if r.taste is .Some(p) && !taste_valid(p) { return .None }
+    if !r.timeline.is_empty() {
+        if r.timeline.len() > 4194304 { return .None }
+        let mix = std.json.decode<TimelineMix>(r.timeline) ?? return .None
+        if !timeline_valid(r.sheet,mix) { return .None }
+    }
+    if r.reference_print is .Some(ref) && (r.reference.is_none() || !listening_valid(ref) || ref.silent) { return .None }
+    let exact=model7_normal(r.brief)
+    let words=if exact is .Some(key) {brief_words(r.brief.replace(key,"library sound"))} else {brief_words(r.brief)}
+    let model=if words.contains(" then ") {Option<str>.None} else if exact.is_some() {exact.clone()} else {model7_request(words)}
+    if r.family.is_empty() && model is .Some(key) {r.family=model7_family(key)}
+    let (f,t) = design_request(r)
+    if !design_valid(f,t) { return .None }
+    if r.memory is .Some(m) && !memory_valid(m,f,t) { return .None }
+    if r.space.is_none() { r.space = environment_brief(r.brief) }
+    if r.space is .Some(space) && !environment_valid(space) { return .None }
+    if r.capture is .Some(target) && !capture_valid(target) { return .None }
+    let actions = performance_actions(f,words)
+    if actions.is_empty() { return .None }
+    if brief_question(words,r.brief) || brief_keep(words) || brief_selected(words) || brief_has(words,"do not|never|dont|no edits|without changing") { return .None }
+    let n = brief_numbers(words) ?? return .None
+    if n.nudge != 0 || n.layer.is_some() { return .None }
+    let g = design_goal(r,words,n,t)
+    if !g.valid() { return .None }
+    let ledger = Vec.new<DesignRating>()
+    let finals = Vec.new<Directed>()
+    for i in 0..3 {
+        let best = Option<DesignDraft>.None
+        let minimum = 1.0e10
+        for j in 0..r.budget/3 {
+            let k = i+3*j
+            let .Some(card) = design_draft(r,words,n,f,t,g,k,actions,model) else { continue }
+            let label=if model.is_some() {card.shape.clone()} else {design_label(f,k)}
+            ledger.push(DesignRating { name:move label,sketch:k,layers:card.sheet.cues.len(),loss:card.loss,
+                reason:"Higher combined listening and brief error within this arrangement." })
+            if card.loss < minimum { minimum = card.loss; best = .Some(move card) }
+        }
+        let winner = best ?? return .None
+        for entry in mut ledger {
+            if entry.sketch == winner.sketch {
+                entry.kept = true
+                entry.reason = "Selected for refinement within this arrangement."
+            }
+        }
+        let take = design_finish(r,f,t,g,winner,actions) ?? return .None
+        finals.push(move take)
+    }
+    let declined = true
+    for take in finals { if !take.info.dissent { declined = false } }
+    let out = Vec.new<Directed>()
+    while !finals.is_empty() {
+        let pick = 0u64
+        for i in 1..finals.len() {
+            if finals[pick].info.dissent && !finals[i].info.dissent ||
+                finals[pick].info.dissent == finals[i].info.dissent && finals[i].info.design_loss < finals[pick].info.design_loss { pick = i }
+        }
+        let winner = finals.remove(pick) ?? return .None
+        winner.info.rank = out.len()+1
+        winner.info.alternatives = ledger.clone()
+        let text = "Rank ${winner.info.rank}/3 · ${winner.info.performance} · $t · ${ledger.len()} drafts. ${winner.info.design}"
+        if declined { text = "No recommendation. All three have serious objections. $text" }
+        else if winner.info.dissent { text = "Hold for revision. $text" }
+        let notes: Vec<str> = [move text]
+        if winner.info.council is .Some(panel) {
+            if !panel.notes.is_empty() { notes.push(panel.notes[0].clone()) }
+            for other in out {
+                if other.info.council is .Some(ear) && council_difference(panel,ear) < 0.025 {
+                    notes.push("Very similar at matched level to pick ${other.info.rank}. Try a different performance.")
+                }
+            }
+        }
+        let error = short_number(winner.info.design_loss)
+        let why = if declined { "Revise the action or space." } else if out.is_empty() { "Best eligible fit." }
+            else { "Top pick · ${out[0].info.title} · ${short_number(out[0].info.design_loss)}." }
+        notes.push("${winner.info.title} · $error error. $why Lower is closer to this brief. Compare by ear before applying.")
+        if winner.info.critical is .Some(crit) && crit.anchored && crit.contrast_db < 4.0 && f == "weather" && winner.sheet.cues[0].sound == "Lightning" {
+            notes.push("Only ${short_number(crit.contrast_db)} dB of contrast at the strike. Try dipping the rain before the hit.")
+        }
+        if winner.info.after.lufs < -24.0 {
+            notes.push("Below −24 LUFS. Check the relative gain of the transient and bed before delivery.")
+        }
+        for line in winner.info.judgment { notes.push(line.clone()) }
+        winner.info.judgment = move notes
+        out.push(move winner)
+    }
+    .Some(move out)
+}

@@ -1,0 +1,114 @@
+namespace studio
+
+test "Explore does not present the absence of a measured resonance as a zero hertz note" {
+    let p = AcousticFingerprint { mode_hz:0.0,events:2.0,centroid_hz:610.0,decay_ms:40.0 }
+    assert capture_valid(p) && design_fit_label(p).contains("No clear resonance") && !design_fit_label(p).contains("Hz")
+    p.mode_hz = 158.4
+    assert design_fit_label(p).contains("158.4 Hz")
+}
+
+test "Eleven physical performances keep their distinct source at the same seed and duration" {
+    provide { std.sys.Host, Kit } {
+        let briefs = ["Glass cracks","Glass shatters","Boots walk","Boots run","A door opens","A door closes",
+            "Light drizzle","Heavy downpour","Creature growls","Creature roars","Creature howls"]
+        let actions = ["crack","shatter","walk","run","open","close","drizzle","downpour","growl","roar","howl"]
+        let first = Vec.new<f32>()
+        let prior = Vec.new<f32>()
+        for i in 0..11 {
+            let f = act_family(actions[i])
+            let words = brief_words(briefs[i])
+            let hints = performance_actions(f,words)
+            assert hints.len() == 1 && hints[0] == actions[i]
+            let .Some(n) = brief_numbers(brief_words("${briefs[i]} in 2 seconds.")) else { assert false; return }
+            let .Some(sheet) = design_arrange(f,"realistic",words,0,n,41) else { assert false; return }
+            assert performance_stage(mut sheet,words,f,"realistic",0,hints).is_some()
+            assert sheet.frames == 96000 && act_source(sheet) == actions[i]
+            let wave = spot_mix(sheet,".")?
+            assert wave.len() == 192000
+            if i == 8 { first = wave.clone() }
+            if i%2 == 1 || i == 10 { assert prior != wave }
+            if i == 10 { assert first != wave }
+            prior = move wave
+        }
+    }
+}
+
+test "Injured performance keeps its anchor and separates the lunge, attack and recovery after refinement" {
+    provide { std.sys.Host, Kit } {
+        let r = Direction { sheet:spot_example(),brief:"A wounded creature growls then attacks in a tunnel in 3 seconds. Hit at sample 13000.",passes:2 }
+        let .Some(takes) = director_explore(r) else { assert false; return }
+        assert takes.len() == 3
+        for x in takes {
+            assert x.info.phases.len() == 2 && x.info.performance == "growl" && x.info.space.is_some()
+            let .Some(q) = x.info.council else { assert false; return }
+            assert q.notes.len() == 7 && q.rejected == x.info.dissent
+            assert x.sheet.cues[0].at.samples()? == 13000 && x.sheet.cues[0].sound == "Throat growl"
+            let found = Vec.new<str>()
+            for cue in x.sheet.cues {
+                found.push(cue.id.clone())
+                if cue.id == "phase-1" { assert cue.sound == "Roar" && cue.at.samples()? == 78500 }
+            }
+            for id in ["lunge-1","landing-1","phase-1","recovery"] { assert found.contains(id) }
+            assert x.samples == spot_mix(x.sheet,".")?
+            assert x.info.delivery_loss == delivery_error(x.samples.view_of())
+        }
+    }
+}
+
+test "Owner settings bound the proposed search and do not grant file access" {
+    let s = PilotStep { op:"director.explore",setup:.Some(CreativeSetup { depth:"deep",match_signal:"cues" }) }
+    let r = PilotRequest { brief:"Steps",setup:.Some(CreativeSetup { depth:"quick" }) }
+    assert setup_bind(mut s,r)
+    let .Some(q) = s.setup else { assert false; return }
+    assert q.depth == "quick" && q.match_signal == "cues" && pilot_steps_ok([s.clone()])
+    assert !setup_valid(CreativeSetup { match_signal:"../other.wav" })
+    assert !setup_valid(CreativeSetup { depth:"infinite" })
+    s.op = "inspect.council"
+    assert !pilot_steps_ok([s.clone()])
+    assert explore_budget("quick") == 6 && explore_budget("studio") == 24 && explore_budget("deep") == 108
+    assert performance_actions("machine",brief_words("Gate opens then closes then opens then closes then opens then closes")).is_empty()
+}
+
+test "Project restores the room and scoped preference without a recording or a provider" {
+    let m = CreativeMemory { family:"steps",intent:"game",values:Vec.filled<f64>(10,0.3) }
+    let d = DirectorRoom { preference:.Some(m.clone()),acoustics:.Some(AcousticScene { width:11.0 }),provider:"Test account" }
+    let bytes = Vec.new<u8>()
+    let .Some(p) = project_director(d,mut bytes) else { assert false; return }
+    assert !std.json.encode(p).contains("Test account")
+    let pos = 0u64
+    let .Some(back) = project_undirect(p,bytes.view_of(),mut pos) else { assert false; return }
+    assert back.acoustics == d.acoustics && back.preference == d.preference && back.signature.is_none()
+    design_open(mut back)
+    assert DESIGN_FAMILIES[back.explore.family] == "steps" && DESIGN_INTENTS[back.explore.intent] == "game"
+    assert !memory_valid(m,"machine","game")
+    p.acoustics = .Some(AcousticScene { width:-1.0 })
+    assert project_undirect(p,bytes.view_of(),mut pos).is_none()
+}
+
+test "Consecutive phases share one walking path and carry weather under lightning" {
+    let words = brief_words("Heavy boots walk on gravel then run from left to right. Duration 5 seconds. Hit at sample 19891.")
+    let .Some(n) = brief_numbers(words) else { assert false; return }
+    let .Some(steps) = design_arrange("steps","realistic",words,1,n,77) else { assert false; return }
+    let actions = performance_actions("steps",words)
+    assert performance_stage(mut steps,words,"steps","realistic",1,actions).is_some()
+    performance_cross(mut steps,actions)
+    assert steps.cues[0].pan < 0.0 && steps.cues[0].travel == 0.70*0.88/2.0
+    let last = steps.cues[steps.cues.len()-1]
+    assert last.sound == "Run" && last.pan > 0.0 && last.travel == 0.70*0.88/2.0
+    assert last.at.samples()? == 19891+steps.cues[0].length.to_i64()
+    let w = brief_words("Fine drizzle gives way to a gust then a downpour then lightning.")
+    let .Some(s) = design_arrange("weather","realistic",brief_words("Fine drizzle"),0,n,77) else { assert false; return }
+    assert performance_stage(mut s,w,"weather","realistic",0,performance_actions("weather",w)).is_some()
+    let end = 0i64
+    let count = 0u64
+    for c in s.cues {
+        if c.id == "contact" || c.id.starts_with("phase-") {
+            let start = c.at.samples()?
+            if count == 0 { assert start == 19891 } else { assert start < end }
+            if c.sound == "Lightning" { assert c.force > 0.7 && c.travel == 0.0 }
+            end = start+c.length.to_i64()
+            count += 1
+        }
+    }
+    assert count == 4 && spot_valid(s)
+}

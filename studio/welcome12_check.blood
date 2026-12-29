@@ -1,0 +1,93 @@
+/// The Director diagnostic exercises the actual AppKit field, painted
+/// controls and accessibility values without posting desktop events.
+/// PNG export is opt-in and refuses existing destinations.
+namespace studio
+
+priv fn welcome12_snapshot(view:Id,root:str,name:str)->bool needs {Kit} {
+    if root.is_empty() {return true}
+    let b=Kit.view_bounds(view)
+    let bitmap=Kit.welcome_bitmap(view,b) ?? return false
+    Kit.welcome_capture(view,b,bitmap)
+    let png=Kit.welcome_png(bitmap,4,Kit.dictionary(Kit.dictionary_class())) ?? return false
+    let file=Kit.location_url(Kit.url_class(),text_id(std.path.join(root,"$name.png")))
+    Kit.length(png)>4096 && Kit.welcome_save(png,file,2,.None)
+}
+
+priv fn welcome12_proof(l:Layout,d:DirectorRoom,root:str)->bool needs {Kit} {
+    let pool=Kit.pool()
+    defer Kit.drain(pool)
+    let bounds=row(0.0,0.0,l.w,l.h)
+    let win=Kit.window(Kit.alloc(Kit.window_class()),bounds,0,2,false) ?? return false
+    Kit.release_on_close(win,false)
+    defer Kit.release(win)
+    defer Kit.close(win)
+    Kit.set_appearance(win,Kit.appearance(Kit.appearance_class(),text_id("NSAppearanceNameDarkAqua")))
+    let view=Kit.content(win)
+    let panel=plane(view,"Welcome check")
+    let field=name_field(view)
+    let w=Welcome12 {open:true,home:true}
+    welcome12_field(field)
+    Kit.frame(field,welcome12_box(l,15,true))
+    Kit.hidden(field,false)
+    welcome12_paint(panel,l,w)
+    let size="${l.w.to_u64()}x${l.h.to_u64()}"
+    if !welcome12_snapshot(view,root,"Start-$size") {return false}
+    room_field_style(field)
+    Kit.set_text(field,text_id(""))
+    Kit.frame(field,room_box(l,17))
+    room_paint(panel,l,d)
+    if !welcome12_guidance(d,d.takes[d.selected]).contains("Y loads a suggested edit") {return false}
+    welcome12_snapshot(view,root,"Guide-$size")
+}
+
+priv fn welcome12_input_proof(app:Id,win:Id,l:Layout)->bool needs {Kit,TestEvents,WindowProof} {
+    let panel=plane(Kit.content(win),"Welcome check")
+    defer Kit.detach(panel)
+    let field=name_field(Kit.content(win))
+    defer Kit.detach(field)
+    let w=Welcome12 {open:true,home:true}
+    welcome12_field(field)
+    Kit.frame(field,welcome12_box(l,15,true))
+    Kit.hidden(field,false)
+    welcome12_paint(panel,l,w)
+    let ax=WindowProof.value(panel) ?? return false
+    if !native_text(ax).contains("Offline on this Mac") {return false}
+    // Traverse without a mouse. Accepting an example populates the real
+    // field. Replacing it with whitespace must keep the editor open.
+    Kit.select_text(field,win)
+    if welcome12_event(mut w,app,win,field,l,probe_key(48,0))!=0 || w.focus!=1 {return false}
+    if welcome12_event(mut w,app,win,field,l,probe_key(36,0))!=0 || w.selected!=1 || w.focus!=15 {return false}
+    let editor=Kit.editor(field) ?? return false
+    let current=TextRange {start:9223372036854775807,length:0}
+    WindowProof.commit(editor,text_id("   "),current)
+    if welcome12_event(mut w,app,win,field,l,probe_key(36,0))!=0 || !w.open || w.notice.is_empty() {return false}
+    let fresh=Kit.editor(field) ?? return false
+    WindowProof.commit(fresh,text_id("雨 on a window"),current)
+    if welcome12_event(mut w,app,win,field,l,probe_key(48,0))!=0 || w.focus!=1 {return false}
+    if native_text(Kit.get_text(field))!="雨 on a window" {return false}
+    if welcome12_event(mut w,app,win,field,l,probe_key(22,0))!=0 || w.selected!=6 {return false}
+    if native_text(Kit.get_text(field))!=WELCOME12_PROMPTS[5] {return false}
+    for n in [1u64,2,3,4,5,7,8,6] {
+        let p=middle(welcome12_box(l,n,true))
+        for typ in [1u64,2] {
+            let e=TestEvents.mouse(TestEvents.event_class(),typ,p,0,0.0,0,.None,1,1,0.5)
+            if welcome12_event(mut w,app,win,field,l,e)!=0 {return false}
+        }
+        if !w.open || w.selected!=n || native_text(Kit.get_text(field))!=WELCOME12_PROMPTS[n-1] {return false}
+    }
+    if welcome12_event(mut w,app,win,field,l,probe_key(48,0))!=0 || w.focus!=1 {return false}
+    if welcome12_event(mut w,app,win,field,l,probe_key(48,0x20000))!=0 || w.focus!=15 {return false}
+    if welcome12_event(mut w,app,win,field,l,probe_key(36,0))!=9 || w.open {return false}
+    native_text(Kit.get_text(field))==WELCOME12_PROMPTS[5]
+}
+
+priv fn welcome12_check(mut d:DirectorRoom)->bool needs {Kit,std.sys.Env,std.sys.Stdio} {
+    let root=std.sys.Env.var("BLOODSYNTH_CHECK_WELCOME") ?? ""
+    d.guide=true
+    defer {d.guide=false}
+    for l in [layout(MIN_W,MIN_H,false),layout(WIDTH,HEIGHT,false)] {
+        if !welcome12_proof(l,d,root) {return false}
+    }
+    std.sys.Stdio.eprintln("Welcome and revision guide painted at 960 × 640 and 1320 × 824.")
+    true
+}

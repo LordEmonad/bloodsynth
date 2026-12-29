@@ -1,0 +1,94 @@
+/// Relative, offline critique of rendered interleaved 48 kHz stereo.
+/// There are no absolute SPL, listening safety or perceptual quality claims.
+namespace studio
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields:true)
+pub struct CriticalReview {
+    pub family: str = "general"
+    pub intent: str = "neutral"
+    pub loss: f64 = 0.0
+    pub notes: Vec<str> = []
+    pub anchored: bool = false
+    pub focus_frame: u64 = 0
+    pub contrast_db: f64 = 0.0
+    pub relief_db: f64 = 0.0
+    pub fatigue: f64 = 0.0
+    pub repetition: f64 = 0.0
+    pub motion: f64 = 0.0
+    pub density: f64 = 0.0
+    pub size: f64 = 0.0
+    pub precision: f64 = 0.0
+    pub pulse_db: f64 = 0.0
+    pub pulses: u64 = 0
+    pub stride_lock: f64 = 0.0
+    pub voice_pulse: f64 = 0.0
+    pub swell_db: f64 = 0.0
+    pub detail_frame: u64 = 0
+    pub detail_db: f64 = 0.0
+}
+
+priv fn critic_anchor(sheet:FoleySheet,family:str) -> Option<u64> {
+    let voice = match family {
+        "machine" => "Mechanism"
+        "impact" => "Fracture"
+        "weather" => "Squall"
+        "creature" => "Vocal tract"
+        "steps" => "Footfall"
+        _ => ""
+    }
+    let best = 0u64
+    let marker = Option<u64>.None
+    for c in sheet.cues {
+        if c.gain_db <= -72.0 { continue }
+        let tick = c.at.samples() ?? continue
+        if tick < sheet.start || tick >= sheet.start+sheet.frames.to_i64() { continue }
+        let rank = if c.id == "contact" { 4u64 }
+            else if c.sound == voice { 3u64 }
+            else if listening_hit(c) || c.sound == "Fracture" || c.sound == "Mechanism" { 2u64 }
+            else if c.sound == "Footfall" || c.sound == "Vocal tract" { 1u64 }
+            else { 0u64 }
+        if rank > best {
+            marker = .Some((tick-sheet.start).to_u64())
+            best = rank
+        }
+    }
+    marker
+}
+
+/// A sheet supplies the signed sync point only when aligned with the full
+/// print. For an excerpt pass None and retain the peak-relative reading.
+priv fn critical_review(pcm:[f32],sheet:Option<FoleySheet>,family:str,intent:str) -> Option<CriticalReview> {
+    let p = listening_print(pcm) ?? return .None
+    critical_measured(pcm,p,sheet,family,intent)
+}
+
+/// Search has already validated and measured the current candidate. Use
+/// the matching print from this render only, never a saved target print.
+priv fn critical_measured(pcm:[f32],p:ListeningPrint,sheet:Option<FoleySheet>,family:str,intent:str) -> Option<CriticalReview> {
+    if !listening_valid(p) || pcm.len != 2*p.frames { return .None }
+    match family {
+        "impact" | "steps" | "machine" | "weather" | "creature" | "general" => ()
+        _ => return .None
+    }
+    match intent {
+        "realistic" | "cinematic" | "horror" | "sci-fi" | "game" | "minimal" | "neutral" => ()
+        _ => return .None
+    }
+    let r = CriticalReview { family:family.clone(),intent:intent.clone(),focus_frame:p.peak_frame }
+    if sheet is .Some(s) {
+        if !spot_valid(s) || s.frames != p.frames { return .None }
+        if critic_anchor(s,family) is .Some(at) { r.anchored = true; r.focus_frame = at }
+    }
+    if p.silent {
+        r.loss = 10.0
+        r.notes.push("Silent render. Restore an audible source before comparing designs.")
+        return .Some(move r)
+    }
+    critic_trace(pcm,p,sheet,mut r)
+    critic_weigh(p,family,intent,mut r)
+    if !r.loss.is_finite() || !r.motion.is_finite() || !r.fatigue.is_finite() ||
+        !r.size.is_finite() || !r.precision.is_finite() || !r.contrast_db.is_finite() ||
+        !r.relief_db.is_finite() || !r.pulse_db.is_finite() { return .None }
+    .Some(move r)
+}

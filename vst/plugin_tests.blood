@@ -46,13 +46,17 @@ pub fn mock_point(_obj: u64, _index: i32, at: u64, x: u64) -> i32 {
 @c_fn("bsv_test_stream")
 pub fn mock_stream(obj: u64, data: u64, size: i32, count: u64) -> i32 {
     provide { std.Unsafe } {
-        if size != 80 { return 1 }
-        for i in 0..10 {
-            let slot = obj + 64 + i * 8
-            if word(obj + 8) == 0 { put(slot, word(data + i * 8)) }
-            else { put(data + i * 8, word(slot)) }
+        if size <= 0 || size > 80 { return 1 }
+        let limit = get32(obj + 56)
+        if limit < 0 { put32(count,0); return 0 }
+        let n = if limit > 0 && limit < size { limit } else { size }
+        let buf = std.ffi.MutPtr.from_raw<u8>(data)
+        let file = std.ffi.MutPtr.from_raw<u8>(obj + 64 + 80 - size.to_u64())
+        for i in 0..n.to_u64() {
+            if word(obj + 8) == 0 { file.write_at(i,buf.read_at(i)) }
+            else { buf.write_at(i,file.read_at(i)) }
         }
-        put32(count, size)
+        put32(count, n)
         0
     }
 }
@@ -322,5 +326,61 @@ test "VST3 fixed Cocoa views retain controller, constrain size and release compo
         assert gui_close(a) == 0 && word(c + FIRST_VIEW) == b && word(b + NEXT_VIEW) == 0
         assert release(c) == 1 && word(h + 56) == 2
         assert gui_close(b) == 0 && word(h + 56) == 1
+    }
+}
+
+test "VST3 seven-byte stream recall and linear automation preserve sample onset in both precisions" {
+    provide { Native, Vtable, Mock, std.Unsafe } {
+        for hz in [44100.0f64,48000.0,96000.0] {
+            for bits in [0i32,1i32] {
+                let p = create(1)
+                let b = Native.alloc(1,4096)
+                assert p != 0 && b != 0
+                defer Native.drop(p)
+                defer Native.drop(b)
+                let cfg = b + 640
+                put32(cfg + 4,bits)
+                put32(cfg + 8,128)
+                put(cfg + 16,hz.to_bits())
+                assert setup(p + 16,cfg) == 0 && latency(p + 16) == 0
+                let stream = b + 768
+                put(stream,stream + 16)
+                put(stream + 40,Mock.stream().raw())
+                put(stream + 48,Mock.stream().raw())
+                put32(stream + 56,7)
+                set_value(p,6,0.75)
+                assert save(p,stream) == 0
+                put(stream + 8,1)
+                set_value(p,6,0.1)
+                put32(stream + 56,-1)
+                assert load(p,stream) != 0 && value(p,6).to_bits() == 0.1f64.to_bits()
+                put32(stream + 56,7)
+                assert load(p,stream) == 0 && value(p,6).to_bits() == 0.75f64.to_bits()
+                mock_block(b,bits)
+                put32(b + 140,17)
+                put(b + 56,b + 128)
+                put(b + 40,b + 256)
+                let step = if bits == 0 { 4u64 } else { 8u64 }
+                for plane in [b + 1024,b + 2304] {
+                    put(plane - 8,43)
+                    put(plane + step * 128,81)
+                }
+                put(b + 112,b + 2305)
+                provide { Host } { assert budget_render(p,b) != 0 }
+                assert value(p,6).to_bits() == 0.75f64.to_bits()
+                put(b + 112,b + 2304)
+                provide { Host } { assert budget_render(p,b) == 0 }
+                for plane in [b + 1024,b + 2304] {
+                    let first = 128u64
+                    for i in 0..128 {
+                        let x = if bits == 0 { std.ffi.Ptr.from_raw<f32>(plane).read_at(i).to_f64() }
+                            else { std.ffi.Ptr.from_raw<f64>(plane).read_at(i) }
+                        if x != 0.0 { first = std.num.min(i,first); assert i < 127 }
+                    }
+                    assert first == 17 && word(plane - 8) == 43 && word(plane + step * 128) == 81
+                }
+                assert value(p,6).to_bits() == 0.0f64.to_bits()
+            }
+        }
     }
 }

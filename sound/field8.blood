@@ -1,0 +1,240 @@
+/// Native 48 kHz lapped cosine synthesis. Hop 256, sine window, signed
+/// coefficients. The same orthonormal DCT-IV does analysis and synthesis.
+namespace sound
+
+priv struct FieldPlan {
+    window: [f64;512] = [0.0f64;512]
+    flip: [u64;128] = [0u64;128]
+    cs: [f64;128] = [0.0f64;128]
+    sn: [f64;128] = [0.0f64;128]
+    pre: [f64;128] = [0.0f64;128]
+    pri: [f64;128] = [0.0f64;128]
+    post: [f64;128] = [0.0f64;128]
+    poi: [f64;128] = [0.0f64;128]
+    scale: [f64;89] = [0.0f64;89]
+}
+
+priv fn field_plan()->FieldPlan {
+    let p=FieldPlan {}
+    for i in 0..512 {p.window[i]=std.f64.sin(std.f64.PI*(i.to_f64()+0.5)/512.0)}
+    for k in 0..128 {
+        let r=0u64
+        for bit in 0..7 {r=r*2+((k>>bit)&1)}
+        p.flip[k]=r
+        let a= -std.f64.PI*k.to_f64()/256.0
+        p.cs[k]=std.f64.cos(a*4.0)
+        p.sn[k]=std.f64.sin(a*4.0)
+        p.pre[k]=std.f64.cos(a)
+        p.pri[k]=std.f64.sin(a)
+        p.post[k]=std.f64.cos(a-std.f64.PI/1024.0)*std.f64.sqrt(1.0/128.0)
+        p.poi[k]=std.f64.sin(a-std.f64.PI/1024.0)*std.f64.sqrt(1.0/128.0)
+    }
+    for i in 1..89 {p.scale[i]=std.f64.pow(2.0,(i.to_f64()-68.0)*0.25)}
+    p
+}
+
+priv fn field_dct(p:FieldPlan,mut x:[f64;256]) {
+    let re=[0.0f64;128]
+    let im=[0.0f64;128]
+    for k in 0..128 {
+        let j=p.flip[k]
+        let a=x[2*k]
+        let b=x[255-2*k]
+        re[j]=a*p.pre[k]-b*p.pri[k]
+        im[j]=b*p.pre[k]+a*p.pri[k]
+    }
+    let n=1u64
+    while n<128 {
+        let step=64/n
+        let t=0u64
+        while t<128 {
+            for k in 0..n {
+                let a=t+k
+                let b=a+n
+                let j=step*k
+                let u=re[b]*p.cs[j]-im[b]*p.sn[j]
+                let v=im[b]*p.cs[j]+re[b]*p.sn[j]
+                re[b]=re[a]-u
+                im[b]=im[a]-v
+                re[a]+=u
+                im[a]+=v
+            }
+            t+=2*n
+        }
+        n*=2
+    }
+    for k in 0..128 {
+        x[2*k]=re[k]*p.post[k]-im[k]*p.poi[k]
+        x[255-2*k]= -im[k]*p.post[k]-re[k]*p.poi[k]
+    }
+}
+
+priv fn field_digit(mut out:std.bytes.Bytes,v:u64) {
+    out.push_byte((if v>=55 {v+38} else {v+37}).to_u8())
+}
+
+priv fn field_read(code:str,mut pos:u64)->Option<u64> {
+    if pos>=code.len() {return .None}
+    let b=code.byte(pos).to_u64()
+    pos+=1
+    if b<37 || b==92 || b>126 {return .None}
+    .Some(if b>92 {b-38} else {b-37})
+}
+
+/// Prepare both sides of a comparison identically. Inputs from the two
+/// mono corpora are passed as dual mono. No trimming or tail alignment.
+pub fn field8_target(pcm:[f32])->Option<Vec<f32>> {
+    if pcm.len<256 || pcm.len%2!=0 || pcm.len>768000 {return .None}
+    let peak=0.0f32
+    for i in 0..pcm.len/2 {
+        let x=pcm[2*i]
+        if !x.is_finite() || pcm[2*i+1]!=x {return .None}
+        peak=std.num.max(peak,x.abs())
+    }
+    if peak<0.0001 || peak>4.0 {return .None}
+    let samples=Vec.filled<f32>(pcm.len,0.0)
+    for i in 0..pcm.len {samples[i]=pcm[i]*(0.7079458f32/peak)}
+    .Some(move samples)
+}
+
+priv fn field_quant(v:f64,limit:u64)->u64 {
+    let k=std.num.min(limit,(std.f64.sqrt(v.abs())*limit.to_f64()+0.5).to_u64())
+    if v<0.0 {limit-k} else {limit+k}
+}
+
+priv fn field_unquant(q:u64,limit:u64)->f64 {
+    let x=q.to_f64()/limit.to_f64()-1.0
+    x*x.abs()
+}
+
+/// 16 independently scaled groups per hop. Spend the most precision
+/// below 6 kHz, and pack pairs in the upper octaves. Empty bands cost
+/// one digit. The alphabet can be used directly in Blood string literals.
+pub fn field8_encode(target:[f32])->Option<str> {
+    let frames=target.len/2
+    if frames<128 || frames>384000 || target.len%2!=0 {return .None}
+    for i in 0..frames {
+        if !target[i*2].is_finite() || target[i*2].abs()>1.0 || target[i*2]!=target[i*2+1] {return .None}
+    }
+    let p=field_plan()
+    let out=std.bytes.Bytes.new()
+    let w=[0.0f64;512]
+    let x=[0.0f64;256]
+    for t in 0..((frames+255)/256+1) {
+        for j in 0..512 {
+            let n=t*256+j
+            w[j]=if n>=256 && n<frames+256 {target[2*(n-256)].to_f64()*p.window[j]} else {0.0}
+        }
+        for j in 0..128 {
+            x[j]= -w[383-j]-w[384+j]
+            x[128+j]=w[j]-w[255-j]
+        }
+        field_dct(p,mut x)
+        let top=0.0
+        for j in 0..256 {top=std.num.max(top,x[j].abs())}
+        for band in 0..16 {
+            let off=16*band
+            let peak=0.0
+            for j in off..off+16 {peak=std.num.max(peak,x[j].abs())}
+            if peak<std.num.max(0.000012,top*(if band<4 {0.0001} else {0.0008})) {
+                field_digit(mut out,0)
+                continue
+            }
+            let idx=std.num.clamp(std.f64.ceil(68.0+std.f64.ln(peak)*5.770780163555854),1.0,88.0).to_u64()
+            let detail=band<4 || peak>top*0.045
+            if detail && band>=4 {field_digit(mut out,88)}
+            field_digit(mut out,idx)
+            let scale=1.0/p.scale[idx]
+            if detail {
+                for j in off..off+16 {field_digit(mut out,field_quant(x[j]*scale,44))}
+            } else {
+                for j in 0..8 {
+                    let k=off+2*j
+                    field_digit(mut out,field_quant(x[k]*scale,4)*9+field_quant(x[k+1]*scale,4))
+                }
+            }
+        }
+    }
+    .Some(out.to_str() ?? return .None)
+}
+
+pub fn field8_synth(c:Cue,code:str,frames:u64,start:u64=0)->Option<audio.Buffer> {
+    if frames<128 || frames>384000 || c.length<128 || c.length>MAX_LENGTH || start>1000000000000 {return .None}
+    if !c.pitch.is_finite() || c.pitch<0.0 || c.pitch>1.0 || !c.scale.is_finite() || c.scale<0.0 || c.scale>1.0 {return .None}
+    let p=field_plan()
+    let x=[0.0f64;256]
+    let rng=std.rand.seeded(c.seed)
+    let lead=if c.seed==41 {0.0} else {rng.range_f64(-0.055,0.055)}
+    let ratio=std.f64.pow(2.0,(c.pitch-0.5)*2.0+(0.5-c.scale)*0.9+lead)
+    let color=[0.0f64;256]
+    for j in 0..256 {
+        let u=(j.to_f64()+0.5)/256.0
+        let shape=std.f64.ln(0.22+u*11.0)
+        let tilt=(c.color-0.73)*1.7+(c.force-0.7)*0.5
+        let cut=if ratio<=1.0 {1.0} else {std.num.clamp((1.0-u*ratio)*14.0,0.0,1.0)}
+        color[j]=cut*std.f64.exp(tilt*shape-5.0*c.wetness*u)
+    }
+    let q=[0.0f64;89]
+    let h=[0.0f64;9]
+    for j in 0..89 {q[j]=field_unquant(j,44)}
+    for j in 0..9 {h[j]=field_unquant(j,4)}
+    let y=Vec.filled<f64>(frames+768,0.0)
+    let pos=0u64
+    for t in 0..((frames+255)/256+1) {
+        for band in 0..16 {
+            let off=16*band
+            let level=field_read(code,mut pos) ?? return .None
+            if level==0 {for j in off..off+16 {x[j]=0.0};continue}
+            let detail=band<4 || level==88
+            if band>=4 && level==88 {level=field_read(code,mut pos) ?? return .None}
+            let base=p.scale[level]
+            if detail {
+                for j in off..off+16 {
+                    let digit=field_read(code,mut pos) ?? return .None
+                    x[j]=base*q[digit]*color[j]
+                }
+            } else {
+                for j in 0..8 {
+                    let digit=field_read(code,mut pos) ?? return .None
+                    if digit>80 {return .None}
+                    let k=off+2*j
+                    x[k]=base*h[digit/9]*color[k]
+                    x[k+1]=base*h[digit%9]*color[k+1]
+                }
+            }
+        }
+        field_dct(p,mut x)
+        let wobble=if c.roughness==0.5 {1.0} else {1.0+(c.roughness-0.5)*rng.range_f64(-0.55,0.55)}
+        let amp=wobble*(0.30+c.force)*std.f64.exp((c.scale-0.5)*1.8*(t*256).to_f64()/frames.to_f64())
+        let base=t*256
+        for j in 0..128 {
+            let a=x[j]*amp
+            let b=x[128+j]*amp
+            y[base+383-j]-=a*p.window[383-j]
+            y[base+384+j]-=a*p.window[384+j]
+            y[base+j]+=b*p.window[j]
+            y[base+255-j]-=b*p.window[255-j]
+        }
+    }
+    if pos!=code.len() {return .None}
+    let out=Vec.filled<f32>(2*c.length,0.0)
+    for i in 0..c.length {
+        let f=(start+i).to_f64()*ratio
+        if f>=frames.to_f64() {break}
+        let j=f.to_u64()+256
+        let u=f-f.to_u64().to_f64()
+        let a=y[j-1]
+        let b=y[j]
+        let d=y[j+1]
+        let e=y[j+2]
+        let sample=b+0.5*u*(d-a+u*(2.0*a-5.0*b+4.0*d-e+u*(3.0*(b-d)+e-a)))
+        if !sample.is_finite() {return .None}
+        out[2*i]=sample.to_f32()
+        out[2*i+1]=sample.to_f32()
+    }
+    if c.field_pan ?? false {
+        if !c.pan.is_finite() || c.pan.abs()>1.0 {return .None}
+        if c.pan!=0.0 {cinema.position(mut out[0..2*c.length],c.pan,1.0)}
+    }
+    .Some(audio.Buffer {sample_rate:48000,samples:move out})
+}

@@ -1,0 +1,154 @@
+/// Windows of parent MDCT streams. No external files, duplicate coefficient
+/// tables or raw PCM. All event intervals use a signed 48 kHz host clock.
+namespace sound
+
+pub struct Cut9 {
+    pub parent:str=""
+    pub first:u64=0
+    pub frames:u64=0
+    pub peak:u64=0
+    pub kind:str=""
+    pub tone:str=""
+    pub tags:str=""
+    pub source:str=""
+    pub lift:f64=1.0
+    pub byte_start:u64=0
+    pub byte_end:u64=0
+}
+
+priv fn cut9_append(row:str,mut into:Vec<str>) {
+    if row.is_empty() {return}
+    let items=row.split(";")
+    let pair=items[0].split(",")
+    if pair.len()!=2 || field12_size()!=12587 && field8_meta(pair[1]).id==0 {return}
+    let id=pair[0].clone()
+    for j in 1..items.len() {into.push("cut.$id.$j")}
+}
+
+pub fn cut9_names()->Vec<str> {
+    let keys=Vec.new<str>()
+    if field12_size()==0 {return keys}
+    for i in 0..2048 {
+        for row in cut9_group(i).split("|") {cut9_append(row,mut keys)}
+        for row in cut10_group(i).split("|") {cut9_append(row,mut keys)}
+    }
+    keys
+}
+
+/// The original Freesound ID is unique in the field bank. A bucket collision
+/// can never turn one recording into another. Keep cuts in source order.
+pub fn cut9_for(parent:str)->Vec<str> {
+    let keys=Vec.new<str>()
+    if parent.len()>90 || !parent.starts_with("field.") {return keys}
+    let parts=parent.split("-")
+    let id=parts[parts.len()-1]
+    let value=std.num.parse_u64(id) ?? return keys
+    let bin=value%2048
+    let lines="${cut9_group(bin)}${cut10_group(bin)}"
+    for row in lines.split("|") {
+        if row.starts_with("$id,$parent;") {cut9_append(row,mut keys);break}
+    }
+    keys
+}
+
+priv fn cut9_read(key:str)->Option<Cut9> {
+    if !key.starts_with("cut.") || key.len()>28 {return .None}
+    let parts=key.split(".")
+    if parts.len()!=3 {return .None}
+    let value=std.num.parse_u64(parts[1]) ?? return .None
+    let pos=std.num.parse_u64(parts[2]) ?? return .None
+    if pos==0 || value==0 || key!="cut.$value.$pos" {return .None}
+    let bin=value%2048
+    let lines="${cut9_group(bin)}${cut10_group(bin)}"
+    for row in lines.split("|") {
+        if !row.starts_with("$value,") {continue}
+        let spans=row.split(";")
+        if pos>=spans.len() {return .None}
+        if field12_size()!=12587 && field8_meta(spans[0].split(",")[1]).id==0 {return .None}
+        let bits=spans[pos].split(",")
+        if bits.len()!=8 {return .None}
+        let first=std.num.parse_u64(bits[0]) ?? return .None
+        let frames=std.num.parse_u64(bits[1]) ?? return .None
+        let peak=std.num.parse_u64(bits[2]) ?? return .None
+        let lift=std.num.parse_f64(bits[5]) ?? return .None
+        let start=std.num.parse_u64(bits[6]) ?? return .None
+        let end=std.num.parse_u64(bits[7]) ?? return .None
+        if frames<256 || first>384000 || frames>384000-first || peak>=frames ||
+            !lift.is_finite() || lift<1.0 || lift>6.0 || start>=end {return .None}
+        return .Some(Cut9 {parent:spans[0].split(",")[1].clone(),first,frames,peak,
+            kind:bits[3].clone(),tone:bits[4].clone(),lift,byte_start:start,byte_end:end})
+    }
+    .None
+}
+
+pub fn cut9_info(key:str)->Cut9 {
+    let item=cut9_read(key) ?? return Cut9 {}
+    let m=field8_meta(item.parent)
+    if m.frames<item.first+item.frames {return Cut9 {}}
+    item.tags="cut ${item.kind} ${item.tone}"
+    for token in m.tags.split(" ") {
+        // Counts and whole-take descriptions do not survive a cut.
+        match token {
+            "single"|"sequence"|"twice"|"double"|"triple"|"thrice"|"quadruple"|"complete"|"isolated"=>()
+            _=>item.tags.push(" $token")
+        }
+    }
+    item.source=m.source.clone()
+    item
+}
+
+priv fn cut9_code(item:Cut9)->Option<str> {
+    let full=field8_coefficients(item.parent) ?? return .None
+    if item.byte_end>full.len() {return .None}
+    .Some(full[item.byte_start..item.byte_end].clone())
+}
+
+/// Only the windows needed for this excerpt, including their overlap.
+pub fn cut9_coefficients(key:str)->Option<str> {
+    let item=cut9_read(key) ?? return .None
+    cut9_code(item)
+}
+
+priv fn cut9_wave(c:Cue,code:str,frames:u64,lift:f64,start:u64,span:u64)->Option<audio.Buffer> {
+    if frames%256!=0 || !lift.is_finite() || lift<1.0 || lift>6.0 {return .None}
+    let wave=field8_synth(c,code,frames,start) ?? return .None
+    // Use the same performance speed as field8_synth. Ramp the physical
+    // boundaries of the event once, even if rendering in several pages.
+    let rng=std.rand.seeded(c.seed)
+    let drift=if c.seed==41 {0.0} else {rng.range_f64(-0.055,0.055)}
+    let ratio=std.f64.pow(2.0,(c.pitch-0.5)*2.0+(0.5-c.scale)*0.9+drift)
+    let count=std.f64.ceil(frames.to_f64()/ratio).to_u64()
+    let stop=std.num.min(count,if span>0 {span} else {start+c.length})
+    let edge=std.num.min(576u64,stop/4).to_f64()
+    for i in 0..c.length {
+        let p=start+i
+        if p>=stop {break}
+        let u=std.num.min(1.0,std.num.min(p.to_f64()/96.0,(stop-p-1).to_f64()/edge))
+        let gain=(lift*u*u*(3.0-2.0*u)).to_f32()
+        wave.samples[2*i]*=gain
+        wave.samples[2*i+1]*=gain
+    }
+    .Some(move wave)
+}
+
+priv fn cut9_render(c:Cue,start:u64,span:u64)->Option<audio.Buffer> {
+    let item=cut9_read(c.sound) ?? return .None
+    let code=cut9_code(item) ?? return .None
+    cut9_wave(c,code,item.frames,item.lift,start,span)
+}
+
+/// Exported instruments can play in a host with just the shared renderer.
+/// Caller supplies the slice coefficients, nominal frame count and lift.
+pub fn cut9_play(c:Cue,model:str,frames:u64,lift:f64)->Option<audio.Buffer> {
+    let check=c.clone()
+    check.sound="Click"
+    if !valid(check) || !c.body.is_empty() || !c.edge.is_empty() {return .None}
+    let wave=cut9_wave(c,model,frames,lift,0,0) ?? return .None
+    world_finish(mut wave.samples,c,MODEL_ID,0,0,0)
+    if c.fade_in>0 {fade(mut wave.samples,c.fade_in,false)}
+    if c.fade_out>0 {fade(mut wave.samples,c.fade_out,true)}
+    let gain=audio.db_to_lin(c.gain_db.to_f32())
+    for v in mut wave.samples {v*=gain}
+    if !wave.all_finite() {return .None}
+    .Some(move wave)
+}

@@ -41,16 +41,22 @@ pub fn info(_p: u64, id: u32, scope: u32, elem: u32, bytes: u64, can_write: u64)
     }
 }
 
-priv fn param_info(out: u64, i: u64) needs { std.Unsafe, Native } {
-    let names = ["Engine", "Color", "Motion", "Drive", "Release", "Spread", "Output", "Beat pulse"]
+// macOS arm64 AudioUnitParameterInfo. The obsolete 52-byte C name and
+// custom unit pointer stay zero. Each request returns a +1 cfNameString.
+priv const PARAM_NAME_FLAGS: u32 = (1u32 << 27) | (1u32 << 4)
+
+priv fn param_info(out: u64, i: u64) -> bool needs { std.Unsafe, Native, CF } {
+    let names = [c"Engine", c"Color", c"Motion", c"Drive", c"Release", c"Spread", c"Output", c"Beat pulse"]
     let _ = Native.zero(out, 0, 104)
-    let title = std.ffi.MutPtr.from_raw<u8>(out)
-    for j in 0..names[i].len() { title.write_at(j, names[i].byte(j)) }
+    let title = CF.key(0, names[i], 0x08000100)
+    if title == 0 { return false }
+    std.ffi.MutPtr.from_raw<u64>(out + 72).write(title)
     let unit = std.ffi.MutPtr.from_raw<u32>(out + 80)
     unit.write(if i == 0 { 1u32 } else { 0u32 })
     unit.write_at(2, if i == 0 { 3.0f32.to_bits() } else { 1.0f32.to_bits() })
     unit.write_at(3, initial(i).to_bits())
-    unit.write_at(4, 0xC0000000)
+    unit.write_at(4, 0xC0000000u32 | PARAM_NAME_FLAGS)
+    true
 }
 
 priv fn write_format(p: u64, out: u64) needs { Native, std.Unsafe } {
@@ -80,13 +86,15 @@ pub fn get_property(p: u64, id: u32, scope: u32, elem: u32, out: u64, bytes: u64
         let dst = std.ffi.MutPtr.from_raw<u32>(out)
         match id {
             0 => {
+                if Native.swap(p + NAME_BUSY, 1, 4) != 0 { return -10863 }
+                defer put(p + NAME_BUSY, 0)
                 let dict = save_state(p)
                 if dict == 0 { return -10851 }
                 std.ffi.MutPtr.from_raw<u64>(out).write(dict)
             }
             2 => std.ffi.MutPtr.from_raw<f64>(out).write(get(p + RATE).to_f64())
             3 => { for i in 0..8 { dst.write_at(i, i.to_u32()) } }
-            4 => param_info(out, elem.to_u64())
+            4 => { if !param_info(out, elem.to_u64()) { return -10851 } }
             8 => write_format(p, out)
             11 => dst.write(if scope == 1 { 0u32 } else { 1u32 })
             12 => std.ffi.MutPtr.from_raw<f64>(out).write(0.0)
@@ -101,7 +109,11 @@ pub fn get_property(p: u64, id: u32, scope: u32, elem: u32, out: u64, bytes: u64
                 std.ffi.MutPtr.from_raw<u64>(out).write(list)
             }
             31 => { if !publish_view(out) { return -10851 } }
-            36 => current(p, out)
+            36 => {
+                if Native.swap(p + NAME_BUSY, 1, 4) != 0 { return -10863 }
+                defer put(p + NAME_BUSY, 0)
+                if !current(p, out) { return -10851 }
+            }
             37 => dst.write(get(p + OFFLINE).to_u32())
             51 => dst.write(get(p + OWNS).to_u32())
             58 => dst.write(1)
@@ -144,10 +156,12 @@ pub fn set_property(p: u64, id: u32, scope: u32, elem: u32, data: u64, bytes: u3
             }
         } else {
             if bytes != n || data == 0 { return -10851 }
-            if id == 0 {
-                if !load_state(p, std.ffi.Ptr.from_raw<u64>(data).read()) { return -10851 }
-            } else if id == 36 {
-                if !choose(p, data) { return -10851 }
+            if id == 0 || id == 36 {
+                if Native.swap(p + NAME_BUSY, 1, 4) != 0 { return -10863 }
+                defer put(p + NAME_BUSY, 0)
+                if id == 0 {
+                    if !load_state(p, std.ffi.Ptr.from_raw<u64>(data).read()) { return -10851 }
+                } else if !choose(p, data) { return -10851 }
             } else if id == 2 || id == 8 {
                 let code = read_format(p, data, id == 8)
                 if code != 0 { return code }

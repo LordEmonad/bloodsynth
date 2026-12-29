@@ -1,0 +1,51 @@
+namespace studio
+
+test "Sky trip keeps all four chapters inside their own clocks with the CC0 stock" {
+    let s=brief_words("spacecraft carrying a cow over a pasture at night with crickets")
+    let bank=compose9_stock(true,s)
+    for stage in ["launch","laboratory","return","release"] {
+        let span=if stage=="return" {4070u64} else {8410u64}
+        let a=Score9 {sheet:FoleySheet {frames:span*48+48000,cues:[]},seed:41,space:0,mass:0.0,air:0.0,
+            far:1.0,move_by:0.0,muffled:0.0,anchor:24000,end:span*48+24000}
+        sky_trip_score(mut a,bank,s,span,stage)
+        assert spot_valid(a.sheet) && a.sheet.cues.len()>=5 && a.sheet.cues.len()<=12
+        assert a.limit==16 && a.roles.len()==a.sheet.cues.len()
+        assert !a.used.is_empty() && a.used.len()==a.pieces.len()
+        for k in a.used {assert !sound.field8_meta(k).tags.contains(" by3")}
+        let cow=0u64
+        let action=0u64
+        let bed=false
+        let engine=false
+        for c in a.sheet.cues {
+            let t=c.at.ticks.to_u64()
+            assert t>=a.anchor && t+c.length<=a.end && sound.valid(spot_cue(c))
+            if c.sound=="field.a.mechanical-fan-air-235609" {engine=true}
+            if c.sound.starts_with("field.a.cow-moo-") {cow=t}
+            if c.id.starts_with("bed-crickets-") {bed=true}
+            if stage=="launch" && c.sound=="ref.rocket.launch" {action=t}
+            if stage=="laboratory" && c.id.starts_with("lead-scan-") {action=t}
+            if stage=="return" && c.sound=="field.a.jet-fly-401255" {action=t}
+            if stage=="release" && c.id.starts_with("lead-contact-") {action=t}
+        }
+        assert engine && action>=a.anchor
+        assert bed==(stage=="release")
+        if stage=="laboratory" || stage=="release" {assert cow>action} else {assert cow==0}
+    }
+}
+
+test "Sky trip respects cumulative limits, quiet reentry and an empty cabin" {
+    let s=brief_words("a satellite aboard a spaceship gently returning to orbit")
+    let bank=compose9_stock(true,s)
+    let a=Score9 {sheet:FoleySheet {frames:480000,cues:[]},seed:335,space:0,mass:0.0,air:0.0,
+        far:1.0,move_by:0.0,muffled:0.0,anchor:0,end:240000,limit:5}
+    sky_trip_score(mut a,bank,s,5000,"return")
+    assert a.limit==5 && a.sheet.cues.len()==5
+    a.anchor=a.end
+    a.end=480000
+    a.limit=10
+    sky_trip_score(mut a,bank,s,5000,"laboratory")
+    assert a.limit==10 && a.sheet.cues.len()==10 && spot_valid(a.sheet)
+    for c in a.sheet.cues {
+        assert c.sound!="field.a.thunder-short-195439" && !c.sound.starts_with("field.a.cow-moo-")
+    }
+}

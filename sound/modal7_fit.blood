@@ -1,0 +1,220 @@
+/// A fit key carries only bounded numeric parameters, never a path. Strict
+/// canonical integers make decoding independent of the user's locale.
+namespace sound
+
+priv fn modal7_word(text:str,max:u64) -> Option<u64> {
+    if text.len()==0 || text.len()>6 || (text.len()>1 && text.byte(0)==48) {return .None}
+    let value=0u64
+    for i in 0..text.len() {
+        let c=text.byte(i)
+        if c<48 || c>57 {return .None}
+        value=value*10+(c-48).to_u64()
+    }
+    if value>max {.None} else {.Some(value)}
+}
+
+priv fn modal7_decode(key:str) -> Option<ModalBody> {
+    if key.starts_with("fit.2.") {return modal7_unpack_texture(key)}
+    if key.len()>384 || !key.starts_with("fit.1.") {return .None}
+    let fields=key.split(".")
+    if fields.len()<7 || fields.len()>18 {return .None}
+    let confidence=modal7_word(fields[2],100) ?? return .None
+    let noise=modal7_word(fields[3],10000) ?? return .None
+    let time=modal7_word(fields[4],500) ?? return .None
+    let tint=modal7_word(fields[5],1000) ?? return .None
+    if time<5 {return .None}
+    let body=ModalBody {surface:3,confidence,noise:noise.to_f64()/10000.0,
+        duration:time.to_f64()/10000.0,brightness:tint.to_f64()/1000.0}
+    for k in 6..fields.len() {
+        let f=fields[k].split("-")
+        if f.len()!=4 {return .None}
+        let pitch=modal7_word(f[0],197000) ?? return .None
+        let decay=modal7_word(f[1],40000) ?? return .None
+        let gain=modal7_word(f[2],10000) ?? return .None
+        let angle=modal7_word(f[3],62831) ?? return .None
+        if pitch<360 || decay<15 || gain==0 {return .None}
+        for p in body.modes {
+            if (p.hz*10.0-pitch.to_f64()).abs()<0.5 {return .None}
+        }
+        body.modes.push(ModalPeak {hz:pitch.to_f64()*0.1,seconds:decay.to_f64()*0.0001,
+            level:gain.to_f64()*0.0001,phase:angle.to_f64()*0.0001})
+    }
+    .Some(move body)
+}
+
+priv fn modal7_encode(b:ModalBody) -> str {
+    let peak=std.num.max(1e-12,b.noise)
+    for p in b.modes {peak=std.num.max(peak,p.level)}
+    let hiss=(10000.0*b.noise/peak).round().to_u64()
+    let duration=(10000.0*b.duration).round().to_u64()
+    let tint=(1000.0*b.brightness).round().to_u64()
+    let text="fit.1.${b.confidence}.$hiss.$duration.$tint"
+    for p in b.modes {
+        let hz=(10.0*p.hz).round().to_u64()
+        let sustain=(10000.0*p.seconds).round().to_u64()
+        let gain=std.num.max(1.0,(10000.0*p.level/peak).round()).to_u64()
+        let angle=std.num.clamp((10000.0*p.phase).round(),0.0,62831.0).to_u64()
+        text.push(".$hz-$sustain-$gain-$angle")
+    }
+    text
+}
+
+// Estimate the complex amplitude exactly at the interpolated frequency,
+// not the nearest FFT bin. This preserves phase beating in split modes.
+@derive(Copy)
+priv struct ModalVector { level:f64, phase:f64 }
+
+priv fn modal7_projection(signal:[f64], w:[f64],start:u64,hz:f64) -> ModalVector {
+    let omega=TAU*hz/48000.0
+    let c=omega.cos()
+    let s=omega.sin()
+    let x=1.0f64
+    let y=0.0f64
+    let re=0.0f64
+    let im=0.0f64
+    for i in 0..w.len {
+        let a=w[i]*signal[i+start]
+        re+=x*a
+        im+=y*a
+        let tmp=x*c-y*s
+        y=y*c+x*s
+        x=tmp
+    }
+    let phase=std.f64.atan2(re,im)
+    ModalVector {level:4.0*std.f64.sqrt(re*re+im*im)/w.len.to_f64(),phase:if phase<0.0 {phase+TAU} else {phase}}
+}
+
+// Long windows resolve beating modes. The shorter windows then recover
+// overtones that disappeared before the middle of the long window.
+priv fn modal7_peaks(signal:[f64],n:u64,limit:u64,mut b:ModalBody) -> f64 {
+    if signal.len<n+n/2 {return 0.0}
+    let win=Vec.filled<f64>(n,0.0)
+    let re=Vec.filled<f32>(n,0.0)
+    let im=Vec.filled<f32>(n,0.0)
+    for i in 0..n {
+        win[i]=0.5-0.5*(TAU*i.to_f64()/n.to_f64()).cos()
+        re[i]=(signal[i]*win[i]).to_f32()
+    }
+    audio.fft_radix2_inplace(mut re,mut im,n)
+    let maxbin=19700*n/48000
+    let power=Vec.filled<f64>(n/2+1,0.0)
+    let total=0.0f64
+    for k in 1..n/2 {
+        power[k]=re[k].to_f64()*re[k].to_f64()+im[k].to_f64()*im[k].to_f64()
+        total+=power[k]
+    }
+    if total<1e-12 {return 0.0}
+    let peaks=Vec.new<u64>()
+    for k in 2..maxbin {
+        let energy=power[k]
+        if energy<0.00018*total || power[k-1]>=energy || power[k+1]>energy {continue}
+        // Exclude the strongest nearby ridge from the long-window noise
+        // estimate. Otherwise the quieter side of a beating pair disappears.
+        let floor=0.0
+        let peak=0.0
+        let shoulder=0.0
+        for j in 3..8 {
+            for v in [power[k+j],power[if k>j {k-j} else {k+j}]] {
+                floor+=v
+                if v>=peak {shoulder=peak;peak=v}
+                else if v>shoulder {shoulder=v}
+            }
+        }
+        let threshold=if n>=16384 {1.18*(floor-peak-shoulder)} else {floor*0.94}
+        if energy>threshold {peaks.push(k)}
+    }
+    peaks.sort_by {i,j=>if power[i]>power[j] {.Less} else if power[i]<power[j] {.Greater} else {.Equal} }
+    let explained=0.0
+    let step=48000.0/n.to_f64()
+    for k in peaks {
+        let a=(power[k-1]+1e-24).ln()
+        let m=(power[k]+1e-24).ln()
+        let c=(power[k+1]+1e-24).ln()
+        let delta=if a+c-2.0*m < -1e-10 {std.num.clamp(0.5*(a-c)/(a+c-2.0*m),-0.5,0.5)} else {0.0}
+        let hz=(k.to_f64()+delta)*step
+        if hz<36.0 || hz>19700.0 {continue}
+        let covered=for p in b.modes {if (p.hz-hz).abs()<1.7*step {break true}} else {false}
+        explained+=power[k-1]+power[k]+power[k+1]
+        if covered || b.modes.len()>=limit {continue}
+        let first=modal7_projection(signal,win,0,hz)
+        if first.level<0.00018 {continue}
+        let half=n/2
+        let second=modal7_projection(signal,win,half,hz)
+        let dt=half.to_f64()/48000.0
+        // Impact amplitudes should fall, allowing a little beating drift.
+        if second.level>1.30*first.level {continue}
+        let logdrop=std.num.clamp((first.level/(second.level+1e-12)).ln(),dt/3.0,2.4)
+        let life=std.num.clamp(dt/logdrop,0.0015,3.0)
+        // Hann-weighted mean of exp(-t / life), integrated analytically.
+        let x=2.0*dt/life
+        let correction=x*(1.0+x*x/(TAU*TAU))/(1.0-(-x).exp())
+        let value=std.num.min(1.25,first.level*correction)
+        if value<0.001 {continue}
+        b.modes.push(ModalPeak {hz,seconds:life,level:value,phase:first.phase})
+    }
+    std.num.clamp(explained/total,0.0,1.0)
+}
+
+priv fn modal7_residual(signal:[f64],mut b:ModalBody) {
+    let e=0.0f64
+    let motion=0.0f64
+    let late=0.0f64
+    let previous=0.0f64
+    for i in 0..480 {
+        let t=i.to_f64()/48000.0
+        let v=signal[i]
+        for p in b.modes {v-=p.level*(TAU*p.hz*t+p.phase).sin()*(-t/p.seconds).exp()}
+        if i<240 {e+=v*v;motion+=(v-previous)*(v-previous)} else {late+=v*v}
+        previous=v
+    }
+    let ratio=std.num.clamp(0.5*((e+1e-12)/(late+1e-12)).ln(),0.17,2.5)
+    b.duration=0.005/ratio
+    b.noise=std.num.min(0.85,std.f64.sqrt(e*ratio/(120.0*(1.0-(-2.0*ratio).exp()))))
+    b.brightness=std.num.clamp(0.25*motion/(e+1e-10),0.02,0.98)
+}
+
+/// Interleaved 48 kHz stereo. Reject nonfinite samples, silence, pure DC
+/// and unresolvable input. Short, changing or noisy contacts fall back to
+/// a time-varying spectrum when fixed decaying modes explain little energy.
+pub fn modal7_fit(pcm:[f32]) -> Option<str> {
+    if pcm.len%2!=0 || pcm.len<1536 || pcm.len>2*MAX_FRAMES {return .None}
+    let frames=pcm.len/2
+    let peak=0.0f64
+    let channel=0u64
+    let sum=[0.0f64;2]
+    for i in 0..pcm.len {
+        let x=pcm[i].to_f64()
+        if !x.is_finite() || x.abs()>32.0 {return .None}
+        if x.abs()>peak {peak=x.abs();channel=i%2}
+        sum[i%2]+=x
+    }
+    if peak<0.00001 {return .None}
+    let mean=sum[channel]/frames.to_f64()
+    let start=0u64
+    while start<frames && (pcm[2*start+channel].to_f64()-mean).abs()<peak*0.075 {start+=1}
+    if frames-start<768 {return .None}
+    let count=std.num.min(frames-start,24576u64)
+    let signal=Vec.with_capacity<f64>(count)
+    for i in 0..count {signal.push((pcm[2*(i+start)+channel].to_f64()-mean)/peak)}
+    let b=ModalBody {surface:3}
+    let strength=modal7_peaks(signal,16384,6,mut b)
+    let mid=modal7_peaks(signal,4096,9,mut b)
+    let high=modal7_peaks(signal,1024,12,mut b)
+    if count<1536 {strength=modal7_peaks(signal,512,8,mut b)}
+    b.modes.sort_by {a,b=>
+        let x=a.level*a.level*a.seconds
+        let y=b.level*b.level*b.seconds
+        if x>y {.Less} else if x<y {.Greater} else {.Equal}
+    }
+    let sustained=if !b.modes.is_empty() && b.modes[0].seconds>2.9 {0.65} else {1.0f64}
+    let score=if count>=24576 {0.49*strength+0.33*mid+0.18*high}
+        else if count>=6144 {0.60*mid+0.23*high} else {0.55*(strength+high)}
+    b.confidence=std.num.clamp((score*sustained*100.0).round(),1.0,100.0).to_u64()
+    if b.modes.is_empty() || b.confidence<25 || (b.confidence<50 && b.modes[0].seconds<0.060) {
+        return modal7_capture_texture(pcm[2*start..pcm.len],channel,mean,peak,b.confidence)
+    }
+    modal7_residual(signal,mut b)
+    let key=modal7_encode(b)
+    if modal7_decode(key).is_none() {return .None}
+    .Some(move key)
+}

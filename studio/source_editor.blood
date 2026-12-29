@@ -1,6 +1,6 @@
 namespace studio
 
-priv fn source_read(url: Id) -> Option<session.Source> needs { Kit } {
+priv fn source_read(url: Id,analysis:bool=false) -> Option<session.Source> needs { Kit } {
     if !Kit.is_file(url) { return .None }
     if Kit.host_of(url) is .Some(h) {
         let host = native_text(h)
@@ -17,23 +17,24 @@ priv fn source_read(url: Id) -> Option<session.Source> needs { Kit } {
     if Kit.length(bytes) != count { return .None }
     let out = Vec.filled<u8>(count, 0)
     Kit.copy_bytes(bytes, mut out.items.slice_mut(0, count), count)
+    if analysis {return (try session.Source.for_analysis(move out)).ok()}
     let .Ok(s) = try session.Source.take(move out) else { return .None }
     s.link_path = native_text(path)
     .Some(move s)
 }
 
-priv fn source_pick() -> Option<session.Source> needs { Kit } {
+priv fn source_pick(analysis:bool=false) -> Option<session.Source> needs { Kit } {
     let pool = Kit.pool()
     defer Kit.drain(pool)
     let .Some(panel) = Kit.open_panel(Kit.open_class()) else { return .None }
     Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("wav")))
     if Kit.save_modal(panel) != 1 { return .None }
     let .Some(url) = Kit.save_url(panel) else { return .None }
-    let result = source_read(url)
+    let result = source_read(url,analysis)
     if result.is_none() {
         if Kit.object_init(Kit.alloc(Kit.alert_class())) is .Some(alert) {
             defer Kit.release(alert)
-            Kit.alert_message(alert, text_id("Could not read this file. Choose a stereo PCM or float WAV up to 128 MiB and 16,777,216 frames."))
+            Kit.alert_message(alert, text_id(if analysis {"Choose a short mono or stereo PCM or float WAV up to 60 seconds."} else {"Could not read this file. Choose a stereo PCM or float WAV up to 128 MiB and 16,777,216 frames."}))
             let _ = Kit.save_modal(alert)
         }
     }
@@ -132,7 +133,9 @@ priv fn source_action(mut s: session.Source, mut q: SourceUi, action: u64, clock
     } else if action == 11 {
         if source_pick() is .Some(next) {
             s = move next
+            let serial = q.media_serial+1
             q = source_model(s)
+            q.media_serial = serial
         }
     } else if action == 15 { q.edge = 3 - q.edge }
     else {
@@ -153,7 +156,16 @@ priv fn source_run(app: Id, win: Id, mut s: session.Source, surface: u64, mut wo
     let dirty = true
     let width = -1.0
     let height = -1.0
+    let recovery = desk_draft("Source","bloodstudio",desk_source_key(s,q))
+    let sample_due = 0.0
     while Kit.visible(win) || Kit.minimized(win) {
+        if (q.held == 0 && !library) && Kit.uptime(clock) >= sample_due {
+            sample_due = Kit.uptime(clock)+0.25
+            if !draft_source(mut recovery,s,q,Kit.uptime(clock)) {
+                q.message = "Recovery unavailable. Save this edit manually."
+                dirty = true
+            }
+        }
         let pool = Kit.pool()
         defer Kit.drain(pool)
         let l = geometry(win, false)
@@ -225,7 +237,9 @@ priv fn source_run(app: Id, win: Id, mut s: session.Source, surface: u64, mut wo
         if action == 12 { return true }
         if action == 24 {
             source_stop(mut q)
-            if !shape_window(app, win, s, q.effect == 5, mut work.source, mut work.desks) { return false }
+            let nav = DeskNav { current:7, external:false }
+            defer desk_end(mut nav,win)
+            if !shape_window(app, win, s, q.effect == 5, mut work.source, mut work.desks,mut nav,true) { return false }
             if work.desks.project_ai { return true }
             dirty = true
             continue

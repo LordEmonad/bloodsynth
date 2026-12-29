@@ -1,0 +1,90 @@
+/// Behaviors with an intentionally small number of linked parts. A free
+/// rotor has no incidental switch, latch, hand movement or cargo noise.
+namespace studio
+
+priv fn physics11_machine(mut a:Score9,b:Vec<Stock9>,s:str,span:u64)->bool {
+    if brief_has(s,"bike bell|bicycle bell|doorbell|door bell|bell rings|bell chimes|bell ringing") {
+        let bike=brief_has(s,"bicycle|bike|handlebars|handlebar")
+        let n=std.num.max(1u64,compose9_count(s))
+        let gap=std.num.min(span/n,if bike {369u64} else {938u64})
+        for j in 0..n {
+            let at=43+j*gap
+            voice9(mut a,b,"strike","click metal small !door !keyboard !camera !keys !slam","hit",at,97,-17.0,0.60,0.01,"Click")
+            if a.limit.saturating_sub(a.sheet.cues.len())>=n-j {
+                voice9(mut a,b,"body","","hit",at+5,if bike {898u64} else {1546u64},-6.0,if bike {0.72} else {0.565},0.0,
+                    if bike {"gesture.glass-rim"} else {"gesture.bronze-bell"})
+            }
+        }
+        a.notes.push("$n bell strike(s) · spring and resonant shell")
+        return true
+    }
+    if brief_has(s,"window|skylight|porthole") && brief_has(s,"opens|slides|locks|unlocks|shuts|closes|opening|closing|sliding") &&
+        !brief_has(s,"car|engine|van|motor|airplane|train|pump|fan|compressor|helicopter") {
+        let t=span/6
+        voice9(mut a,b,"lead","window open close mechanism single !door !knock !break !smash","whole",t,span-t,-8.0,0.446,0.0,"Friction")
+        voice9(mut a,b,"detail","latch|click lock !key !car !camera","hit",t.saturating_sub(98),185,-15.0,0.48,0.08,"Click")
+        return true
+    }
+    if brief_has(s,"coin|coins|token|tokens|change") && brief_has(s,"vending|machine|slot|turnstile|dispenser|coin operated|meter|arcade") {
+        let time=span*43/100
+        voice9(mut a,b,"lead","coin machine dropping fall !spin !spinning !coins","whole",75,span-75,-8.0,0.495,0.0,"Coin")
+        voice9(mut a,b,"detail","click metal small !door !gun !camera","hit",time,212,-17.0,0.46,0.09,"Click")
+        if brief_has(s,"can|tin|container|drink|soda|cans") {
+            voice9(mut a,b,"body","","hit",time+span/5,382,-16.0,0.394,-0.04,"gesture.steel-shell")
+        }
+        return true
+    }
+    if brief_has(s,"helicopter|chopper|rotorcraft") {
+        let airborne=brief_has(s,"takes off|takeoff|launches|lifts off|climbs")
+        let landing=brief_has(s,"lands|landing|settles|descends")
+        let shutdown=physics11_shutdown(s)
+        let lead=a.sheet.cues.len()
+        let live=if shutdown {span*76/100} else {span}
+        let tint=if landing {-0.04} else if airborne {0.04} else {0.0}
+        voice9(mut a,b,"lead","helicopter aircraft rotor !bird !crickets !auto !airport !traffic !footsteps","performance",0,live,-8.0,0.473+tint,0.0,"Turbine")
+        voice9(mut a,b,"body","","texture",0,live,-11.5,0.491+tint,0.03,"gesture.rotor-wash")
+        for i in lead..a.sheet.cues.len() {
+            let n=a.sheet.cues[i].length
+            if airborne {a.sheet.cues[i].fade_in=n*23/100}
+            if landing || shutdown {a.sheet.cues[i].fade_out=n*32/100}
+        }
+        if shutdown {
+            let coast=span*59/100
+            voice9(mut a,b,"tail","","texture",coast,span-coast,-14.0,0.34,-0.03,"gesture.engine-rundown")
+        }
+        a.notes.push("Aircraft and four-blade rotor wash · $live ms powered flight")
+        return true
+    }
+    let clock=brief_has(s,"clock|watch|timer|metronome|clockwork|windup|wind up toy")
+    let camera=brief_has(s,"camera|photograph|photographer|photographs|camera shutter")
+    let switch=brief_has(s,"button|toggle|switch|key switch") && !brief_has(s,"motor|starter|engine|ignition")
+    let ratchet=brief_has(s,"ratchet|ratchets|ratcheting|ratcheted")
+    let count=compose9_count(s)
+    if clock || camera || switch || ratchet && count>0 {
+        let bpm=kinetic10_unit(s,"bpm")
+        let slow=brief_has(s,"runs down|slows|slows down|stops|winds down|fades")
+        let period=if bpm>0.0 {(60000.0/bpm).to_u64()} else if clock {500u64} else if camera {437u64} else {202u64}
+        let n=if count>0 {count} else if clock {std.num.clamp(1+span.saturating_sub(267)/period,1u64,12u64)} else {1u64}
+        let events=kinetic10_gait(a.seed,n,span,period.to_f64(),if slow {-0.78} else {0.0},false,false)
+        let q=if camera {"camera shutter click !film !motor"} else if clock {"tick|clock|click clock ticking single !alarm !keyboard !mouse"}
+            else if ratchet {"ratchet|click metal single !hammer !door"} else {"switch click toggle !machine !motor !engine"}
+        for i in 0..events.len() {
+            let e=events[i]
+            let gap=if i+1<events.len() {events[i+1].at-e.at} else {span-e.at}
+            let pitch=if clock && i%2==0 {0.566} else {0.486}
+            let ms=std.num.min(if clock {137u64} else if camera {435u64} else {194u64},gap)
+            let gain= -8.0+7.2*std.f64.ln(e.rate)
+            voice9(mut a,b,"strike",q,"hit",e.at,ms,gain,pitch,0.0,"Click")
+            if a.limit.saturating_sub(a.sheet.cues.len())>=events.len()-i {
+                voice9(mut a,b,"body","","hit",e.at+4,ms,gain-13.5,pitch-0.038,0.03,if camera {"Mechanism"} else {"Key tick"})
+            }
+        }
+        a.notes.push("$n discrete operation(s) · nominal interval $period ms")
+        return true
+    }
+    false
+}
+
+priv fn physics11_shutdown(s:str)->bool {
+    brief_has(s,"stops|stopping|stalls|stalled|cuts out|dies|dies out|winds down|shuts down|shutting down|shutdown|shut down|spins down|power down|powers down|powers off|turns off|shuts off|switches off|turned off|shut off|cut off|seizes|jams|jammed|grinds to a halt")
+}

@@ -1,0 +1,42 @@
+/// A compact energy-distribution index. The independent validation features
+/// stay out of the retrieval distance. The alphabet is safe inside a literal.
+namespace sound
+
+priv const NEAREST8_ALPHABET:str="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+priv const NEAREST8_SIZE:u64=80
+
+priv fn nearest8_digit(mut out:std.bytes.Bytes,root:f64) {
+    let q=std.num.clamp((root*63.0).round(),0.0,63.0).to_u64()
+    out.push_byte(NEAREST8_ALPHABET.byte(q))
+}
+
+// Split each time hop between adjacent bins to avoid a discontinuity when
+// an onset straddles one of the boundaries. Preserve total power.
+priv fn nearest8_times(mut out:std.bytes.Bytes,x:[f64],n:u64) {
+    let bins=Vec.filled<f64>(n,0.0)
+    for i in 0..x.len {
+        let t=(i.to_f64()+0.5)*n.to_f64()/x.len.to_f64()-0.5
+        let j=std.num.clamp(t,0.0,(n-1).to_f64()).to_u64()
+        let mix=std.num.clamp(t-j.to_f64(),0.0,1.0)
+        let energy=x[i]*x[i]
+        bins[j]+=energy*(1.0-mix)
+        bins[std.num.min(j+1,n-1)]+=energy*mix
+    }
+    for p in bins {nearest8_digit(mut out,std.f64.sqrt(p))}
+}
+
+priv fn nearest8_code(f:Match8Features)->Option<str> {
+    let out=std.bytes.Bytes.with_capacity(NEAREST8_SIZE)
+    for v in f.bands {nearest8_digit(mut out,v)}
+    nearest8_times(mut out,f.env,24)
+    nearest8_times(mut out,f.attack,12)
+    if out.len()!=NEAREST8_SIZE {return .None}
+    .Some(out.to_str() ?? return .None)
+}
+
+/// 80 letters, digits, dashes or underscores. Source is interleaved stereo
+/// at 48 kHz. Duration travels separately in the compiled index.
+pub fn nearest8_signature(samples:[f32])->Option<str> {
+    let f=match8_features(samples) ?? return .None
+    nearest8_code(f)
+}

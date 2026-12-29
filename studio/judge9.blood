@@ -1,0 +1,317 @@
+/// Offline balance and performance search for a new scene. Never run from
+/// the render callback. No account, microphone, project or external file.
+namespace studio
+
+priv struct Judge9 {
+    draft:FoleySheet
+    sheet:FoleySheet
+    original:Vec<f32>
+    samples:Vec<f32>
+    first:EarReport
+    last:EarReport
+    goal:EarGoal
+    before:f64
+    after:f64
+    accepted:u64=0
+    attempts:u64=0
+    note:str=""
+    hearing:str=""
+    trials:Vec<EarTrial>=[]
+    protection_db:f64=0.0
+}
+
+priv fn judge9_goal(words:str,family:str)->EarGoal {
+    let g=EarGoal {lufs:-20.0,ceiling:-1.8,brightness:0.31,weight:0.28,width:0.10}
+    if family=="weather" {g.brightness=0.34;g.weight=0.34;g.width=0.23;g.lufs= -23.0}
+    if family=="machine" {g.weight=0.36;g.width=0.14}
+    if family=="impact" {g.weight=0.39;g.punch=0.52}
+    if family=="steps" {g.width=0.12;g.punch=0.39}
+    if family=="creature" {g.width=0.07;g.brightness=0.25}
+    if brief_has(words,"large|heavy|huge|massive|deep|rumbling|thud|thunder|boom|bass") {
+        g.weight=0.53;g.brightness=0.24
+    }
+    if brief_has(words,"small|tiny|light|fine|little|delicate") {g.weight=0.16;g.brightness=0.38}
+    if brief_has(words,"metal|steel|iron|glass|sharp|clink|bell|chains|bright|crisp|sparkling") {g.brightness=0.43}
+    if brief_has(words,"cave|cavern|hall|tunnel|hangar|cathedral|valley|wide|echo|echoing|reverberant") {g.width=0.25;g.tail=0.64}
+    if brief_has(words,"dry|close|near|nearby|closeup") {g.width=0.07}
+    if brief_has(words,"muffled|dark|underwater|through a wall|behind a door") {g.brightness=0.13}
+    if brief_has(words,"soft|softly|gentle|gently|quiet|quietly|background|distant|far|faint") {
+        g.lufs= -25.0;g.brightness=std.num.min(g.brightness,0.21)
+    } else if brief_has(words,"loud|huge|powerful|violent|explosive|crashing") {g.lufs= -18.0}
+    g
+}
+
+// Descriptor targets are neighborhoods. Leave plausible colors alone.
+// A low-end indicator for a tiny click should never demand exact EQ.
+priv fn judge9_error(value:f64,target:f64,tolerance:f64)->f64 {
+    if target<0.0 {return 0.0}
+    std.num.max(0.0,(value-target).abs()-tolerance)
+}
+
+priv fn judge9_tone(r:EarReport,g:EarGoal)->f64 {
+    2.8*judge9_error(r.brightness,g.brightness,0.085)+
+    2.1*judge9_error(r.weight,g.weight,0.115)+
+    1.3*judge9_error(r.punch,g.punch,0.18)+
+    1.1*judge9_error(r.width,g.width,0.055)+
+    0.9*judge9_error(r.tail,g.tail,0.22)
+}
+
+priv fn judge9_boundary(pcm:[f32])->f64 {
+    let a=std.num.max(pcm[0].abs(),pcm[1].abs())
+    let b=std.num.max(pcm[pcm.len-1].abs(),pcm[pcm.len-2].abs())
+    std.num.max(a,b).to_f64()
+}
+
+priv fn judge9_loss(fit:Judge9Fit,r:EarReport,g:EarGoal,edge:f64)->f64 {
+    let over=std.num.max(0.0,r.true_peak-g.ceiling)
+    let low=std.num.max(0.0,(g.lufs-r.lufs).abs()-0.5)
+    // Compare the attainable level too. An isolated spike can prevent
+    // the rest of the phrase from coming forward, even after a trim.
+    let blocked=std.num.max(0.0,g.lufs-r.lufs-3.0-std.num.max(0.0,g.ceiling-r.true_peak))
+    fit.loss+judge9_tone(r,g)+0.16*low+0.32*blocked+8.0*over+
+    0.24*std.num.min(8u64,r.clicks).to_f64()+std.num.max(0.0,0.15-r.correlation)*4.0+
+    260.0*std.num.max(0.0,r.dc-0.0045)+5.0*std.num.max(0.0,edge-0.004)
+}
+
+// Match the delivery meter. A release that already misses a threshold
+// may improve incrementally but cannot buy a lower loss by making it worse.
+priv fn judge9_hygiene(a:EarReport,b:EarReport)->str {
+    if b.correlation<0.15 && b.correlation<a.correlation-1.0e-7 {return "Worse mono compatibility"}
+    if b.dc>=0.005 && b.dc>a.dc+1.0e-9 {return "DC offset increased"}
+    ""
+}
+
+priv fn judge9_gate(a:EarReport,b:EarReport,g:EarGoal,edge:f64,prior:f64,
+    old_fit:Judge9Fit,new_fit:Judge9Fit,loss:f64,score:f64)->str {
+    if b.clipped>0 || b.true_peak>g.ceiling || b.peak< -78.0 {return "Check peak or silence"}
+    if edge>std.num.max(0.006,prior+0.0001) || b.clicks>a.clicks {return "New discontinuity"}
+    let issue=judge9_hygiene(a,b)
+    if !issue.is_empty() {return issue}
+    if a.lufs>= -26.0 && b.lufs< -26.0 && g.lufs>= -25.0 {return "Lost foreground level"}
+    if new_fit.loss>old_fit.loss+0.12 {return "Weaker layer balance"}
+    if judge9_tone(b,g)>judge9_tone(a,g)+0.18 {return "Color or shape drifted"}
+    if score+0.0005>=loss {return "No measured improvement"}
+    ""
+}
+
+priv fn judge9_faders(mut sheet:FoleySheet,delta:f64) {
+    for c in mut sheet.cues {
+        c.gain_db=std.num.clamp(c.gain_db+delta,-96.0,6.0)
+    }
+}
+
+// One uniform change needs room at every fader. Recompute the bus in
+// timeline order after writing it. Never normalize just the returned PCM.
+priv fn judge9_trim(sheet:FoleySheet,r:EarReport,g:EarGoal,protect:bool)->f64 {
+    let headroom=g.ceiling-r.true_peak-0.22
+    if protect {return if r.true_peak>g.ceiling || r.clipped>0 {headroom} else {0.0}}
+    let change=std.num.min(g.lufs-r.lufs,headroom)
+    // A uniform boost scales the channel means too. Do not raise a
+    // marginal take into failure or attenuate it to conceal a bad source.
+    if change>0.0 && r.dc>0.0 {
+        change=std.num.min(change,std.num.max(0.0,8.68589*std.f64.ln(0.0048/r.dc)))
+    }
+    for c in sheet.cues {change=std.num.min(change,6.0-c.gain_db)}
+    std.num.clamp(change,-30.0,12.0)
+}
+
+priv struct Judge9Move {
+    label:str
+    render:u64=16
+}
+
+// Phase nudges are relative to the initial plan. Never walk a response
+// indefinitely, move picture anchors or reorder footsteps on later passes.
+priv fn judge9_shift(mut next:FoleySheet,base:FoleySheet,fit:Judge9Fit)->bool {
+    let i=fit.delay
+    if i==0 || !judge9_timed(next.cues[i].id) || fit.move_by[i]==0 {return false}
+    let tick=next.cues[i].at.samples() ?? return false
+    let anchor=base.cues[i].at.samples() ?? return false
+    let target=std.num.clamp(tick+fit.move_by[i],anchor-720,anchor+720)
+    if target==tick || target<next.start {return false}
+    let end=next.start+next.frames.to_i64()
+    if target+next.cues[i].length.to_i64()>end && target>tick {return false}
+    next.cues[i].at=session.Time {ticks:target,scale:48000}
+    true
+}
+
+// Ease an isolated hard accent and its contact layers together. The
+// regular fader pass can then recover the level of the other contacts.
+// No off-line limiting, timing change, or boost to the returned PCM.
+priv fn judge9_accent(mut next:FoleySheet,r:EarReport,g:EarGoal,amount:f64)->bool {
+    if r.lufs>=g.lufs-3.0 || r.true_peak<g.ceiling-0.65 {return false}
+    let frame=r.peak_frame.to_i64()
+    let anchor=0i64
+    let active=false
+    for i in 0..next.cues.len() {
+        let c=next.cues[i]
+        let t=judge9_origin(c,next)
+        if !judge9_primary(i,c.id) || t>frame || frame-t>=3840 || frame>=t+c.length.to_i64() {continue}
+        anchor=t
+        active=true
+    }
+    if !active {return false}
+    let separate=false
+    let group=Vec.new<u64>()
+    for i in 0..next.cues.len() {
+        let c=next.cues[i]
+        let gap=(judge9_origin(c,next)-anchor).abs()
+        if gap>9600 && judge9_primary(i,c.id) {separate=true}
+        if gap<2400 && (judge9_primary(i,c.id) || judge9_timed(c.id)) {group.push(i)}
+    }
+    if !separate {return false}
+    for i in group {next.cues[i].gain_db=std.num.max(-96.0,next.cues[i].gain_db-1.8*amount)}
+    true
+}
+
+priv fn judge9_step(mut next:FoleySheet,base:FoleySheet,fit:Judge9Fit,report:EarReport,g:EarGoal,pass:u64)->Judge9Move {
+    let k=pass%8
+    let amount=std.num.max(0.18,1.0/(1.0+(pass/8).to_f64()*0.4))
+    if k==0 && pass==0 {return Judge9Move {label:"Level and peak margin"}}
+    if k==5 && judge9_accent(mut next,report,g,amount) {
+        return Judge9Move {label:"Balance the peak contact at ${report.peak_frame/48} ms"}
+    }
+    if k==1 || k==5 {
+        for j in 1..next.cues.len() {
+            if fit.trim[j]==0.0 || k==5 && fit.worst!=j {continue}
+            let relative=base.cues[j].gain_db+next.cues[0].gain_db-base.cues[0].gain_db
+            let lower=std.num.clamp(relative-12.0,-96.0,6.0)
+            let upper=std.num.clamp(relative+9.0,-96.0,6.0)
+            next.cues[j].gain_db=std.num.clamp(next.cues[j].gain_db+fit.trim[j]*amount,lower,upper)
+        }
+        return Judge9Move {label:if k==1 {"Balance against main contacts"} else {"Refine relative level of ${next.cues[fit.worst].id}"}}
+    }
+    if k==3 && judge9_shift(mut next,base,fit) {
+        return Judge9Move {label:"Align the response of ${next.cues[fit.delay].id}"}
+    }
+    if k==4 || k==7 {
+        let i=if k==4 {fit.spatial} else {(pass/8)%next.cues.len()}
+        let delta=if report.correlation<0.15 {-0.12*amount} else {
+            std.num.clamp((g.width-report.width)*0.9,-0.12,0.12)*amount
+        }
+        let center=base.cues[i].room
+        let remaining=if g.tail>=0.0 {0.10*(g.tail-report.tail)} else {0.0}
+        let room=std.num.clamp(next.cues[i].room+delta+remaining,center-0.18,center+0.18)
+        next.cues[i].room=if center==0.0 {0.0} else {ear_unit(room)}
+        if i>0 && !judge9_primary(i,next.cues[i].id) {
+            let sign=if base.cues[i].pan<0.0 || base.cues[i].pan==0.0 && i%2==0 {-1.0} else {1.0}
+            let spread=std.num.clamp(next.cues[i].pan.abs()+delta,0.0,1.0)
+            let pan=std.num.clamp(spread,base.cues[i].pan.abs()-0.20,base.cues[i].pan.abs()+0.20)
+            next.cues[i].pan=sign*pan
+        }
+        return Judge9Move {label:"Room and width of ${next.cues[i].id}",render:i}
+    }
+    let warm=report.brightness-g.brightness+0.42*(g.weight-report.weight)>0.0
+    let i=if k==3 {fit.spatial} else if k==6 {fit.worst} else if warm {fit.bright} else {fit.dark}
+    let center=base.cues[i].color
+    let sign=if warm {-1.0} else {1.0}
+    let step=if k==6 {-0.075} else {0.11}
+    next.cues[i].color=ear_unit(std.num.clamp(next.cues[i].color+sign*step*amount,center-0.23,center+0.23))
+    Judge9Move {label:"Tone of ${next.cues[i].id}",render:i}
+}
+
+priv fn judge9_search(sheet:FoleySheet,brief:str,family:str,passes:u64)->Option<Judge9> {
+    judge10_search(sheet,brief,family,passes,[],[],41)
+}
+
+priv fn judge10_search(sheet:FoleySheet,brief:str,family:str,passes:u64,roles:Vec<Role10>,stock:Vec<Stock9>,seed:u64)->Option<Judge9> {
+    if sheet.cues.is_empty() || sheet.cues.len()>16 || sheet.frames>576000 ||
+        passes>96 || brief.len()>3000 || !spot_valid(sheet) {return .None}
+    let work=0u64
+    for c in sheet.cues {
+        if c.length>576000 || !c.body.is_empty() || !c.edge.is_empty() {return .None}
+        work+=c.length
+    }
+    if work>9216000 {return .None}
+    let bank=Vec.with_capacity<Judge9Layer>(sheet.cues.len())
+    for c in sheet.cues {bank.push(judge9_render(c) ?? return .None)}
+    let goal=judge9_goal(brief_words(brief),family)
+    let draft=sheet.clone()
+    join10_balance(mut draft,bank,roles)
+    let original=judge9_mix(draft,bank) ?? return .None
+    let first=ear_measure(original.view_of()) ?? return .None
+    let guard=judge9_trim(draft,first,goal,true)
+    if guard<0.0 {
+        judge9_faders(mut draft,guard)
+        original=judge9_mix(draft,bank) ?? return .None
+        first=ear_measure(original.view_of()) ?? return .None
+    }
+    if first.peak< -96.0 || first.true_peak>goal.ceiling || first.clipped>0 {return .None}
+    let fit=judge9_fit(draft,bank,draft)
+    let edge=judge9_boundary(original.view_of())
+    let initial=review10_measure(draft,bank,roles)
+    let heard=initial.clone()
+    let tried=Vec.new<str>()
+    let before=judge9_loss(fit,first,goal,edge)+initial.loss
+    let v=Judge9 {draft:draft.clone(),sheet:move draft,samples:original.clone(),original:move original,
+        last:first.clone(),first:move first,goal,before,after:before,protection_db:guard}
+    let misses=0u64
+    for phase in 0..passes {
+        let next=v.sheet.clone()
+        let rebuild=if phase==1 || phase==4 || phase==8 || phase==13 {
+            review10_swap(mut next,roles,stock,heard,fit,mut tried,seed+phase*1097)
+        } else {Option<Judge9Move>.None}
+        let edit=rebuild ?? judge9_step(mut next,v.draft,fit,v.last,goal,phase)
+        if !spot_valid(next) {return .None}
+        let previous=Option<Judge9Layer>.None
+        if edit.render<bank.len() {
+            let solo=judge9_render(next.cues[edit.render]) ?? return .None
+            previous=.Some(std.mem.replace(mut bank[edit.render],move solo))
+        }
+        let samples=judge9_mix(next,bank) ?? return .None
+        let report=ear_measure(samples.view_of()) ?? return .None
+        let change=judge9_trim(next,report,goal,false)
+        let reduced=false
+        if change.abs()>=0.05 {
+            judge9_faders(mut next,change)
+            samples=judge9_mix(next,bank) ?? return .None
+            report=ear_measure(samples.view_of()) ?? return .None
+            // Try smaller moves when a boost would expose a sharp edge.
+            // Every retry passes the same safety gates as the full step.
+            let applied=change
+            for retry in 0..3 {
+                if applied<0.20 || (report.clicks<=v.last.clicks &&
+                    judge9_boundary(samples.view_of())<=std.num.max(0.006,edge+0.0001) &&
+                    judge9_hygiene(v.last,report).is_empty()) {break}
+                applied*=0.5
+                judge9_faders(mut next,-applied)
+                samples=judge9_mix(next,bank) ?? return .None
+                report=ear_measure(samples.view_of()) ?? return .None
+                reduced=true
+            }
+        }
+        if reduced {edit.label.push(" · smaller boost")}
+        let trial=judge9_fit(next,bank,v.draft)
+        let boundary=judge9_boundary(samples.view_of())
+        let evidence=review10_measure(next,bank,roles)
+        let score=judge9_loss(trial,report,goal,boundary)+evidence.loss
+        let reason=judge9_gate(v.last,report,goal,boundary,edge,fit,trial,v.after,score)
+        if reason.is_empty() && evidence.late>heard.late {reason="Introduced a mistimed contact"}
+        if reason.is_empty() && evidence.loss>heard.loss+0.09 {reason="Weaker reference agreement"}
+        let ok=reason.is_empty()
+        v.trials.push(EarTrial {action:edit.label.clone(),score,lufs:report.lufs,true_peak:report.true_peak,
+            accepted:ok,reason:move reason,distance:trial.loss})
+        if ok {
+            v.sheet=move next
+            v.samples=move samples
+            v.last=move report
+            v.after=score
+            v.accepted+=1
+            edge=boundary
+            fit=move trial
+            heard=move evidence
+            misses=0
+        } else {
+            if previous is .Some(old) {bank[edit.render]=old.clone()}
+            misses+=1
+            if misses>=10 {break}
+        }
+    }
+    v.attempts=v.trials.len()
+    v.hearing=review10_note(initial,heard)
+    let level=if guard<0.0 {" · Initial safety trim ${short_number(guard)} dB"} else {""}
+    let advice=if fit.dynamics>2.0 {"Check the contact sequence"} else if fit.masking>1.0 {"Check overlapping layers"} else if fit.timing>0.5 {"Check response timing"}
+        else if fit.balance>3.0 {"Check depth of supporting layers"} else {"Compare with the initial mix"}
+    v.note="Kept ${v.accepted}/${v.attempts} · Loss ${match8_value(before)} → ${match8_value(v.after)} · ${short_number(v.last.lufs)} LUFS · ${short_number(v.last.true_peak)} dBTP$level · $advice"
+    .Some(move v)
+}

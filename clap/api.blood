@@ -28,6 +28,7 @@ priv extern service Api {
     @c_symbol("bsclap_save") priv fn save() -> std.ffi.CFn<fn(u64, u64) -> bool>
     @c_symbol("bsclap_load") priv fn load() -> std.ffi.CFn<fn(u64, u64) -> bool>
     @c_symbol("bsclap_tail") priv fn tail() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bsclap_latency") priv fn latency() -> std.ffi.CFn<fn(u64) -> u32>
     @c_symbol("bsclap_gui_support") priv fn gui_support() -> std.ffi.CFn<fn(u64, u64, bool) -> bool>
     @c_symbol("bsclap_gui_preferred") priv fn gui_preferred() -> std.ffi.CFn<fn(u64, u64, u64) -> bool>
     @c_symbol("bsclap_gui_create") priv fn gui_create() -> std.ffi.CFn<fn(u64, u64, bool) -> bool>
@@ -68,6 +69,7 @@ priv fn install(p: u64) needs { std.Unsafe, Api } {
     table(p + TAIL, [
         Api.tail().raw()
     ])
+    table(p + LATENCY, [Api.latency().raw()])
     table(p + GUI, [
         Api.gui_support().raw(), Api.gui_preferred().raw(), Api.gui_create().raw(),
         Api.gui_destroy().raw(), Api.gui_scale().raw(), Api.gui_size().raw(),
@@ -278,6 +280,20 @@ pub fn cb_load(p: u64, stream: u64) -> bool {
         provide { Host } {
             transfer(p, stream, true)
         }
+    }
+}
+
+// A 63-tap downsampler peaks at internal frame 31. Each host sample is
+// written after the last frame in its group. Linear interpolation reaches
+// its new endpoint at the final host frame of an upsampled group.
+@c_fn("bsclap_latency")
+pub fn cb_latency(p: u64) -> u32 {
+    provide { std.Unsafe } {
+        let hz = word(p+RATE)
+        let factor = rate_factor(hz)
+        if hz == 0 || factor == 1 { return 0u32 }
+        if hz > 192000 { return (factor-1).to_u32() }
+        (32/factor-1).to_u32()
     }
 }
 

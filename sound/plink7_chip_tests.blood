@@ -1,0 +1,44 @@
+namespace sound
+
+test "Chip effect keys wrap 202 selections, preserve style and agree across late pages" {
+    assert !plink7_valid("chip.invalid") && !plink7_valid("chip.jingle") && !plink7_valid("chip.rpg")
+    assert plink7_chip_style("chip.invalid",0) == ""
+    assert plink7_chip_style("chip.mech",6) == "creak"
+    assert plink7_chip_style("chip.water",7) == "dive"
+    assert plink7_chip_style("chip.footstep",216) == "wood"
+    let known = Set.new<str>()
+    for key in chip7_names() {
+        let n = plink7_frames(key)
+        assert plink7_valid(key) && n > 0 && known.insert(key.clone()) && plink7_category(key) == "chip"
+        let c = Cue { sound:key.clone(), length:n, seed:0,pan:1.0,force:1.0 }
+        let .Some(a) = plink7_render(key,c,0,0) else { assert false; return }
+        assert a.frames() == n && a.all_finite()
+        let peak = 0.0f32
+        for i in 0..n {
+            assert a.samples[i*2] == 0.0
+            peak = std.num.max(peak,a.samples[i*2+1].abs())
+        }
+        assert peak > 0.25 && peak <= 0.95
+        c.length = 1024
+        c.seed = 202
+        let .Some(page) = plink7_render(key,c,451,n) else { assert false; return }
+        for i in 0..page.samples.len() { assert page.samples[i] == a.samples[i+902] }
+    }
+}
+
+test "Every chip effect has 202 unique, audible choices with finite output" {
+    for key in chip7_names() {
+        let energies = Set.new<f64>()
+        let c = Cue { sound:key.clone(), length:plink7_frames(key), force:1.0 }
+        for seed in 0..202 {
+            c.seed = seed
+            let .Some(a) = plink7_render(key,c,0,0) else { assert false; return }
+            let energy = 0.0f64
+            for x in a.samples {
+                let y = x.to_f64()
+                energy += y*y
+            }
+            assert energy.is_finite() && energy > 0.1 && energies.insert(energy)
+        }
+    }
+}

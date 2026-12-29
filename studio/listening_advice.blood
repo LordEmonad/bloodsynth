@@ -1,0 +1,120 @@
+/// Listening prompts only. A mix cannot prove a given layer is audible
+/// or identify an emitter, building, shoe or material from its spectrum.
+namespace studio
+
+pub fn listening_summary(p: ListeningPrint) -> str {
+    if !listening_valid(p) { return "No valid listening analysis." }
+    if p.silent { return "Silent print. Check the selected signal and active range." }
+    let body = if p.bands[0]+p.bands[1] > 0.55 { "Bass-led" } else if p.bands[5]+p.bands[6]+p.bands[7] > 0.5 {
+        "Treble-led"
+    } else { "Midrange-led" }
+    let phrase = if p.transients == 1 { "1 rise" } else { "${p.transients} rises" }
+    let text = "$body · $phrase · onset ${short_number(p.onset_frame.to_f64()/48.0)} ms · "
+    text.push("post-peak energy over ${short_number(p.decay_ms)} ms · mono loss ${short_number(p.mono_loss_db)} dB · ")
+    text.push("small speaker estimate ${short_number(p.small_loss_db)} dB loss")
+    text
+}
+
+pub fn listening_warnings(p: ListeningPrint) -> Vec<str> {
+    if !listening_valid(p) { return ["No valid listening analysis. Check the sample range."] }
+    if p.silent { return ["Silent render. Check the selected signal, timing and mutes."] }
+    let flags = Vec.new<str>()
+    if p.mono_loss_db > 6.0 {
+        flags.push("Mono loses ${short_number(p.mono_loss_db)} dB. Check phase before widening.")
+    }
+    if p.small_loss_db > 10.0 && p.small_loss_db-p.mono_loss_db > 5.0 {
+        flags.push("Small-speaker loss may reach ${short_number(p.small_loss_db)} dB. Audition a midrange detail.")
+    }
+    if p.harshness > 0.48 && p.frames >= 2400 {
+        flags.push("Strong upper-mid energy. Compare the edge at matched loudness before boosting presence.")
+    }
+    if p.roughness > 0.62 && p.transients >= 3 {
+        flags.push("Rapid level changes. Check whether the texture breaks up between intended contacts.")
+    }
+    if p.repetition > 0.65 {
+        flags.push("Repeated envelope near ${short_number(p.period_frames.to_f64()/48.0)} ms. Check for a mechanical rhythm.")
+    }
+    if p.balance.abs() > 0.93 { flags.push("Most energy is on one side. Check that the placement is deliberate.") }
+    move flags
+}
+
+priv fn listening_hit(c: SpotSound) -> bool {
+    if c.interaction != 0 { return c.interaction == 1 || c.interaction == 2 || c.interaction == 5 || c.interaction == 6 }
+    match c.sound {
+        "Impact" | "Wood knock" | "Concrete strike" | "Steel plate" | "Tower bell" | "Glass ring" |
+        "Lightning" | "Tap" | "Thunk" | "Ice crack" | "Demolition" => true
+        _ => false
+    }
+}
+
+priv fn listening_spot(p: ListeningPrint,at: u64) -> bool {
+    if p.onset_frame+480 >= at && p.onset_frame <= at+2400 { return true }
+    if p.peak_frame+480 >= at && p.peak_frame <= at+2400 { return true }
+    for frame in p.attacks {
+        if frame+480 >= at && frame <= at+2400 { return true }
+    }
+    false
+}
+
+priv fn listening_material(mut flags: Vec<str>,c: SpotSound,p: ListeningPrint) {
+    let live = c.environment == 3 || c.environment == 4 || c.environment == 5 || c.environment == 8 ||
+        (c.environment != 9 && c.room >= 0.68)
+    let hard = c.surface == 3 || c.surface == 4 || c.surface == 6 || c.surface == 13 || c.surface == 14 ||
+        c.surface == 0 && (c.sound == "Steel plate" || c.sound == "Glass ring" || c.sound == "Tower bell")
+    let soft = c.surface == 5 || c.surface == 8 || c.surface == 11
+    if c.interaction == 6 {
+        if std.num.min(c.length,p.frames-p.onset_frame) > 96000 && p.transients < 2 {
+            flags.push("Only one step or fewer stands out. Check whether the heel and floor are masked.")
+        }
+        if p.repetition > 0.6 { flags.push("The step rhythm is very regular. Check gait and weight transfer.") }
+        if p.transients >= 3 && p.ring > 0.25 {
+            flags.push("A narrow tone near ${p.ring_hz.to_u64()} Hz stands out. Listen for a pitched knock across steps and compare a more damped floor.")
+        }
+        return
+    }
+    if live && c.length >= 24000 && p.frames-p.peak_frame >= 14400 && c.fade_out < 2400 &&
+        p.decay_ms < 55.0 && p.tail < 0.012 {
+        flags.push("Little return follows the hit for this reflective space. Check send, damping and trim.")
+    } else if live && (c.length < 9600 || p.frames-p.peak_frame < 4800) {
+        flags.push("Little time remains for the room after the contact. Check the tail against the cut.")
+    }
+    if hard && c.wetness < 0.2 && c.obstruction < 0.3 && c.color > 0.55 && c.distance_m <= 4.0 &&
+        c.fade_in < 480 && c.length > 12000 && p.rolloff_hz < 450.0 && p.tail < 0.02 {
+        flags.push("The hard surface has little upper ring. Check the strike, damping and high-frequency filtering.")
+    }
+    if soft && !live && p.harshness > 0.46 {
+        flags.push("The soft surface has a sharp upper edge. Check for an intentional second contact.")
+    }
+}
+
+/// Restrict placement checks to aligned whole sheets. Don't attribute a
+/// mixture's spectrum or tail to one material when other layers can mask it.
+pub fn listening_physics(sheet: FoleySheet,p: ListeningPrint) -> Vec<str> {
+    if !listening_valid(p) || !spot_valid(sheet) {
+        return ["Invalid sheet or print. No contact comparison is available."]
+    }
+    if sheet.frames != p.frames {
+        return ["The print and sheet spans differ. Check contacts on an aligned whole render."]
+    }
+    if p.silent { return ["No audible signal for checking contacts or room decay."] }
+    let flags = Vec.new<str>()
+    let single = sheet.cues.len() == 1
+    for i in 0..sheet.cues.len() {
+        let c = sheet.cues[i]
+        if c.gain_db <= -72.0 || !listening_hit(c) || c.fade_in > 2400 { continue }
+        let first = spot_first(c) ?? continue
+        if first < sheet.start { continue }
+        let at = (first-sheet.start).to_u64()
+        if single && p.onset_frame+480 < at {
+            flags.push("Signal precedes the scheduled contact. Check preroll, edits and the source offset.")
+        } else if single && p.onset_frame > at+2400 {
+            flags.push("The signal rises over 50 ms after the contact. Check the attack and source alignment.")
+        } else if !single && !listening_spot(p,at) &&
+            (p.transients <= 64 || at <= p.attacks[63]) {
+            flags.push("Layer ${i+1} near ${short_number(at.to_f64()/48000.0)} s has no clear rise in the mix. Solo it to check masking, fades or mutes.")
+        }
+        if single { listening_material(mut flags,c,p) }
+        if flags.len() >= 4 { break }
+    }
+    move flags
+}

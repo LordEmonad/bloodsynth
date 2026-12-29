@@ -1,0 +1,154 @@
+namespace sound
+
+pub struct Field8 {
+    pub id:u64=0
+    pub frames:u64=0
+    pub tags:str=""
+    pub source:str=""
+}
+
+pub fn field8_bucket(key:str)->u64 {
+    let h=17u64
+    for i in 0..key.len() {h=(h*131+key.byte(i).to_u64())%2048}
+    h
+}
+
+/// Additional listening notes about the actual excerpt, keyed by recording
+/// ID. Do not infer gesture counts from a class label or from the full file.
+priv fn field8_listening(id:str)->str {
+    match id {
+        "236967"|"372530"|"413544"=>" double twice"
+        "381799"|"100030"|"16940"|"66518"=>" single isolated"
+        "406613"=>" single soft"
+        "45199"=>" background noise"
+        "173117"=>" double twice spaced"
+        "76590"|"261286"|"328729"|"386766"=>" triple thrice"
+        "89211"|"389254"=>" quadruple"
+        "674784"=>" heavy latch"
+        "119831"=>" bounce rattle metal"
+        "213979"|"213982"=>" bounce surface"
+        "402935"=>" bounce container"
+        "26344"|"147019"=>" spin start stop whine"
+        "36836"|"141530"=>" cranking"
+        "401554"|"401558"|"50898"=>" ignition idle complete"
+        "138099"=>" voice cranking"
+        "320520"=>" splatter heavy"
+        "344967"=>" owl hoot repeated"
+        "159727"=>" owl hoot dusk"
+        "39338"=>" call squeal"
+        "164475"|"164476"|"414671"=>" flutter takeoff"
+        "240476"|"240469"=>" flutter quick"
+        "46269"=>" isolated plop"
+        "524224"=>" plop"
+        "683776"=>" ringing container"
+        "3205"=>" gurgling"
+        "208651"=>" sustained"
+        "378334"=>" sustained rising"
+        "427694"=>" short"
+        "79866"=>" rattle"
+        "365007"=>" patter"
+        "137022"=>" soft drizzle"
+        _=>""
+    }
+}
+
+pub fn field8_meta(key:str)->Field8 {
+    if !key.starts_with("field.") || key.len()>90 {return Field8 {}}
+    let extra=key.starts_with("field.x.")
+    let lines=if extra {field10_group(field8_bucket(key))} else {field8_group(field8_bucket(key))}
+    for line in lines.split("|") {
+        if !line.starts_with(key) || line.len()<=key.len() || line.byte(key.len())!=58 {continue}
+        let cols=line.split(":")
+        if cols.len()!=5 {return Field8 {}}
+        let id=(std.num.parse_u64(cols[1]) ?? 0)+if extra {FIELD10_BASE} else {0u64}
+        if !included12(id) {return Field8 {}}
+        return Field8 {id,frames:std.num.parse_u64(cols[2]) ?? 0,
+            tags:"${cols[3]}${field8_listening(cols[4])}",source:"https://freesound.org/s/${cols[4]}/"}
+    }
+    Field8 {}
+}
+
+priv fn include12_row(line:str,offset:u64)->bool {
+    if field12_size()==12587 {return true}
+    let columns=line.split(":")
+    columns.len()==5 && included12(offset+(std.num.parse_u64(columns[1]) ?? return false))
+}
+
+pub fn field8_names()->Vec<str> {
+    let keys=Vec.new<str>()
+    if field12_size()==0 {return keys}
+    for i in 0..2048 {
+        for line in field8_group(i).split("|") {
+            if line.is_empty() || !include12_row(line,0) {continue}
+            keys.push(line.split(":")[0].clone())
+        }
+    }
+    for i in 0..2048 {
+        for line in field10_group(i).split("|") {
+            if !line.is_empty() && include12_row(line,FIELD10_BASE) {keys.push(line.split(":")[0].clone())}
+        }
+    }
+    keys
+}
+
+// Keep every original ordinal and calibration stable.
+priv const FIELD10_BASE:u64=5854
+
+priv fn field10_code(i:u64)->str {
+    if i<FIELD10_BASE {field8_data(i)} else {field10_data(i-FIELD10_BASE)}
+}
+
+pub fn field10_profile(id:u64)->Profile10 {
+    if !included12(id) {return Profile10 {}}
+    let old=id<=FIELD10_BASE
+    let i=if old {id-1} else {id-1-FIELD10_BASE}
+    let block=if old {profile10_old(i)} else {profile10_new(i)}
+    let row=block.split("|")
+    if i%32>=row.len() {return Profile10 {}}
+    profile10_read(row[i%32])
+}
+
+pub fn field10_attribution(key:str)->str {
+    let m=field8_meta(key)
+    if m.id==0 {return ""}
+    if m.id<=FIELD10_BASE {return "CC0 source ${m.source}"}
+    let i=m.id-1-FIELD10_BASE
+    let block=field10_credit(i/16).split("|")
+    if i%16>=block.len() {return ""}
+    let .Ok(raw)=try std.enc.base64_decode_vec(std.bytes.of_str(block[i%16]).view_of(),.Standard) else {return ""}
+    let name=std.text.from_utf8_slice(raw.view_of()) ?? return ""
+    // Four archived titles contain C1 control codes in place of letters.
+    // Preserve the exact code point visibly instead of guessing a spelling.
+    // Reject any other control via the exporter's general validation.
+    let line=name.replace("\n"," ").replace("\r"," ").replace("\0","")
+        .replace("\u{8e}","[U+008E]").replace("\u{96}","[U+0096]").replace("\u{97}","[U+0097]")
+    "$line · ${m.source}"
+}
+
+priv fn field8_render(c:Cue,start:u64)->Option<audio.Buffer> {
+    let meta=field8_meta(c.sound)
+    if meta.id==0 {return .None}
+    field8_synth(c,field10_code(meta.id-1),meta.frames,start)
+}
+
+pub fn field8_coefficients(key:str)->Option<str> {
+    let m=field8_meta(key)
+    if m.id==0 {return .None}
+    .Some(field10_code(m.id-1))
+}
+
+/// Exported instruments can carry their own coefficient literals. Apply the
+/// shared performance and distance controls without looking up the clip.
+pub fn field8_play(c:Cue,model:str,frames:u64)->Option<audio.Buffer> {
+    let check=c.clone()
+    check.sound="Click"
+    if !valid(check) || !c.body.is_empty() || !c.edge.is_empty() {return .None}
+    let wave=field8_synth(c,model,frames) ?? return .None
+    world_finish(mut wave.samples,c,MODEL_ID,0,0,0)
+    if c.fade_in>0 {fade(mut wave.samples,c.fade_in,false)}
+    if c.fade_out>0 {fade(mut wave.samples,c.fade_out,true)}
+    let gain=audio.db_to_lin(c.gain_db.to_f32())
+    for v in mut wave.samples {v*=gain}
+    if !wave.all_finite() {return .None}
+    .Some(move wave)
+}

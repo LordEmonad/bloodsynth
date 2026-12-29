@@ -1,0 +1,110 @@
+namespace studio
+
+// A long travelling subject has one closest approach, even when the
+// editor spans multiple overlapping windows. Anchor every layer on the
+// same arrival clock. The sound package accounts for propagation delay.
+priv fn physics11_window(mut c:SpotSound,p:Phrase10,origin:u64) {
+    let path=c.motion ?? return
+    if path.speed_mps<=0.0 || origin<p.first || c.at.ticks<0 || p.end<=p.first {return}
+    let span=p.end-p.first
+    let at=origin-p.first+c.at.ticks.to_u64()
+    let (near,_,_)=physics11_heading(p.words,span.to_f64())
+    let m=path
+    m.offset_m= -near*m.speed_mps/48000.0
+    c.motion=.Some(sound.motion_advance(m,c.distance_m,at) ?? return)
+    if at>0 {c.fade_in=std.num.min(c.fade_in,12000u64)}
+    if at+c.length<span {c.fade_out=std.num.min(c.fade_out,12000u64)}
+}
+
+priv fn physics11_heading(words:str,span:f64)->(f64,bool,bool) {
+    let closer=brief_has(words,"approaches|approaching|gets closer|comes closer|nearer|toward me|towards me|toward us|towards us|drawing near|rolls in|pulls in|comes toward")
+    let leaving=brief_has(words,"retreating|retreats|recedes|receding|moves away|walks away|flies away|drives away|pulls away|speeds away|into the distance|disappears")
+    let crossing=brief_has(words,"passing by|passes|passes overhead|passes me|passes us|past|flies by|flies over|overhead flight|flies overhead|left to right|right to left|flyby")
+    let passing=crossing || velocity11(words)>0.0 && !closer && !leaving
+    (if passing {span*0.5} else if closer {span} else {0.0},closer || passing,leaving || passing)
+}
+
+/// Keep the setting common unless a later clause specifies a new room.
+/// Velocity and instrument scale belong to the principal action of a phase.
+priv fn perspective10(mut a:Score9,words:str,room_strength:f64) {
+    let air:f64=if brief_has(words,"soft|gentle|softly|quiet|dull|dark|warm|faint") {-0.092} else if brief_has(words,"sharp|bright|tiny|crystal|crisp|thin") {0.073} else {0.0}
+    let mass:f64=if brief_has(words,"huge|massive|giant|colossal|enormous|titanic") {0.132}
+        else if brief_has(words,"heavy|large|deep|big|thick|old|slow|ancient|rusty") {0.071}
+        else if brief_has(words,"tiny|small|little|light|delicate|miniature|fast") {-0.049} else {0.0}
+    let remote=brief_has(words,"from across|from the other side|across the room|across the yard|across the lake") &&
+        !brief_has(words,"moving|runs|running|walks|walking|passes|past|flies|crosses|sprints|trots|drives")
+    let travel:f64=if remote {0.0} else if brief_has(words,"right to left|from right|from the right") {-0.87}
+        else if brief_has(words,"left to right|from left|from the left|passes|past|passing|across|by me") {0.87} else {0.0}
+    let far:f64=if remote {7.5} else if brief_has(words,"distant|far|distance|faraway|background") {5.0} else {1.0}
+    let muffled:f64=if brief_has(words,"muffled|outside the door|behind|underwater|submerged|through a wall|through the wall") {0.58} else {0.0}
+    let env=compose9_space(words)
+    if env>0 {a.space=env}
+    if brief_has(words,"open air|open field|outdoors|outside into the open") {a.space=0}
+    a.air=air
+    a.mass=mass
+    a.move_by=travel
+    a.far=far
+    a.muffled=muffled
+    a.depth=room_strength
+    a.decay=10560
+    a.absorb=0.0
+    a.hardness=if brief_has(words,"firm|hard|violent|angry|forceful|forcibly|harder|violent impact|slamming|slams|powerful|angrily|vicious|furious") {0.16}
+        else if brief_has(words,"feather|gentle|gently|careful|carefully|delicate|tiptoeing|faint|quietly|lightly|soft|softly|whisper") {-0.18} else {0.0}
+    a.cover=if brief_has(words,"underwater|submerged") {0.69}
+        else if brief_has(words,"drenched|soaked|waterlogged|slushy") {0.29} else {0.0}
+    place10(mut a,words)
+}
+
+priv fn perspective10_falloff(mut a:Score9,start:u64,words:str,family:str) {
+    if start>=a.sheet.cues.len() || family=="steps" {return}
+    let span=std.num.max(1u64,a.end-a.anchor).to_f64()
+    let (nearest,closer,leaving)=physics11_heading(words,span)
+    let speed=velocity11(words)
+    let passing=closer && leaving
+    let opening=brief_has(words,"door opens|door swings open|gate opens|window opens|door opening|window opening")
+    let closing=brief_has(words,"door closes|door swings shut|door shuts|window shuts|door closing|window closing")
+    let portal=(opening || closing) && !brief_has(words,"slams|creaks|hinge|latch") && (family!="machine" || brief_has(words,"car|motor|engine|train|fan|van|pump"))
+    let moving=closer || leaving || passing
+    if !moving && !portal {return}
+    let radial:f64=if !moving {0.0} else if speed>0.0 {std.num.min(speed,120.0)}
+        else if family=="machine" {if brief_has(words,"rolls in|pulls in|pulls away") {4.0} else {17.0}}
+        else if brief_has(words,"flaps|flies|flying|wings") {9.0} else {4.0}
+    let floor=a.far
+    let heading:f64=if a.move_by<0.0 {-0.91} else if passing || a.move_by>0.0 {0.91} else {0.0}
+    let recorded=false
+    for j in start..a.sheet.cues.len() {
+        let v=a.sheet.cues[j].clone()
+        if v.id.starts_with("bed-") || v.id.starts_with("echo-") {continue}
+        let at=v.at.ticks.to_u64().saturating_sub(a.anchor).to_f64()
+        if v.length>=12000 || portal {
+            let tags=sound.field8_meta(review10_parent(v.sound)).tags
+            let embedded=brief_has(" $tags ","pass|passing|passby|passes|flyby|doppler")
+            if embedded {recorded=true}
+            let start_m=(at-nearest)*radial/48000.0
+            let path=sound.Motion {speed_mps:radial,offset_m:start_m,doppler:!embedded}
+            if portal {
+                v.obstruction=if opening {0.71} else {0.04}
+                path.obstruction_end=.Some(if opening {0.04} else {0.71})
+            }
+            v.motion=.Some(path)
+            v.travel=heading
+            let shift=a.move_by*(v.at.ticks.to_f64()/a.sheet.frames.to_f64()*1.6-0.58)
+            v.pan=std.num.clamp(v.pan-shift,-0.88,0.88)
+            v.distance_m=floor
+        } else {
+            let offset=(at+0.5*v.length.to_f64()-nearest)*radial/48000.0
+            let path=std.f64.sqrt(offset*offset+floor*floor)
+            let rate=radial*offset/path
+            let shift=std.f64.ln(343.0/(343.0+rate))/1.38629436112
+            v.distance_m=std.num.clamp(path,1.0,200.0)
+            v.pitch=std.num.clamp(v.pitch+shift,0.16,0.86)
+            v.pan=std.num.clamp(heading*offset/path,-0.9,0.9)
+        }
+        if closer || passing {v.fade_in=std.num.max(v.fade_in,v.length/5)}
+        if leaving || passing {v.fade_out=std.num.max(v.fade_out,v.length/4)}
+        a.sheet.cues[j]=move v
+    }
+    if moving {a.notes.push("Moving subject · ${match8_value(radial)} m/s · nearest ${match8_value(floor)} m · trajectory centre +${nearest.to_u64()/48} ms")}
+    if portal {a.notes.push(if opening {"Opening · obstruction 0.71 → 0.04"} else {"Closing · obstruction 0.04 → 0.71"})}
+    if recorded {a.notes.push("Recorded pass · original pitch motion retained")}
+}

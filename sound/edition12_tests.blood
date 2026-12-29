@@ -1,0 +1,53 @@
+namespace sound
+
+test "Edition12 exposes exactly the certified recording subset and valid child cuts" {
+    let all=field8_names()
+    let ids=Set.new<u64>()
+    assert all.len()==field12_size() && field12_id().len()==64
+    assert !included12(0) && !included12(12588)
+    for key in all {
+        let r=field8_meta(key)
+        assert included12(r.id) && ids.insert(r.id)
+        assert field10_attribution(key).contains(r.source)
+    }
+    for n in 1..12588 {assert included12(n)==ids.contains(n)}
+    for key in cut9_names() {
+        let m=cut9_info(key)
+        assert model_valid(key) && !m.parent.is_empty() && ids.contains(field8_meta(m.parent).id)
+        assert cut9_for(m.parent).contains(key)
+    }
+    let old="field.r.footstep-walk-wood-barefoot-396055"
+    assert model_valid(old)==included12(1)
+    assert model_valid("cut.396055.2")==included12(1)
+    if !included12(1) {
+        assert field8_coefficients(old).is_none() && cut9_for(old).is_empty()
+        assert cut9_coefficients("cut.396055.2").is_none()
+    }
+}
+
+test "Edition12 preserves procedural sound when field data is absent" {
+    let keys=gesture_keys()
+    let c=Cue {sound:keys[0].clone(),length:4800}
+    let .Some(w)=render(c) else {assert false;return}
+    assert w.frames()==4800 && w.all_finite()
+    if field12_size()==0 {assert field8_names().is_empty() && cut9_names().is_empty()}
+}
+
+test "Edition12 recorded pan works on a whole clip and a cut and preserves legacy mono" {
+    let target=Vec.filled<f32>(4096,0.0)
+    target[1360]=0.7
+    target[1361]=0.7
+    let .Some(code)=field8_encode(target.view_of()) else {assert false;return}
+    let c=Cue {sound:"Click",length:2048,gain_db:0.0,pan:1.0}
+    let .Some(old)=field8_synth(c,code,2048) else {assert false;return}
+    assert old.samples[1361].abs()>0.01 && old.samples[1361]==old.samples[1360]
+    c.field_pan=.Some(true)
+    let .Some(right)=field8_synth(c,code,2048) else {assert false;return}
+    assert right.samples[1360]==0.0 && right.samples[1361]==old.samples[1361]
+    c.pan= -1.0
+    let .Some(left)=cut9_wave(c,code,2048,1.0,0,2048) else {assert false;return}
+    assert left.samples[1360]==old.samples[1360] && left.samples[1361]==0.0
+    c.pan=0.0
+    let .Some(mid)=field8_synth(c,code,2048) else {assert false;return}
+    assert old.samples==mid.samples
+}

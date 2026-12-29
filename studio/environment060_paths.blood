@@ -1,0 +1,195 @@
+/// Compact first-order image-source solve. A cue marks arrival, so the
+/// geometry contributes only *excess* time to reflected events. The two
+/// most useful paths are printed as editable, independently mutable layers.
+namespace studio
+
+@derive(Copy)
+priv struct AcousticRoute {
+    length: f64
+    lateral: f64
+    bend: f64
+}
+
+priv fn acoustic_length(x: f64,y: f64,z: f64) -> f64 {
+    std.f64.sqrt(x*x+y*y+z*z)
+}
+
+priv fn acoustic_route(r: AcousticScene,wall: u64) -> AcousticRoute {
+    let x = r.width*r.source_x
+    let h = r.height
+    let u = r.width*r.listener_x
+    let v = r.depth*r.listener_y
+    let link = r.adjacent > 0.0
+    let y = if link { r.depth+r.adjacent*r.source_y } else { r.depth*r.source_y }
+    let z = std.num.min(1.42,h*0.46)
+    // Receiver images in the left, right, front and rear boundaries.
+    if wall == 1 { u = -u }
+    if wall == 2 { u = 2.0*r.width-u }
+    if wall == 3 { v = -v }
+    if wall == 4 { y = 2.0*(r.depth+r.adjacent)-y }
+    let dz = if wall == 5 { 2.0*z } else if wall == 6 { 2.0*(h-z) } else { 0.0 }
+    let straight = acoustic_length(x-u,y-v,dz)
+    let sign = if wall == 1 || wall == 2 { -1.0f64 } else { 1.0 }
+    if !link {
+        return AcousticRoute { length:straight,lateral:sign*(x-u)/std.num.max(0.5,straight),bend:0.0 }
+    }
+    // Trace to a point within a centred aperture. Project the unobstructed
+    // path onto the open span, then sum the two segments through that point.
+    let part = (r.depth-v)/std.num.max(0.00001,y-v)
+    let left = r.width*(1.0-r.portal)*0.5
+    let edge = std.num.clamp(u+(x-u)*part,left,r.width-left)
+    let a = acoustic_length(edge-u,r.depth-v,dz*part)
+    let b = acoustic_length(x-edge,y-r.depth,dz*(1.0-part))
+    let bend = std.num.max(0.0,a+b-straight)
+    AcousticRoute { length:a+b,lateral:sign*(edge-u)/std.num.max(0.5,a),bend }
+}
+
+priv fn acoustic_decay(r: AcousticScene,absorption: f64) -> f64 {
+    // A first-order diffuse estimate, not a measured RT60. Include the
+    // coupled volume and the closed portion of the common partition.
+    let d = r.depth+r.portal*r.adjacent
+    let v = r.width*d*r.height
+    let area = 2.0*(r.width*d+r.width*r.height+r.height*d)
+    if r.adjacent > 0.0 { area += 2.0*r.width*r.height*(1.0-r.portal) }
+    std.num.clamp(0.161*v/(area*std.num.max(0.025,absorption)),0.04,4.6)
+}
+
+priv fn acoustic_stop(r: AcousticScene,a: AcousticRoute) -> f64 {
+    let closure = if r.adjacent > 0.0 { 0.68*(1.0-r.portal)+0.23*ear_unit(a.bend/0.6) } else { 0.0 }
+    ear_unit(1.0-(1.0-r.obstruction)*(1.0-closure))
+}
+
+pub fn environment_notes(r: AcousticScene) -> Vec<str> {
+    if !environment_valid(r) { return ["Invalid room geometry."] }
+    let a = acoustic_route(r,0)
+    let low = short_number(acoustic_decay(r,r.absorb_low))
+    let high = short_number(acoustic_decay(r,r.absorb_high))
+    let link = if r.adjacent > 0.0 { " Portal ${short_number(100.0*r.portal)}% open to a ${short_number(r.adjacent)} m room." } else { "" }
+    ["Room ${short_number(r.width)} × ${short_number(r.depth)} × ${short_number(r.height)} m. Geometry path ${short_number(a.length)} m.$link",
+        "Estimated low and high decay $low s and $high s. The cue stays at arrival. Early returns are editable when space permits."]
+}
+
+priv fn acoustic_direct(mut c: SpotSound,r: AcousticScene,a: AcousticRoute,late: f64) {
+    // A distance authored by the designer wins. The image paths keep
+    // their relative delays. Keep existing stronger per-layer shadows.
+    if c.distance_m <= 1.0 { c.distance_m = std.num.clamp(a.length,1.0,200.0) }
+    c.pan = std.num.clamp(c.pan+0.74*a.lateral*(1.0-c.pan.abs()),-1.0,1.0)
+    c.obstruction = std.num.max(c.obstruction,acoustic_stop(r,a))
+    if r.travel != 0.0 { c.travel = r.travel }
+    if sound.world_voice(c.sound) {
+        // Use the shared late field only. Stacking two sets of discrete
+        // room taps on top of the explicit images doubles the early echo.
+        c.environment = 0
+        c.room = ear_unit(0.23*c.room+0.77*late)
+    } else {
+        c.gain_db = std.num.max(-96.0,c.gain_db-7.0*c.obstruction-4.34*(1.0+0.19*(c.distance_m-1.0)).ln())
+        c.color = ear_unit(c.color*(1.0-0.48*c.obstruction))
+    }
+}
+
+// Pick an early return and a distinct second path. Avoid coincident
+// wall images or repeating a full-strength copy in a tiny room.
+priv fn acoustic_returns(mut draft: FoleySheet,r: AcousticScene,first: AcousticRoute) -> bool {
+    let dry = draft.cues[brief_first(draft)].clone()
+    if dry.sound == "Riser" || dry.gain_db <= -75.0 { return true }
+    let at = dry.at.samples() ?? return false
+    let last = 0u64
+    for k in 1..=2 {
+        if draft.cues.len() >= sound.MAX_CUES { break }
+        let distance = 1e9
+        let delay = 0u64
+        let side = 0.0
+        let turn = 0.0
+        for wall in 1..=6 {
+            let a = acoustic_route(r,wall)
+            let d = std.num.max(0.0,(a.length-first.length)*48000.0/343.0).round().to_u64()
+            if d < last+48 || at+d.to_i64() >= draft.start+draft.frames.to_i64()-128 { continue }
+            if a.length < distance {
+                distance = a.length
+                delay = d
+                side = a.lateral
+                turn = a.bend
+            }
+        }
+        if delay == 0 { break }
+        last = delay
+        let reflected = 1.0-(0.68*r.absorb_low+0.32*r.absorb_high)
+        let ratio = std.num.max(first.length,1.0)/std.num.max(distance,1.0)
+        let gain = 0.32*std.f64.sqrt(reflected)*ratio/(1.0+0.4*turn)
+        if gain < 0.007 { continue }
+        let item = dry.clone()
+        item.id = "acoustic-return-$k"
+        item.at = session.Time { ticks:at+delay.to_i64(),scale:48000 }
+        item.pan = std.num.clamp(0.84*side,-0.88,0.88)
+        item.gain_db = std.num.max(-96.0,dry.gain_db + 8.685889638*gain.ln())
+        item.room = 0.0
+        item.environment = 0
+        item.travel *= 0.4
+        // Relative HF absorption determines the reflected brightness.
+        let difference = r.absorb_high-r.absorb_low
+        item.obstruction = ear_unit(item.obstruction + 0.43*difference + 0.19*r.absorb_high)
+        if !sound.world_voice(item.sound) { item.color = ear_unit(item.color-0.36*difference) }
+        draft.cues.push(move item)
+    }
+    true
+}
+
+priv fn environment_apply(mut sheet: FoleySheet,room: Option<AcousticScene>,source: Option<AcousticFingerprint>) -> bool {
+    if room.is_none() && source.is_none() { return true }
+    if !spot_valid(sheet) { return false }
+    let draft = sheet.clone()
+    if source is .Some(p) {
+        if !capture_valid(p) { return false }
+        capture_shape(mut draft,p)
+    }
+    if room is .Some(r) {
+        if !environment_valid(r) { return false }
+        let a = acoustic_route(r,0)
+        let decay = 0.58*acoustic_decay(r,r.absorb_low)+0.42*acoustic_decay(r,r.absorb_high)
+        let late = std.f64.sqrt(std.num.max(0.0,decay-0.12)/4.48)
+        for c in mut draft.cues {
+            if c.id.starts_with("acoustic-return-") { return false }
+            acoustic_direct(mut c,r,a,late)
+        }
+        if !acoustic_returns(mut draft,r,a) { return false }
+    }
+    if !spot_valid(draft) { return false }
+    sheet = move draft
+    true
+}
+
+// Only generated, unlocked Explore candidates use this path. Reflections
+// retain their material and excitation when search changes the source.
+// A later manual edit remains independent, as a regular layer.
+priv fn environment_follow(mut sheet: FoleySheet,origin: Option<FoleySheet> = .None) {
+    if sheet.cues.is_empty() { return }
+    let c = sheet.cues[brief_first(sheet)].clone()
+    for image in mut sheet.cues {
+        if image.id != "acoustic-return-1" && image.id != "acoustic-return-2" { continue }
+        if image.sound != c.sound || image.seed != c.seed || image.length != c.length { continue }
+        image.force = c.force
+        image.pitch = c.pitch
+        image.roughness = c.roughness
+        image.wetness = c.wetness
+        image.evolution = c.evolution
+        image.scale = c.scale
+        image.travel = c.travel*0.4
+        if sound.world_voice(c.sound) { image.color = c.color }
+        image.room = 0.0
+        image.gain_db = std.num.min(image.gain_db,std.num.max(-96.0,c.gain_db-7.0))
+        // Auto-trim can hit its gain ceiling on the dry contact well
+        // before the reflections. Keep the physical direct-to-early ratio
+        // and the wall direction from the untrimmed space in that case.
+        if origin is .Some(initial) {
+            if initial.cues.is_empty() { continue }
+            let dry = initial.cues[brief_first(initial)]
+            for path in initial.cues {
+                if path.id != image.id || path.seed != image.seed { continue }
+                image.gain_db = std.num.clamp(c.gain_db+(path.gain_db-dry.gain_db),-96.0,6.0)
+                image.obstruction = ear_unit(c.obstruction+path.obstruction-dry.obstruction)
+                image.pan = path.pan
+                break
+            }
+        }
+    }
+}

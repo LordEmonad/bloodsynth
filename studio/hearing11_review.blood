@@ -1,0 +1,230 @@
+/// Inspect the assembled print rather than averaging short-window losses.
+/// Repairs apply to a new score only. No lock, clock, media or manual strip
+/// is changed. A trial is accepted only after local and global measurements.
+namespace studio
+
+priv fn hearing11_sort(mut findings:Vec<SceneFinding>) {
+    findings.sort_by { a,b =>
+        if a.repaired!=b.repaired {if a.repaired {.Greater} else {.Less}}
+        else if a.priority!=b.priority {if a.priority>b.priority {.Less} else {.Greater}}
+        else if a.at<b.at {.Less} else if a.at>b.at {.Greater} else {.Equal}
+    }
+}
+
+// In a free-paced sequence, a short sound can leave most of its allotted
+// passage empty. Report the quiet tail without moving the next entrance.
+// A marked beat, explicit wait or a request for space is authoritative.
+priv fn hearing11_pacing(e:SceneEvent,next:SceneEvent,pcm:[f32])->Option<SceneFinding> {
+    if e.explicit || next.explicit || e.family=="rest" || next.family=="rest" ||
+        e.end>next.first || e.end>pcm.len/2 || e.end<=e.first+153600 ||
+        !next.anchor.is_empty() || hearing11_background(e) {return .None}
+    if brief_has(" ${e.words} ${next.words} ","pause|quiet|wait|silence|silent|gap|hold|stillness|after|seconds|later|stops") {return .None}
+    let t=e.end
+    while t>e.first && pcm[2*t-2].abs()<0.00031622776 && pcm[2*t-1].abs()<0.00031622776 {t-=1}
+    let gap=e.end-t
+    if t<=e.first || gap<153600 || gap*2<e.end-e.first {return .None}
+    let evidence="${gap/48} ms below −70 dBFS before ${next.actor}"
+    .Some(hearing11_finding(e,t,42,"Long pause after ${e.actor}","Check the pacing.",evidence,"","pause"))
+}
+
+priv fn hearing11_scan(scene:Vec<SceneEvent>,sheet:FoleySheet,pcm:[f32],mut notes:Vec<str>)->Vec<SceneFinding> {
+    let issues=Vec.new<SceneFinding>()
+    if sheet.frames>STORY10_LIMIT || pcm.len!=2*sheet.frames {return issues}
+    for i in 0..scene.len() {
+        let e=scene[i]
+        let detail=hearing11_audit(e,sheet,pcm,mut issues)
+        notes.push("${e.first/48} ms · ${e.actor} · $detail")
+        if i+1<scene.len() {
+            if hearing11_pacing(e,scene[i+1],pcm) is .Some(warning) {issues.push(move warning)}
+        }
+        if e.actor.is_empty() || e.family=="rest" || e.cues.is_empty() {continue}
+        let a=hearing11_index(sheet,e.cues[0]) ?? continue
+        if !e.source.is_empty() && sheet.cues[a].sound!=e.source {
+            issues.push(hearing11_finding(e,e.first,95,"Check ${e.actor} identity","Compare source choices.","Planned ${e.source}, found ${sheet.cues[a].sound}",e.cues[0],"identity"))
+        }
+        for j in 0..i {
+            let previous=scene[i-1-j]
+            if previous.actor!=e.actor || previous.cues.is_empty() || previous.family!=e.family {continue}
+            if !e.room.is_empty() && previous.room==e.room {
+                let b=hearing11_index(sheet,previous.cues[0]) ?? break
+                // Opening a doorway changes the return without moving the
+                // speaker or listener. Compare like lines of sight.
+                let shield=(sheet.cues[a].obstruction-sheet.cues[b].obstruction).abs()
+                if shield<0.14 && sheet.cues[a].environment!=sheet.cues[b].environment {
+                    issues.push(hearing11_finding(e,e.first,62,"Check ${e.actor} room","Compare returns.","Different environments in ${e.room}",e.cues[0],"room"))
+                }
+            }
+            break
+        }
+    }
+    for i in 0..sheet.cues.len() {
+        let c=sheet.cues[i]
+        if !hearing11_lead(i,c.id,false) {continue}
+        let owners=0u64
+        for e in scene {if e.cues.contains(c.id) {owners+=1}}
+        if owners==0 {
+            issues.push(SceneFinding {at:std.num.max(0i64,judge9_origin(c,sheet)).to_u64(),priority:89,kind:"extra",
+                issue:"Unplanned foreground",cue:c.id.clone(),advice:"Solo this action.",evidence:"${c.id} has no event"})
+        }
+    }
+    // Same threshold as the delivery meter. Store the actual location
+    // so the editor can distinguish an intentional accent from a seam.
+    let floor=0.0025
+    let notified=0u64
+    let clip=0u64
+    for i in 0..sheet.frames {
+        if i>=clip && (pcm[i*2].abs()>=1.0 || pcm[i*2+1].abs()>=1.0) {
+            let id=for e in scene {
+                if i>=e.first && i<e.end && e.focus!="background" {break e.id.clone()}
+            } else {""}
+            issues.push(SceneFinding {event:id,at:i,priority:100,kind:"clip",issue:"Clipped sample",
+                advice:"Lower the peak.",evidence:"Reached full scale at frame $i"})
+            clip=i+24000
+            notified=i+24000
+        }
+        if i==0 {continue}
+        let d=std.num.max((pcm[i*2].to_f64()-pcm[i*2-2].to_f64()).abs(),(pcm[i*2+1].to_f64()-pcm[i*2-1].to_f64()).abs())
+        if d>0.42 && d*d>196.0*floor && i>=notified {
+            let event=for e in scene {
+                if i>=e.first && i<e.end && e.focus!="background" {break e.id.clone()}
+            } else {""}
+            issues.push(SceneFinding {event,at:i,priority:72,kind:"edge",issue:"Abrupt edge",advice:"Check for a cut or a sharp attack.",
+                evidence:"Stereo step ${short_number(d)} at frame $i"})
+            notified=i+24000
+        }
+        floor=0.985*floor+0.015*d*d
+    }
+    hearing11_sort(mut issues)
+    move issues
+}
+
+// Rebuild exactly the affected region in sheet order. A subtract-and-add
+// edit would accumulate rounding changes compared with reopening the file.
+priv fn hearing11_region(sheet:FoleySheet,start:u64,end:u64)->Option<Vec<f32>> {
+    if end<=start || end>sheet.frames || end-start>STORY10_WINDOW {return .None}
+    let out=Vec.filled<f32>((end-start)*2,0.0)
+    for c in sheet.cues {
+        let time=judge9_origin(c,sheet)
+        if time>=end.to_i64() || time+c.length.to_i64()<=start.to_i64() {continue}
+        if c.length>STORY10_WINDOW || !c.body.is_empty() || !c.edge.is_empty() {return .None}
+        let wave=sound.layer(spot_cue(c),[]) ?? return .None
+        if !timeline_sum(mut out,sheet.start+start.to_i64(),c,wave.samples.view_of()) {return .None}
+    }
+    .Some(move out)
+}
+
+priv fn hearing11_gate(a:EarReport,b:EarReport,limit:f64)->str {
+    if b.true_peak>limit || b.clipped>0 {return "Peak margin"}
+    if b.clicks>a.clicks {return "New edge"}
+    let issue=judge9_hygiene(a,b)
+    if !issue.is_empty() {return issue}
+    if (b.lufs-a.lufs).abs()>0.35 {return "Whole mix level changed"}
+    ""
+}
+
+
+// Findings stay sorted by severity for the desk. A second queue reserves
+// one trial for the ending when many equal-priority issues crowd the head.
+priv fn hearing11_queue(issues:Vec<SceneFinding>,frames:u64,budget:u64)->Vec<u64> {
+    let work=Vec.new<u64>()
+    if budget==0 {return work}
+    for i in 0..issues.len() {
+        if issues[i].kind=="masking" && !issues[i].cue.is_empty() {work.push(i)}
+    }
+    if budget>=2 && work.len()>budget {
+        for j in 0..work.len() {
+            if issues[work[j]].at<frames*2/3 {continue}
+            if j>=budget {
+                let early=work[budget-1]
+                let late=work[j]
+                work[budget-1]=late
+                work[j]=early
+            }
+            break
+        }
+    }
+    move work
+}
+
+priv fn hearing11_review(mut info:DirectionReport,mut sheet:FoleySheet,mut samples:Vec<f32>,passes:u64) {
+    if info.scene.is_empty() || sheet.frames>STORY10_LIMIT || samples.len()!=2*sheet.frames {return}
+    let family=""
+    for e in info.scene {
+        if e.family=="rest" {continue}
+        if family.is_empty() {family=e.family.clone()}
+        else if family!=e.family {family="general";break}
+    }
+    let old_family=info.family.clone()
+    if !family.is_empty() {info.family=family.clone()}
+    let notes=Vec.new<str>()
+    let issues=hearing11_scan(info.scene,sheet,samples.view_of(),mut notes)
+    let budget=if info.action=="create" && info.design=="compose" && info.locks.is_empty() && info.processing.is_empty() {
+        std.num.min(6u64,std.num.min(96u64,passes).saturating_sub(info.attempts))
+    } else {0u64}
+    let attempts=0u64
+    let kept=Vec.new<SceneFinding>()
+    let work=hearing11_queue(issues,sheet.frames,budget)
+    let solved=Vec.new<u64>()
+    for round in 0..2 {
+        for item in work {
+            if attempts>=budget {break}
+            if solved.contains(item) {continue}
+            let finding=issues[item]
+            let i=hearing11_index(sheet,finding.cue) ?? continue
+            let index=i
+            let step=std.num.min(4.0,6.0-sheet.cues[i].gain_db)
+            if round==0 {
+                if step<1.0 {continue}
+            } else {
+                let event=for j in 0..info.scene.len() {
+                    if info.scene[j].id==finding.event {break j}
+                } else {info.scene.len()}
+                if event==info.scene.len() {continue}
+                index=hearing11_competitor(sheet,info.scene[event],finding.at) ?? continue
+                step= -4.0
+            }
+            let (trial,report)=hearing11_trial(sheet,mut samples,i,index,step,info.after,info.goal.ceiling) ?? continue
+            if trial.accepted {
+                sheet.cues[index].gain_db+=step
+                info.accepted+=1
+                info.after=report.clone()
+                let done=finding.clone()
+                done.repaired=true
+                done.issue="Clearer ${finding.cue}"
+                done.advice="Compare before and after."
+                done.evidence.push(" · ${trial.action}")
+                kept.push(move done)
+                solved.push(item)
+            }
+            info.trials.push(trial.clone())
+            info.attempts+=1
+            attempts+=1
+        }
+    }
+    if !kept.is_empty() {
+        notes.clear()
+        issues=hearing11_scan(info.scene,sheet,samples.view_of(),mut notes)
+        for fix in kept {issues.push(fix.clone())}
+        info.flags=pilot_flags(info.after)
+    }
+    if !kept.is_empty() || old_family!=info.family {
+        let distance=info.match_after
+        director_judge(mut info,samples.view_of(),.Some(sheet.clone()),.None)
+        info.match_after=distance
+    }
+    if attempts>0 {
+        info.feedback="${info.accepted} of ${info.attempts} edits kept · ${kept.len()} of $attempts scene repairs"
+        info.performance=info.feedback.clone()
+    }
+    if council_review(samples.view_of(),.Some(sheet.clone()),info.family,info.intent,"scene") is .Some(panel) {
+        info.dissent=panel.rejected
+        for line in panel.notes {info.judgment.push(line.clone())}
+        info.council=.Some(move panel)
+    }
+    info.judgment.push("Scene review · ${info.scene.len()} events · ${issues.len()-kept.len()} checks open · ${kept.len()} repaired")
+    for finding in issues {
+        info.judgment.push("${finding.at/48} ms · ${finding.issue} · ${finding.evidence}")
+    }
+    for line in notes {info.phases.push(line.clone())}
+    info.findings=move issues
+}

@@ -1,0 +1,45 @@
+namespace sound
+
+test "Profile10 counts separated transients across opposite polarities, ignoring overall gain" {
+    let pcm=Vec.filled<f32>(48000,0.0)
+    assert profile10_measure(pcm.view_of()).width==0
+    for frame in 0..24000 {
+        if frame>=4800 && frame<5520 || frame>=19200 && frame<19920 {
+            pcm[2*frame]=0.25
+            pcm[2*frame+1]= -0.25
+        }
+    }
+    let p=profile10_measure(pcm.view_of())
+    assert p.pulses==2 && p.start==4800 && p.width==15120
+    assert p.density>0.0 && p.density<0.12 && p.bass>p.air
+    for x in mut pcm {x*=0.125}
+    assert profile10_string(p)==profile10_string(profile10_measure(pcm.view_of()))
+    let decoded=profile10_read(profile10_string(p))
+    assert decoded.pulses==p.pulses && (decoded.center-p.center).abs()<0.0011
+}
+
+test "Profile10 checks original source geometry, ownership and extension boundaries" {
+    let by=0u64
+    let free=0u64
+    let keys=field8_names()
+    let seen=Set.new<u64>()
+    for k in keys {
+        let m=field8_meta(k)
+        assert seen.insert(m.id)
+        let p=field10_profile(m.id)
+        assert p.width>0 && p.start+p.width<=m.frames+239 && p.rise<p.width
+        assert p.density>0.0 && p.density<=1.0 && p.center<=1.0
+        if m.id<=FIELD10_BASE {assert !k.starts_with("field.x.");continue}
+        let credit=field10_attribution(k)
+        assert k.starts_with("field.x.") && credit.contains(m.source)
+        if m.tags.contains(" by3") {
+            assert credit.contains("https://creativecommons.org/licenses/by/3.0/")
+            by+=1
+        } else {
+            assert m.tags.contains(" cc0") && credit.contains("CC0")
+            free+=1
+        }
+    }
+    assert by>0 && free>0 && by+free+FIELD10_BASE==keys.len()
+    assert field10_profile(keys.len()+1).width==0
+}

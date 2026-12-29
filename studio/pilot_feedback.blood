@@ -1,0 +1,109 @@
+/// The user sets a total request budget. A reviewed branch is replayed
+/// from the original bytes. Failed revisions cannot invalidate its parent.
+namespace studio
+
+priv fn pilot_better(a: PilotChoice,b: PilotChoice,r: PilotRequest,base: EarReport) -> bool {
+    if b.listen != a.listen || b.after.peak <= -119.9 || b.after.clipped > a.after.clipped ||
+        b.after.clicks > a.after.clicks || b.flags.len() > a.flags.len() ||
+        b.after.true_peak > std.num.max(-1.0,a.after.true_peak+0.01) { return false }
+    if b.after.correlation < std.num.min(-0.1,a.after.correlation)-0.00001 || b.after.dc > std.num.max(0.005,a.after.dc)+0.00001 { return false }
+    if b.after.clipped < a.after.clipped || b.flags.len() < a.flags.len() || b.after.clicks < a.after.clicks { return true }
+    let g = pilot_goal(brief_words(r.brief),base)
+    if g.at_most != 0 || g.at_least != 0 { return ear_better(a.after,b.after,g) }
+    false
+}
+
+priv fn pilot_recheck(doc: LoadedStudio,r: PilotRequest,c: PilotChoice,ticket: u64,prior: str) -> str {
+    let q = r.clone()
+    q.focus = c.listen.clone()
+    q.share_history = false
+    q.pending = 1
+    let text = pilot_prompt(doc,q,c.after,ticket,c.isolated)
+    text.push("\nReview this exact rendered draft against the request. Its controls already include the proposed steps. Respond with a short critique and only incremental edits on ${c.listen}. Never rebuild the scene or replace the input. To approve unchanged return steps:[] with the same listen. No alternatives.")
+    text.push("\nRender checks ${std.json.encode(c.flags)}. Tool measurements ${std.json.encode(c.observations)}.")
+    if pilot_mask_intent(r) {
+        text.push("\nThe bed already has the winning frequency cuts. Review the before/after overlap, level change and remaining masking risk, then use empty steps. Do not stack cuts. This is a measured estimate of separation, never proof of audibility.")
+    }
+    if c.isolated.is_some() {
+        text.push("\nThe listener compares loudness-matched previews. A small fader move may sound identical if the bed dominates. Consider brightness and the relative level of a shorter cue in the overlap. Negative other_db_above_layer means the shorter cue was quieter even in its strongest window. This can suggest masking but does not prove inaudibility.")
+    }
+    text.push("\nAlready used ${c.steps.len()} steps. Retain exact times, locked desks, materials and purposeful dynamics. Fix actual defects. Distinguish a deliberate impact from a click.")
+    if !prior.is_empty() { text.push("\nLast rejected revision ${std.json.encode(prior)}") }
+    text
+}
+
+priv fn pilot_extend(c: PilotChoice, plan: PilotPlan) -> Option<PilotOption> {
+    if !plan.alternatives.is_empty() || plan.listen != c.listen || plan.note.len() > PROJECT_NOTE_MAX ||
+        plan.note.contains("\0") || !pilot_steps_ok(plan.steps) { return .None }
+    let steps = Vec.new<PilotStep>()
+    let output = Vec.new<PilotStep>()
+    for step in c.steps {
+        if step.op.starts_with("deliver.") { output.push(step.clone()) }
+        else { steps.push(step.clone()) }
+    }
+    for s in plan.steps {
+        if s.op == "cue.new" || s.op == "cue.start_print" || s.op == "director.scene" || s.op.starts_with("deliver.") ||
+            s.op.starts_with("library.") || pilot_replaces_source(s.op) { return .None }
+        steps.push(s.clone())
+    }
+    for s in output { steps.push(s.clone()) }
+    if !pilot_steps_ok(steps) { return .None }
+    .Some(PilotOption { note:plan.note.clone(),listen:c.listen.clone(),steps:move steps })
+}
+
+priv fn pilot_iterate(raw: [u8],dir: str,r: PilotRequest,mut report: PilotReport)
+    needs { Kit,std.sys.Fs,std.sys.Env,std.sys.Process }
+{
+    if r.reviews < 2 || !director_provider(r.provider) || r.variants || r.provider == "audio" || !r.recipe.is_empty() { return }
+    if brief_has(brief_words(r.brief),"read only|no edits|no changes|do not edit|do not change|dont change|listen only|measure only|critique only") { return }
+    let route = account_resolve(r.provider,r.model)
+    if !route.issue.is_empty() { report.rejected.push(route.issue.clone()); return }
+    let prior = ""
+    for pass in 2..=r.reviews {
+        let retry = report.choices.is_empty()
+        let index = report.recommended
+        let ticket = 100000u64 + Kit.draw_seed().to_u64()%900000
+        let prompt = ""
+        if retry {
+            let .Some(doc) = project_decode(raw,"") else { return }
+            prompt = pilot_prompt(doc,r,report.before,ticket,report.isolated)
+            prompt.push("\nThe draft failed validation. Send a corrected complete plan. Error ${std.json.encode(report.rejected[report.rejected.len()-1])}")
+        } else {
+            let parent = report.choices[index]
+            if !pilot_edits(parent.steps) { return }
+            let .Some(doc) = project_read("$dir/${index+1}/Project.bloodstudio","") else {
+                report.rejected.push("Cannot read the draft for review.")
+                return
+            }
+            prompt = pilot_recheck(doc,r,parent,ticket,prior)
+        }
+        let (ok,reply) = account_run(route.model,prompt)
+        if !ok { report.rejected.push("Review $pass unavailable. ${reply}"); return }
+        let .Some(plan) = pilot_plan(reply,ticket) else {
+            prior = "Review $pass had the wrong ticket or format."
+            report.rejected.push(prior.clone())
+            continue
+        }
+        let choice = PilotOption { listen:plan.listen.clone(),note:plan.note.clone(),steps:plan.steps.clone() }
+        if !retry {
+            let .Some(candidate) = pilot_extend(report.choices[index],plan) else {
+                prior = "Review $pass needs incremental steps on the same signal."
+                report.rejected.push(prior.clone())
+                continue
+            }
+            if plan.steps.is_empty() {
+                report.reviews.push("Review $pass kept proposal ${index+1}. ${plan.note}")
+                return
+            }
+            choice = move candidate
+        }
+        prior = pilot_try(raw,dir,r,choice,mut report)
+        if !prior.is_empty() {
+            report.rejected.push(prior.clone())
+            continue
+        }
+        let last = report.choices.len()-1
+        if retry || pilot_better(report.choices[index],report.choices[last],r,report.before) { report.recommended = last }
+        report.reviews.push("Review $pass created proposal ${last+1}. Selected ${report.recommended+1} by measured checks. ${plan.note}")
+    }
+}

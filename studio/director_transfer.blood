@@ -1,0 +1,68 @@
+/// Private helper handoff. Partial transfers and the provisional opening
+/// never enter the take list or saved projects. One pair of pages per poll.
+namespace studio
+
+priv const ROOM_OPENING:u64=288000
+priv const ROOM_HANDOFF:u64=384000
+
+priv fn job_opening(r:Direction,dir:str) needs {std.sys.Fs} {
+    if !r.locks.is_empty() || r.model || !r.provider.is_empty() || r.reference.is_some() ||
+        r.mode!="auto" && r.mode!="create" || r.brief.len()>3000 || r.seed>1000000000 || r.passes>96 {return}
+    let words=brief_words(r.brief)
+    if story10_time(words).frames<1440000 && r.brief.len()<220 {return}
+    if brief_has(words,"revise|continue|move the|change|edit|shift|lower|raise|quieter|louder|selected|keep the|previous|without changing") {return}
+    let plan=scene11_read(r.brief)
+    if !plan.issue.is_empty() || plan.events.is_empty() {return}
+    scene11_prepare(mut plan,r.family,false)
+    if !plan.issue.is_empty() || plan.frames<1440000 {return}
+    let t=story10_render(plan.events,r.seed,r.passes,"",1.0,1.0,plan.cc0,false,ROOM_OPENING) ?? return
+    let _=dir_audio(dir,"Opening.wav",t.samples)
+}
+
+priv fn job_send_track(dir:str,name:str,pcm:Vec<f32>)->bool needs {std.sys.Fs} {
+    let at=0u64
+    while at<pcm.len()/2 {
+        let end=std.num.min(pcm.len()/2,at+ROOM_HANDOFF)
+        let bytes=resonance.stereo_wave(pcm.view_of()[2*at..2*end],48000) ?? return false
+        if !shot_save_file("$dir/$name-$at.wav",bytes.view_of()) {return false}
+        at=end
+    }
+    true
+}
+
+priv fn job_send(dir:str,t:Directed)->bool needs {std.sys.Fs} {
+    if t.samples.len()<=2880000 && t.original.len()<=2880000 {return director_write(dir,t,true)}
+    if !job_send_track(dir,"B",t.samples) || !job_send_track(dir,"A",t.original) {return false}
+    if !dir_write(dir,"Cues.json",std.json.encode(t.sheet)) {return false}
+    dir_write(dir,"Pages.json",std.json.encode(t.info))
+}
+
+priv fn job_pages(dir:str)->Option<Directed> needs {std.sys.Fs} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow("$dir/Pages.json",8388608) ?? return .None
+    let info=std.json.decode<DirectionReport>(bytes.to_str() ?? return .None) ?? return .None
+    let sheet=director_snapshot("$dir/Cues.json") ?? return .None
+    let n=if info.action=="critique" {0u64} else {info.after.frames}
+    if n>STORY10_LIMIT || n>0 && n!=sheet.frames || info.original.frames>STORY10_LIMIT {return .None}
+    let samples=Vec.with_capacity<f32>(2*n)
+    let original=Vec.with_capacity<f32>(2*info.original.frames)
+    .Some(Directed {sheet:move sheet,info:move info,original:move original,samples:move samples})
+}
+
+priv fn job_append(mut pcm:Vec<f32>,dir:str,label:str,total:u64)->bool needs {std.sys.Fs} {
+    let at=pcm.len()/2
+    if at>=total {return at==total}
+    let n=std.num.min(ROOM_HANDOFF,total-at)
+    let page=job_audio("$dir/$label-$at.wav",n) ?? return false
+    for v in page {pcm.push(v)}
+    true
+}
+
+priv fn job_advance(mut j:DirectionJob)->bool needs {std.sys.Fs} {
+    let .Some(t)=std.mem.replace(mut j.transfer,Option<Directed>.None) else {return false}
+    let n=if t.info.action=="critique" {0u64} else {t.info.after.frames}
+    let a=t.info.original.frames
+    if !job_append(mut t.samples,j.dir,"B",n) || !job_append(mut t.original,j.dir,"A",a) {return false}
+    let complete=t.samples.len()==2*n && t.original.len()==2*a
+    j.transfer=.Some(move t)
+    complete
+}

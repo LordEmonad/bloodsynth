@@ -1,0 +1,180 @@
+namespace studio
+
+@derive(Copy)
+priv struct DesignPanel {
+    open: bool = false
+    family: u64 = 0
+    intent: u64 = 0
+    custom: bool = false
+    depth: u64 = 0
+}
+
+priv fn design_open(mut d: DirectorRoom) {
+    let family = design_family(d.prompt)
+    let intent = design_intent(d.prompt)
+    let p = DesignPanel { open:true,family:d.explore.family,intent:d.explore.intent,depth:d.explore.depth }
+    d.explore_notice = ""
+    for i in 0..5 { if DESIGN_FAMILIES[i] == family { p.family = i; p.custom = true } }
+    for i in 0..6 { if DESIGN_INTENTS[i] == intent { p.intent = i } }
+    if d.preference is .Some(m) {
+        for i in 0..5 { if DESIGN_FAMILIES[i] == m.family { p.family = i } }
+        for i in 0..6 { if DESIGN_INTENTS[i] == m.intent { p.intent = i } }
+        p.custom = m.family == family
+    }
+    d.explore = p
+    d.held = 0
+    d.hover = 0
+}
+
+priv fn design_prompt(d: DirectorRoom) -> str {
+    if d.explore.custom && !d.prompt.trim().is_empty() { return d.prompt.trim() }
+    let examples = ["A glass pane shattering on concrete in 3 seconds. Hit at 0.8 seconds.",
+        "Boots walking across wooden boards in 4 seconds.",
+        "A heavy steel airlock closing in 4 seconds. Hit at 1.25 seconds.",
+        "Driving rain and wind through a window in 5 seconds.",
+        "A massive creature roaring inside a cavern for 4 seconds. Hit at 0.9 seconds."]
+    examples[d.explore.family].clone()
+}
+
+priv fn design_status(d: DirectorRoom) -> str {
+    let p = d.explore
+    "Explore locally. ${DESIGN_FAMILIES[p.family]}. ${DESIGN_INTENTS[p.intent]}. ${design_prompt(d)} D cycles ${design_budget(d)} sketches. S loads a room. F fits a recording. M loads memory. ${d.explore_notice} Left and right select family. Up and down change style. Return creates three takes. Escape closes. B opens a blind pack."
+}
+
+priv fn design_card(l: Layout) -> Rect { row((l.w-816.0)*0.5,(l.h-516.0)*0.5,816.0,516.0) }
+
+priv fn design_box(l: Layout,id: u64) -> Rect {
+    let b = design_card(l)
+    if id >= 6 && id <= 9 { return row(b.x+28.0+(id-6).to_f64()*192.0,b.y+94.0,184.0,29.0) }
+    if id >= 10 && id < 15 { return row(b.x+28.0+(id-10).to_f64()*154.0,b.y+325.0,144.0,75.0) }
+    if id >= 20 && id < 26 { return row(b.x+28.0+(id-20).to_f64()*128.0,b.y+245.0,120.0,34.0) }
+    match id {
+        1 => row(b.x+705.0,b.y+451.0,83.0,33.0)
+        2 => row(b.x+592.0,b.y+25.0,196.0,43.0)
+        3 => row(b.x+28.0,b.y+32.0,155.0,31.0)
+        4 => row(b.x+649.0,b.y+150.0,123.0,33.0)
+        _ => row(0.0,0.0,0.0,0.0)
+    }
+}
+
+// Tiny stylized envelopes distinguish the five families without relying on color.
+priv fn design_shape(c: Id,b: Rect,i: u64,ink: u64) needs { Kit } {
+    for k in 0..35 {
+        let x = k.to_f64()/34.0
+        let phase = x*18.0
+        let u = if i == 0 { 0.86*(1.0-x)*(1.0-x)+0.14*std.f64.sin(phase).abs() }
+            else if i == 1 { 0.95/(1.0+(k%9).to_f64()) }
+            else if i == 2 { if k < 16 { 0.13+x*0.47 } else { 1.0/(1.0+0.22*(k-16).to_f64()) } }
+            else if i == 3 { 0.34+0.31*std.f64.sin(x*4.6)+0.21*std.f64.sin(phase) }
+            else { (0.5+0.46*std.f64.sin(phase*2.8).abs())*std.f64.sin(x*3.1) }
+        let h = std.num.max(1.0,u.abs()*24.0)
+        box(c,row(b.x+20.0+k.to_f64()*3.0,b.y+48.0-h*0.5,1.8,h),ink)
+    }
+}
+
+priv fn design_paint(c: Id,l: Layout,d: DirectorRoom) needs { Kit } {
+    let b = design_card(l)
+    let x = b.x
+    let y = b.y
+    dye(c,0x030305,0.80)
+    Kit.rect(c,row(0.0,0.0,l.w,l.h))
+    tile(c,b,18.0,0x151519)
+    outline(c,inset(b,0.5),17.5,0x414147,1.0)
+    room_mark(c,x+43.0,y+469.0)
+    editorial("Explore",x+72.0,y+469.0,32.0)
+    mono("LOCAL    /    ${design_budget(d)} SKETCHES    /    THREE PICKS",x+217.0,y+468.0,11.0,MINT,0)
+    mono("01    SOUND FAMILY",x+28.0,y+420.0,10.5,SUB,0)
+    mono("02    CREATIVE DIRECTION",x+28.0,y+298.0,10.5,SUB,0)
+    let families = ["Impact","Footsteps","Mechanism","Weather","Creature"]
+    let intents = ["Realistic","Cinematic","Horror","Sci-fi","Game","Minimal"]
+    for i in 1..26 {
+        let r = design_box(l,i)
+        if r.w == 0.0 || i == 4 { continue }
+        let active = i == d.explore.family+10 || i == d.explore.intent+20 || i == 6 && d.explore.depth > 0 ||
+            i == 7 && d.acoustics.is_some() || i == 8 && d.signature.is_some() || i == 9 && d.preference.is_some()
+        let bg = if i == 2 { WARM } else if active { 0x40261f } else if d.hover == i { 0x36363f } else { 0x232329 }
+        let ink = if i == 2 { CANVAS } else if active { WARM } else { PAPER }
+        tile(c,r,8.0,bg)
+        if active { outline(c,inset(r,0.5),7.5,WARM,1.0) }
+        let label = if i == 1 { "Back" } else if i == 2 { "Create three takes  ↵" } else if i == 3 { "Open blind pack…" }
+            else if i < 10 { design_tool_title(d,i) } else if i < 15 { families[i-10].clone() } else { intents[i-20].clone() }
+        if i >= 10 && i < 15 { design_shape(c,r,i-10,if active { WARM } else { SUB }) }
+        words(label,middle(r).x,if i >= 10 && i < 15 { r.y+18.0 } else { middle(r).y },if i == 2 { 14.0 } else { 12.5 },0.3,ink,false,1)
+    }
+    let descriptions = ["Favor a coherent source, material and space.","Emphasize scale, dynamics and impact.",
+        "Hold back the attack and leave an uneasy return.","Bend natural gestures with a moving tonal layer.",
+        "Keep the action readable and clear the tail quickly.","Use fewer layers and leave the foreground exposed."]
+    type_in(descriptions[d.explore.intent],x+30.0,y+221.0,13.0,SUB)
+    tile(c,row(x+28.0,y+132.0,760.0,68.0),9.0,0x0e0e12)
+    let lines = room_lines(design_prompt(d),575.0)
+    for i in 0..std.num.min(2u64,lines.len()) { type_in(lines[i],x+44.0,y+if lines.len() == 1 { 166.0 } else { 176.0-20.0*i.to_f64() },13.0,PAPER) }
+    let swap = design_box(l,4)
+    tile(c,swap,6.0,0x25252b)
+    words(if d.explore.custom { "Use example" } else if d.prompt.trim().is_empty() { "Edit brief" } else { "Use my brief" },middle(swap).x,middle(swap).y,12.0,0.25,MINT,false,1)
+    let hint = if !d.locks.is_empty() { "Unlock layers before creating a new scene." }
+        else if !d.explore_notice.is_empty() { d.explore_notice.clone() }
+        else { "Up to ${d.passes} trials per pick · Edit the brief in Director." }
+    type_in(hint,x+196.0,y+47.0,11.5,if d.locks.is_empty() { SUB } else { WARM })
+    box(c,row(x+1.0,y+82.0,814.0,1.0),EDGE)
+}
+
+priv fn design_event(mut d: DirectorRoom,l: Layout,typ: u64,e: Id) -> u64 needs { Kit } {
+    let action = 0u64
+    if typ == 10 {
+        let code = Kit.key(e)
+        if code == 53 { action = 1 }
+        if code == 36 || code == 76 { action = 2 }
+        if code == 11 { action = 3 }
+        if code == 2 { action = 6 }
+        if code == 1 { action = 7 }
+        if code == 3 { action = 8 }
+        if code == 46 { action = 9 }
+        if code == 123 || code == 124 { action = 10+(d.explore.family+if code == 124 { 1u64 } else { 4u64 })%5 }
+        if code == 125 || code == 126 { action = 20+(d.explore.intent+if code == 125 { 1u64 } else { 5u64 })%6 }
+    } else {
+        let p = Kit.location(e)
+        d.hover = 0
+        for i in 1..26 {
+            let b = design_box(l,i)
+            if b.w > 0.0 && inside(b,p.x,p.y) { d.hover = i; break }
+        }
+        let k = Kit.cursor_class()
+        Kit.use_cursor(if d.hover == 0 { Kit.arrow(k) } else { Kit.hand(k) })
+        if typ == 1 { d.held = d.hover }
+        if typ == 2 {
+            if d.hover == d.held { action = d.held }
+            d.held = 0
+        }
+    }
+    if action >= 10 && action < 15 {
+        d.explore.family = action-10
+        d.explore.custom = design_family(d.prompt) == DESIGN_FAMILIES[action-10]
+    }
+    if action >= 20 && action < 26 { d.explore.intent = action-20 }
+    if action == 4 {
+        if !d.prompt.trim().is_empty() { d.explore.custom = !d.explore.custom }
+        else { d.prompt = design_prompt(d); action = 5 }
+    }
+    if action >= 1 && action <= 5 && action != 4 {
+        d.explore.open = false
+        d.held = 0
+        d.hover = 0
+    }
+    action
+}
+
+priv fn design_receive(mut d: DirectorRoom,dir: str) -> bool needs { std.sys.Fs } {
+    let group = Vec.new<Directed>()
+    for i in 0..3 {
+        let take = job_read("$dir/Pick-$i") ?? return false
+        if take.info.rank != i+1 || take.info.action != "create" || take.samples.is_empty() { return false }
+        group.push(move take)
+    }
+    for take in move group { review_receive(mut d,move take) }
+    review_pick(mut d,d.takes.len()-3)
+    d.layer = brief_first(d.takes[d.selected].print.sheet)
+    d.review = true
+    d.status = "Three new picks   ·   Compare with [ and ]   ·   Critique explains the ranking"
+    if d.takes[d.selected].print.info.dissent { d.status = "Hold for revision   ·   Open Critique before choosing a take" }
+    true
+}

@@ -1,0 +1,75 @@
+namespace studio
+
+test "Director search chooses reproducible rounds with the contact clock and level protected" {
+    provide { std.sys.Host, Kit } {
+        let sheet = spot_example()
+        let goal = EarGoal { lufs:0.0,brightness:0.49,width:0.48,punch:0.57 }
+        let r = Direction { sheet:sheet.clone(),brief:"Refine",mode:"refine",passes:32,reference:.Some(goal),locks:["landing"] }
+        let first = direct(r)
+        let log = first.info
+        assert log.attempts > 12 && log.attempts <= 32 && log.accepted > 0 && log.trials.len() == log.attempts
+        let count = 0u64
+        let score = ear_score(log.before,goal)
+        for t in log.trials {
+            assert !t.reason.is_empty()
+            if !t.accepted { continue }
+            assert t.score < score
+            score = t.score
+            count += 1
+        }
+        assert count == log.accepted && score < ear_score(log.before,goal)
+        assert std.json.encode(first.sheet.cues[1]) == std.json.encode(sheet.cues[1])
+        for i in 0..sheet.cues.len() {
+            assert first.sheet.cues[i].at == sheet.cues[i].at && first.sheet.cues[i].length == sheet.cues[i].length
+        }
+        assert first.samples == spot_mix(first.sheet,".")? && ear_measure(first.samples.view_of()) == .Some(log.after.clone())
+        assert log.heard.is_some() && !log.judgment.is_empty()
+        if log.before.true_peak <= goal.ceiling { assert (log.after.lufs-log.before.lufs).abs() <= 1.0 }
+        let again = direct(r)
+        assert first.samples == again.samples && std.json.encode(first.info) == std.json.encode(again.info)
+    }
+}
+
+test "Deep search reports reference progress and never changes a locked or measured-only take" {
+    provide { std.sys.Host, Kit } {
+        let sheet = spot_example()
+        let target = direct(Direction { sheet:sheet.clone(),brief:"Make it wider and brighter",passes:0 })
+        let .Some(ref) = listening_print(target.samples.view_of()) else { assert false; return }
+        let r = Direction { sheet:sheet.clone(),brief:"Refine",mode:"refine",passes:24,
+            reference_print:.Some(ref.clone()),reference:.Some(director_reference(target.info.after)) }
+        let out = direct(r)
+        assert out.info.match_before > 0.0 && out.info.match_after >= 0.0 && out.info.match_after < out.info.match_before
+        let .Some(end) = listening_print(out.samples.view_of()) else { assert false; return }
+        assert listening_distance(end,ref) == out.info.match_after
+        for c in sheet.cues { r.locks.push(c.id.clone()) }
+        let hold = direct(r)
+        assert hold.info.attempts == 0 && hold.samples == hold.original && hold.info.heard.is_some()
+        r.locks = []
+        r.passes = 0
+        let none = direct(r)
+        assert none.info.attempts == 0 && none.info.match_before == none.info.match_after && none.samples == none.original
+        r.passes = 96
+        r.reference_print = .Some(ListeningPrint {})
+        assert direct(r).samples.is_empty()
+    }
+}
+
+test "Director preserves explicit edits at depth and recognizes construction and translation requests" {
+    provide { std.sys.Host, Kit } {
+        let sheet = spot_example()
+        let create = Direction { sheet:sheet.clone(),brief:"A heavy airlock closing in 4s. Hit at 1.25 seconds. Make it darker and wider.",mode:"create",passes:0 }
+        let draft = direct(create)
+        assert draft.info.action == "create" && draft.sheet.frames == 192000
+        let fix = Direction { sheet:sheet.clone(),brief:"Make the selected layer 3 dB quieter",selected:1,
+            passes:96,taste:.Some(TasteProfile { brightness:0.9,manual:2 }) }
+        let out = direct(fix)
+        sheet.cues[1].gain_db -= 3.0
+        assert out.info.attempts == 0 && out.samples == spot_mix(sheet,".")?
+        let mono = direct(Direction { sheet:sheet.clone(),brief:"Optimize for mono compatibility",passes:8 })
+        assert mono.info.heard.is_some() && mono.info.attempts <= 8
+        assert natural_request("less repetitive") && translation_request("better on small speakers")
+        let phone = director_plan(draft.sheet,0,"Optimize for small speakers",41)
+        assert phone.action == "refine" && phone.goal.lufs == 0.0 && phone.goal.weight == -1.0
+        assert std.json.encode(phone.sheet) == std.json.encode(draft.sheet)
+    }
+}

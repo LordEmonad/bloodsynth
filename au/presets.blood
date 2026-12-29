@@ -4,6 +4,9 @@ namespace au
 
 priv const PRESET: u64 = 304
 priv const USER_NAME: u64 = 312
+// The last four words before EVENTS are outside the property listener
+// records. ClassInfo and PresentPreset share ownership of USER_NAME.
+priv const NAME_BUSY: u64 = SUBSCRIBERS + RECORDS * 24
 
 priv extern service Presets {
     fn list(allocator: u64, capacity: i64, @ptr callbacks: [u64]) -> u64 = "CFArrayCreateMutable"
@@ -63,13 +66,21 @@ priv fn choose(p: u64, data: u64) -> bool needs { Native, Presets, CF, std.Unsaf
     let name = 0u64
     if index < 0 {
         let title = std.ffi.Ptr.from_raw<u64>(data + 8).read()
-        if title != 0 { name = Presets.retain(title) }
+        if title != 0 {
+            if CF.type_id(title) != CF.string_type() { return false }
+            name = CF.copy_string(0,title)
+            if name == 0 { return false }
+        }
         put(p + PRESET, 0)
     } else {
         let id = index.to_u64()
         let patch = resonance.voice_preset(id / 3, id % 3)
         let values = [patch.mode.to_f64(), patch.color, patch.motion, patch.drive, patch.release, patch.spread, 0.85, 0.0]
-        for i in 0..8 { put(p + PARAMS + i * 8, values[i].to_f32().to_bits().to_u64()) }
+        for i in 0..8 {
+            let bits = values[i].to_f32().to_bits().to_u64()
+            put(p + PARAMS + i * 8,bits)
+            put(p + RECALLED + i * 8,bits)
+        }
         put(p + PRESET, id + 1)
         put(p + RECALL, get(p + IN) + 1)
     }
@@ -78,11 +89,19 @@ priv fn choose(p: u64, data: u64) -> bool needs { Native, Presets, CF, std.Unsaf
     true
 }
 
-priv fn current(p: u64, out: u64) needs { Native, Presets, CF, std.Unsafe } {
+priv fn current_name(p: u64) -> u64 needs { Native, Presets, CF } {
     let id = get(p + PRESET)
-    let name = if id > 0 { preset_name(id - 1) } else if get(p + USER_NAME) != 0 {
-        Presets.retain(get(p + USER_NAME))
-    } else { CF.key(0, c"Bloodsynth", 0x08000100) }
+    if id > 0 { return preset_name(id - 1) }
+    let user = get(p + USER_NAME)
+    if user != 0 { return Presets.retain(user) }
+    CF.key(0, c"Bloodsynth", 0x08000100)
+}
+
+priv fn current(p: u64, out: u64) -> bool needs { Native, Presets, CF, std.Unsafe } {
+    let id = get(p + PRESET)
+    let name = current_name(p)
+    if name == 0 { return false }
     std.ffi.MutPtr.from_raw<i32>(out).write(id.to_i32() - 1)
     std.ffi.MutPtr.from_raw<u64>(out + 8).write(name)
+    true
 }

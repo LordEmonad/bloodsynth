@@ -1,0 +1,142 @@
+/// Streaming 48 kHz version of the local Blood BS.1770 meter in
+/// pkg/audio/dsp/dynamics.blood. Preserve the weighting filter and FIR
+/// histories between writes. The only duration-dependent state is one
+/// scalar per 100 ms, at most 72,000 values for a two-hour sheet.
+namespace studio
+
+priv struct TimelineMeter {
+    filter: [f64;8] = [0.0;8]
+    left: [f64;12] = [0.0;12]
+    right: [f64;12] = [0.0;12]
+    head: u64 = 0
+    sum: f64 = 0.0
+    count: u64 = 0
+    hops: Vec<f64> = []
+    peak: f64 = 0.0
+    clipped: u64 = 0
+}
+
+@inline
+priv fn timeline_weight(mut z: [f64;8], i: u64, x: f64) -> f64 {
+    let y = 1.53512485958697*x + z[i]
+    z[i] = -2.69169618940638*x + 1.69065929318241*y + z[i+1]
+    z[i+1] = 1.19839281085285*x - 0.73248077421585*y
+    let out = y + z[i+2]
+    z[i+2] = -2.0*y + 1.99004745483398*out + z[i+3]
+    z[i+3] = y - 0.99007225036621*out
+    out
+}
+
+priv const TL_TP_FIR_P1: [f64; 12] = [-0.001222644522, 0.006816039766, -0.021591465532, 0.055688593945, -0.144771881999, 0.879320459384, 0.304509200873, -0.116300742968, 0.056051316162, -0.025776200864, 0.009960170894, -0.002682845139]
+priv const TL_TP_FIR_P2: [f64; 12] = [-0.000877961502, 0.006791864312, -0.023533827844, 0.062718685021, -0.158411792641, 0.601494718666, 0.649321430256, -0.200498239555, 0.095047075585, -0.044799060729, 0.018304088323, -0.005556979892]
+priv const TL_TP_FIR_P3: [f64; 12] = [0.0, 0.003248952176, -0.012621257018, 0.035163408029, -0.088115830511, 0.271476819982, 0.913892583989, -0.175934354797, 0.080460957033, -0.038569045286, 0.016517717384, -0.005519950981]
+
+/// Builds 12 pre-rotated 12-tap FIR rows (`rot[head * 12 + j] = coefs[(head + 12 - j) % 12]`)
+/// so per-sample 4x true-peak evaluation executes 12 contiguous FMAs with zero `% 12` modulos.
+@budget(max_heap_allocs: 0)
+priv fn tl_tp_build_rot(coefs: [f64; 12]) -> [f64; 144] {
+    let rot: [f64; 144] = [0.0; 144]
+    for head in 0..12 {
+        let base = head * 12
+        for j in 0..12 { rot[base + j] = coefs[(head + 12 - j) % 12] }
+    }
+    rot
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn tl_tp_dot12_rot(hist: [f64; 12], rot: [f64; 144], b: u64) -> f64 {
+    assert b <= 132
+    hist[0] * rot[b] + hist[1] * rot[b + 1] + hist[2] * rot[b + 2] + hist[3] * rot[b + 3]
+        + hist[4] * rot[b + 4] + hist[5] * rot[b + 5] + hist[6] * rot[b + 6] + hist[7] * rot[b + 7]
+        + hist[8] * rot[b + 8] + hist[9] * rot[b + 9] + hist[10] * rot[b + 10] + hist[11] * rot[b + 11]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tl_tp_step_stereo(mut hist_l: [f64; 12], mut hist_r: [f64; 12], mut head: u64, xl: f64, xr: f64, r1: [f64; 144], r2: [f64; 144], r3: [f64; 144]) -> f64 {
+    assert head < 12
+    head = if head + 1 == 12 { 0 } else { head + 1 }
+    hist_l[head] = xl
+    hist_r[head] = xr
+    let b = head * 12
+    let pk = if xl.abs() > xr.abs() { xl.abs() } else { xr.abs() }
+    let p1l = tl_tp_dot12_rot(hist_l, r1, b).abs()
+    let p2l = tl_tp_dot12_rot(hist_l, r2, b).abs()
+    let p3l = tl_tp_dot12_rot(hist_l, r3, b).abs()
+    let p1r = tl_tp_dot12_rot(hist_r, r1, b).abs()
+    let p2r = tl_tp_dot12_rot(hist_r, r2, b).abs()
+    let p3r = tl_tp_dot12_rot(hist_r, r3, b).abs()
+    if p1l > pk { pk = p1l }
+    if p2l > pk { pk = p2l }
+    if p3l > pk { pk = p3l }
+    if p1r > pk { pk = p1r }
+    if p2r > pk { pk = p2r }
+    if p3r > pk { pk = p3r }
+    pk
+}
+
+/// Evaluates ITU-R BS.1770-4 gated integrated LUFS and max 400 ms momentary LUFS from 100 ms hops.
+priv fn timeline_integrated(hop_e: [f64], cur_sum: f64, cur_n: u64) -> (f32, f32, Vec<f64>) {
+    let blocks: Vec<f64> = []
+    if hop_e.len >= 4 {
+        for i in 0..(hop_e.len - 3) { blocks.push((hop_e[i] + hop_e[i + 1] + hop_e[i + 2] + hop_e[i + 3]) * 0.25) }
+    } else if hop_e.len > 0 {
+        let s: f64 = 0.0
+        for i in 0..hop_e.len { s = s + hop_e[i] }
+        blocks.push(s / hop_e.len.to_f64())
+    } else if cur_n > 0 {
+        blocks.push(cur_sum / cur_n.to_f64())
+    }
+
+    let abs_thresh = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let abs_sum: f64 = 0.0
+    let abs_cnt: u64 = 0
+    let max_z: f64 = 0.0
+    for i in 0..blocks.len() {
+        let z = blocks[i]
+        if z > max_z { max_z = z }
+        if z > abs_thresh { abs_sum = abs_sum + z; abs_cnt += 1 }
+    }
+    let max_mom: f32 = if max_z <= 1.0e-12 { -120.0 } else { (-0.691 + 10.0 * std.f64.log10(max_z)).to_f32() }
+    let lufs: f32 = -120.0
+    if abs_cnt > 0 {
+        let rel_thresh = (abs_sum / abs_cnt.to_f64()) * 0.1
+        let rel_sum: f64 = 0.0
+        let rel_cnt: u64 = 0
+        for i in 0..blocks.len() {
+            let z = blocks[i]
+            if z > abs_thresh && z > rel_thresh { rel_sum = rel_sum + z; rel_cnt += 1 }
+        }
+        if rel_cnt > 0 { lufs = (-0.691 + 10.0 * std.f64.log10(rel_sum / rel_cnt.to_f64())).to_f32() }
+    }
+    (lufs, max_mom, blocks)
+}
+
+priv fn timeline_meter(mut meter: TimelineMeter, pcm: [f32]) {
+    let r1 = tl_tp_build_rot(TL_TP_FIR_P1)
+    let r2 = tl_tp_build_rot(TL_TP_FIR_P2)
+    let r3 = tl_tp_build_rot(TL_TP_FIR_P3)
+    for j in 0..(pcm.len/2) {
+        let l = pcm[2*j].to_f64()
+        let r = pcm[2*j+1].to_f64()
+        if l.abs() >= 1.0 { meter.clipped += 1 }
+        if r.abs() >= 1.0 { meter.clipped += 1 }
+        let peak = tl_tp_step_stereo(mut meter.left,mut meter.right,mut meter.head,l,r,r1,r2,r3)
+        meter.peak = std.num.max(peak,meter.peak)
+        let x = timeline_weight(mut meter.filter,0,l)
+        let y = timeline_weight(mut meter.filter,4,r)
+        meter.sum += x*x+y*y
+        meter.count += 1
+        if meter.count == 4800 {
+            meter.hops.push(meter.sum/4800.0)
+            meter.sum = 0.0
+            meter.count = 0
+        }
+    }
+}
+
+priv fn timeline_levels(m: TimelineMeter) -> (f64,f64) {
+    let (lufs,_,_) = timeline_integrated(m.hops.view_of(),m.sum,m.count)
+    (lufs.to_f64(),audio.lin_to_db(m.peak).to_f64())
+}

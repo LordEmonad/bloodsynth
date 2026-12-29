@@ -1,6 +1,6 @@
 # How Bloodsynth works
 
-Start at the [workspace](../workspace.blood). The 16 packages use the pinned Blood toolchain. The Mac app and command-line interface share [one entry point](../app/main.blood). The [bundle tool](../bundle/main.blood) copies the executable, generates the icon and adds the guides, notices and example plans.
+Start at the [workspace](../workspace.blood). The 17 packages use the pinned Blood toolchain. The Mac app and command-line interface share [one entry point](../app/main.blood). The [bundle tool](../bundle/main.blood) copies the executable, generates the icon and adds the guides, notices and example plans.
 
 ## Follow one sound
 
@@ -9,7 +9,7 @@ Start at the [workspace](../workspace.blood). The 16 packages use the pinned Blo
 | Play | [studio](../studio), [resonance](../resonance) | AppKit controls edit a gesture or patch. Repeated renders from a saved gesture use the stored contact data. |
 | Schedule | [session](../session), [engine](../engine) | Signed 48 kHz positions anchor events to picture. [ClientClock](../engine/clock.blood) carries fractional spans across host blocks. An event on a block's right edge belongs to the next block. |
 | Monitor | [device](../device) | Core Audio consumes bounded state. The render path must avoid allocations, waits, file access and logging. Preserve the release and panic paths under saturation. |
-| Render | [audio](../pkg/audio), [audio.sfx](../pkg/audio/sfx), [cinema](../pkg/cinema) | The local packages supply DSP, effects, timeline rendering and analysis. The standalone editor can run without a film checkout. |
+| Render | [sound](../sound/README.md), [audio](../pkg/audio), [audio.sfx](../pkg/audio/sfx), [cinema](../pkg/cinema) | The local packages supply DSP, effects, timeline rendering and analysis. The standalone editor can run without a film checkout. |
 | Compare | [bench](../bench), [picture](../picture) | Compare matched audio and check picture timestamps separately. Numerical checks cannot determine a listener's preference. |
 | Deliver | [project bounce](../studio/project_bounce.blood), [game](../app/game.blood), [film](../app/foley_cli.blood) | Keep the session editable. Export separate stems, game assets or a timed Bloodshot project. |
 

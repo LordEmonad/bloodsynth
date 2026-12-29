@@ -1,0 +1,216 @@
+/// The user's scope lives outside the model's reply. Validate every step
+/// before running any of it, including retries, variants and staged exports.
+namespace studio
+
+@derive(std.Json)
+priv struct PilotIsolate {
+    index: u64
+    start: u64
+    meter: EarReport
+    contrast: Option<PilotContrast> = .None
+}
+
+@derive(Copy,std.Json)
+priv struct PilotContrast {
+    other: u64
+    start: u64
+    frames: u64
+    other_db_above_layer: f64
+}
+
+// A short foreground event may disappear under a long bed. Compare the
+// strongest 100 ms of the shortest overlapping cue with the exact same
+// samples of the target, before shared Finish and any monitor trim.
+priv fn pilot_contrast_window(c: CueDesk,index: u64,start: u64,pcm: [f32]) -> Option<PilotContrast> needs { std.sys.Fs } {
+    let n = pcm.len/2
+    let solo = timeline_solo(c)
+    let shortest = c.sheet.cues[index].length
+    let other = c.sheet.cues.len()
+    for i in 0..c.sheet.cues.len() {
+        let cue = c.sheet.cues[i]
+        if i == index || cue.length >= shortest { continue }
+        let at = (spot_first(cue) ?? continue)-c.sheet.start
+        if at >= (start+n).to_i64() || at+cue.length.to_i64() <= start.to_i64() { continue }
+        let strip = timeline_get(c,i)
+        if strip.mute || solo && !strip.solo { continue }
+        other = i
+        shortest = cue.length
+    }
+    if other == c.sheet.cues.len() { return .None }
+    let pages = TimelinePages {}
+    let neighbor = timeline_segment(c,start,n,.Some(other),mut pages) ?? return .None
+    let count = std.num.min(n,4800u64)
+    let pos = 0u64
+    let best = 0.0
+    let sum = 0.0
+    for j in 0..n {
+        for channel in 0..2 {
+            let k = j*2+channel
+            let x = neighbor[k].to_f64()
+            sum += x*x
+            if j >= count { let y = neighbor[k-2*count].to_f64(); sum -= y*y }
+        }
+        if j+1 >= count && sum > best { best = sum; pos = j+1-count }
+    }
+    let bed = 0.0
+    for i in 2*pos..2*(pos+count) { let x = pcm[i].to_f64(); bed += x*x }
+    if best < 1.0e-10 || bed < 1.0e-10 { return .None }
+    let db = audio.lin_to_db(std.f64.sqrt(best/bed)).to_f64()
+    .Some(PilotContrast { other,start:start+pos,frames:count,other_db_above_layer:db })
+}
+
+priv fn pilot_layer_names(sheet: FoleySheet) -> Vec<str> {
+    let names = Vec.new<str>()
+    for cue in sheet.cues {names.push(if cue.sound.starts_with("fit.") {model7_label(cue.sound)} else {cue.sound.clone()})}
+    move names
+}
+
+priv fn pilot_scope_issue(doc: LoadedStudio,r: PilotRequest,index: u64) -> str {
+    let .Some(c) = doc.work.desks.session_cues else { return "Open a cue sheet first." }
+    if index >= c.sheet.cues.len() { return "Choose an existing layer." }
+    if r.focus != "cues" && !(r.focus == "finish" && doc.work.finish is .Some(f) && f.input == 4) {
+        return "Choose Cues or a Finish fed by Cues for a layer comparison."
+    }
+    if r.locks.contains("cues") || doc.work.desks.direction is .Some(d) && d.locks.contains(c.sheet.cues[index].id) {
+        return "Layer $index is locked. Choose another layer."
+    }
+    let strip = timeline_get(c,index)
+    if strip.mute || timeline_solo(c) && !strip.solo { return "This layer is silent in the mix. Check mute and solo in Timeline." }
+    ""
+}
+
+priv fn pilot_scoped_operation(op: str) -> bool {
+    match op {
+        "cue.set" | "cue.select" | "cue.match" | "timeline.automation" | "timeline.spectrum" | "timeline.fx" | "timeline.swap" |
+        "timeline.bypass" | "timeline.unmask" | "director.unmask" | "director.contrast" => true
+        _ => op.starts_with("inspect.") || op.starts_with("deliver.")
+    }
+}
+
+priv fn pilot_in_scope(sheet: FoleySheet,s: PilotStep,index: u64) -> bool {
+    if !pilot_scoped_operation(s.op) || index >= sheet.cues.len() { return false }
+    if s.op.starts_with("inspect.") || s.op.starts_with("deliver.") { return true }
+    if pilot_scene_index(sheet,s) != .Some(index) { return false }
+    if s.op != "cue.set" { return true }
+    match s.name {
+        "gain" | "color" | "force" | "pan" | "pitch" | "obstruction" | "room" | "roughness" |
+        "wetness" | "evolution" | "blend" | "travel" | "scale" => true
+        _ => false
+    }
+}
+
+// Measure the same performance before and after, through its strip. Prefer
+// the overlap with the monitor, otherwise use the first audible region and
+// tell the editor that their current playhead misses the change.
+priv fn pilot_isolate(doc: LoadedStudio,r: PilotRequest,index: u64) -> Option<PilotIsolate> needs { std.sys.Fs } {
+    let .Some(c) = doc.work.desks.session_cues else { return .None }
+    if index >= c.sheet.cues.len() { return .None }
+    let cue = c.sheet.cues[index]
+    let offset = (spot_first(cue) ?? return .None)-c.sheet.start
+    let first = std.num.max(0i64,offset).to_u64()
+    let end = std.num.min(c.sheet.frames,std.num.max(0i64,offset+cue.length.to_i64()).to_u64())
+    if first >= end { return .None }
+    let head = pilot_offset(doc,r.focus)
+    let start = if head < end && head+PILOT_WINDOW > first { std.num.max(first,head) } else { first }
+    let frames = std.num.min(288000u64,end-start)
+    let pages = TimelinePages {}
+    let pcm = timeline_segment(c,start,frames,.Some(index),mut pages) ?? return .None
+    let meter = ear_measure(pcm.view_of()) ?? return .None
+    let contrast = pilot_contrast_window(c,index,start,pcm.view_of())
+    .Some(PilotIsolate { index,start,meter,contrast })
+}
+
+priv fn pilot_layer_note(prior: PilotIsolate,current: PilotIsolate,count: u64) -> str {
+    let a = prior.meter
+    let b = current.meter
+    let line = "Layer ${prior.index} in isolation · ${short_number(a.rms)} → ${short_number(b.rms)} dB RMS"
+    line.push(" · brightness ${pct(a.brightness)} → ${pct(b.brightness)} · frame ${prior.start} + ${b.frames}.")
+    line.push(" Timing preserved. ${count.saturating_sub(1)} other layers protected.")
+    line
+}
+
+priv fn pilot_balance_notes(prior: PilotIsolate,current: PilotIsolate,before: EarReport,mut choice: PilotChoice) {
+    let shift = pilot_trim(before,choice.after,false)-pilot_trim(before,choice.after,true)
+    let delta = current.meter.rms-prior.meter.rms
+    if shift.abs() > 0.1 && delta*shift < 0.0 {
+        let masked = if (delta+shift).abs() < 0.3 { "cancels most or all of" } else { "offsets part of" }
+        choice.observations.push("A/B matching shifts B by ${short_number(shift)} dB relative to A and $masked the isolated level change. Try Difference for the raw edit.")
+    }
+    if prior.contrast is .Some(a) && current.contrast is .Some(b) && a.start == b.start && a.other == b.other &&
+        b.other < choice.layers.len() {
+        let note = "${choice.layers[b.other]} (index ${b.other}) relative to the edited layer · ${short_number(a.other_db_above_layer)} → ${short_number(b.other_db_above_layer)} dB RMS."
+        note.push(" Strongest ${short_number(b.frames.to_f64()/48.0)} ms at frame ${b.start}, before Finish.")
+        if b.other_db_above_layer < 0.0 { note.push(" Even here it sits below the edited layer. Listen for masking.") }
+        choice.observations.push(move note)
+    }
+}
+
+priv fn pilot_auto_rain(r: PilotRequest) -> bool {
+    if !r.provider.is_empty() || !pilot_generated(r) || r.focus != "cues" && r.focus != "finish" { return false }
+    let words = brief_words(r.brief)
+    if !brief_rain(words) || pilot_readonly(words,r.brief) ||
+        brief_has(words,"create|new|build|generate|add|replace|scene|design|start over|preset") { return false }
+    let text = words.replace(" the "," ").replace(" driving rain "," rain ").replace(" a little "," ").replace(" slightly "," ")
+    brief_has(text,"soften rain|turn down rain|turn up rain|brighten rain|rain softer|rain quieter|rain darker|rain louder|rain brighter")
+}
+
+priv fn pilot_rain_index(doc: LoadedStudio) -> Option<u64> {
+    let .Some(c) = doc.work.desks.session_cues else { return .None }
+    let target = Option<u64>.None
+    for i in 0..c.sheet.cues.len() {
+        if !brief_rain(brief_words(c.sheet.cues[i].sound)) { continue }
+        if target.is_some() { return .None }
+        target = .Some(i)
+    }
+    target
+}
+
+priv fn pilot_layer_step(mut steps: Vec<PilotStep>, index: u64, key: str, prior: f64, value: f64) {
+    let limit = if key == "gain" { std.num.clamp(value,-96.0,6.0) } else { ear_unit(value) }
+    if limit == prior { return }
+    steps.push(PilotStep { op:"cue.set",index,name:key.clone(),value:limit })
+}
+
+priv fn pilot_local_layer(doc: LoadedStudio,r: PilotRequest,index: u64) -> str {
+    let .Some(c) = doc.work.desks.session_cues else { return "" }
+    if index >= c.sheet.cues.len() { return "" }
+    let cue = c.sheet.cues[index]
+    let words = brief_words(r.brief)
+    let p = PilotPlan { listen:r.focus.clone(),steps:[],note:"Local measurements" }
+    if pilot_readonly(words,r.brief) { return std.json.encode(p) }
+    let soft = brief_has(words,"soften|softer|tame|gentler")
+    let dark = brief_has(words,"darker|warmer|less bright|less harsh|softer highs")
+    let bright = !dark && brief_has(words,"brighter|brighten|more detail|more highs")
+    let quiet = brief_has(words,"quieter|turn down|lower|reduce gain|less volume")
+    let loud = brief_has(words,"louder|raise|turn up|more volume")
+    let dry = brief_has(words,"drier|less room|less echo|closer")
+    let wet = brief_has(words,"wetter|more room|more echo|more distant")
+    if (soft || dark) && bright || quiet && loud || dry && wet || brief_has(words,"move|delay|nudge|replace|delete|remove|new|swap|solo|mute") { return "" }
+    let strength: f64 = if brief_has(words,"slightly|a little|a bit|subtle|subtly|touch") { 0.5 } else { 1.0 }
+    let gain: f64 = if loud { 2.0 } else if quiet { -2.0 } else if soft && !dark { -1.25 } else { 0.0 }
+    if brief_has(words,"keep gain|same gain|keep the gain|preserve gain|unchanged gain|tone only") { gain = 0.0 }
+    let exact = brief_has(words,"db")
+    if exact {
+        let n = brief_numbers(words) ?? return ""
+        let db = n.db ?? return ""
+        if db < 0.0 || brief_has(words,"to|at|set") || gain == 0.0 { return "" }
+        gain = if loud { db } else { -db }
+        if cue.gain_db+gain < -96.0 || cue.gain_db+gain > 6.0 { return "" }
+    }
+    let color: f64 = if bright { 0.16 } else if dark || soft { -0.16 } else { 0.0 }
+    let room: f64 = if dry { -0.15 } else if wet { 0.15 } else { 0.0 }
+    for scale in [1.0f64,0.5,1.5] {
+        if scale != 1.0 && (!r.variants || exact) { break }
+        let steps = Vec.new<PilotStep>()
+        let amount = strength*scale
+        pilot_layer_step(mut steps,index,"color",cue.color,cue.color+amount*color)
+        pilot_layer_step(mut steps,index,"gain",cue.gain_db,cue.gain_db+(if exact { gain } else { amount*gain }))
+        pilot_layer_step(mut steps,index,"room",cue.room,cue.room+amount*room)
+        if steps.is_empty() { return "" }
+        let label = if scale == 1.0 { "Revised" } else if scale < 1.0 { "Subtle change to" } else { "Stronger change to" }
+        let note = "$label ${model7_display(cue.sound)} on layer $index. Kept the performance, seed and timing."
+        if scale == 1.0 { p.steps = move steps; p.note = move note }
+        else { p.alternatives.push(PilotOption { note,listen:r.focus.clone(),steps:move steps }) }
+    }
+    std.json.encode(p)
+}

@@ -1,0 +1,93 @@
+namespace sound
+
+priv fn valid_page(c: Cue, phase: u64, span: u64) -> bool {
+    valid(c) && phase <= MAX_TIME.to_u64() && (span == 0 || phase+c.length <= span)
+}
+
+/// A dry texture for continuous preview and audition before motion and room
+/// processing. src is an optional interleaved 48 kHz recording for World.
+pub fn texture(c: Cue, src: [f32], sustain: bool = false, start: u64 = 0, span: u64 = 0) -> Option<audio.Buffer> {
+    if !valid_page(c,start,span) || src.len%2 != 0 || src.len > 120*48000 { return .None }
+    let id = kind(c.sound) ?? return .None
+    if id < 43 { return .None }
+    if id == MODEL_ID {
+        if src.len!=0 {return .None}
+        return model_render(c,start,span)
+    }
+    if id < 55 {
+        if src.len != 0 { return .None }
+        return .Some(spot_texture(c,id))
+    }
+    for x in src { if !x.is_finite() { return .None } }
+    .Some(world_render(c,id,src,sustain,start,span))
+}
+
+/// Apply contact, motion and room processing to an existing layer. Used
+/// for audio read in pages by the studio and for continuous preview.
+pub fn finish(mut pcm: Vec<f32>, c: Cue, phase: u64, base_seed: u64, span: u64, flowing: bool = false) -> bool {
+    if !valid_page(c,phase,span) || pcm.len() != 2*c.length { return false }
+    let id = kind(c.sound) ?? return false
+    for x in pcm.view_of() { if !x.is_finite() { return false } }
+    world_finish(mut pcm,c,id,phase,base_seed,span,flowing)
+    for x in pcm.view_of() { if !x.is_finite() { return false } }
+    true
+}
+
+/// Render a pre-fader layer. Phase, seed and span carry the original
+/// clock across overlapping pages. Use render for a finished single cue.
+pub fn layer(c: Cue, recordings: [Recording], phase: u64 = 0, base_seed: u64 = 0, span: u64 = 0) -> Option<audio.Buffer> {
+    if !valid_page(c,phase,span) { return .None }
+    let id = kind(c.sound) ?? return .None
+    // The new voices derive event streams from the original clock. Older
+    // textures intentionally receive the page seed for compatibility.
+    let voice = c.clone()
+    if id >= 68 && span > 0 { voice.seed = base_seed }
+    let data = dry(voice,id,recordings,phase,span) ?? return .None
+    if data.frames() != c.length { return .None }
+    world_finish(mut data.samples,c,id,phase,base_seed,span)
+    if c.fade_in > 0 { fade(mut data.samples,c.fade_in,false) }
+    if c.fade_out > 0 { fade(mut data.samples,c.fade_out,true) }
+    if !data.all_finite() { return .None }
+    .Some(move data)
+}
+
+/// Render the entire cue including gain, independent of timeline position.
+pub fn render(c: Cue) -> Option<audio.Buffer> { render_with(c,[]) }
+
+pub fn render_with(c: Cue, recordings: [Recording]) -> Option<audio.Buffer> {
+    let data = layer(c,recordings) ?? return .None
+    let gain = audio.db_to_lin(c.gain_db.to_f32())
+    for v in mut data.samples { v *= gain }
+    if !data.all_finite() { return .None }
+    .Some(move data)
+}
+
+/// Mix in caller order onto [start,start+frames). Voices crossing the
+/// interval are clipped in time only. The mix remains unmastered.
+pub fn mix(cues: [Cue], frames: u64, start: i64 = 0) -> Option<audio.Buffer> { mix_with(cues,frames,start,[]) }
+
+pub fn mix_with(cues: [Cue], frames: u64, start: i64, recordings: [Recording]) -> Option<audio.Buffer> {
+    if frames == 0 || frames > MAX_FRAMES || start < -MAX_TIME || start > MAX_TIME ||
+        cues.len == 0 || cues.len > MAX_CUES { return .None }
+    for c in cues { if !valid(c) { return .None } }
+    let pcm = Vec.filled<f32>(frames*2,0.0)
+    let stop = start+frames.to_i64()
+    for c in cues {
+        let at = if c.sound == "Riser" { c.at-c.length.to_i64() } else { c.at }
+        let begin = std.num.max(start,at)
+        let end = std.num.min(stop,at+c.length.to_i64())
+        if begin >= end {
+            if !c.body.is_empty() && recording(recordings,c.body).is_none() { return .None }
+            if !c.edge.is_empty() && recording(recordings,c.edge).is_none() { return .None }
+            continue
+        }
+        let b = layer(c,recordings) ?? return .None
+        let gain = audio.db_to_lin(c.gain_db.to_f32())
+        let first = (begin-start).to_u64()*2
+        let skip = (begin-at).to_u64()*2
+        for j in 0..(end-begin).to_u64()*2 { pcm[first+j] += b.samples[skip+j]*gain }
+    }
+    let data = audio.Buffer { sample_rate:48000, samples:move pcm }
+    if !data.all_finite() { return .None }
+    .Some(move data)
+}

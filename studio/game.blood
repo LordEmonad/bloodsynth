@@ -65,7 +65,7 @@ priv fn game_print(folder: str, file: str, samples: [f32], n: u64, trim: f64)
 }
 
 priv fn game_clip(cue: SpotSound, root: str, path: GamePath, mut m: GameManifest, mut mix: SpatialMix,
-    mut stereo: Vec<f32>, folder: str) needs { std.sys.Fs } fails { GameFault }
+    mut stereo: Vec<f32>, folder: str, strips: TimelineMix) needs { std.sys.Fs } fails { GameFault }
 {
     let rel = (spot_first(cue) ?? fail .Invalid) - m.start
     let first = std.num.max(0i64, rel).to_u64()
@@ -73,8 +73,9 @@ priv fn game_clip(cue: SpotSound, root: str, path: GamePath, mut m: GameManifest
     let count = std.num.min(cue.length - skip, m.frames - first)
     let center = cue.clone()
     center.pan = 0.0
-    let kind = spot_type(cue.sound) ?? fail .Invalid
-    let audio_in = spot_render(root, center, kind) ?? fail .Source
+    let strip = delivery_strip(strips,cue.id)
+    let centered = timeline_clip(root,center,strip) ?? fail .Source
+    let audio_in = audio.Buffer { sample_rate: 48000, samples: move centered }
     if audio_in.frames() != cue.length || !audio_in.all_finite() { fail .Source }
     let gain = audio.db_to_lin(cue.gain_db.to_f32())
     let mono = Vec.with_capacity<f32>(count)
@@ -94,11 +95,17 @@ priv fn game_clip(cue: SpotSound, root: str, path: GamePath, mut m: GameManifest
     let mode = if average { "mid" } else if power_l >= power_r { "left" } else { "right" }
     let left = std.f64.sqrt(1.0 - std.num.max(cue.pan, 0.0)).to_f32()
     let right = std.f64.sqrt(1.0 + std.num.min(cue.pan, 0.0)).to_f32()
+    if !strips.strips.is_empty() {
+        let wet = timeline_clip(root,cue,strip) ?? fail .Source
+        if !timeline_sum(mut stereo,m.start,cue,wet.view_of()) { fail .Source }
+    }
     for j in 0..count {
         let l = audio_in.samples[2 * (skip + j)]
         let r = audio_in.samples[2 * (skip + j) + 1]
-        stereo[2 * (first + j)] += l * left * gain
-        stereo[2 * (first + j) + 1] += r * right * gain
+        if strips.strips.is_empty() {
+            stereo[2 * (first + j)] += l * left * gain
+            stereo[2 * (first + j) + 1] += r * right * gain
+        }
         let dry = if average { (l.to_f64() + r.to_f64()) * 0.5 }
             else if power_l >= power_r { l.to_f64() } else { r.to_f64() }
         let v = dry * gain.to_f64()
@@ -114,14 +121,14 @@ priv fn game_clip(cue: SpotSound, root: str, path: GamePath, mut m: GameManifest
         lfe: path.lfe, trim })
 }
 
-priv fn game_stage(sheet: FoleySheet, root: str, folder: str, layout: GameLayout)
+priv fn game_stage(sheet: FoleySheet, root: str, folder: str, layout: GameLayout, strips: TimelineMix)
     needs { std.sys.Fs } fails { GameFault }
 {
     let m = GameManifest { start: sheet.start, frames: sheet.frames }
     let mix = spatial_mix(sheet.frames)
     let stereo = Vec.filled<f32>(sheet.frames * 2, 0.0)
     for i in 0..sheet.cues.len() {
-        game_clip(sheet.cues[i], root, layout.paths[i], mut m, mut mix, mut stereo, folder)?
+        game_clip(sheet.cues[i], root, layout.paths[i], mut m, mut mix, mut stereo, folder,strips)?
     }
     spatial_filter(mut mix)
     m.stereo_trim = game_trim(game_peak(stereo.view_of())?)
@@ -133,6 +140,7 @@ priv fn game_stage(sheet: FoleySheet, root: str, folder: str, layout: GameLayout
     m.assets.push(game_put(folder, "Contacts.mid", markers.view_of())?)
     m.assets.push(game_put(folder, "Layout.json", std.json.encode_pretty(layout))?)
     m.assets.push(game_put(folder, "Bloodsynth.tscn", game_scene(m))?)
+    if !credits10_stage(sheet,folder) {fail .Write}
     let _ = game_put(folder, "Manifest.json", std.json.encode_pretty(m))?
 }
 
@@ -207,6 +215,14 @@ pub fn game_verify(folder: str) -> GameManifest needs { std.sys.Fs } fails { Gam
 pub fn game_export(sheet: FoleySheet, root: str, path: str, layout: GameLayout)
     -> GameManifest needs { std.sys.Fs } fails { GameFault }
 {
+    game_tracks(sheet,root,path,layout,TimelineMix {})?
+}
+
+priv fn game_tracks(sheet: FoleySheet, root: str, path: str, layout: GameLayout, strips: TimelineMix)
+    -> GameManifest needs { std.sys.Fs } fails { GameFault }
+{
+    if !timeline_valid(sheet,strips) || sheet.frames > SPOT_BUFFER { fail .Invalid }
+    for c in sheet.cues { if c.length > SPOT_DIRECT { fail .Invalid } }
     if path.is_empty() || path.ends_with("/") || path.contains("\u{0}") || path.len() > 3900 { fail .Invalid }
     if std.sys.Fs.exists(path) ?? fail .Write { fail .Exists }
     let plan = game_layout(sheet, layout)?
@@ -216,7 +232,7 @@ pub fn game_export(sheet: FoleySheet, root: str, path: str, layout: GameLayout)
     std.sys.Fs.create_dir_mode(folder, 448u32) ?? fail .Write
     let pending = true
     defer { if pending { let _ = try std.sys.Fs.remove_tree(folder) } }
-    game_stage(sheet, root, folder, plan)?
+    game_stage(sheet, root, folder, plan,strips)?
     let manifest = game_verify(folder) ?? fail .Write
     std.sys.Fs.create_dir_mode(path, 448u32) catch { e => {
         if e.kind == .Exists { fail .Exists }

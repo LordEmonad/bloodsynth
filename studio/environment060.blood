@@ -1,0 +1,76 @@
+/// All room geometry and recording fits stay on the offline side of the
+/// audio boundary. A plan can reproduce these values without media access.
+namespace studio
+
+@derive(std.Json,Eq)
+@std.Json(deny_unknown_fields:true)
+pub struct AcousticScene {
+    pub width: f64 = 6.0
+    pub depth: f64 = 9.0
+    pub height: f64 = 3.2
+    pub source_x: f64 = 0.5
+    pub source_y: f64 = 0.58
+    pub listener_x: f64 = 0.5
+    pub listener_y: f64 = 0.28
+    pub absorb_low: f64 = 0.19
+    pub absorb_high: f64 = 0.43
+    pub obstruction: f64 = 0.0
+    pub portal: f64 = 1.0
+    pub adjacent: f64 = 0.0
+    pub travel: f64 = 0.0
+}
+
+priv fn environment_values(r: AcousticScene) -> Vec<f64> {
+    [r.width,r.depth,r.height,r.source_x,r.source_y,r.listener_x,r.listener_y,
+        r.absorb_low,r.absorb_high,r.obstruction,r.portal,r.adjacent,r.travel]
+}
+
+pub fn environment_valid(r: AcousticScene) -> bool {
+    for v in [r.width,r.depth,r.height] { if !v.is_finite() || v < 1.0 || v > 100.0 { return false } }
+    for v in [r.source_x,r.source_y,r.listener_x,r.listener_y,r.absorb_low,r.absorb_high,r.obstruction,r.portal] {
+        if !v.is_finite() || v < 0.0 || v > 1.0 { return false }
+    }
+    r.adjacent.is_finite() && r.adjacent >= 0.0 && r.adjacent <= 100.0 && r.travel.is_finite() && r.travel.abs() <= 1.0
+}
+
+priv fn environment_from(v: Vec<f64>) -> Option<AcousticScene> {
+    if v.len() != 13 { return .None }
+    let r = AcousticScene { width:v[0],depth:v[1],height:v[2],source_x:v[3],source_y:v[4],listener_x:v[5],listener_y:v[6],
+        absorb_low:v[7],absorb_high:v[8],obstruction:v[9],portal:v[10],adjacent:v[11],travel:v[12] }
+    if environment_valid(r) { .Some(move r) } else { .None }
+}
+
+/// Matched room sketches are editable assumptions, never estimates of a
+/// real building. An explicit distance or path on a cue still takes priority.
+pub fn environment_brief(brief: str) -> Option<AcousticScene> {
+    let w = brief_words(brief)
+    let link = brief_has(w,"next room|adjoining room|through a door|through the door|open doorway|through a doorway|closed door|behind a wall|behind the wall|through a wall")
+    let env = brief_environment(w) ?? 0u64
+    let r = if env == 3 || brief_has(w,"corridor|hallway") {
+        AcousticScene { width:3.8,depth:28.0,height:3.1,source_y:0.55,absorb_low:0.095,absorb_high:0.18 }
+    } else if env == 4 {
+        AcousticScene { width:23.0,depth:35.0,height:14.0,source_y:0.51,absorb_low:0.15,absorb_high:0.31 }
+    } else if env == 5 || env == 8 || brief_has(w,"cathedral|church|hangar|chapel") {
+        AcousticScene { width:18.0,depth:30.0,height:11.5,absorb_low:0.16,absorb_high:0.34 }
+    } else if env == 6 || brief_has(w,"foundry|factory|warehouse|machine shop") {
+        AcousticScene { width:11.0,depth:18.0,height:5.5,absorb_low:0.15,absorb_high:0.25 }
+    } else if env == 7 || env == 9 || brief_has(w,"small room|closet|studio booth|padded room") {
+        AcousticScene { width:2.8,depth:3.3,height:2.4,absorb_low:0.37,absorb_high:0.78 }
+    } else if env == 2 {
+        AcousticScene { width:4.0,depth:21.0,height:12.0,absorb_low:0.45,absorb_high:0.57 }
+    } else if link || brief_has(w,"room|indoors|interior|kitchen|bedroom|living room|inside a building") {
+        AcousticScene {}
+    } else { return .None }
+    if brief_has(w,"curtains|treated|carpet|carpeted|padded|upholstered") { r.absorb_low = 0.31; r.absorb_high = 0.86 }
+    if brief_has(w,"bare concrete|tiled walls|bare walls|hard surfaces") { r.absorb_low = 0.08; r.absorb_high = 0.14 }
+    if link {
+        r.adjacent = 4.5
+        r.portal = if brief_has(w,"closed door|behind the wall|behind a wall|through a wall") { 0.035 }
+            else if brief_has(w,"open doorway|open door") { 0.83 } else { 0.39 }
+    }
+    if brief_has(w,"right to left") { r.travel = -0.88 }
+    else if brief_has(w,"left to right") { r.travel = 0.88 }
+    if brief_has(w,"listener on the left|microphone on the left|mic left") { r.listener_x = 0.22 }
+    else if brief_has(w,"listener on the right|microphone on the right|mic right") { r.listener_x = 0.78 }
+    .Some(move r)
+}

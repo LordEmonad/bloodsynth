@@ -1,0 +1,105 @@
+/// A recipe contains numerical targets and project buses only. Never
+/// resolve a path or read a user profile on behalf of a generated step.
+namespace studio
+
+priv fn pilot_target_values(g: EarGoal) -> Vec<f64> {
+    [g.weight,g.brightness,g.width,g.punch,g.tail,g.lufs,g.ceiling,g.at_least.to_f64(),g.at_most.to_f64()]
+}
+
+priv fn pilot_resolve_search(mut steps: Vec<PilotStep>,r: PilotRequest) -> bool {
+    let found = false
+    let explored = false
+    for i in 0..steps.len() {
+        if steps[i].op == "director.compose" {
+            if explored { return false }
+            explored = true
+        }
+        if steps[i].op == "director.explore" {
+            if explored || !setup_bind(mut steps[i],r) { return false }
+            explored = true
+            if r.targets is .Some(t) && steps[i].values.is_empty() {
+                if !t.valid() { return false }
+                steps[i].values = [t.weight,t.brightness,t.width,t.punch,t.tail]
+            }
+        }
+        if steps[i].op != "director.search" { continue }
+        if found { return false }
+        found = true
+        if steps[i].name != "taste" { continue }
+        let g = r.targets ?? return false
+        if !g.valid() || !steps[i].values.is_empty() || !steps[i].input.is_empty() { return false }
+        steps[i].values = pilot_target_values(g)
+        steps[i].name = ""
+    }
+    true
+}
+
+priv fn pilot_try(raw: [u8], dir: str, r: PilotRequest, p: PilotOption, mut report: PilotReport) -> str
+    needs { std.sys.Fs,std.sys.Process,std.sys.Env,Kit }
+{
+    let q = p.clone()
+    if !pilot_resolve_search(mut q.steps,r) {
+        return "Use one exploration and one search per plan. Taste needs an explicitly selected profile and no other target."
+    }
+    pilot_evaluate(raw,dir,r,q,mut report)
+}
+
+priv fn pilot_search_target(doc: LoadedStudio,s: PilotStep,mut r: Direction) -> bool needs { std.sys.Fs } {
+    if !timbre_args(s,"niva") || !timbre_integer(s.value,0.0,96.0) { return false }
+    r.brief = match s.name {
+        "natural" => "Refine for natural variation"
+        "mono" => "Refine for mono compatibility"
+        "phone" => "Refine for small speakers"
+        "" => "Deep refine"
+        _ => return false
+    }
+    r.passes = if s.value == 0.0 { 32u64 } else { s.value.to_u64() }
+    let v = s.values
+    if !s.input.is_empty() {
+        if !v.is_empty() || pilot_excerpt(doc,s.input) { return false }
+        let pcm = pilot_audio(doc,s.input) ?? return false
+        let meter = ear_measure(pcm.view_of()) ?? return false
+        if meter.lufs <= -70.0 { return false }
+        r.reference = .Some(director_reference(meter))
+        r.reference_print = .Some(listening_print(pcm.view_of()) ?? return false)
+    } else if !v.is_empty() {
+        if v.len() != 5 && v.len() != 7 && v.len() != 9 { return false }
+        let g = EarGoal { weight:v[0],brightness:v[1],width:v[2],punch:v[3],tail:v[4],lufs:0.0 }
+        if v.len() >= 7 { g.lufs = v[5]; g.ceiling = v[6] }
+        if v.len() == 9 {
+            if !timbre_integer(v[7],0.0,31.0) || !timbre_integer(v[8],0.0,31.0) { return false }
+            g.at_least = v[7].to_u32()
+            g.at_most = v[8].to_u32()
+        }
+        if !g.valid() { return false }
+        r.reference = .Some(g)
+    }
+    true
+}
+
+priv fn pilot_hearing(doc: LoadedStudio,signal: str,h: ListeningPrint) -> Vec<str> {
+    if signal == "cues" && doc.work.desks.session_cues is .Some(c) && c.sheet.frames == h.frames && !timeline_solo(c) {
+        for strip in c.timeline.strips { if strip.mute { return ear_measure_notes(h,.None) } }
+        return ear_measure_notes(h,.Some(c.sheet.clone()))
+    }
+    ear_measure_notes(h,.None)
+}
+
+priv fn pilot_deep_request(r: PilotRequest) -> bool {
+    let words = brief_words(r.brief)
+    r.focus == "cues" && !pilot_readonly(words,r.brief) &&
+        brief_has(words,"deep refine|deep search|refine deeply|use my taste|use my profile")
+}
+
+priv fn pilot_search_plan(r: PilotRequest) -> str {
+    let words = brief_words(r.brief)
+    let step = PilotStep { op:"director.search",value:48.0 }
+    if brief_has(words,"use my taste|use my profile") { step.name = "taste" }
+    else {
+        if natural_request(r.brief) { step.name = "natural" }
+        if translation_request(r.brief) { step.name = if words.contains(" mono ") { "mono" } else { "phone" } }
+        let style = brief_style(words,brief_numbers(words) ?? return "")
+        step.values = pilot_target_values(style.goal)
+    }
+    std.json.encode(PilotPlan { note:"Compare rendered cue mixes against the selected goals.",listen:"cues",steps:[move step] })
+}

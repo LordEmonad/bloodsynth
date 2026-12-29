@@ -1,0 +1,166 @@
+/// Continue only steady beds. A phrase, impact, call or shutdown must
+/// keep its own release, even when the sheet is longer than the recording.
+namespace studio
+
+priv fn sustain10_kind(r:Role10)->str {
+    if r.pinned || r.target<r.lo || r.target>=r.hi || r.span<96000 || r.query.is_empty() ||
+        r.mode!="performance" && r.mode!="texture" {return ""}
+    let tags=r.query.replace("|"," ")
+    let q=" $tags "
+    if brief_has(q,"thunder|thunderstorm|gust|short|stop|start|starting|revving|rev|spin|click|flap|splash|footstep|bark|growl|howl|roar|call") {return ""}
+    let first=r.query.split(" ")[0]
+    if first=="rain" {return "rain"}
+    if first=="wind" || first=="forest" {return "wind"}
+    if first=="waves" {return "sea"}
+    if first=="river|stream" || first=="river|stream|waves" || first=="stream" {return "water"}
+    if first=="fire" {return "fire"}
+    if first=="cricket" || first=="buzz" {return "insect"}
+    if first=="helicopter" && r.hi-r.target<=r.span+2400 {return "helicopter"}
+    if brief_has(q,"engine|motor|fan|hairdryer") && r.hi-r.target<=r.span+2400 {return "motor"}
+    ""
+}
+
+priv fn sustain10_allowed(kind:str,tags:str)->bool {
+    if brief_has(tags,"cat|meow|purr|owl|bird|birds|tweet|wing|lion|growl|wolf|howl|goat|fox|horse|bear|bark|frog|animal call|roar|pass|passing|passby|brakes|rev|revving") {return false}
+    if brief_has(tags,"thunder|thunderstorm|lightning|call|voice|speech|music|start|starting|stops|stop|ignition|revving|accelerating|break|gun|single|tap|drip|faucet|toilet|hit|knock|click|switch|scream|dog|bark|footsteps|footstep") {return false}
+    match kind {
+        "rain"=>brief_has(tags,"rain|rainfall|downpour") && !brief_has(tags,"raindrop|drops|drop|dripping|cloth|rattling|car|shaking|bucket|pouring")
+        "wind"=>brief_has(tags,"wind|windy|breeze") && !brief_has(tags,"car|machine|fan|mechanical|drone|whoosh|swoosh|woosh")
+        "sea"=>brief_has(tags,"waves|ocean|surf|sea")
+        "water"=>brief_has(tags,"river|stream|waterfall|waves") && !brief_has(tags,"sink|bathroom|drink")
+        "fire"=>brief_has(tags,"fire|burning|campfire") && !brief_has(tags,"lighter|match|explosion")
+        "insect"=>brief_has(tags,"cricket|crickets|insect|bee") && !brief_has(tags,"bird|train")
+        "helicopter"=>brief_has(tags,"helicopter") && !brief_has(tags,"crickets|airport|footsteps|auto|chirp")
+        "motor"=>brief_has(tags,"idle|idling|fan|hairdryer|motor") && !brief_has(tags,"keys|metalwork|tools|hammer|cranking|power tool|door|whine|horn|elevator|lift")
+        _=>false
+    }
+}
+
+// Reuse the ordinary metadata search on a small acoustically related
+// subset. The rest of the bank is never decoded to make a transition.
+priv fn sustain10_pool(b:Vec<Stock9>,kind:str,key:str)->Vec<Stock9> {
+    let pool=Vec.new<Stock9>()
+    let first=sound.field8_meta(key)
+    let p=sound.field10_profile(first.id)
+    let source=" ${first.tags} "
+    for row in b {
+        let v=row.profile
+        if row.frames<72000 || v.start>7200 || v.width<67200 || v.density<0.22 ||
+            v.width*4<row.frames*3 || (v.center-0.5).abs()>0.31 {continue}
+        if p.width>0 && ((p.air-v.air).abs()>0.15 || (p.bass-v.bass).abs()>0.20 || (p.density-v.density).abs()>0.33) {continue}
+        if !sustain10_allowed(kind,row.caption) {continue}
+        if kind=="rain" && (brief_has(source,"wind|windy|gust")!=brief_has(row.caption,"wind|windy|gust") ||
+            brief_has(source,"drizzle|light")!=brief_has(row.caption,"drizzle|light")) {continue}
+        if kind=="motor" {
+            if brief_has(source,"idle|idling") && !brief_has(row.caption,"idle|idling") {continue}
+            if brief_has(source,"inside")!=brief_has(row.caption,"inside") {continue}
+            if brief_has(source,"outside")!=brief_has(row.caption,"outside") {continue}
+            if brief_has(source,"car|truck") && !brief_has(row.caption,"car|truck") {continue}
+        }
+        let candidate=row.clone()
+        // Whole-event agreement matters more than a fresh file name. In
+        // particular, the high-frequency ratio changes sharply between
+        // sheltered rain and rain hitting a surface next to the microphone.
+        if p.width>0 {
+            candidate.subject-=120.0*(v.air-p.air).abs()+75.0*(v.bass-p.bass).abs()+41.0*(v.density-p.density).abs()
+        }
+        pool.push(move candidate)
+    }
+    pool
+}
+
+// Fade uses squared raised cosines. Overlap by 1.5 ramp lengths, so both
+// uncorrelated voices are close to -3 dB at the center of the join.
+priv fn sustain10_chain(mut a:Score9,b:Vec<Stock9>,i:u64,kind:str,stop:u64) {
+    let base=a.sheet.cues[i].clone()
+    let root=a.roles[i].clone()
+    let first=review10_parent(base.sound)
+    let pool=sustain10_pool(b,kind,first)
+    if pool.is_empty() {return}
+    let prev=i
+    let edge=root.target+base.length
+    let links=0u64
+    for _ in 0..5 {
+        let n=a.sheet.cues.len()
+        if n>=std.num.min(a.limit,16u64) || edge+4800>=stop {break}
+        let fade=std.num.min(20400u64,a.sheet.cues[prev].length/5)
+        if fade<960 {break}
+        let span=stop-edge+fade*3/2
+        let pick=compose9_find(pool,a.used,a.pieces,root.query,std.num.min(192000u64,span),a.seed+n*5827,"performance") ?? break
+        let profile=sound.field10_profile(sound.field8_meta(pick.parent).id)
+        let sweep=if kind=="motor" {0.006} else {0.026}
+        let pitch=std.num.clamp(base.pitch+sweep*(compose9_number(a.seed,1291+n)-0.5),0.18,0.78)
+        let speed=std.f64.pow(2.0,2.0*(pitch-0.5))
+        let early=std.num.min(8640u64,(profile.start.to_f64()/speed).to_u64())
+        let overlap=fade*3/2+early
+        if overlap>=a.sheet.cues[prev].length {break}
+        let at=edge-overlap
+        let available=std.num.min(pick.size,profile.start+profile.width)
+        let length=std.num.min(stop-at,(available.to_f64()/speed).to_u64())
+        if length<=overlap+3840 {break}
+        let cue=base.clone()
+        if base.motion is .Some(path) {
+            cue.motion=sound.motion_advance(path,base.distance_m,at-root.target)
+            if cue.motion.is_none() {break}
+        }
+        let role=if base.id=="lead" || base.id.starts_with("lead-") {"lead"} else {"bed"}
+        cue.id="$role-${n+1}"
+        cue.sound=pick.key.clone()
+        cue.at=session.Time {ticks:at.to_i64(),scale:48000}
+        cue.pitch=pitch
+        cue.length=length
+        cue.fade_in=fade+early
+        cue.fade_out=std.num.min(11520u64,length/4)
+        if !sound.valid(spot_cue(cue)) {break}
+        let job=Role10 {query:root.query.clone(),mode:"performance",target:at,lo:root.lo,hi:stop,span:length,
+            pinned:true,joined:prev,peer:pick.peer,witness:pick.witness.clone(),neighbors:pick.neighbors,rank:pick.rank}
+        // A source swap after this point could open a hole at the join.
+        a.sheet.cues[prev].fade_out=fade
+        a.roles[prev].span=a.sheet.cues[prev].length
+        a.roles[prev].pinned=true
+        a.roles.push(move job)
+        a.sheet.cues.push(move cue)
+        a.used.push(pick.parent.clone())
+        a.pieces.push(pick.key.clone())
+        a.quality+=std.num.clamp(pick.rank/36.0,0.0,1.0)
+        prev=n
+        edge=at+length
+        links+=1
+    }
+    if links>0 {a.notes.push("Sustain ${base.id} · $links joins · through ${edge/48} ms")}
+}
+
+priv fn sustain10(mut a:Score9,b:Vec<Stock9>) {
+    let count=a.sheet.cues.len()
+    if count!=a.roles.len() || count>16 || a.sheet.frames>576000 {return}
+    for i in 0..count {
+        let r=a.roles[i]
+        if r.pinned || r.hi>a.sheet.frames || r.target<r.lo || r.target>=r.hi {continue}
+        let requested=std.num.min(r.span,r.hi-r.target)
+        let c=a.sheet.cues[i]
+        if c.length>=requested || c.at.scale!=48000 || c.at.ticks!=r.target.to_i64() {continue}
+        // Continuous generated beds have no media boundary. Do not replay
+        // a gust, thunder tail, character call or any other finite gesture.
+        if r.mode=="texture" && c.id.starts_with("bed-") && (c.sound=="River" || c.sound=="Hearth" ||
+            c.sound=="Driving rain" || c.sound=="Drizzle" || c.sound=="Rainfall" || c.sound=="Gale") {
+            a.sheet.cues[i].length=requested
+            continue
+        }
+        let kind=sustain10_kind(r)
+        if kind.is_empty() || (!c.sound.starts_with("field.") && !c.sound.starts_with("cut.")) {continue}
+        let speed=std.f64.pow(2.0,2.0*(c.pitch-0.5))
+        let natural=(sound.model_frames(c.sound,c.seed).to_f64()/speed).to_u64()
+        let end=std.num.min(requested,natural)
+        if end<24000 || end+4800>=requested {
+            if end>c.length {a.sheet.cues[i].length=end}
+            continue
+        }
+        if a.sheet.cues.len()>=std.num.min(16u64,a.limit) {continue}
+        let original=c.length
+        let before=a.sheet.cues.len()
+        a.sheet.cues[i].length=end
+        let stop=r.target+requested
+        sustain10_chain(mut a,b,i,kind,stop)
+        if before==a.sheet.cues.len() {a.sheet.cues[i].length=original}
+    }
+}

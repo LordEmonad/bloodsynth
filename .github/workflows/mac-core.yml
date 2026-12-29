@@ -1,0 +1,94 @@
+name: Mac Core
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core on Apple silicon
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      BLOOD_OFFLINE: '1'
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Verify and install Blood 0.0.23
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Darwin arm64"
+          archive="$RUNNER_TEMP/blood-0.0.23-macos-arm64.tar.gz"
+          bin="$RUNNER_TEMP/blood-0.0.23/bin"
+          cache="$RUNNER_TEMP/blood-cache"
+          mkdir -p "$bin" "$cache"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$bin"
+          chmod +x "$bin/blood"
+          test -s "$bin/std-store/sysroot.k2"
+          "$bin/blood" --version | grep -Fx 'blood 0.0.23 (#d1b78d0b, store vintage #ce5d0f30)'
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$cache" >> "$GITHUB_ENV"
+
+      - name: Prepare Core without recording packs
+        run: blood run tools/pack12.blood -- prepare
+
+      - name: Check and lint the workspace
+        run: |
+          blood check
+          blood lint
+
+      - name: Test recording availability and generated gestures
+        run: |
+          blood test sound --engine native --release \
+            -k Edition12 -k 'Gesture keys expose' -k 'Gesture engine runs'
+
+      - name: Test the welcome screen, feedback and scene interpretation
+        run: |
+          blood test studio --engine native --release \
+            -k Edition12 -k Feedback12 -k 'Welcome ' -k 'Guide follows' -k Coverage12
+
+      - name: Build the CLI and print the Crossing fixture
+        run: |
+          blood build bloodsynth.main --release -o target/bloodsynth
+          cp fixtures/crossing.json target/Crossing.bloodtake
+          target/bloodsynth print target/Crossing.bloodtake Bloom target/Bloom.wav --rig -0.3 0.5 0.04 0.36 0.88
+          target/bloodsynth pcm target/Bloom.wav
+
+      - name: Reproduce the Director comparison from a fresh scene
+        run: |
+          target/bloodsynth director new "Rain on a copper roof while a dog barks twice behind a closed door. Total duration 8 seconds." target/Rain --seed 41 --passes 6
+          target/bloodsynth director edit target/Rain/Cues.json "Move the selected layer 500 ms later" target/Later --layer 4 --seed 41 --passes 0
+          target/bloodsynth sound sheet fixtures/Showcase/03-Behind-the-door.json target/Before.wav
+          target/bloodsynth sound sheet fixtures/Showcase/04-Second-bark.json target/After.wav
+          cmp target/Before.wav target/Rain/Take.wav
+          cmp target/After.wav target/Later/Take.wav
+
+      - name: Package Core and audit the source and direct links
+        run: |
+          blood build bundle.main --release -o target/bundle
+          mkdir -p target/.builds.noindex/CI/Bloodsynth.app
+          ln -s .builds.noindex/CI/Bloodsynth.app target/Bloodsynth.app
+          target/bundle
+          plutil -lint target/Bloodsynth.app/Contents/Info.plist
+          blood build audit.main --release -o target/audit
+          target/audit target/bloodsynth target/bundle target/audit target/Bloodsynth.app/Contents/MacOS/Bloodsynth

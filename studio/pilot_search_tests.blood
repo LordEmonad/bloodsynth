@@ -1,0 +1,52 @@
+namespace studio
+
+test "Project Director search resolves consent once and supports literal offline replay" {
+    provide { std.sys.Host, Kit } {
+        let raw = pilot_test_snapshot()
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let plan = PilotOption { listen:"cues",steps:[PilotStep { op:"director.search",name:"taste",value:16.0 },
+            PilotStep { op:"inspect.hearing",input:"cues" }] }
+        let r = PilotRequest { brief:"Use my taste",focus:"cues",recipe:std.json.encode(plan),passes:0 }
+        let result = PilotReport {}
+        let refused = std.r#test.TempDir.new_in("/private/tmp","bs-denied")?
+        defer std.r#test.TempDir.close_quiet(move refused)
+        assert pilot_make(raw.view_of(),refused.path(),r,mut result).contains("explicitly selected") && result.choices.is_empty()
+        r.targets = .Some(EarGoal { brightness:0.31,width:0.47,lufs:0.0 })
+        result = PilotReport {}
+        let problem = pilot_make(raw.view_of(),path,r,mut result)
+        if !problem.is_empty() { std.sys.Stdio.eprintln(problem) }
+        assert problem.is_empty() && result.choices.len() == 1
+        let c = result.choices[0]
+        assert c.heard.is_some() && c.steps[0].name.is_empty() && c.steps[0].values[2] == 0.47
+        assert !c.observations.is_empty() && std.sys.Fs.exists("$path/1/Tools/2-hearing.json")?
+        let tmp2 = std.r#test.TempDir.new_in("/private/tmp","bs-replay")?
+        defer std.r#test.TempDir.close_quiet(move tmp2)
+        let again = pilot_test_run(raw.view_of(),tmp2.path(),std.json.encode(PilotOption { listen:"cues",steps:c.steps.clone() }),[])
+        assert again.issue.is_empty() && again.choices[0].after == c.after
+    }
+}
+
+test "Reject invalid search controls, repeated searches and attempts to edit frozen desks" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s:initial(),work:Workspace {} }
+        let r = Direction { brief:"",sheet:spot_example() }
+        let step = PilotStep { op:"director.search" }
+        assert !pilot_unfrozen(step,["take"]) && !pilot_unfrozen(step,["cues"])
+        let steps: Vec<PilotStep> = [step.clone(),step.clone()]
+        assert !pilot_resolve_search(mut steps,PilotRequest { brief:"try" })
+        for n in [-1.0f64,0.1,96.1,97.0] {
+            step.value = n
+            assert !pilot_search_target(doc,step,mut r)
+        }
+        step.value = 96.0
+        assert pilot_search_target(doc,step,mut r) && r.passes == 96
+        step.values = [0.1,0.9,0.2,1.1,-1.0]
+        assert !pilot_search_target(doc,step,mut r)
+        step.input = "/tmp/private.wav"
+        step.values = []
+        assert !pilot_search_target(doc,step,mut r)
+        assert !pilot_deep_request(PilotRequest { brief:"Inspect only. Do not deep refine",focus:"cues" })
+    }
+}

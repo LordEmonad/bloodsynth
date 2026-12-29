@@ -1,0 +1,211 @@
+namespace studio
+
+priv fn long_test_desk(n: u64) -> CueDesk {
+    let cue = SpotSound { id:"bed", at:session.Time { ticks:-301,scale:48000 },
+        sound:"Room tone",length:n,fade_in:24000,fade_out:48000 }
+    CueDesk { sheet:FoleySheet { start:-301,frames:n,cues:[move cue] } }
+}
+
+test "Timeline range parser requires a complete format, final float data and exact declared length" {
+    let head = timeline_header(SPOT_FRAMES)
+    let size = 8*SPOT_FRAMES + head.len()
+    let (offset,n) = session.recording_range(head.view_of(),size) ?? { assert false; return }
+    assert offset == 58 && n == SPOT_FRAMES
+    assert session.recording_range(head.view_of(),size-1).is_none()
+    assert session.recording_range(head.view_of(),0).is_none()
+    for i in 0..head.len() { assert session.recording_range(head[0..i],size).is_none() }
+    head[20] = 1
+    assert session.recording_range(head.view_of(),size).is_none()
+    head[20] = 3
+    head[16] = 255
+    assert session.recording_range(head.view_of(),size).is_none()
+}
+
+test "Timeline long sibling WAV preserves leading silence, overlap samples, trim, full project and recovery" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","timeline-recording")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let wave = "$root/Room.wav"
+        let recovery = "$root/Recovery"
+        std.sys.Fs.create_dir_mode(recovery,448u32)?
+        let n = TIMELINE_SHORT+17
+        let marker = TIMELINE_PAGE+48001
+        let pcm = Vec.filled<f32>(n*2,0.0)
+        pcm[2*marker] = 0.18324993
+        pcm[2*marker+1] = -0.3257136
+        pcm[2*n-1] = -0.683
+        let samples = resonance.stereo_wave(pcm.view_of(),48000)?
+        assert shot_save_file(wave,samples.view_of())
+        let d = long_test_desk(48000)
+        assert cue_attach(mut d,wave,false,n)
+        assert d.sheet.frames == n && d.sheet.cues[0].sound == "Sample"
+        assert timeline_linked(d.sheet,d.root,wave)
+        assert timeline_write(d,TimelinePrint { frames:n,replace:true },wave).is_none()
+        assert !cue_attach(mut d,wave,true,n)
+        cue_edit(mut d,62,false)
+        cue_world_link(mut d)
+        assert d.sheet.cues[0].body.is_empty()
+        cue_undo(mut d)
+        assert d.sheet.cues[0].body == "Room.wav"
+        let file = "$root/Timeline.json"
+        assert shot_save_file(file,std.bytes.of_str(std.json.encode(project_cues(d))).view_of())
+        let next = cue_model()
+        assert cue_load(mut next,file)
+        let body = spot_segment(next,marker-99,200) ?? { assert false; return }
+        assert body == pcm.slice(2*(marker-99),2*(marker+101))
+        let tail = spot_segment(next,n-32,32) ?? { assert false; return }
+        assert tail == pcm.slice(2*n-64,2*n)
+        next.sheet.cues[0].length = marker+101
+        assert (spot_segment(next,marker-99,200) ?? []) == body
+        assert timeline_checkpoint(d,recovery,0)
+        let w = Workspace {}
+        w.desks.session_cues = .Some(move d)
+        let image = project_bytes(initial(),w,.None) ?? { assert false; return }
+        std.sys.Fs.remove(wave)?
+        assert !cue_load(mut next,file)
+        assert cue_load(mut next,"$recovery/Timeline v1.json")
+        assert (spot_segment(next,n-32,32) ?? []) == tail
+        let archive = project_decode(image.view_of(),"$root/Media") ?? { assert false; return }
+        let restored = archive.work.desks.session_cues ?? { assert false; return }
+        assert (spot_segment(restored,marker-99,200) ?? []) == body
+        samples[samples.len()-1] = 0x7f
+        samples[samples.len()-2] = 0xc0
+        assert shot_save_file(wave,samples.view_of())
+        assert project_bytes(initial(),w,.None).is_none()
+        let bad = w.desks.session_cues ?? { assert false; return }
+        assert spot_segment(bad,n-32,32).is_none()
+        assert timeline_write(bad,TimelinePrint { frames:n },"$root/Bad.wav").is_none()
+        assert !std.sys.Fs.exists("$root/Bad.wav")?
+    }
+}
+
+test "Timeline long clips keep signed contacts, seekable automation and crossfade samples independent of block boundaries" {
+    provide { std.sys.Host } {
+        let d = long_test_desk(SPOT_FRAMES)
+        assert spot_valid(d.sheet)
+        assert timeline_mix(d).is_none()
+        assert spot_segment(d,SPOT_FRAMES,1).is_none()
+        assert spot_segment(d,1,SPOT_FRAMES).is_none()
+        assert spot_segment(d,std.u64.MAX,1).is_none()
+        let s = timeline_get(d,0)
+        s.gain = [0.25,0.7,0.4]
+        s.pan = [0.0,0.5,0.6]
+        s.fx[0] = TimelineFx { kind:4,amount:0.34 }
+        s.fx[1] = TimelineFx { kind:6,amount:0.58 }
+        s.masks.push(TimelineMask { start:0.49999,end:0.50001,low:220.0,high:750.0,db:-9.0 })
+        timeline_put(mut d,move s)
+        let at = SPOT_FRAMES/2
+        let a = spot_segment(d,at-213,4097) ?? { assert false; return }
+        let b = spot_segment(d,at-103,2501) ?? { assert false; return }
+        assert b == a.slice(220,220+5002)
+        let (_,rms) = levels(b)
+        assert rms > 0.000001
+        let tail = spot_segment(d,SPOT_FRAMES-4096,4096) ?? { assert false; return }
+        assert tail.len() == 8192
+        d.sheet.frames += 1
+        assert !spot_valid(d.sheet)
+        d.sheet.frames = SPOT_FRAMES
+        d.sheet.cues[0].length = SPOT_CLIP+1
+        assert !spot_valid(d.sheet)
+        d.sheet.cues[0].length = SPOT_CLIP
+        for j in 1..12 {
+            let c = d.sheet.cues[0].clone()
+            c.id = "layer$j"
+            d.sheet.cues.push(move c)
+        }
+        assert spot_valid(d.sheet)
+        let extra = d.sheet.cues[0].clone()
+        extra.id = "overflow"
+        d.sheet.cues.push(move extra)
+        assert !spot_valid(d.sheet)
+    }
+}
+
+test "Timeline long view navigation, fitting, monitor boundaries and undo remain sample aligned" {
+    provide { std.sys.Host } {
+        let d = long_test_desk(600*48000)
+        let t = TimelineView { first:14880217,end:15264218 }
+        let l = layout(1320.0,840.0,false)
+        timeline_action(mut t,mut d,74,false)
+        let (origin,span) = timeline_viewport(t,d)
+        assert origin == t.first && span == 384001 && timeline_chunk(span,0) == 192000
+        timeline_action(mut t,mut d,76,false)
+        assert t.view_start == origin + span
+        timeline_action(mut t,mut d,75,false)
+        assert t.view_start == origin
+        let b = timeline_box(l,7)
+        let point = middle(b)
+        timeline_press(mut t,mut d,l,7,point)
+        timeline_motion(mut t,mut d,l,point)
+        timeline_release(mut t,mut d,true)
+        assert d.head == origin+192001 && t.first == d.head && t.end == 0
+        t.tab = 2
+        timeline_refresh(mut t,d)
+        assert t.clips[0].frames == TIMELINE_PAGE && t.clips[0].offset > 0
+        assert t.pages.frames <= TIMELINE_RESIDENT
+        d.cycle = true
+        let monitor = timeline_monitor(mut t,d) ?? { assert false; return }
+        assert monitor.len() == 2*TIMELINE_PAGE && monitor[0] == 0.0
+        let next = timeline_monitor(mut t,d,TIMELINE_PAGE) ?? { assert false; return }
+        let edge = spot_segment(d,d.head+TIMELINE_PAGE-1,2) ?? { assert false; return }
+        assert monitor[monitor.len()-2] == 0.25f32*edge[0] && next[0] == 0.25f32*edge[2]
+        timeline_action(mut t,mut d,28,true)
+        assert d.sheet.frames == 660*48000
+        timeline_action(mut t,mut d,77,true)
+        assert d.sheet.cues[0].length == d.sheet.frames
+        cue_undo(mut d)
+        timeline_action(mut t,mut d,77,false)
+        assert d.sheet.frames == 600*48000
+        cue_set(mut d,5,1.0)
+        assert d.sheet.cues[0].length == SPOT_CLIP
+        cue_set(mut d,5,0.0)
+        assert d.sheet.cues[0].length == 128
+    }
+}
+
+test "Timeline streaming meters preserve filter history and stereo true peaks over uneven boundaries" {
+    let b = cinema.synthesize_sine_stereo(48000,1.783,7551.0,0.66)
+    let raw = move b.samples
+    raw[9600] = 1.0
+    raw[9602] = 1.0
+    let before = audio.measure_lufs(raw.view_of(),48000)
+    let m = TimelineMeter {}
+    timeline_meter(mut m,raw[0..9602])
+    timeline_meter(mut m,raw[9602..9610])
+    timeline_meter(mut m,raw[9610..raw.len()])
+    let (lu,tp) = timeline_levels(m)
+    assert lu == before.integrated_lufs.to_f64() && tp == before.true_peak_dbtp.to_f64()
+    assert m.clipped == before.clipped_samples
+}
+
+test "Timeline atomic prints preserve exact samples, reject replacement, and verify linked stereo master headroom" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","timeline-prints")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let raw = "$root/Print.wav"
+        let master = "$root/Master.wav"
+        let d = cue_model()
+        let route = TimelinePrint { frames:d.sheet.frames }
+        let printed = cue_wav(d) ?? { assert false; return }
+        assert timeline_write(d,route,raw).is_some()
+        assert same_print(raw,printed.view_of())
+        assert timeline_write(d,route,raw).is_none()
+        assert timeline_master(d,raw,-18.0,-1.0).is_none()
+        assert timeline_master(d,master,-18.0,0.1).is_none()
+        let r = timeline_master(d,master,-10.0,-6.0) ?? { assert false; return }
+        let wave = std.sys.Fs.read(master)?
+        let decoded = audio.decode_wav(wave.view_of()) ?? { assert false; return }
+        let report = audio.measure_lufs(decoded.samples.view_of(),48000)
+        assert report.true_peak_dbtp.to_f64() == r.dbtp && r.dbtp <= -6.0
+        assert report.integrated_lufs.to_f64() == r.lufs && r.clipped == 0 && r.peak_limited
+        d.sheet.cues[1].sound = "Sample"
+        d.sheet.cues[1].body = "missing.wav"
+        d.root = root.clone()
+        let failed = "$root/Failed.wav"
+        assert timeline_write(d,route,failed).is_none() && !std.sys.Fs.exists(failed)?
+        assert timeline_write(d,TimelinePrint { frames:d.sheet.frames,replace:true },raw).is_none()
+        assert same_print(raw,printed.view_of())
+    }
+}

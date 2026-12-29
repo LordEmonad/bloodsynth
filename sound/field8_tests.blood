@@ -1,0 +1,80 @@
+namespace sound
+
+test "The 256 point DCT-IV is its own inverse and uses the intended cosine angles" {
+    let p=field_plan()
+    let x=[0.0f64;256]
+    x[91]=1.0
+    field_dct(p,mut x)
+    for i in 0..256 {
+        let v=std.f64.cos(std.f64.PI/256.0*(i.to_f64()+0.5)*91.5)*std.f64.sqrt(1.0/128.0)
+        assert (x[i]-v).abs()<1e-12
+    }
+    field_dct(p,mut x)
+    for i in 0..256 {assert (x[i]-(if i==91 {1.0} else {0.0})).abs()<1e-12}
+}
+
+test "Native encoding retains polarity and end transients at an odd frame count" {
+    let target=Vec.filled<f32>(2078,0.0)
+    for i in [0u64,255,256,1038] {
+        target[i*2]=if i==255 {-0.6} else {0.7}
+        target[i*2+1]=target[i*2]
+    }
+    let c=Cue {sound:"Click",length:1039,gain_db:0.0}
+    let .Some(code)=field8_encode(target.view_of()) else {assert false;return}
+    let .Some(a)=field8_synth(c,code,1039) else {assert false;return}
+    let residual=0.0
+    for i in 0..2078 {
+        let delta=(a.samples[i]-target[i]).to_f64()
+        residual+=delta*delta
+    }
+    assert residual<0.01
+    assert !code.contains("\\") && !code.contains("\"")
+    assert field8_synth(c,code[1..code.len()],1039).is_none()
+    assert field8_synth(c,"$code!",1039).is_none()
+    target[0]=0.0
+    assert field8_target(target.view_of()).is_none() && field8_encode(target.view_of()).is_none()
+    assert field8_target([]).is_none()
+    assert field8_target(Vec.filled<f32>(2000,0.0)).is_none()
+}
+
+test "Field index is closed, attributable, and has non-regressing measured recipes" {
+    let keys=field8_names()
+    assert keys.len()>1000
+    let seen=Set.new<str>()
+    for key in keys {
+        let m=field8_meta(key)
+        assert m.id>0 && m.id<=keys.len() && m.source.starts_with("https://freesound.org/s/")
+        assert !m.tags.is_empty() && seen.insert(m.source.clone())
+        assert m.frames==model_frames(key,41) && m.frames>=128 && m.frames<=384000
+        let .Some(f)=field8_fit(key) else {assert false;return}
+        assert f.raw_db>20.0 && f.matched_db>=f.raw_db
+        assert f.after<=f.before && (f.changed==(f.after<f.before))
+    }
+    assert !model_valid("field.r.") && !model_valid("field.a.unknown-999999999")
+    assert field8_fit("ref.door.shut").is_none()
+}
+
+test "Field models replay as standalone code with exact seek and independent controls" {
+    let k=field8_names()[0].clone()
+    let m=field8_meta(k)
+    let .Some(code)=field8_coefficients(k) else {assert false;return}
+    let c=Cue {sound:k.clone(),length:m.frames,gain_db:0.0}
+    let .Some(base)=render(c) else {assert false;return}
+    c.seed=153
+    c.pitch=0.45
+    c.roughness=0.75
+    c.color=0.60
+    c.wetness=0.16
+    let .Some(changed)=render(c) else {assert false;return}
+    assert changed.samples!=base.samples
+    let page=c.clone()
+    page.length=128
+    let first=(m.frames-128)/2
+    let .Some(part)=texture(page,[],false,first,m.frames) else {assert false;return}
+    for i in 0..256 {assert part.samples[i]==changed.samples[first*2+i]}
+    c.room=0.3
+    c.gain_db= -4.5
+    let .Some(full)=render(c) else {assert false;return}
+    let .Some(exported)=field8_play(c,code,m.frames) else {assert false;return}
+    assert full.samples==exported.samples
+}

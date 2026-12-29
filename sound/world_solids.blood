@@ -1,0 +1,149 @@
+/// Offline impact and friction. The source is a contact pulse with a
+/// velocity-dependent width. Each material has its own inharmonic modes
+/// and frequency-dependent loss. The bell's paired modes beat slowly.
+namespace sound
+
+priv struct WorldMaterial {
+    hz: f64
+    seconds: f64
+    width: f64
+    ratio: [f64; 8]
+}
+
+priv fn world_surface(id: u64) -> WorldMaterial {
+    match id {
+        60 => WorldMaterial { hz: 266.0, seconds: 0.31, width: 77.0, ratio: [1.0, 1.77, 2.72, 4.81, 6.45, 8.92, 10.1, 15.68] }
+        61 => WorldMaterial { hz: 128.0, seconds: 0.19, width: 54.0, ratio: [1.0, 1.39, 2.14, 3.27, 4.94, 7.14, 11.73, 18.0] }
+        62 => WorldMaterial { hz: 846.0, seconds: 1.67, width: 16.0, ratio: [1.0, 1.012, 2.65, 2.71, 4.93, 5.07, 7.81, 10.63] }
+        63 => WorldMaterial { hz: 335.0, seconds: 2.66, width: 27.0, ratio: [1.0, 1.52, 1.91, 2.38, 3.67, 5.39, 8.31, 12.59] }
+        _ => WorldMaterial { hz: 108.0, seconds: 7.8, width: 69.0, ratio: [1.0, 2.0, 2.009, 2.394, 3.006, 4.008, 4.024, 5.33] }
+    }
+}
+
+priv fn world_cloth(mut data: Vec<f32>, c: Cue) {
+    let rng = std.rand.seeded(c.seed)
+    let fold = WorldMotion { seed: rng.next(), period: 8737 }
+    let weave = WorldMotion { seed: rng.next(), period: 481 }
+    let strain = 0.0
+    let grain = 0.0
+    let slip = 0.0
+    let knap = Cavity {}
+    let soft = Cavity {}
+    for i in 0..c.length {
+        let u = i.to_f64() / c.length.to_f64()
+        let speed = world_curve(6.0 * u) * world_curve(4.0 * (1.0 - u)) * (0.65 + 0.31 * world_drift(mut fold, i))
+        let tension = 0.76 + 0.21 * world_drift(mut weave, i)
+        strain += speed * (0.022 + c.pitch * 0.19)
+        if strain > tension {
+            strain *= rng.range_f64(0.12, 0.62)
+            slip = rng.range_f64(0.4, 1.0)
+        }
+        let x = rng.range_f64(-1.0, 1.0)
+        grain += (0.08 + 0.83 * c.color * speed) * (x - grain)
+        let friction = speed * grain * (0.21 + slip)
+        let a = cavity_filter(mut knap, friction, 710.0 + 3060.0 * c.pitch * speed, 0.67)
+        let b = cavity_filter(mut soft, friction, 163.0 + 240.0 * tension, 0.56)
+        let v = 0.29 * a + 0.68 * b + 0.46 * friction
+        let width = v * (0.62 - u) + 0.047 * speed * slip * rng.range_f64(-1.0, 1.0)
+        data[2*i] = (v + width).to_f32()
+        data[2*i+1] = (v - width).to_f32()
+        slip *= 0.921
+    }
+}
+
+priv fn world_material(mut data: Vec<f32>, c: Cue, id: u64) {
+    if id == 64 { world_cloth(mut data, c); return }
+    let rng = std.rand.seeded(std.rand.splitmix_word(c.seed, id))
+    let body = world_surface(id)
+    let base = body.hz * std.f64.pow(2.0, 3.0 * c.pitch - 1.5) * rng.range_f64(0.96, 1.04)
+    let hardness = 0.24 + c.color * 0.54 + 0.22 * c.force
+    let width = body.width * (1.72 - hardness * 1.26)
+    let tap = rng.range_f64(0.22, 0.77)
+    for k in 0..8 {
+        let rank = k.to_f64()
+        let hz = base * body.ratio[k]
+        if hz >= 20400.0 { continue }
+        let t60 = body.seconds * (0.67 + 0.49 * c.color) / (1.0 + rank * 0.23)
+        let life = std.num.min(c.length, (t60 * 48000.0).to_u64())
+        let angle = TAU * hz / 48000.0
+        let loss = std.f64.exp(-6.907755279 / (t60 * 48000.0))
+        let a = std.f64.cos(angle) * loss
+        let b = std.f64.sin(angle) * loss
+        let couple = 0.45 + 0.55 * std.f64.sin(std.f64.PI * (rank + 1.0) * tap).abs()
+        let level = 0.39 * couple / (1.0 + 0.37 * rank + (1.0 - hardness) * 0.72 * rank)
+        let side = rng.range_f64(-0.28, 0.28)
+        let x = 0.0
+        let y = 0.0
+        for j in 0..life {
+            let dt = j.to_f64() / width
+            let pulse = if dt < 1.0 { (1.0 - std.f64.cos(TAU * dt)) * level / width } else { 0.0 }
+            let old = x
+            x = a * x - b * y + pulse
+            y = a * y + b * old
+            data[j*2] += (y * (1.0 + side)).to_f32()
+            data[j*2+1] += (y * (1.0 - side)).to_f32()
+        }
+    }
+    // The high-frequency contact and crumbling asperities arrive ahead of
+    // the low modes. A rough concrete face sustains this scrape longest.
+    let contact = 0.0
+    let energy = if id == 61 { 0.57 } else if id == 60 { 0.39 } else { 0.32 }
+    let decay = if id == 61 { 0.9987 } else { 0.992 }
+    for i in 0..std.num.min(c.length, 5200u64) {
+        contact += hardness * (rng.range_f64(-1.0, 1.0) - contact)
+        let attack = (contact * energy).to_f32()
+        data[2 * i] += attack
+        data[2 * i + 1] += attack
+        energy *= decay
+    }
+}
+
+// The direct pressure pulse belongs exactly on the contact, ahead of the
+// smoothly gated branches. Keep it bipolar and remove it at full WAV blend.
+priv fn world_shock(mut data: Vec<f32>, c: Cue) {
+    let wet = if c.body.is_empty() { 0.0 } else { c.blend }
+    let amp = (0.18 + 0.48 * c.force) * (0.31 + 0.69 * c.color) * (1.0 - wet)
+    let pulse = [1.0f64, 0.42, -0.31, -0.48, -0.37, -0.19, -0.07]
+    let left = amp * std.f64.sqrt(1.0 - std.num.max(c.pan, 0.0))
+    let right = amp * std.f64.sqrt(1.0 + std.num.min(c.pan, 0.0))
+    for i in 0..pulse.len() {
+        data[2*i] += (left * pulse[i]).to_f32()
+        data[2*i+1] += (right * pulse[i]).to_f32()
+    }
+}
+
+// A broadband shock couples into slower mass modes. The lightning channel
+// branches in short return strokes. Demolition sheds falling masonry.
+priv fn world_fracture(mut data: Vec<f32>, c: Cue, id: u64) {
+    let rng = std.rand.seeded(std.rand.splitmix_word(c.seed, id))
+    let arc = id == 66
+    let scale = 0.55 + 0.98 * c.pitch
+    let air = Cavity {}
+    let mass = Cavity {}
+    let rattle = Cavity {}
+    let near = 1.0
+    let far = 1.0
+    let branch = 0u64
+    let burst = 1.0
+    let color = 0.12 + 0.88 * c.color
+    if !arc { collapse_grains(mut data, c, false) }
+    for i in 0..c.length {
+        if i == branch {
+            burst = if i == 0 { 1.0 } else { rng.range_f64(0.4, 0.85) * near }
+            branch += if arc { rng.range_f64(470.0, 4100.0).to_u64() } else { rng.range_f64(3400.0, 10500.0).to_u64() }
+        }
+        let n = rng.range_f64(-1.0, 1.0)
+        let p = rng.range_f64(-1.0, 1.0)
+        let shock = cavity_filter(mut air, n, (92.0 + 138.0 * burst) * scale, 0.53)
+        let roll = cavity_filter(mut mass, n, (41.0 + 24.0 * near) * scale, 0.37)
+        let noise = cavity_filter(mut rattle, p, (303.0 + 812.0 * burst) * scale, 0.47)
+        let crack = if arc { 0.81 * n } else { 0.24 * n }
+        let core = burst * color * crack + 1.63 * near * shock + 1.78 * far * roll
+        let edge = (0.33 * near + 0.29 * burst) * noise
+        data[2*i] += (core + edge).to_f32()
+        data[2*i+1] += (core - edge).to_f32()
+        burst *= if arc { 0.997 } else { 0.999 }
+        near *= if arc { 0.999926 } else { 0.999968 }
+        far *= 0.999981
+    }
+}

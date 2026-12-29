@@ -1,0 +1,251 @@
+/// A finding is local to a scene event. Keep the measured evidence and
+/// its exact 48 kHz position separate from the advice shown on the desk.
+namespace studio
+
+@derive(std.Json)
+pub struct SceneFinding {
+    pub event:str=""
+    pub at:u64=0
+    pub issue:str=""
+    pub advice:str=""
+    pub priority:u64=0
+    pub evidence:str=""
+    pub repaired:bool=false
+    pub cue:str=""
+    pub kind:str=""
+}
+
+@derive(Copy)
+priv struct SceneReadingLevel {
+    at:u64=0
+    peak:f64=0.0
+    level:f64= -120.0
+    margin:f64= -120.0
+    hidden:f64=0.0
+    left:f64=0.0
+    right:f64=0.0
+}
+
+// Compare the loudest 30 ms of this gesture to the residual print in
+// that same interval. The subtraction uses the exact Timeline fader.
+// Stereo is retained through the split so that a hard-panned competitor
+// or a low drone under a bright attack need not imply masking.
+priv fn hearing11_measure(mix:[f32],solo:[f32],gain:f32,start:u64)->SceneReadingLevel {
+    let r=SceneReadingLevel {at:start}
+    if solo.len==0 || solo.len!=mix.len || solo.len%2!=0 {return r}
+    let n=solo.len/2
+    let energy=0.0
+    let loudest=0.0
+    let stop=0u64
+    let last=[0.0f64;3]
+    for j in 0..((n+479)/480) {
+        let power=0.0
+        for k in (960*j)..std.num.min(solo.len,960*(j+1)) {
+            let v=(solo[k]*gain).to_f64()
+            r.peak=std.num.max(r.peak,v.abs())
+            power+=v*v
+        }
+        energy+=power-last[j%3]
+        last[j%3]=power
+        if energy>loudest {loudest=energy;stop=std.num.min(n,(j+1)*480)}
+    }
+    if loudest<=1.0e-16 {return r}
+    let begin=stop.saturating_sub(1440)
+    r.at=start+begin
+    r.level=audio.lin_to_db(std.f64.sqrt(loudest/(2*(stop-begin)).to_f64())).to_f64()
+    let bass=[0.0f64;4]
+    let body=[0.0f64;4]
+    let bands=[0.0f64;12]
+    for i in begin.saturating_sub(480)..stop {
+        for ch in 0..2 {
+            let v=(solo[2*i+ch]*gain).to_f64()
+            let w=mix[2*i+ch].to_f64()-v
+            for layer in 0..2 {
+                let k=ch+2*layer
+                let x=if layer==0 {v} else {w}
+                bass[k]+=0.034*(x-bass[k])
+                body[k]+=0.335*(x-body[k])
+                if i<begin {continue}
+                let mid=body[k]-bass[k]
+                let air=x-body[k]
+                bands[3*k]+=0.58*bass[k]*bass[k]
+                bands[3*k+1]+=mid*mid
+                bands[3*k+2]+=1.3*air*air
+            }
+        }
+    }
+    let total=0.0
+    let margin=0.0
+    for i in 0..6 {
+        let own=bands[i]
+        let other=bands[i+6]
+        total+=own
+        if i<3 {r.left+=own} else {r.right+=own}
+        if own<0.025*other {r.hidden+=own}
+        let delta=10.0*std.f64.log10((own+1e-15)/(other+1e-15))
+        margin+=own*std.num.clamp(delta,-90.0,40.0)
+    }
+    if total>1e-15 {r.margin=margin/total;r.hidden/=total}
+    r
+}
+
+priv fn hearing11_index(sheet:FoleySheet,id:str)->Option<u64> {
+    for i in 0..sheet.cues.len() {
+        if sheet.cues[i].id==id {return .Some(i)}
+    }
+    .None
+}
+
+priv fn hearing11_finding(e:SceneEvent,at:u64,importance:u64,issue:str,advice:str,evidence:str,cue:str="",kind:str="")->SceneFinding {
+    SceneFinding {event:e.id.clone(),at,issue:issue.clone(),advice:advice.clone(),priority:importance,
+        evidence:evidence.clone(),cue:cue.clone(),kind:kind.clone()}
+}
+
+priv fn hearing11_background(e:SceneEvent)->bool {
+    let w=" ${e.words} "
+    if e.count>0 || brief_has(w,"occasional|intermittent|intermittently|in bursts|sporadic|on and off") {return false}
+    if brief_has(w,"continuous|throughout|keeps running|uninterrupted|without stopping") {return true}
+    (e.family=="weather" || e.family=="machine") && (e.focus=="background" || brief_has(w,"steady|continues"))
+}
+
+priv fn hearing11_lead(i:u64,id:str,only:bool)->bool {
+    only || judge9_primary(i,id) || id=="lead" || id.starts_with("call-") || id.starts_with("passenger-")
+}
+
+priv fn hearing11_masked(r:SceneReadingLevel)->bool {
+    r.margin< -16.0 && r.hidden>0.78
+}
+
+// 50 ms cells, per event rather than on the sum. A second loud actor
+// must not conceal an unintended gap in a persistent background.
+priv fn hearing11_fill(mut bins:Vec<f64>,origin:u64,start:u64,solo:[f32],gain:f32) {
+    if bins.is_empty() {return}
+    for i in 0..(solo.len/2) {
+        if start+i<origin {continue}
+        let slot=(start+i-origin)/2400
+        if slot>=bins.len() {break}
+        let a=(solo[i*2]*gain).to_f64()
+        let b=(solo[i*2+1]*gain).to_f64()
+        bins[slot]+=a*a+b*b
+    }
+}
+
+priv fn hearing11_gap(bins:Vec<f64>,first:u64)->Option<u64> {
+    if bins.len()<12 {return .None}
+    let mean=0.0
+    for x in bins {mean+=x}
+    let floor=std.num.max(0.0000048,0.0001*mean/bins.len().to_f64())
+    let gap=0u64
+    for i in 0..bins.len() {
+        gap=if bins[i]<floor {gap+1} else {0u64}
+        if gap>=10 {return .Some(first+(i+1-gap)*2400)}
+    }
+    .None
+}
+
+priv fn hearing11_audit(e:SceneEvent,sheet:FoleySheet,pcm:[f32],mut issues:Vec<SceneFinding>)->str {
+    let name=if e.actor.is_empty() {e.family.clone()} else {e.actor.clone()}
+    if e.first>=e.end || e.end>sheet.frames {
+        issues.push(hearing11_finding(e,e.first,100,"Invalid event range","Check the clock.","${e.first}–${e.end} frames"))
+        return "Invalid range"
+    }
+    if e.family=="rest" {
+        if e.state!="silence" {return "Quiet interval · room and tails permitted"}
+        for k in (2*e.first)..(2*e.end) {
+            if pcm[k]!=0.0 {
+                issues.push(hearing11_finding(e,k/2,100,"Sound inside silence","Check crossing tails.","Nonzero sample at frame ${k/2}"))
+                return "Silence interrupted"
+            }
+        }
+        return "Exact digital silence"
+    }
+    let held=hearing11_background(e)
+    let bins=Vec.filled<f64>(if held {(e.end-e.first+2399)/2400} else {0u64},0.0)
+    let faint=brief_has(" ${e.words} ","faint|soft|quiet|softly|quietly|distant|far|background|barely|whisper")
+    let number=0u64
+    let active=0u64
+    let measurable=0u64
+    let weakest=40.0
+    let prior=Option<u64>.None
+    let repeats=0u64
+    let strongest= -120.0
+    let left=0.0
+    let right=0.0
+    let unresolved=0u64
+    for id in e.cues {
+        let .Some(i)=hearing11_index(sheet,id) else {unresolved+=1;continue}
+        let c=sheet.cues[i]
+        let main=hearing11_lead(i,id,e.cues.len()==1)
+        if (!e.exclude.is_empty() || e.cc0) && !scene11_source_allowed(c.sound,e.exclude,e.cc0) {
+            issues.push(hearing11_finding(e,e.first,100,"Check excluded source","Check the recording and its tags.",c.sound,id,"restriction"))
+        }
+        if main {number+=1}
+        if !main && !held {continue}
+        if c.length>STORY10_WINDOW || !c.body.is_empty() || !c.edge.is_empty() {unresolved+=1;continue}
+        let tick=judge9_origin(c,sheet)
+        if tick<0 || tick.to_u64()>=sheet.frames {unresolved+=1;continue}
+        let start=tick.to_u64()
+        let end=std.num.min(sheet.frames,start+c.length)
+        if main && (start>=e.end || end<=e.first) {
+            issues.push(hearing11_finding(e,start,93,"$name outside its interval","Check the placement.","${start/48} ms vs ${e.first/48}–${e.end/48} ms",id,"timing"))
+        }
+        let .Some(render)=sound.layer(spot_cue(c),[]) else {unresolved+=1;continue}
+        let gain=audio.db_to_lin(c.gain_db.to_f32())
+        let voice=render.samples.view_of()[0..(2*(end-start))]
+        hearing11_fill(mut bins,e.first,start,voice,gain)
+        if !main {continue}
+        let reading=hearing11_measure(pcm[(2*start)..(2*end)],voice,gain,start)
+        let label=if number>1 {"$name $number"} else {"$name"}
+        if reading.peak<0.00001 {
+            issues.push(hearing11_finding(e,start,94,"$label is nearly silent","Solo this layer.","Peak below −100 dBFS",id,"silence"))
+            continue
+        }
+        active+=1
+        strongest=std.num.max(strongest,reading.level)
+        left+=reading.left
+        right+=reading.right
+        weakest=std.num.min(weakest,reading.margin)
+        let buried=hearing11_masked(reading)
+        if !buried {measurable+=1}
+        if !held && !faint && buried {
+            let detail="Main energy ${short_number(reading.margin)} dB vs competing bands, ${short_number(reading.level)} dBFS solo"
+            let priority=if e.explicit || e.count>0 {84u64} else {75u64}
+            issues.push(hearing11_finding(e,reading.at,priority,"$label may be masked","Compare solo and mix.",detail,id,"masking"))
+        }
+        if prior is .Some(j) {
+            let p=sheet.cues[j]
+            if c.sound==p.sound && c.seed==p.seed && (c.pitch-p.pitch).abs()<0.003 &&
+                (c.color-p.color).abs()<0.008 && c.length==p.length {repeats+=1}
+        }
+        prior=.Some(i)
+    }
+    if unresolved>0 || e.cues.is_empty() {
+        issues.push(hearing11_finding(e,e.first,98,"$name is incomplete","Inspect the planned layers.","${e.cues.len()} planned, $unresolved unresolved","","missing"))
+    } else if number==0 {
+        issues.push(hearing11_finding(e,e.first,70,"Check $name","No identified lead.","Supporting layers only"))
+    }
+    let counted=e.family=="creature" || e.family=="steps" || e.family=="impact" &&
+        !brief_has(" ${e.words} ","shatter|shatters|smashes|breaks|debris|explodes|fractures")
+    if e.count>0 && counted && number!=e.count {
+        issues.push(hearing11_finding(e,e.first,90,"Check the count for $name","Solo the contacts.","${e.count} requested, $number scheduled primary layers","","count"))
+    }
+    if repeats>=2 && e.family!="machine" && !brief_has(" ${e.words} ","identical|exact|same sound") {
+        issues.push(hearing11_finding(e,e.first,34,"$name may repeat","Compare attacks.","$repeats consecutive matching source and pitch pairs","","repeat"))
+    }
+    if measurable>0 && strongest< -40.0 && !held && !faint {
+        issues.push(hearing11_finding(e,e.first,63,"Check $name level","Compare solo and mix.","Strongest 30 ms ${short_number(strongest)} dBFS","","faint"))
+    }
+    if held && active>0 {
+        if hearing11_gap(bins,e.first) is .Some(t) {
+            issues.push(hearing11_finding(e,t,78,"Gap in $name","Check the background.","At least 500 ms below the continuity floor","","gap"))
+        }
+    }
+    let w=" ${e.words} "
+    let crossed=brief_has(w,"left to right|right to left|crossing|towards|toward|then")
+    if !crossed && (brief_has(w,"on the left|from the left") && right>left*2.0 ||
+        brief_has(w,"on the right|from the right") && left>right*2.0) {
+        issues.push(hearing11_finding(e,e.first,56,"Check $name placement","Compare channels.","Opposite side louder by at least 3 dB","","side"))
+    }
+    if active==0 {return "$number primary layers · no measured foreground"}
+    "$active/$number primary layers measured · $measurable clear of the masking threshold · loudest ${short_number(strongest)} dBFS · weakest margin ${short_number(weakest)} dB"
+}

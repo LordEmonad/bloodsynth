@@ -3,11 +3,21 @@ namespace studio
 priv struct PilotReview {
     report: PilotReport = PilotReport {}
     done: Option<DirectionJob> = .None
+    rounds: Vec<PilotRound> = []
+    round: u64 = 0
+    latest: u64 = 0
+    origin: str = ""
     selected: u64 = 0
     focus: u64 = 0
     frozen: Vec<str> = []
+    layers: Vec<str> = []
+    only: Option<u64> = .None
+    difference: Option<EarReport> = .None
     variations: bool = false
     share: bool = false
+    learn: bool = false
+    reviews: u64 = 1
+    library: bool = false
     recall: u64 = 0
     chain: bool = false
     assessment: str = ""
@@ -35,17 +45,25 @@ priv fn pilot_conflict(v: PilotReview) -> str {
 priv fn pilot_combine(parent: PilotChoice, mut report: PilotReport) -> bool {
     let joined = Vec.new<PilotOption>()
     for choice in report.choices {
-        if parent.steps.len()+choice.steps.len() > 96 { return false }
-        let steps = parent.steps.clone()
+        if parent.steps.len()+choice.steps.len() > PROJECT_STEP_MAX { return false }
+        let steps = Vec.new<PilotStep>()
+        // Prior deliveries belong to the earlier review, not the new
+        // snapshot. The user can still keep them from that round.
+        for s in parent.steps { if !s.op.starts_with("deliver.") { steps.push(s.clone()) } }
         for s in choice.steps { steps.push(s.clone()) }
         let heavy = 0u64
         for s in steps { if pilot_heavy(s.op) { heavy += 1 } }
-        if heavy > 16 { return false }
+        if heavy > PROJECT_RENDER_MAX { return false }
         let plan = PilotOption { note: choice.note.clone(), listen: choice.listen.clone(), steps: move steps }
         if std.json.encode(plan).len() > MODEL_REPLY_LIMIT { return false }
         joined.push(move plan)
     }
-    for i in 0..joined.len() { report.choices[i].steps = joined[i].steps.clone() }
+    for i in 0..joined.len() {
+        report.choices[i].steps = joined[i].steps.clone()
+        let path = parent.decisions.clone()
+        for decision in report.choices[i].decisions { path.push(decision.clone()) }
+        report.choices[i].decisions = move path
+    }
     true
 }
 
@@ -58,15 +76,27 @@ priv fn pilot_send(mut v: PilotReview, mut d: DirectorRoom, p: StudioPage, brief
     needs { Kit,std.sys.Fs }
 {
     if d.busy || p.history.is_empty() { return }
+    let origin = project_id(p.history[p.at].view_of())
+    if !v.origin.is_empty() && v.origin != origin { d.status = "The project changed. Reopen Director before continuing."; return }
+    v.origin = origin
     if brief.trim().is_empty() || brief.len() > 3000 { d.status = "Enter a direction of up to 3000 UTF-8 bytes."; return }
     let remote = d.remote && plan.is_empty()
     let r = PilotRequest { brief: brief.clone(), focus: PILOT_TRACKS[v.focus].clone(), locks: v.frozen.clone(),
-        variants: v.variations, share_history: v.share, recipe: plan.clone() }
+        variants: v.variations, share_history: v.share, recipe: plan.clone(), only:v.only }
     if remote { r.provider = d.picker.active.clone(); r.model = d.picker.model.clone() }
+    r.targets = taste_project(mut d,remote)
+    if !remote && r.focus == "gesture" && pilot_mask_intent(r) { r.focus = "cues"; v.focus = 7 }
+    if remote && director_provider(r.provider) && !v.variations { r.reviews = v.reviews }
+    if v.library {
+        let .Some(home) = Kit.path_of(Kit.home_dir(Kit.files(Kit.files_class()))) else { d.status = "Cannot find the Library."; return }
+        r.library = std.path.join(native_text(home),"Music/Bloodsynth/Library")
+    }
+    r.learn = v.learn && !remote && pilot_generated(r)
     let job = Option<DirectionJob>.None
     if v.chain && pilot_ready(v) {
         let conflict = pilot_conflict(v)
         if !conflict.is_empty() { d.status = move conflict; return }
+        r.pending = std.num.min(8u64,v.report.choices[v.selected].decisions.len())
         let .Some(j) = v.done else { return }
         if r.provider == "audio" && !confirm_loss("Send up to 6 seconds of ${r.focus} from proposal ${v.selected+1}? This render can include embedded recordings routed by the proposed edits.", "Send proposal audio") {
             d.status = "Audio request cancelled."
@@ -90,7 +120,7 @@ priv fn pilot_read(dir: str) -> Option<PilotReport> needs { std.sys.Fs } {
     let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/Result.json",2097152) ?? return .None
     let text = data.to_str() ?? return .None
     let r = std.json.decode<PilotReport>(text) ?? return .None
-    if r.issue.is_empty() && (r.choices.is_empty() || r.choices.len() > 3) { return .None }
+    if r.issue.is_empty() && (r.choices.is_empty() || r.choices.len() > 3 || r.recommended >= r.choices.len()) { return .None }
     .Some(move r)
 }
 
@@ -102,6 +132,7 @@ priv fn pilot_pcm(v: PilotReview, original: bool) -> Option<Vec<f32>> needs { st
 }
 
 priv fn pilot_trace(mut v: PilotReview, mut d: DirectorRoom) needs { std.sys.Fs } {
+    v.difference = .None
     d.position = 0.0
     v.trace = []
     if pilot_pcm(v,d.comparing) is .Some(pcm) { v.trace = director_trace(pcm) }
@@ -112,7 +143,7 @@ priv fn pilot_poll(mut v: PilotReview, mut d: DirectorRoom, now: f64, cancel: bo
     if !d.picker.pending.is_empty() { return room_poll(mut d,now,cancel) }
     let .Some(j) = std.mem.replace(mut d.job,Option<DirectionJob>.None) else { return false }
     if Kit.director_running(j.task) {
-        let stop = (cancel || now > j.start + 300.0) && !j.cancel
+        let stop = (cancel || now > j.start + 300.0 * v.reviews.to_f64()) && !j.cancel
         if stop { j.cancel = true; d.waiting = "Stopping…"; Kit.director_stop(j.task) }
         d.job = .Some(move j)
         return stop
@@ -143,14 +174,17 @@ priv fn pilot_poll(mut v: PilotReview, mut d: DirectorRoom, now: f64, cancel: bo
         job_cleanup(j)
         return true
     }
+    pilot_store(mut v)
+    v.latest += 1
+    v.round = v.latest
     v.assessment = ""
-    if v.done is .Some(old) { job_cleanup(old) }
     v.done = .Some(move j)
     v.report = move result
-    v.selected = 0
+    v.selected = v.report.recommended
     v.before = v.pending.clone()
+    if v.report.isolated is .Some(layer) { v.only = .Some(layer.index) }
     if v.chain && d.picker.active != "audio" {
-        for i in 0..12 { if PILOT_TRACKS[i] == v.report.choices[0].listen { v.focus = i } }
+        for i in 0..12 { if PILOT_TRACKS[i] == v.report.choices[v.selected].listen { v.focus = i } }
     }
     v.span = 0.0
     d.comparing = false
@@ -160,14 +194,40 @@ priv fn pilot_poll(mut v: PilotReview, mut d: DirectorRoom, now: f64, cancel: bo
     true
 }
 
+priv fn pilot_aligned(v: PilotReview) -> bool {
+    if !pilot_ready(v) { return false }
+    let b = v.report.choices[v.selected]
+    v.before == b.listen && v.report.before_start == b.preview_start && v.report.before.frames == b.after.frames && b.difference.is_some()
+}
+
+// Subtract the untrimmed prints. Independent comparison trims would put
+// unchanged material into the difference. Headroom protection is shared.
+priv fn pilot_delta(v: PilotReview) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if !pilot_aligned(v) { return .None }
+    let .Some(j) = v.done else { return .None }
+    job_audio("${j.dir}/${v.selected+1}/Difference.wav",v.report.before.frames)
+}
+
+priv fn pilot_trim(a: EarReport,b: EarReport,original: bool) -> f64 {
+    let matched = a.lufs > -70.0 && b.lufs > -70.0
+    let low = std.num.min(a.lufs,b.lufs)
+    let left = if matched { low-a.lufs } else { 0.0 }
+    let right = if matched { low-b.lufs } else { 0.0 }
+    let headroom = std.num.max(0.0,std.num.max(a.true_peak+left,b.true_peak+right))
+    (if original { left } else { right })-headroom
+}
+
 priv fn pilot_listen(v: PilotReview, original: bool) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if v.difference is .Some(m) {
+        let delta = pilot_delta(v) ?? return .None
+        let gain = 0.25f32 * audio.db_to_lin(std.num.min(0.0,-m.true_peak).to_f32())
+        for x in mut delta { x *= gain }
+        return .Some(move delta)
+    }
     let pcm = pilot_pcm(v,original) ?? return .None
     let a = v.report.before
     let b = v.report.choices[v.selected].after
-    let level = if original { a.lufs } else { b.lufs }
-    let trim = if a.lufs > -70.0 && b.lufs > -70.0 { std.num.min(a.lufs,b.lufs) - level } else { 0.0 }
-    let peak = if original { a.true_peak } else { b.true_peak }
-    let gain = 0.25f32 * audio.db_to_lin(std.num.min(trim,-peak).to_f32())
+    let gain = 0.25f32 * audio.db_to_lin(pilot_trim(a,b,original).to_f32())
     for x in mut pcm { x *= gain }
     .Some(move pcm)
 }
@@ -175,12 +235,16 @@ priv fn pilot_listen(v: PilotReview, original: bool) -> Option<Vec<f32>> needs {
 priv fn pilot_accept(v: PilotReview, mut book: StudioBook, mut s: Studio, mut work: Workspace, mut src: Option<session.Source>) -> str
     needs { std.sys.Fs }
 {
-    if !pilot_ready(v) || v.report.choices[v.selected].steps.is_empty() { return "No proposed edits to apply." }
+    if !pilot_ready(v) || !pilot_edits(v.report.choices[v.selected].steps) { return "No proposed edits to apply." }
     let conflict = pilot_conflict(v)
     if !conflict.is_empty() { return move conflict }
     let .Some(j) = v.done else { return "No proposal." }
     let file = std.sys.Fs.read_regular_bounded_nofollow("${j.dir}/${v.selected+1}/Project.bloodstudio",PROJECT_MAX) ?? return "Cannot read the proposal."
     let i = book.active
+    if i >= book.pages.len() || book.pages[i].at >= book.pages[i].history.len() ||
+        !v.origin.is_empty() && v.origin != project_id(book.pages[i].history[book.pages[i].at].view_of()) {
+        return "The project changed. Reopen Director to review a fresh copy."
+    }
     if book.pages[i].history[book.pages[i].at].len() + file.len() > 201326592 { return "Project too large for safe undo. Save the plan and run it from the CLI." }
     let next = project_decode(file.view_of(),book.cache) ?? return "Cannot reopen the proposal."
     let bytes = std.bytes.Bytes.into_vec(move file)

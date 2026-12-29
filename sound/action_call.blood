@@ -1,0 +1,156 @@
+/// A pressure reservoir, vibrating folds, changing airflow and vocal tract.
+/// Growl restrains the breath, roar releases it, howl sustains a narrow
+/// resonant shape. All trajectories refer to the same exhalation clock.
+namespace sound
+
+priv fn call_field(mut data: Vec<f32>,c: Cue,phase: u64,total: u64,id: u64) {
+    let growl = id == 81
+    let roar = id == 82
+    let howl = id == 83
+    let stop = phase+c.length
+    let capacity = (if roar { 154800.0f64 } else { 182000.0 })+74200.0*c.scale
+    let breaths = 1+(total-1)/capacity.to_u64()
+    let stride = 1+(total-1)/breaths
+    let form = std.f64.pow(2.0,(0.51-c.scale)*2.05)
+    let transpose = std.f64.pow(2.0,1.76*(c.pitch-0.5)+0.78*(0.52-c.scale))
+    let natural = if growl { 73.0f64 } else if roar { 147.0 } else { 381.0 }
+    let grain = if howl { 0.048+0.091*c.roughness } else { 0.41+0.57*c.roughness }
+    let lung = 0.35+0.72*c.force
+    let nasal = 0.13+0.76*c.wetness
+    for n in phase/stride..=(stop-1)/stride {
+        let start = n*stride
+        let length = std.num.min(stride,total-start)
+        let key = std.rand.splitmix_word(c.seed,n^4197)
+        let rng = std.rand.seeded(key)
+        let root = std.num.clamp(natural*transpose*rng.range_f64(0.93,1.07),32.0,920.0)
+        let stop_air = rng.range_f64(0.47,0.69)
+        let force = lung*rng.range_f64(0.91,1.07)
+        let vibrato = rng.range_f64(3.37,5.94)
+        let tract = [PhysicalMode {};4]
+        let chest = PhysicalMode {}
+        let nose = PhysicalMode {}
+        let chuff = PhysicalMode {}
+        physical_tune(mut chest,113.0*form,0.024,0.21)
+        physical_tune(mut nose,292.0*form,0.019,0.15)
+        physical_tune(mut chuff,593.0*form,0.014,0.081)
+        let breath = 0.0f64
+        let reserve = 1.0f64
+        let glide = 0.0f64
+        let gap = 0.0f64
+        let pitch = 0.0f64
+        let airway = 0.0f64
+        let jet = 0.0f64
+        let hold = 0.0f64
+        let fold = 0.0f64
+        let secondary = 0.0f64
+        let random = 0.0f64
+        let rasp = 0.0f64
+        let air = 0.0f64
+        let hiss = 0.0f64
+        let smoke = 0.0f64
+        let breath_low = 0.0f64
+        let edge = 0.0f64
+        let pulse = 0.0f64
+        let throat = 0.0f64
+        let last = 0.0f64
+        let drift = 0.0f64
+        for j in 0..std.num.min(length,stop-start) {
+            let x = rng.range_f64(-1.0,1.0)
+            let y = rng.range_f64(-1.0,1.0)
+            if j%64 == 0 {
+                let u = j.to_f64()/length.to_f64()
+                let bend = world_waypoint(key^7431,j,7919)
+                let shiver = world_waypoint(key^27779,j,1534)
+                let shake = std.f64.sin(TAU*vibrato*j.to_f64()/48000.0)
+                let attack = if roar { 0.037 } else if growl { 0.153 } else { 0.124f64 }
+                let sustain = world_curve(u/attack)*world_curve((1.0-u)/(if roar { 0.46f64 } else { 0.24 }))
+                let catch_air = world_curve(1.0-(u-stop_air).abs()/0.09)
+                let after = world_curve(1.0-(u-stop_air-0.14).abs()/0.108)
+                let lunge = world_curve(1.0-(u-0.193).abs()/0.165)
+                let open = 0.0f64
+                let pressure = 0.0f64
+                let tone = 0.0f64
+                if growl {
+                    // Teeth close against pressure, then release in pulses.
+                    open = 0.18+0.11*shiver+0.14*after+0.067*shake
+                    pressure = (0.72+0.23*bend+0.06*shake+0.27*after)*(1.0-0.65*catch_air)
+                    tone = 0.95+0.19*bend+0.095*shiver+0.15*after-0.096*u
+                } else if roar {
+                    // The first wide-open burst depletes the reservoir.
+                    // A weaker surge arrives as the jaw begins to close.
+                    open = 0.61+0.39*lunge+0.26*after+0.17*shiver-0.36*u
+                    pressure = (0.84+0.37*lunge+0.20*after+0.17*bend)*(1.0-0.21*catch_air)
+                    tone = 1.0+0.38*lunge-0.27*u+0.11*after+0.16*shiver
+                } else {
+                    // Round the lips, glide continuously to the held note,
+                    // then release breath and pitch together.
+                    open = 0.26+0.09*lunge-0.13*u+0.04*bend
+                    pressure = 0.76+0.064*bend+0.024*shake
+                    tone = 0.56+0.61*world_curve(u/0.28)-0.29*world_curve((u-0.57)/0.43)
+                    tone += (0.006+0.014*c.evolution)*shake+0.046*bend+0.009*shiver
+                }
+                gap = std.num.clamp(open+0.37*(c.color-0.53),0.045,1.0)
+                reserve = std.num.max(0.27,reserve-(if roar { 0.72f64 } else { 0.39 })*pressure*sustain*64.0/length.to_f64())
+                breath = force*pressure*sustain*reserve
+                pitch = root*std.num.max(0.23,tone+0.09*c.evolution*bend)/48000.0
+                let spent = world_curve((u-0.66)/0.24)*world_curve((1.0-u)/0.156)
+                jet = if howl { 0.20*spent+0.18*(1.0-sustain) } else { 0.41*spent+0.21*catch_air+0.14*(1.0-sustain) }
+                let f1 = if howl { root*(0.9+gap)+183.0*form } else { (217.0+629.0*gap)*form }
+                let f2 = if howl { 945.0*form+129.0*gap } else { form*(1050.0+431.0*gap-217.0*u) }
+                physical_tune(mut tract[0],f1,if howl { 0.013 } else { 0.021 },0.33)
+                physical_tune(mut tract[1],f2,0.013,0.27)
+                physical_tune(mut tract[2],form*(1920.0+649.0*c.color-157.0*u),0.009,0.16)
+                physical_tune(mut tract[3],form*(3310.0+425.0*gap),0.007,0.11)
+            }
+            hold += 0.009*(breath-hold)
+            glide += 0.013*(pitch-glide)
+            airway += 0.019*(jet-airway)
+            rasp += 0.006*(x-rasp)
+            secondary += glide*(if growl { 0.421+0.16*rasp } else { 0.321+0.18*rasp })
+            if secondary > 1.0 { secondary -= 1.0 }
+            let grit = world_curve(1.0-(2.0*secondary-1.0).abs())
+            let tension = std.num.clamp(1.0+grain*(random+0.85*rasp),0.35,1.81)
+            fold += glide*tension
+            let shut = 0.0f64
+            if fold >= 1.0 {
+                fold -= 1.0
+                random = if howl { rng.range_f64(-0.047,0.047) } else { rng.range_f64(-0.36,0.34) }
+                shut = 1.0+grain*(random+grit-0.5)
+            }
+            let harmonic = std.f64.sin(TAU*fold)
+            let valve = (1.0-harmonic)*0.5
+            pulse += (0.24+0.27*gap)*(shut-pulse)
+            air += 0.27*(x-air)
+            breath_low += 0.042*(air-breath_low)
+            hiss += 0.57*(y-hiss)
+            smoke += 0.069*(hiss-smoke)
+            let opening = 0.37+0.63*valve
+            let rough = if howl { 0.024 } else if growl { 0.124 } else { 0.28f64 }
+            let pressure = hold*(1.0+grain*(grit-0.5))
+            let turbulence = (air-breath_low)*opening*(rough*pressure+0.081*airway)
+            let close = if howl { 0.045 } else if growl { 1.0 } else { 0.57f64 }
+            let closure = close*pressure*pulse
+            let high = (hiss-smoke)*(airway*0.061+rough*pressure*0.31)*opening
+            throat += (0.24+0.41*c.color)*(closure+turbulence+high-throat)
+            let voiced = 0.0f64
+            for m in 0..4 { voiced += physical_tick(mut tract[m],throat) }
+            let resonance = physical_tick(mut chest,closure+0.43*turbulence)
+            let nose_tone = physical_tick(mut nose,closure+0.29*high)
+            let wind = physical_tick(mut chuff,0.41*turbulence+high)
+            let whistle = if howl { 0.28*harmonic+0.117*std.f64.sin(2.0*TAU*fold)+0.041*std.f64.sin(3.0*TAU*fold) } else { 0.047*harmonic }
+            let body = if growl { 1.1*resonance } else { 0.56*resonance }
+            let signal = 0.94*voiced+body+nasal*nose_tone+whistle*hold+wind+high+0.51*turbulence
+            last += 0.0032*(signal-last)
+            edge += 0.051*(high-edge)
+            drift += 0.004*(air-drift)
+            if start+j >= phase {
+                let fade = world_curve(j.to_f64()/96.0)*world_curve((length-j).to_f64()/1152.0)
+                let middle = fade*(signal-last)
+                let stereo = 0.29*fade*(high-edge+airway*drift)
+                let i = 2*(j+start-phase)
+                data[i] = (middle+stereo).to_f32()
+                data[i+1] = (middle-stereo).to_f32()
+            }
+        }
+    }
+}

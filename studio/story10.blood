@@ -1,0 +1,245 @@
+/// Assemble validated short scores on one 48 kHz clock. No full-length
+/// solo cache, no destructive audio splice and no larger reviewer arrays.
+namespace studio
+
+priv fn story10_join(mut sheet:FoleySheet,part:FoleySheet,at:u64,tag:str)->bool {
+    for src in part.cues {
+        if src.at.scale!=48000 || src.at.ticks<0 || src.at.ticks.to_u64()+src.length>part.frames {return false}
+        let c=src.clone()
+        c.at.ticks+=at.to_i64()
+        c.id.push("-$tag")
+        sheet.cues.push(move c)
+    }
+    true
+}
+
+priv fn story10_mix(sheet:FoleySheet)->Option<Vec<f32>> {
+    if sheet.frames>STORY10_LIMIT || !spot_valid(sheet) {return .None}
+    let pcm=Vec.filled<f32>(sheet.frames*2,0.0)
+    for c in sheet.cues {
+        if c.length>STORY10_WINDOW {return .None}
+        let solo=sound.layer(spot_cue(c),[]) ?? return .None
+        if !timeline_sum(mut pcm,0,c,solo.samples.view_of()) {return .None}
+    }
+    .Some(move pcm)
+}
+
+priv fn story10_print(mut sheet:FoleySheet,goal:EarGoal)->Option<(Vec<f32>,EarReport)> {
+    let pcm=story10_mix(sheet) ?? return .None
+    let report=ear_measure(pcm.view_of()) ?? return .None
+    let cut=judge9_trim(sheet,report,goal,true)
+    if cut<0.0 {
+        judge9_faders(mut sheet,cut)
+        pcm=story10_mix(sheet) ?? return .None
+        report=ear_measure(pcm.view_of()) ?? return .None
+    }
+    if report.peak< -96.0 || report.true_peak>goal.ceiling || report.clipped>0 {return .None}
+    .Some((move pcm,move report))
+}
+
+priv fn story10_hold(p:Phrase10)->bool {
+    if sky10_match(p.words) {return true}
+    if p.family=="weather" && storm10(p.words) &&
+        !brief_has(p.words,"storm|thunderstorm|wind|rain|drizzle|rainfall|hail|rainstorm|continuous|continuously|throughout|rolling|repeats|repeatedly|multiple") {return false}
+    if p.family=="weather" && compose9_count(p.words)>0 && brief_has(p.words,"drops|drips|droplets|dripping") &&
+        !brief_has(p.words,"rain|wind|storm") {return false}
+    if p.family=="weather" {return true}
+    if compose9_count(p.words)>0 {return false}
+    if p.bed || p.family=="machine" && brief_has(p.words,"approaches|past|passes|drives|recedes|flies|rolling by|rolls by|ticks|revolves|travels|rumbles by|throbs") {return true}
+    p.family=="steps" || brief_has(p.words,"continuous|continuously|repeating|repeatedly|idling|idles|running|whirring|droning|humming|hovering|hovers|buzzing|purring|engine|drone|ambient|ambience")
+}
+
+// Space repeated beds across the whole interval. Each pair shares 250 ms
+// of material. A distinct hit, launch or animal call is never looped to fill.
+priv fn story10_windows(p:Phrase10)->u64 {
+    if p.family=="rest" {return 0}
+    let n=p.end-p.first
+    if n<=STORY10_WINDOW || !story10_hold(p) {return 1}
+    1+(n-1-12000)/(STORY10_WINDOW-12000)
+}
+
+priv fn story10_label(p:Phrase10)->str {
+    if !p.stage.is_empty() {return p.stage.clone()}
+    if sky10_match(p.words) {return if sky10_lift(p.words) {"pickup"} else {"spacecraft"}}
+    p.family.clone()
+}
+
+// A long-held craft stays in flight. Reserve one window for launch,
+// reentry or a passenger call.
+priv fn story10_flight(mut part:Phrase10,k:u64,windows:u64) {
+    if windows<2 || !sky10_match(part.words) {return}
+    let main=if part.stage=="launch" {0u64} else if part.stage=="laboratory" {windows/2} else {windows-1}
+    if k==main {return}
+    part.stage=if part.stage=="laboratory" {"instruments"} else if part.stage=="launch" || part.stage=="return" {"cruise"} else {"stationary"}
+}
+
+// Run the cabin motor through cuts between perspectives. It lives on
+// the final clock and never shifts a marked contact or repeats the launch.
+priv fn story10_bridge(mut draft:FoleySheet,mut sheet:FoleySheet,plan:Vec<Phrase10>,seed:u64,
+    mut info:DirectionReport,restricted:bool) {
+    for i in 1..plan.len() {
+        let a=plan[i-1]
+        let b=plan[i]
+        if !sky10_match(a.words) || !sky10_match(b.words) || a.stage=="release" || a.end!=b.first {continue}
+        let left=std.num.min(102720u64,(a.end-a.first)/3)
+        let right=std.num.min(55200u64,(b.end-b.first)/3)
+        let c=SpotSound {id:"body-cabin-$seed-$i",sound:"field.a.mechanical-fan-air-235609",
+            at:session.Time {ticks:(a.end-left).to_i64(),scale:48000},seed:41,length:left+right,
+            pitch:0.27+0.012*i.to_f64()/plan.len().to_f64(),gain_db:if b.stage=="launch" {-13.0} else {-17.0},
+            color:0.61,force:0.65,room:0.04,fade_in:left*2/3,fade_out:right*4/5}
+        if !scene11_source_allowed(c.sound,a.exclude,restricted) || !scene11_source_allowed(c.sound,b.exclude,restricted) {continue}
+        if scene11_dry(a) || scene11_dry(b) {c.room=0.0}
+        info.scene[i-1].cues.push(c.id.clone())
+        draft.cues.push(c.clone())
+        sheet.cues.push(move c)
+    }
+}
+
+priv fn story10_render(plan:Vec<Phrase10>,seed:u64,passes:u64,key:str,room:f64,detail:f64,
+    restricted:bool,catalog:bool,opening:u64=0)->Option<Directed> {
+    if plan.is_empty() || plan.len()>STORY10_ACTIONS {return .None}
+    let frames=plan[0].total
+    if frames>STORY10_LIMIT || frames==0 {return .None}
+    let draft=FoleySheet {frames,cues:[]}
+    let sheet=FoleySheet {frames,cues:[]}
+    let count=plan.len()
+    let sections=0u64
+    let required=0u64
+    let bridges=0u64
+    let craft=false
+    let family=""
+    for p in plan {
+        if p.end<=p.first || p.end>frames {return .None}
+        if p.family=="rest" {continue}
+        if p.end<p.first+24000 {return .None}
+        if family.is_empty() {family=p.family.clone()} else if family!=p.family {family="general"}
+        sections+=story10_windows(p)
+        required+=scene11_slots(p)*story10_windows(p)
+        if sky10_match(p.words) {craft=true}
+    }
+    for i in 1..plan.len() {
+        if plan[i].kind=="spacecraft" && plan[i-1].kind=="spacecraft" && plan[i-1].stage!="release" && plan[i-1].end==plan[i].first {bridges+=1}
+    }
+    if sections==0 || required+bridges>sound.MAX_CUES {return .None}
+    let name=if craft {"Spacecraft"} else {"Scene"}
+    let title=if count>1 {"$name · $count actions"} else {name.clone()}
+    let info=DirectionReport {action:"create",title,message:"",revision:seed,design:"compose",family:family.clone(),
+        intent:"realistic",goal:judge9_goal(plan[0].words,family),match_before:0.0,match_after:0.0}
+    let index=0u64
+    let pin=key.clone()
+    let budget=if count>1 {passes-(passes+3)/4} else {passes}
+    let filter=plan[0].exclude.clone()
+    let bank=compose9_stock(restricted,"",filter)
+    for i in 0..count {
+        let p=plan[i]
+        if opening>0 && p.first>=opening {continue}
+        let event=scene11_event(p,i,restricted)
+        let from=sheet.cues.len()
+        let label=story10_label(p)
+        let windows=story10_windows(p)
+        let length=p.end-p.first
+        let shared=if windows>1 {12000u64} else {0u64}
+        let stride=length-shared
+        if p.family=="rest" {
+            info.phases.push("Phase ${i+1} · ${p.state} · ${p.first/48}–${p.end/48} ms")
+            info.scene.push(move event)
+            continue
+        }
+        if filter!=p.exclude {filter=p.exclude.clone();bank=compose9_stock(restricted,"",filter)}
+        bank11_set_focus(mut bank,p.words)
+        if p.family=="creature" || p.family=="steps" {
+            let heard=Vec.new<str>()
+            for earlier in info.scene {
+                if earlier.family!=p.family || earlier.actor==p.actor || earlier.source.is_empty() {continue}
+                let parent=review10_parent(earlier.source)
+                if heard.contains(parent) {continue}
+                heard.push(parent.clone())
+                for row in mut bank {if row.key==parent {row.subject-=24.0;break}}
+            }
+        }
+        if pin.is_empty() {pin=scene11_return(info.scene,p,restricted)}
+        let offset:f64=0.0
+        info.phases.push("Phase ${i+1} · $label · ${p.first/48}–${p.end/48} ms")
+        for k in 0..windows {
+            let at=p.first+stride*k/windows
+            if opening>0 && at>=opening {break}
+            let stop=std.num.min(at+STORY10_WINDOW,p.first+stride*(k+1)/windows+shared)
+            let part=p.clone()
+            part.first=0
+            part.end=stop-at
+            story10_flight(mut part,k,windows)
+            let tries=(index+1)*budget/sections-index*budget/sections
+            let remaining=sections-index
+            let minimum=scene11_slots(p)
+            let free=sound.MAX_CUES.saturating_sub(sheet.cues.len()+bridges+required)
+            let slots=std.num.min(16u64,minimum+free/remaining)
+            required-=minimum
+            if slots==0 {return .None}
+            let local=compose9_score(bank,[part.clone()],part.end,scene11_seed(p,seed,k),pin,room,detail,catalog && i==0,slots) ?? return .None
+            if !pin.is_empty() {local.roles[0].pinned=true}
+            scene11_shape(mut local,p,plan,i,k,windows,at)
+            let best=judge10_search(local.sheet,p.words,p.family,tries,local.roles,bank,local.seed) ?? return .None
+            if !scene11_check(best.draft,p,restricted) || !scene11_check(best.sheet,p,restricted) {return .None}
+            offset=scene11_level(mut best,p,k,windows,offset)
+            if p.bed && count>1 {
+                judge9_faders(mut best.draft,-4.5)
+                judge9_faders(mut best.sheet,-4.5)
+            }
+            let tag="s$seed-p${i+1}-${k+1}"
+            if !story10_join(mut draft,best.draft,at,tag) || !story10_join(mut sheet,best.sheet,at,tag) {return .None}
+            info.match_before+=best.before/sections.to_f64()
+            info.match_after+=best.after/sections.to_f64()
+            info.attempts+=best.attempts
+            info.accepted+=best.accepted
+            for t in best.trials {
+                let trial=t.clone()
+                trial.action="Action ${i+1} · ${t.action}"
+                info.trials.push(move trial)
+            }
+            for note in local.notes {info.phases.push("$label +${at/48} ms · $note")}
+            info.phases.push("$label · ${best.hearing}")
+            index+=1
+        }
+        scene11_record(mut info,mut event,sheet,from)
+        pin=""
+    }
+    // A provisional monitor window is never saved, reviewed, or committed.
+    // The full pass retains its original scheduling, seed and mix budget.
+    if opening>0 {
+        if opening>STORY10_WINDOW || sheet.cues.is_empty() {return .None}
+        let preview=Vec.filled<f32>(2*opening,0.0)
+        for c in sheet.cues {
+            if (spot_first(c) ?? return .None)>=opening.to_i64() {continue}
+            let solo=sound.layer(spot_cue(c),[]) ?? return .None
+            if !timeline_sum(mut preview,0,c,solo.samples.view_of()) {return .None}
+        }
+        let peak=1.0f32
+        for v in preview {peak=std.num.max(peak,v.abs())}
+        for i in 0..opening {
+            let fade=std.num.min(1.0f32,(opening-1-i).to_f32()/1920.0f32)
+            for j in 0..2 {preview[2*i+j]*=fade*0.25f32/peak}
+        }
+        return .Some(Directed {sheet:move sheet,info:move info,samples:move preview,original:[]})
+    }
+    if craft {story10_bridge(mut draft,mut sheet,plan,seed,mut info,restricted)}
+    let (original,first)=story10_print(mut draft,info.goal) ?? return .None
+    let (samples,last)=story10_print(mut sheet,info.goal) ?? return .None
+    info.before=first.clone()
+    info.original=move first
+    info.after=move last
+    info.flags=pilot_flags(info.after)
+    info.message="${short_number(frames.to_f64()/48000.0)} s · ${sheet.cues.len()} editable layers"
+    info.feedback="${info.accepted} of ${info.attempts} edits kept · $sections sections"
+    info.performance="${info.message} · ${info.feedback}"
+    let distance=info.match_after
+    director_judge(mut info,samples.view_of(),.Some(sheet.clone()),.None)
+    info.match_after=distance
+    hearing11_review(mut info,mut sheet,mut samples,passes)
+    coverage12_report(mut info,sheet)
+    if restricted {info.phases.push("Field recordings restricted to CC0")}
+    for note in credits10_lines(draft,sheet) {info.phases.push(note.clone())}
+    for c in sheet.cues {info.phases.push("${c.id}  ${c.sound}  ·  ${c.at.ticks/48} ms  ·  ${c.length/48} ms")}
+    info.judgment.push(info.performance.clone())
+    for line in info.phases {info.judgment.push(line.clone())}
+    .Some(Directed {info:move info,sheet:move sheet,original:move original,samples:move samples})
+}

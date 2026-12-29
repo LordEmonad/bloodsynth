@@ -1,0 +1,98 @@
+namespace studio
+
+test "Timeline smooth preserves endpoints, changes one lane and invalidates display but reuses processed PCM" {
+    provide { std.sys.Host } {
+        let d = cue_model()
+        let t = TimelineView {}
+        let s = timeline_get(d,0)
+        s.gain = [0.25,1.0,0.75]
+        s.pan = [0.08,0.9,0.1]
+        s.fx[0] = TimelineFx { kind:3 }
+        timeline_put(mut d,s.clone())
+        timeline_refresh(mut t,d)
+        let n = t.pages.blocks.len()
+        let old = t.clips[0].key.clone()
+        timeline_action(mut t,mut d,24,false)
+        timeline_refresh(mut t,d)
+        assert t.clips[0].key != old && n == t.pages.blocks.len()
+        let changed = timeline_get(d,0)
+        assert changed.gain == [0.25f64,0.75,0.75] && changed.pan == s.pan
+        let cue = d.sheet.cues[0]
+        let printed = timeline_clip(d.root,cue,changed) ?? []
+        assert !printed.is_empty()
+        assert timeline_region(d,cue,changed,0,cue.length,mut t.pages) == .Some(printed.clone())
+        cue_undo(mut d)
+        assert timeline_get(d,0).gain == s.gain
+    }
+}
+
+test "Timeline retouches one overlapping mask at a time on a later page with undo" {
+    let d = long_test_desk(4*TIMELINE_PAGE)
+    let l = layout(960.0,640.0,false)
+    let p = middle(timeline_box(l,25))
+    let t = TimelineView { tab:2,depth:1,clips:[TimelineCache { offset:2*TIMELINE_PAGE,frames:TIMELINE_PAGE }] }
+    let m = TimelineMask { start:0.6,end:0.7,low:5000.0,high:7000.0,db:-6.0 }
+    let s = timeline_get(d,0)
+    s.masks = [m,m]
+    timeline_put(mut d,move s)
+    timeline_retouch(mut t,mut d,l,p,false)
+    assert timeline_get(d,0).masks[1].db == -18.0 && timeline_get(d,0).masks[0].db == -6.0
+    timeline_retouch(mut t,mut d,l,p,true)
+    assert timeline_get(d,0).masks.len() == 1
+    cue_undo(mut d)
+    assert timeline_get(d,0).masks[1].db == -18.0
+    timeline_retouch(mut t,mut d,l,Pair { x:80.0,y:80.0 },true)
+    assert d.undo.len() == 1 && d.redo.len() == 1
+}
+
+test "Timeline restores a long recording over the archive limit after an interrupted write, repairs by digest and preserves edits" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","timeline-long-archive")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let recovery = "$root/Recovery"
+        std.sys.Fs.create_dir_mode(recovery,448u32)?
+        let original = "$root/Wind.wav"
+        let n = 16777216u64
+        let staged = std.sys.AtomicFile.create(original,384u32)?
+        let header = timeline_header(n)
+        if (try staged.write_all(header.view_of())).is_err() { std.sys.AtomicFile.abort(move staged); assert false; return }
+        let tile = Vec.filled<u8>(1048576,0)
+        tile[3] = 62
+        tile[7] = 190
+        for _ in 0..128 { if (try staged.write_all(tile.view_of())).is_err() { std.sys.AtomicFile.abort(move staged); assert false; return } }
+        std.sys.AtomicFile.commit_durable(move staged,.Stable)?
+        let d = long_test_desk(n)
+        assert cue_attach(mut d,original,false,n)
+        let s = timeline_get(d,0)
+        s.gain = [0.2,0.8,0.25]
+        s.pan = [0.0,1.0]
+        s.masks = [TimelineMask { start:0.0,end:0.1,low:140.0,high:8800.0,db:-18.0 }]
+        cue_remember(mut d)
+        timeline_put(mut d,move s)
+        let data = spot_segment(d,0,48000) ?? []
+        assert !data.is_empty() && data[0] != 0.0
+        let files = TimelineFiles { root:recovery.clone() }
+        assert timeline_commit(d,recovery,0,mut files) && files.kept.len() == 1
+        let next = TimelineFiles { root:recovery.clone(),prior:move files.kept }
+        assert timeline_commit(d,recovery,1,mut next) && next.kept.len() == 1
+        let journal = "$recovery/Timeline v1.json"
+        let check = cue_model()
+        std.sys.write_text("$recovery/Timeline v2.json","{")?
+        assert !cue_load(mut check,"$recovery/Timeline v2.json")
+        assert cue_load(mut check,journal)
+        assert std.json.encode(d.timeline) == std.json.encode(check.timeline)
+        assert (spot_segment(check,0,48000) ?? []) == data
+        let linked = "$recovery/${check.sheet.cues[0].body}"
+        std.sys.Fs.remove(linked)?
+        assert !cue_load(mut check,journal)
+        assert !timeline_relink(journal,journal)
+        assert timeline_relink(journal,original) && !timeline_relink(journal,original)
+        assert cue_load(mut check,journal)
+        assert (spot_segment(check,0,48000) ?? []) == data
+        cue_undo(mut check)
+        assert check.timeline.strips.is_empty()
+        cue_history(mut check,true)
+        assert (spot_segment(check,0,48000) ?? []) == data
+    }
+}

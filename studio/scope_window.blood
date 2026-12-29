@@ -63,18 +63,18 @@ priv fn scope_export(mut s: Scope, png: bool) needs { Kit, std.sys.Fs } {
 }
 
 priv fn scope_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
-    q.deck.close()
     q.held = 0
     q.hover = 0
     let .Some(s) = scope_prepare(q) else { q.message = "Analysis unavailable for this render"; return true }
-    scope_events(app, win, mut s)
+    scope_events(app, win, mut s,mut q.nav)
 }
 
-priv fn scope_events(app: Id, win: Id, mut s: Scope) -> bool needs { Kit, std.sys.Fs } {
+priv fn scope_events(app: Id, win: Id, mut s: Scope,mut nav: DeskNav) -> bool needs { Kit, std.sys.Fs,device.Output } {
     let panel = plane(Kit.content(win), "Scope. 1 levels, 2 partials, 3 timing. Arrow keys move by ten milliseconds. Shift moves one sample. Brackets seek onsets. I and O mark a range. F selects all. J saves JSON, P saves PNG. Escape returns.")
     defer Kit.detach(panel)
     defer Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
     let mode = text_id("kCFRunLoopDefaultMode")
+    let clock = Kit.process(Kit.process_class())
     let dirty = true
     let w = 0.0
     let h = 0.0
@@ -82,6 +82,7 @@ priv fn scope_events(app: Id, win: Id, mut s: Scope) -> bool needs { Kit, std.sy
         let pool = Kit.pool()
         defer Kit.drain(pool)
         let l = geometry(win, false)
+        desk_tick(mut nav,win,Kit.key_window(win),Kit.uptime(clock))
         if l.w != w || l.h != h || (!Kit.key_window(win) && s.held != 0) {
             s.held = 0
             dirty = true
@@ -97,6 +98,7 @@ priv fn scope_events(app: Id, win: Id, mut s: Scope) -> bool needs { Kit, std.sy
         let typ = Kit.event_type(e)
         if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
         if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if desk_event(mut nav,win,e,s.held) { if nav.next != 0 { return true }; continue }
         let id = 0u64
         if typ == 10 {
             id = scope_key(Kit.key(e))

@@ -1,0 +1,214 @@
+/// Offline clip renderer. No mutable processor, allocation or file access
+/// crosses into the device callback. Packed stereo keeps left/right phase.
+namespace studio
+
+priv const TL_FFT: u64 = 1024
+priv const TL_COLS: u64 = 128
+priv const TL_ROWS: u64 = 24
+
+priv fn timeline_fft(pcm: [f32], center: u64, win: Vec<f32>, mut re: Vec<f32>, mut im: Vec<f32>) {
+    for j in 0..TL_FFT {
+        let index = center + j
+        if index < TL_FFT / 2 || index >= pcm.len / 2 + TL_FFT / 2 {
+            re[j] = 0.0
+            im[j] = 0.0
+        } else {
+            let k = 2 * (index - TL_FFT / 2)
+            re[j] = pcm[k] * win[j]
+            im[j] = pcm[k + 1] * win[j]
+        }
+    }
+    audio.fft_radix2_inplace(mut re, mut im, TL_FFT)
+}
+
+priv fn timeline_hz(v: f64) -> f64 { 24000.0 * v * v }
+
+// The map uses a quadratic frequency scale. Both channels contribute even
+// for anti-phase stereo input. The peak reference is local to this clip.
+priv fn timeline_heat(pcm: [f32]) -> Vec<f64> {
+    let win = audio.hann_window(TL_FFT)
+    let re = Vec.filled<f32>(TL_FFT, 0.0)
+    let im = Vec.filled<f32>(TL_FFT, 0.0)
+    let heat = Vec.filled<f64>(TL_COLS * TL_ROWS, 0.0)
+    let peak = 1e-14
+    for j in 0..TL_COLS {
+        timeline_fft(pcm, (2 * j + 1) * (pcm.len / 2) / (2 * TL_COLS), win, mut re, mut im)
+        for k in 0..=(TL_FFT / 2) {
+            let z = (TL_FFT - k) % TL_FFT
+            let power = (re[k] * re[k] + im[k] * im[k] + re[z] * re[z] + im[z] * im[z]).to_f64()
+            let row_index = std.num.min(TL_ROWS - 1, (TL_ROWS.to_f64() * std.f64.sqrt(2.0 * k.to_f64() / TL_FFT.to_f64())).to_u64())
+            let cell = j * TL_ROWS + row_index
+            heat[cell] = std.num.max(heat[cell], power)
+            peak = std.num.max(peak, power)
+        }
+    }
+    for v in mut heat { v = std.num.clamp(1.0 + (1e-14 + v / peak).ln() / 16.12, 0.0, 1.0) }
+    heat
+}
+
+// Fourfold overlap with identical Hann analysis and synthesis windows.
+// Accumulate only the spectral difference so untouched samples stay exact.
+// Windows centred outside the signal receive the nearest boundary mask.
+priv fn timeline_mask(mut pcm: Vec<f32>, masks: Vec<TimelineMask>, origin: u64 = 0, span: u64 = 0) {
+    if masks.is_empty() { return }
+    let frames = pcm.len() / 2
+    let full = if span == 0 { frames } else { span }
+    let pad = TL_FFT / 2
+    let win = audio.hann_window(TL_FFT)
+    let re = Vec.filled<f32>(TL_FFT, 0.0)
+    let im = Vec.filled<f32>(TL_FFT, 0.0)
+    let gains = Vec.filled<f32>(pad + 1, 1.0)
+    let result = pcm.clone()
+    let at = 0u64
+    while at < frames + TL_FFT {
+        let t = std.num.min(std.num.max(at + origin, pad) - pad, full - 1).to_f64() / full.to_f64()
+        let active = false
+        for m in masks {
+            // A narrow selection inside a short transient can fall entirely
+            // between two hops. Include its closest transform in that case.
+            if t < m.start || t >= m.end {
+                let hop = (TL_FFT / 4).to_f64()
+                let midpoint = (m.start + m.end) * 0.5 * full.to_f64()
+                if (m.end - m.start) * full.to_f64() >= hop ||
+                    (midpoint / hop).round().to_u64() * (TL_FFT / 4) + pad != at + origin { continue }
+            }
+            if !active { for g in mut gains { g = 1.0 }; active = true }
+            let gain = audio.db_to_lin(m.db.to_f32())
+            let low = (m.low * TL_FFT.to_f64() / 48000.0).round().to_u64()
+            let high = (m.high * TL_FFT.to_f64() / 48000.0).round().to_u64()
+            for k in low..=high { gains[k] = std.num.clamp(gains[k] * gain, 0.0f32, 4.0f32) }
+        }
+        if active {
+            // at is the window centre plus half a window of leading pad.
+            for j in 0..TL_FFT {
+                if at + j < TL_FFT || at + j >= frames + TL_FFT {
+                    re[j] = 0.0
+                    im[j] = 0.0
+                } else {
+                    let k = 2 * (at + j - TL_FFT)
+                    re[j] = pcm[k] * win[j]
+                    im[j] = pcm[k + 1] * win[j]
+                }
+            }
+            audio.fft_radix2_inplace(mut re, mut im, TL_FFT)
+            for k in 0..TL_FFT {
+                let gain = gains[std.num.min(k, TL_FFT - k)] - 1.0f32
+                re[k] *= gain
+                im[k] *= gain
+            }
+            audio.ifft_radix2_inplace(mut re, mut im, TL_FFT)
+            for j in 0..TL_FFT {
+                if at + j < TL_FFT || at + j >= frames + TL_FFT { continue }
+                let k = 2 * (at + j - TL_FFT)
+                let w = win[j] / 1.5f32
+                result[k] += w * re[j]
+                result[k + 1] += w * im[j]
+            }
+        }
+        at += TL_FFT / 4
+    }
+    pcm = move result
+}
+
+priv fn timeline_effect(mut pcm: Vec<f32>, fx: TimelineFx) {
+    if fx.kind == 0 || fx.bypass { return }
+    let v = fx.amount.to_f32()
+    if fx.kind <= 2 {
+        let freq = if fx.kind == 1 { 19000.0 * std.f64.pow(0.005, fx.amount) }
+            else { 24.0 * std.f64.pow(250.0, fx.amount) }
+        let alpha = (1.0 - std.f64.exp(-6.283185307179586 * freq / 48000.0)).to_f32()
+        let state = [0.0f32; 2]
+        for i in 0..pcm.len() {
+            let j = i & 1
+            state[j] += alpha * (pcm[i] - state[j])
+            pcm[i] = if fx.kind == 1 { state[j] } else { pcm[i] - state[j] }
+        }
+    } else if fx.kind == 3 {
+        let drive = 1.0f32 + v * 15.0f32
+        for x in mut pcm {
+            let wet = x * drive
+            x += v * (wet / (1.0f32 + wet.abs()) - x)
+        }
+    } else if fx.kind == 4 {
+        // Opposite-channel feedback. Tails end at the clip boundary.
+        let delay = 2 * std.num.min(8640u64, pcm.len() / 8)
+        for i in delay..pcm.len() { pcm[i] += pcm[(i - delay) ^ 1] * v * 0.72f32 }
+    } else if fx.kind == 5 {
+        for j in 0..(pcm.len() / 2) {
+            let mid = (pcm[2*j] + pcm[2*j+1]) * 0.5f32
+            let side = (pcm[2*j] - pcm[2*j+1]) * v
+            pcm[2*j] = mid + side
+            pcm[2*j+1] = mid - side
+        }
+    } else {
+        let env = 0.0f32
+        let threshold = audio.db_to_lin(-36.0f32 * v)
+        for j in 0..(pcm.len() / 2) {
+            let peak = std.num.max(pcm[2*j].abs(), pcm[2*j+1].abs())
+            env += (peak - env) * (if peak > env { 0.007f32 } else { 0.00026f32 })
+            if env <= threshold { continue }
+            let g = 0.25f32 + 0.75f32 * threshold / env
+            pcm[2*j] *= g
+            pcm[2*j+1] *= g
+        }
+    }
+}
+
+priv fn timeline_clip(root: str, c: SpotSound, s: TimelineStrip) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let b = spot_render(root, c, spot_type(c.sound) ?? return .None) ?? return .None
+    if b.frames() != c.length || !b.all_finite() { return .None }
+    let pcm = move b.samples
+    timeline_process(mut pcm,s,0,c.length)
+    for x in pcm.view_of() { if !x.is_finite() { return .None } }
+    .Some(move pcm)
+}
+
+priv fn timeline_automation_gains(s: TimelineStrip, frame: u64, length: u64) -> (f32,f32) {
+    let x = frame.to_f64() / (length - 1).to_f64()
+    let pan = 2.0 * timeline_value(s.pan, x) - 1.0
+    let g = 2.0 * timeline_value(s.gain, x)
+    ((g * std.num.min(1.0, 1.0 - pan)).to_f32(), (g * std.num.min(1.0, 1.0 + pan)).to_f32())
+}
+
+priv fn timeline_process(mut pcm: Vec<f32>, s: TimelineStrip, origin: u64, length: u64) {
+    timeline_mask(mut pcm, s.masks,origin,length)
+    for fx in s.fx { timeline_effect(mut pcm, fx) }
+    if !s.gain.is_empty() || !s.pan.is_empty() {
+        for i in 0..(pcm.len()/2) {
+            let (left,right) = timeline_automation_gains(s,origin+i,length)
+            pcm[2*i] *= left
+            pcm[2*i+1] *= right
+        }
+    }
+}
+
+priv fn timeline_sum(mut out: Vec<f32>, start: i64, c: SpotSound, pcm: [f32]) -> bool {
+    let offset = (spot_first(c) ?? return false) - start
+    let first = std.num.max(0i64, offset).to_u64()
+    let skip = std.num.max(0i64, -offset).to_u64()
+    if pcm.len != c.length * 2 || skip >= c.length || first >= out.len() / 2 { return false }
+    let count = std.num.min(out.len() / 2 - first, c.length - skip)
+    let gain = audio.db_to_lin(c.gain_db.to_f32())
+    for j in 0..(count * 2) {
+        out[first * 2 + j] += pcm[skip * 2 + j] * gain
+        if !out[first * 2 + j].is_finite() { return false }
+    }
+    true
+}
+
+// Single-layer files keep the same origin and duration as the mix. They
+// include strip processing but ignore the monitor's mute and solo state.
+priv fn timeline_render(d: CueDesk, only: Option<u64>) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let pages = TimelinePages {}
+    timeline_segment(d,0,d.sheet.frames,only,mut pages)
+}
+
+priv fn timeline_mix(d: CueDesk) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    timeline_render(d, .None)
+}
+
+priv fn timeline_wave(d: CueDesk, layer: bool) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !layer { return cue_wav(d) }
+    let pcm = timeline_render(d, .Some(d.selected)) ?? return .None
+    (try resonance.stereo_wave(pcm.view_of(), 48000)).ok()
+}

@@ -1,0 +1,204 @@
+// Blood port of the plinkfx renderer (MIT, Copyright 2026 Maximilian Feix).
+// See docs/Plink-070.md for source, coverage and adaptation notes.
+namespace sound
+
+// The port stores one literal per selected definition. Lookup and search
+// do not parse any definitions. Only the requested effect is expanded.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Plink7Layer {
+    wave: str = "sine"
+    freq: f64 = 440.0
+    to: f64 = 0.0
+    sweep: f64 = 0.0
+    curve: f64 = 1.0
+    arp: Vec<f64> = []
+    arp_rate: f64 = 0.06
+    cycle: bool = false
+    vib: Vec<f64> = []
+    fm: Vec<f64> = []
+    modes: Vec<f64> = []
+    damp: f64 = 0.998
+    blend: f64 = 0.5
+    formant: Vec<f64> = []
+    kt: f64 = 0.0
+    duty: f64 = 0.5
+    at: f64 = 0.0
+    a: f64 = 0.002
+    h: f64 = 0.0
+    d: f64 = 0.2
+    shape: f64 = 2.0
+    lp: f64 = 0.0
+    lp_to: f64 = 0.0
+    bp: f64 = 0.0
+    bp_to: f64 = 0.0
+    hp: f64 = 0.0
+    hp_to: f64 = 0.0
+    q: f64 = 0.707
+    drive: f64 = 0.0
+    gain: f64 = 1.0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Plink7Patch {
+    layers: Vec<Plink7Layer>
+    gain: f64 = 1.0
+    vary: f64 = 0.4
+    vary_f: f64 = 0.0
+    vary_g: f64 = 0.0
+    echo: Vec<f64> = []
+    verb: Vec<f64> = []
+    bits: f64 = 0.0
+    limit: u64 = 0
+    rate: f64 = 0.0
+    cycle: bool = false
+}
+
+pub fn plink7_names() -> Vec<str> {
+    let keys = plink7_presets()
+    for name in plink7_shaker_names() { keys.push(name.clone()) }
+    for name in plink7_engines() { keys.push(name.clone()) }
+    for name in chip7_names() { keys.push(name.clone()) }
+    keys
+}
+
+pub fn plink7_category(key:str) -> str {
+    if key.starts_with("chip.") && chip7_frames(key) > 0 { return "chip" }
+    if key.starts_with("engine.") && plink7_engine_id(key) < 16 { return "engine" }
+    if key.starts_with("shakers.") && plink7_shaker_id(key) < 23 { return "collision" }
+    plink7_group(key)
+}
+
+pub fn plink7_valid(key: str) -> bool {
+    if key.starts_with("chip.") { return chip7_frames(key) > 0 }
+    if key.starts_with("engine.") { return plink7_engine_id(key) < 16 }
+    if key.starts_with("shakers.") { return plink7_shaker_id(key) < 23 }
+    key.starts_with("plink.") && plink7_index(key) != 0
+}
+
+priv fn plink7_load(key: str) -> Option<Plink7Patch> {
+    let id = plink7_index(key)
+    if id == 0 { return .None }
+    let .Ok(p) = try std.json.decode<Plink7Patch>(plink7_json(id)) else { return .None }
+    .Some(move p)
+}
+
+priv fn plink7_tail(p: Plink7Patch) -> f64 {
+    let duration = 0.0f64
+    if !p.echo.is_empty() {
+        let feedback = if p.echo[1] == 0.0 { 0.01 } else { p.echo[1] }
+        duration += std.num.min(1.5,p.echo[0]*std.f64.ceil(std.f64.ln(0.001)/std.f64.ln(feedback)))
+    }
+    if !p.verb.is_empty() { duration += 0.2+1.8*p.verb[0] }
+    duration
+}
+
+/// Nominal one-shot extent with tail or one full loop. Variants can
+/// stretch the decay slightly. An invalid library key returns zero.
+pub fn plink7_frames(key: str) -> u64 {
+    if key.starts_with("chip.") { return chip7_frames(key) }
+    if key.starts_with("engine.") { return if plink7_engine_id(key) < 16 { 144000 } else { 0 } }
+    if key.starts_with("shakers.") {
+        let id = plink7_shaker_id(key)
+        return if id < 23 { plink7_shaker_frames(id) } else { 0 }
+    }
+    let p = plink7_load(key) ?? return 0
+    let end = 0.0f64
+    for l in p.layers { end = std.num.max(end,l.at+std.num.max(l.a,0.001)+l.h+l.d) }
+    if p.cycle { return (end*48000.0).round().to_u64()-24000 }
+    std.f64.ceil((end+plink7_tail(p))*48000.0).to_u64()+1
+}
+
+// Mulberry32. Explicit 32-bit wrap keeps the stream stable and matches
+// the low bits of the JavaScript imul arithmetic.
+@overflow(wrap)
+priv fn plink7_noise(mut seed: u32) -> f64 {
+    seed += 0x6d2b79f5
+    let t = (seed ^ (seed >> 15)) * (1u32 | seed)
+    t = (t + ((t ^ (t >> 7)) * (61u32 | t))) ^ t
+    (t ^ (t >> 14)).to_f64()/4294967296.0
+}
+
+@overflow(wrap)
+priv fn plink7_seed(seed: u64, factor: u32, offset: u32) -> u32 {
+    (seed & 0xffffffff).to_u32()*factor+offset
+}
+
+@derive(Copy)
+priv struct Plink7Take {
+    seed: u32
+    pitch: f64
+    stretch: f64
+    filter: f64
+    gain: f64
+}
+
+/// Render a repeatable complete voice from its origin, including its
+/// causal filters and lookahead, then address the requested page. The
+/// temporary mono buffer is bounded by the baked voice, not the span.
+pub fn plink7_render(key: str,c: Cue,start: u64,span: u64) -> Option<audio.Buffer> {
+    if c.length == 0 || c.length > MAX_LENGTH || start > 1000000000000 ||
+        !(c.pitch >= 0.0 && c.pitch <= 1.0 && c.force >= 0.0 && c.force <= 1.0 &&
+        c.color >= 0.0 && c.color <= 1.0 && c.scale >= 0.0 && c.scale <= 1.0 && c.pan.abs() <= 1.0) { return .None }
+    let total = if span == 0 { start+c.length } else { span }
+    if start+c.length > total { return .None }
+    if key.starts_with("chip.") {
+        if chip7_frames(key) == 0 { return .None }
+        return .Some(chip7_render(key,c,start,total))
+    }
+    if key.starts_with("engine.") {
+        let id = plink7_engine_id(key)
+        if id >= 16 || !(c.evolution >= 0.0 && c.evolution <= 1.0) { return .None }
+        return .Some(plink7_motor_render(id,c,start,total))
+    }
+    if key.starts_with("shakers.") {
+        let id = plink7_shaker_id(key)
+        if id >= 23 || !(c.roughness >= 0.0 && c.roughness <= 1.0) { return .None }
+        return .Some(plink7_shake(id,c,start,total))
+    }
+    let p = plink7_load(key) ?? return .None
+    let rng = plink7_seed(c.seed,7919,17)
+    let random = c.seed != 0
+    let delta = if random { (plink7_noise(mut rng)*2.0-1.0)*p.vary } else { 0.0 }
+    let pitch = std.f64.pow(2.0,(c.pitch-0.5)*1.5+delta/12.0)
+    let color = std.f64.pow(2.0,(c.color-0.73)*1.8)
+    let size = std.f64.pow(2.0,(c.scale-0.5)*1.3)
+    let takes = Vec.new<Plink7Take>()
+    let end = 0.0f64
+    for i in 0..p.layers.len() {
+        let x = p.layers[i].d
+        let duration = if random && x > 0.0 { 1.0+(2.0*plink7_noise(mut rng)-1.0)*0.07 } else { 1.0 }
+        let tone = if random { (2.0*plink7_noise(mut rng)-1.0)*p.vary_f } else { 0.0 }
+        let level = if random { (2.0*plink7_noise(mut rng)-1.0)*p.vary_g } else { 0.0 }
+        let stretch = duration*(if p.cycle { 1.0 } else { size })
+        let last = p.layers[i].at+std.num.max(p.layers[i].a,0.001)+p.layers[i].h+x*stretch
+        end = std.num.max(end,last)
+        takes.push(Plink7Take { seed:plink7_seed(c.seed,1009,i.to_u32()*31+7),
+            pitch:pitch,stretch:stretch,filter:pitch*color*std.f64.pow(2.0,tone/12.0),
+            gain:std.f64.pow(10.0,level/20.0) })
+    }
+    let frames = std.f64.ceil((end+plink7_tail(p))*48000.0).to_u64()+1
+    if frames > MAX_LENGTH || (p.cycle && end < 1.0) { return .None }
+    let pcm = Vec.filled<f32>(2*c.length,0.0)
+    if c.force != 0.0 && (p.cycle || start < frames) {
+        let mono = Vec.filled<f32>(frames,0.0)
+        for i in 0..p.layers.len() { plink7_layer(mut mono,p.layers[i],takes[i]) }
+        let used = plink7_process(mut mono,p,end)
+        let release = std.num.min(240u64,total/3)
+        for i in 0..c.length {
+            let time = i+start
+            if !p.cycle && time >= used { break }
+            let left = total-time-1
+            let fade = if left < release { left.to_f64()/release.to_f64() } else { 1.0 }
+            let onset = if p.cycle { std.num.min(1.0,time.to_f64()/240.0) } else { 1.0 }
+            let v = (mono[time%used].to_f64()*fade*onset).to_f32()
+            pcm[2*i] = v
+            pcm[2*i+1] = v
+        }
+        cinema.position(mut pcm[0..(2*c.length)],c.pan,c.force)
+    }
+    let b = audio.Buffer { sample_rate:48000,samples:move pcm }
+    if !b.all_finite() { return .None }
+    .Some(move b)
+}

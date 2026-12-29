@@ -30,6 +30,7 @@ priv fn pending_edits(s: Studio, work: Workspace, reserved: bool) -> str {
     if s.take.unsaved || s.kept.unsaved { items.push("Gesture  ·  7 then ⌘S") }
     if s.previous.unsaved { items.push("Previous gesture  ·  ⌘Z then ⌘S") }
     if work.desks.session_cues is .Some(c) {
+        if timeline_dirty(c) { items.push("Timeline processing  ·  ⌘T") }
         if !c.layout.paths.is_empty() && std.json.encode(c.layout) != c.spatial_saved { items.push("Spatial layout  ·  ⌘1 then 3") }
         if std.json.encode(c.sheet) != c.saved { items.push("Cue sheet  ·  ⌘1 then S") }
         if work.desks.direction is .Some(d) {
@@ -52,8 +53,12 @@ priv fn layer_file(sheet: FoleySheet) -> Option<Vec<u8>> {
     .Some(std.bytes.of_str(raw))
 }
 
-priv fn save_layers(sheet: FoleySheet, root: str) -> u64 needs { Kit, std.sys.Fs } {
-    let .Some(bytes) = layer_file(sheet) else { return 2 }
+priv fn save_layers(sheet: FoleySheet, root: str, take: Option<ProjectCues> = .None) -> u64 needs { Kit, std.sys.Fs } {
+    let bytes = if take is .Some(archive) {
+        let text = std.json.encode(archive)
+        if text.len() > 8388608 || project_uncues(archive).is_none() {return 2}
+        std.bytes.of_str(text)
+    } else {layer_file(sheet) ?? return 2}
     let .Some(panel) = Kit.save_panel(Kit.save_panel_class()) else { return 2 }
     Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("json")))
     Kit.save_name(panel, text_id("Cues.json"))
@@ -61,6 +66,7 @@ priv fn save_layers(sheet: FoleySheet, root: str) -> u64 needs { Kit, std.sys.Fs
     let .Some(url) = Kit.save_url(panel) else { return 2 }
     let .Some(p) = Kit.path_of(url) else { return 2 }
     let path = native_text(p)
+    if timeline_linked(sheet,root,path) { return 3 }
     let parent = std.path.parent(path) ?? return 2
     let name = std.path.file_name(path) ?? return 2
     for cue in sheet.cues {

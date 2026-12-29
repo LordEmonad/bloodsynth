@@ -1,0 +1,193 @@
+/// Follow the cause of secondary sounds. A gust moves objects, surf
+/// breaks and withdraws, and a drop excites the surface beneath it.
+namespace studio
+
+priv fn compose9_weather(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
+    let hail=brief_has(s,"hail|hailstones|sleet|hailstorm")
+    let thunder=brief_has(s,"lightning|thunder|thunderstorm|thunderclap|thundering|rumble|rumbles")
+    let radius=range10(s)
+    let distant=radius>480.0 || brief_has(s,"distant|distance|far|faraway|horizon|away in the distance")
+    let rain=hail || brief_has(s,"rain|rainy|rains|drizzle|rainstorm|rainfall|raindrops|downpour|storm|thunderstorm|shower|showers|raining|umbrella|patter")
+    let tide=brief_has(s,"wave|waves|surf|ocean|beach|shore|sea|seaside|shoreline|boat|dock|coast|tide|seawater")
+    let trickle=brief_has(s,"trickles|trickle|trickling|rivulet|spring water")
+    let flood=brief_has(s,"flood|flooding|torrent|floodwaters")
+    let flow=trickle || flood || brief_has(s,"river|stream|creek|brook|flowing|runs through|waterfall|rapids|current|cascades|bubbles")
+    let drain=brief_has(s,"pouring|pours|gutter|drainpipe|spout|runoff|rainwater")
+    let drips=brief_has(s,"drop of water|drops|drips|dripping|drip|leak|leaky|leaking|melt|melting|eaves|drainpipe|gutter|bucket")
+    let wind=brief_has(s,"windy|wind|windstorm|gale|gust|gusts|breeze|howling|blizzard|whistling|whistles|blowing|storm|blows|draft|draught")
+    let fire=brief_has(s,"fire|fireplace|flames|bonfire|campfire|burning|embers|hearth|wildfire")
+    let cloth=brief_has(s,"tent|umbrella|canvas|tarp|awning|sail|fabric|cloth|flag")
+    let soft=brief_has(s,"soft|gently|quiet|softly|light|gentle|fine|drizzle|mist")
+    let metal=brief_has(s,"metal|tin|copper|brass|zinc|iron|car|shed|gutter|bucket|aluminum|steel|aluminium")
+    let glass=brief_has(s,"glass|greenhouse|pane|skylight|window|windshield")
+    let leaves=brief_has(s,"leaves|grass|foliage|bushes|trees|ash|reeds|branches|leaf|tree")
+    // An isolated leak has a release, flight and surface response. Do not
+    // put extra unscheduled drips under a request for an exact number.
+    if drips && !rain && !drain && !wind && !flow && !tide && !fire && !thunder {
+        let requested=compose9_count(s)
+        let n=if requested>0 {requested} else if soft {3u64} else {5u64}
+        let h=kinetic10_unit(s,"m")
+        let height=if h>0.0 {h} else if brief_has(s,"ceiling|cave|eaves|roof") {2.35} else {0.19}
+        let delay=std.num.min(span.saturating_sub(64+n*54),(1000.0*std.f64.sqrt(height/4.905)).to_u64())
+        let period=span.saturating_sub(delay+64)/n
+        let pitch:f64=if metal {0.57} else if glass {0.62} else if soft {0.55} else {0.46}
+        let size=std.num.clamp(1.2*std.f64.ln(height/0.19),-2.0,2.0)
+        for i in 0..n {
+            let noise=compose9_number(a.seed,i*23+604)
+            let start=delay+i*period+(noise*period.to_f64()*0.21).to_u64()
+            let pan=0.09+noise*0.07
+            let query="drip water plop !ringing !sink !gurgling !pour !toilet !tap"
+            voice9(mut a,b,"drop",query,"hit",start,std.num.min(period+82,594u64),-9.0+size-noise*2.0,pitch+0.055*noise,pan,"Bubble plume")
+            if a.limit.saturating_sub(a.sheet.cues.len())<n-i {continue}
+            let ring=if metal {"gesture.steel-shell"} else if glass {"gesture.glass-rim"} else {"Bubble plume"}
+            voice9(mut a,b,"body","","hit",start+5,368,-30.0+size-noise*3.0,0.52+0.06*noise,pan,ring)
+        }
+        a.notes.push("$n falling drops · $delay ms flight · surface response +5 ms")
+        return
+    }
+    let lead=if fire {"fire crackle burning !lighter !match"} else if tide {"waves surf ocean sea"}
+        else if hail {"rain hail patter"} else if trickle {"trickle|stream water trickling brook !toilet !sink !bath"} else if flow {"river|stream water running !creak"}
+        else if drain {"trickle|drip water bucket"} else if rain && cloth {"rain water cloth !drip !tap !sink !faucet !thunder"}
+        else if rain && soft {"rain light soft drizzle !thunder !drip !tap !hail"}
+        else if rain {"rain water weather downpour !thunder !hail !drip !rattle !faucet !sink !rattling"}
+        else if thunder && !distant {"thunder thunderstorm weather !tap !rain"}
+        else if wind {"wind windy !machine !kitchen !car !paper !spinning"}
+        else if drips {"drip water bucket"} else if thunder {"thunder thunderstorm weather !tap"}
+        else {"wind nature windy !kitchen !machine"}
+    let bed=if fire {"Hearth"} else if tide || flow {"River"} else if hail {"gesture.hailstones"}
+        else if rain && glass {"gesture.window-rain"} else if rain && cloth {"gesture.rain-on-canvas"}
+        else if rain && metal {"gesture.rain-on-tin"} else if rain && leaves {"gesture.leaf-drizzle"} else if rain {"Drizzle"}
+        else if wind {"Gale"} else {"Room tone"}
+    let fast=brief_has(s,"sudden|violent|suddenly|burst|violent gust|rapid|strong|wild|hard")
+    let easing=brief_has(s,"fades|dies|calms|stops|fading|dying|easing|settles")
+    let up=if fast {span/12} else if soft {span/4} else {span/5}
+    let peak=if fast {span/4} else if soft {span*3/5} else {span*2/5}
+    let bare=thunder && !rain && !wind && !flow && !tide && !fire
+    let shock=if radius>0.0 {arrival10(radius)} else if distant {peak} else {span/12}
+    let start=if bare {shock} else {0u64}
+    if start+16>=span {return}
+    let full=if drips && !rain && !flow && !wind {span/3} else {span}
+    voice9(mut a,b,"lead",lead,if bare {"whole"} else {"performance"},start,full.saturating_sub(start),if soft {-13.0} else {-8.5},if tide {0.41} else {0.48},-0.09,if rain && !hail && !bare {"gesture.rain-shower"} else {bed})
+    if !bare {
+        let trim=if bed=="Room tone" {-26.0} else if bed.starts_with("gesture.") {if soft {-22.0} else {-18.0}} else {-19.0}
+        voice9(mut a,b,"bed","","texture",0,span,trim,0.46,0.15,bed)
+    }
+    if easing || brief_has(s,"builds|rises|swells|grows|strengthens|gathers|picks up") {
+        for j in 0..a.sheet.cues.len() {
+            if a.roles[j].lo!=a.anchor {continue}
+            let len=a.sheet.cues[j].length
+            if easing {a.sheet.cues[j].fade_out=len*2/5}
+            else {a.sheet.cues[j].fade_in=len*2/5}
+        }
+    }
+    if wind {
+        a.notes.push("Gust rises at $up ms · peak at $peak ms · delayed surface response")
+        let whistle=brief_has(s,"whistle|whistles|whistling|howling|crack|cracked|chimney|window|draft|draught")
+        voice9(mut a,b,"air","wind gust short !machine !paper !kitchen !room","whole",span/10,span/2,-13.0,0.49,0.27,"Gale rise")
+        voice9(mut a,b,"motion","","texture",up,span*4/5,if whistle {-10.5} else {-16.0},if whistle {0.63} else {0.40},-0.28,if whistle {"Window wind"} else {"Gale rise"})
+    }
+    if thunder && shock+16<span {
+        let at=shock
+        let distance=if radius>0.0 {"${match8_value(radius)} m at 343 m/s"} else {"estimated range"}
+        a.notes.push("Thunder onset $at ms · $distance")
+        if !bare {
+            voice9(mut a,b,"body","thunder thunderstorm weather !tap !rain","whole",at,span-at,if distant {-15.0} else {-7.0},0.39,0.17,"Rumble")
+        }
+        if a.sheet.cues.len()>0 {
+            let k=if bare {0u64} else {a.sheet.cues.len()-1}
+            a.sheet.cues[k].color=std.num.clamp(0.70-0.00014*radius,0.42,0.70)
+        }
+        if !distant {voice9(mut a,b,"strike","","hit",at,740,-11.0,0.36,0.05,"Lightning")}
+        voice9(mut a,b,"tail","","texture",at+147,span-at,if distant {-17.0} else {-11.5},0.35,-0.19,"Rumble")
+    }
+    if tide {
+        voice9(mut a,b,"motion","waves water surf splash","whole",up,span*3/4,-10.0,0.48,0.31,"River")
+        voice9(mut a,b,"tail","water splash swish !bathroom !duck","performance",span/2,span/2,-16.0,0.39,-0.23,"River")
+        if brief_has(s,"pebbles|stones|rocks|gravel|sand") {
+            voice9(mut a,b,"detail","gravel|pebbles crunch !footstep","gesture",peak,span/3,-15.0,0.41,0.24,"Clatter")
+        }
+        if brief_has(s,"boat|dock|pier|timber|creaky|hull|ship") {
+            voice9(mut a,b,"body","creak|creaky wood wooden","whole",up,span/2,-12.0,0.36,-0.25,"Friction")
+            for i in 0..2 {voice9(mut a,b,"detail","","hit",peak+i*span/3,582,-15.0-i.to_f64()*3.0,0.39,0.29,"Wood knock")}
+        }
+    }
+    if flow {
+        voice9(mut a,b,"motion","splash water river !bathroom !duck","whole",up,span*3/4,-14.0,0.45,0.18,"Bubble plume")
+        if rain {voice9(mut a,b,"air","rain water weather !thunder","performance",0,span,-14.0,0.47,-0.25,"Driving rain")}
+    }
+    if drain {
+        voice9(mut a,b,"body","pouring water !glass !beer","whole",span/3,span*2/3,-8.5,0.42,0.18,"River")
+        voice9(mut a,b,"tail","stream water running !creak","texture",span/2,span/2,-13.0,0.46,-0.20,"River")
+    }
+    if leaves && (!rain || wind || brief_has(s,"rustles|rustling|stirs|sways")) {
+        voice9(mut a,b,"detail","rustle|leaves wind tree !footstep !growl","whole",up,span*3/5,-13.0,0.49,-0.24,"Fabric drag")
+        if brief_has(s,"fence|boards|timber|wall") {voice9(mut a,b,"detail","","hit",peak,370,-19.0,0.52,-0.19,"Wood knock")}
+    }
+    if wind && brief_has(s,"ice|frozen") && brief_has(s,"crack|cracks|cracking|splits") {
+        voice9(mut a,b,"detail","crack|ice ice frozen !gun !whip","gesture",peak,span/2,-11.0,0.41,0.21,"Clatter")
+    }
+    if wind && brief_has(s,"snow|snowfall") && brief_has(s,"slides|slips|falls|sliding|tumbles") {
+        voice9(mut a,b,"motion","snow crunch slide !metal","gesture",span/3,span/3,-11.0,0.40,-0.19,"Brush")
+        voice9(mut a,b,"body","","hit",2*span/3,409,-12.0,0.29,0.13,"Felt")
+    }
+    if flood && brief_has(s,"rocks|stones|gravel|pebbles") {
+        voice9(mut a,b,"motion","gravel|stones rock rattle !footsteps","whole",span/3,span*2/3,-10.0,0.39,0.22,"Clatter")
+    }
+    if wind && brief_has(s,"bang|bangs|slams|slamming|shuts|shut") && brief_has(s,"door|shutter|gate") && !brief_has(s,"through a shut|behind a shut|behind the shut|under a shut") {
+        voice9(mut a,b,"strike","door slam wood !car","hit",peak+if fast {96u64} else {177u64},1170,-7.0,0.44,-0.15,"Gate close")
+    }
+    if wind && brief_has(s,"rattle|rattling|rattles|loose|shakes|shaking|vibrates") {
+        let q=if glass {"glass clink !break !coin"} else {"rattle|clatter metal !keys !coin"}
+        for i in 0..3 {
+            voice9(mut a,b,"detail",q,"hit",peak+i*133+i*i*22,320,-15.0-3.0*i.to_f64(),0.43,0.23,if glass {"Glass ring"} else {"Clatter"})
+        }
+    }
+    if wind && brief_has(s,"snaps|snap|splits|breaks|falls|topples|collapses") && leaves {
+        voice9(mut a,b,"strike","wood break crack","whole",peak,1100,-8.0,0.41,-0.13,"Stress crack")
+        voice9(mut a,b,"body","wood thud impact","hit",peak+std.num.min(span/4,626u64),712,-7.5,0.33,0.22,"Wood knock")
+        voice9(mut a,b,"tail","leaves rustle !footstep","gesture",peak+std.num.min(span/4,626u64),span/3,-13.5,0.37,0.29,"Fabric drag")
+    }
+    if cloth && (wind || brief_has(s,"flaps|flapping|billows|shakes|snaps|fluttering")) {
+        for i in 0..2 {
+            voice9(mut a,b,"detail","cloth|fabric movement flap","gesture",up+i*peak,741,-14.0,0.45+0.06*i.to_f64(),0.19,"Fabric drag")
+        }
+    }
+    if fire {
+        for i in 0..4 {
+            let r=compose9_number(a.seed,9101+i*683)
+            voice9(mut a,b,"detail","fire crackle !lighter !match","hit",((i.to_f64()+r)*span.to_f64()/4.0).to_u64(),355,-17.0-6.0*r,0.43+0.20*r,0.72*r-0.36,"Pop")
+        }
+        if rain || drips {
+            voice9(mut a,b,"tail","hiss water !lighter !tape","gesture",peak+36,1390,-14.5,0.59,0.18,"Brush")
+        }
+    }
+    let vessel=brief_has(s,"barrel|bucket|container|vessel|canister|pot|cistern|bowl")
+    if rain && vessel {
+        voice9(mut a,b,"body","pour|pouring water bucket container !toilet","whole",span/5,span*4/5,-11.5,0.45,0.18,"Bubble plume")
+    }
+    let drops=drips || vessel || trickle || flow && brief_has(s,"cave|cavern|dripping")
+    if !drops {return}
+    let ending=easing && brief_has(s,"last|final|remaining") && drips
+    if ending {
+        let n=std.num.clamp(compose9_count(s),1u64,12u64)
+        for j in 0..n {
+            let time=span*7/10+j*span/4/n
+            voice9(mut a,b,"drop","drip water short single !sink !toilet","hit",time,328,-14.0,0.51+0.017*j.to_f64(),0.10,"Bubble plume")
+        }
+        return
+    }
+    let count=if compose9_count(s)>0 {compose9_count(s)} else {4u64}
+    for i in 0..count {
+        let r=compose9_number(a.seed,i*i*3517+i*47+433)
+        let u=(i.to_f64()+0.23+0.71*r)/count.to_f64()
+        let ms=if drain {(u*span.to_f64()*0.47).to_u64()} else if fire {peak+(u*span.to_f64()*0.57).to_u64()}
+            else {(u*span.to_f64()).to_u64()}
+        let q=if metal {"drip water metal bucket"} else {"drip water !sink !toilet"}
+        let level:f64=if soft {-17.0} else {-12.0}
+        let pan=0.88*r-0.44
+        voice9(mut a,b,"detail",q,"hit",ms,334,level-6.0*r,0.46+0.18*r,pan,"Tap")
+        if metal && a.limit.saturating_sub(a.sheet.cues.len())>=count-i {
+            voice9(mut a,b,"body","","hit",ms+7,420,-24.0-3.0*r,0.58,pan,"gesture.steel-shell")
+        }
+    }
+}

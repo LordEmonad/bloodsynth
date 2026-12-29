@@ -1,0 +1,81 @@
+namespace sound
+
+test "Cuts are distinct half-open source regions with stable parent IDs" {
+    let keys=cut9_names()
+    let seen=Set.new<str>()
+    let last=0u64
+    let parent=""
+    let count=0u64
+    let legacy=0u64
+    for key in keys {
+        let c=cut9_info(key)
+        assert seen.insert(key.clone())
+        if !c.parent.starts_with("field.x.") {legacy+=1}
+        if c.parent!=parent {
+            parent=c.parent.clone()
+            last=0
+            count+=1
+            assert cut9_for(parent)[0]==key
+        }
+        assert c.first%256==0 && c.first>=last && c.frames%256==0
+        assert c.peak<c.frames && c.frames>=3328 && c.byte_end>c.byte_start
+        assert c.lift>=1.0 && c.lift<=6.0 && c.tags.contains(c.kind)
+        assert c.source==field8_meta(parent).source && model_valid(key)
+        last=c.first+c.frames
+        assert last<=model_frames(parent,41)
+    }
+    assert count>4397 && legacy==14718 && keys.len()>legacy
+    assert cut9_for("field.a.bogus-236967").is_empty()
+    for key in ["cut.","cut.236967.0","cut.236967.3","cut.0236967.1","cut.236967.01",
+                "cut.236967.1.runtime","cut.236967.1/..","cut.1.999999999999999999999999"] {
+        assert !model_valid(key) && model_frames(key,41)==0
+        assert cut9_info(key).parent.is_empty() && cut9_coefficients(key).is_none()
+    }
+}
+
+test "Cut retains the parent interior, has smooth edges and exports only required windows" {
+    let k="cut.396055.2"
+    let m=cut9_info(k)
+    let c=Cue {sound:k.clone(),gain_db:0.0,length:m.frames}
+    let whole=Cue {sound:m.parent.clone(),gain_db:0.0,length:model_frames(m.parent,41)}
+    let .Some(parent)=texture(whole,[]) else {assert false;return}
+    let .Some(part)=texture(c,[]) else {assert false;return}
+    assert part.samples[0]==0.0 && part.samples[part.samples.len()-1]==0.0
+    let largest=0.0f32
+    for i in 96..m.frames-576 {
+        let x=parent.samples[2*(m.first+i)]*m.lift.to_f32()
+        largest=std.num.max(largest,(part.samples[2*i]-x).abs())
+    }
+    assert largest<0.000001
+    let .Some(short)=cut9_coefficients(k) else {assert false;return}
+    let .Some(long)=field8_coefficients(m.parent) else {assert false;return}
+    assert short.len()<long.len()
+    let adjusted=c.clone()
+    adjusted.pitch=0.62
+    adjusted.seed=72
+    adjusted.room=0.13
+    adjusted.pan=0.25
+    adjusted.fade_out=170
+    adjusted.gain_db= -4.5
+    let .Some(expected)=render(adjusted) else {assert false;return}
+    let .Some(replay)=cut9_play(adjusted,short,m.frames,m.lift) else {assert false;return}
+    assert replay.samples==expected.samples
+    assert cut9_play(c,short,m.frames+1,m.lift).is_none()
+    assert cut9_play(c,short,m.frames,7.0).is_none()
+    assert cut9_play(c,"%",m.frames,m.lift).is_none()
+}
+
+test "Paged cut fades are anchored to the same seed and time at any pitch" {
+    let k="cut.596862.2"
+    let n=model_frames(k,41)
+    for pitch in [0.35f64,0.5,0.78] {
+        let c=Cue {sound:k.clone(),seed:23,length:n,pitch,roughness:0.67}
+        let .Some(full)=texture(c,[]) else {assert false;return}
+        let sub=c.clone()
+        sub.length=723
+        for first in [0u64,613,n/2,n-sub.length] {
+            let .Some(page)=texture(sub,[],false,first,n) else {assert false;return}
+            for i in 0..sub.length*2 {assert full.samples[2*first+i]==page.samples[i]}
+        }
+    }
+}

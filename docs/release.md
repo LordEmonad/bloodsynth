@@ -1,6 +1,10 @@
-# Release verification · Mac 0.1.0, build 13
+# Release verification · Mac 0.12.0, build 29
 
-The [standalone app and handoffs](Integration.md), [Audio Unit v2](AU.md), [VST3](VST3.md), [CLAP](CLAP.md), tools and tests are written in Blood. The sixteen workspace packages build offline with Blood 0.0.23, its matching standard store and the Apple toolchain. See [build 13 results and limits](Preview-0100.md) for native tests, Project Director examples, provider fixtures and host validation. [Build 12](Director-project-checks.md) and [build 11](Studio-010-checks.md) remain available for comparison. [Named AI providers](Director-providers.md) use external clients. Release checks need no provider credentials.
+The [standalone app and handoffs](Integration.md), [Audio Unit v2](AU.md), [VST3](VST3.md), [CLAP](CLAP.md), tools and tests are written in Blood. The seventeen workspace packages build offline with Blood 0.0.23, its matching standard store and the Apple toolchain. See [build 29 results](Build-29.md), [build 28 results](Build-28.md), [build 25 results](Build-25.md), [build 24 results](Build-24.md), [build 23 results](Build-23.md), [build 22 results](Build-22.md), [build 21 results](Build-21.md), [build 18 results](Build-18.md) and [build 15 results and limits](Build-15.md) for native tests, Project Director examples, provider fixtures and host validation. [Build 12](Director-project-checks.md) and [build 11](Studio-010-checks.md) remain available for comparison. [Named AI providers](Director-providers.md) use external clients. Release checks need no provider credentials.
+
+## Decide what to test
+
+For the public-source candidate use [Core checks](../README.md#verify-the-build) with no recording packs. The larger procedure below is private. It assumes both approved local pack directories, an Apple silicon desktop and a fresh output tree. Set `library` to their absolute parent directory. Read [recording editions](Edition-0120.md) and [distribution review](Distribution-0120.md). The internal developer archive and instrument checks are separate from the standalone alpha.
 
 ## Build in a private tree
 
@@ -9,18 +13,23 @@ Start at the repository root with the [pinned toolchain on PATH](../README.md#bu
 ```sh
 set -e
 project="$PWD"
-P=$(mktemp -d /private/tmp/bloodsynth-100.XXXXXXXX)
+P="$(mktemp -d /private/tmp/bloodsynth-0120.XXXXXXXX)/Build.noindex"
+mkdir -m 700 "$P"
 mkdir -m 700 "$P/src" "$P/blood-cache" "$P/maps"
 if [ -e .git ]; then
-    git ls-files -co --exclude-standard -z | tar -c -f - --null -T - | tar -xf - -C "$P/src"
+    git ls-files -co --exclude-standard -z |
+        while IFS= read -r -d '' file; do
+            if [ -f "$file" ] || [ -L "$file" ]; then printf '%s\0' "$file"; fi
+        done | tar -c -f - --null -T - | tar -xf - -C "$P/src"
 else
-    tar -cf - --exclude=./target --exclude=./.blood --exclude=./.toolchain --exclude=.DS_Store . | tar -xf - -C "$P/src"
+    tar -cf - --exclude=./target --exclude=./sound/records12 --exclude=./.blood --exclude=./.toolchain --exclude=.DS_Store . | tar -xf - -C "$P/src"
 fi
 cd "$P/src"
-export BLOOD_CACHE_DIR="$P/blood-cache" BLOOD_OFFLINE=1
+export BLOOD_CACHE_DIR="$P/blood-cache" BLOOD_OFFLINE=1 BLOOD_DIRECT_LD=0
 sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
-mkdir target
+mkdir -p target
 blood --version
+blood run --release tools/pack12.blood -- prepare "${library:?Set the local pack directory}/Essential.bspack" "$library/Expansion.bspack"
 for entry in audit bloodsynth studio device picture bundle; do
     CCC_OVERRIDE_OPTIONS="#+-Wl,-map,$P/maps/$entry.map" blood build "$entry.main" --release -o "target/$entry"
     test -s "$P/maps/$entry.map"
@@ -39,10 +48,10 @@ target/audit --maps "$BLOOD_CACHE_DIR" "$sdk" "$P/maps"
 The Audio Unit host registers the local component for its own process only. The [VST3 guide](VST3.md) includes separate commands for Steinberg’s validator and Tracktion pluginval. These checks leave the plug-ins in the local build directory.
 
 ```sh
-for pkg in au vst; do
-    CCC_OVERRIDE_OPTIONS="#+-Wl,-map,$P/maps/$pkg.dylib.map" blood build "$pkg" --release --lto off --emit cdylib -o "target/$pkg.dylib"
-done
 CCC_OVERRIDE_OPTIONS="#+-Wl,-map,$P/maps/au-host.map" blood build au.main --release -o target/au-host
+target/au-host --entry
+BLOOD_DIRECT_LD=0 CCC_OVERRIDE_OPTIONS="#+-Wl,-map,$P/maps/au.dylib.map,target/au-entry.o" blood build au --release --lto off --emit cdylib -o target/au.dylib
+CCC_OVERRIDE_OPTIONS="#+-Wl,-map,$P/maps/vst.dylib.map" blood build vst --release --lto off --emit cdylib -o target/vst.dylib
 CCC_OVERRIDE_OPTIONS="#+-Wl,-map,$P/maps/vstbundle.map" blood build vst.main --release -o target/vstbundle
 target/au-host --bundle
 target/vstbundle
@@ -53,6 +62,7 @@ for plugin in target/Bloodsynth.component target/Bloodsynth.vst3; do
     codesign --force --sign - "$plugin"
     codesign --verify --strict "$plugin"
 done
+target/au-host --cold
 target/au-host --check
 target/audit --plugins "$BLOOD_CACHE_DIR" "$sdk" "$P/maps"
 target/au-host --editor
@@ -86,11 +96,16 @@ cmp target/bloodsynth "$app/MacOS/Bloodsynth"
 for guide in "$app"/Resources/Help/*.md; do
     test -s "$guide"
 done
-test "$(find "$app/Resources/Help" -name '*.md' | wc -l)" -eq 25
+test "$(find "$app/Resources/Help" -name '*.md' | wc -l)" -eq 85
+diff -qr docs/licenses/field "$app/Resources/Licenses/Field"
+diff -qr docs/licenses/library "$app/Resources/Licenses/Library"
 diff -qr fixtures/Director "$app/Resources/fixtures/Director"
+diff -qr fixtures/Director090 "$app/Resources/fixtures/Director090"
+diff -qr fixtures/Director0100 "$app/Resources/fixtures/Director0100"
 test -s "$app/Resources/Help/Director-project.md"
 test -s "$app/Resources/Help/Director-operations.md"
 target/studio --window-check
+target/studio --workspace-check
 target/studio --bench-check > target/trials.json
 cmp fixtures/listening.json target/trials.json
 target/picture
@@ -140,11 +155,11 @@ target/device --rack-check
 
 ## Package the local developer ZIP
 
-This recipe creates a self-contained test package using files from this build. The private developer archive also includes Sunken Cathedral, Under the Ice, a Sound DNA sample and exported film and game projects. Those additional demos live outside the repository. The app uses an ad hoc signature for local testing. It has no Developer ID signature or notarization.
+This recipe creates a self-contained test package using files from this build. The private developer archive also includes the live Director cathedral and rain examples, Sunken Cathedral, Under the Ice, a Sound DNA sample and exported film and game projects. Those additional demos live outside the repository. The app uses an ad hoc signature for local testing. It has no Developer ID signature or notarization.
 
 ```sh
 stage="$P/archive"
-zip="$P/src/target/Bloodsynth-0.1.0-Mac.zip"
+zip="$P/src/target/Bloodsynth-0.12.0-Mac.zip"
 mkdir -p "$stage/Plug-Ins" "$stage/Examples" "$P/unpacked"
 ditto target/Bloodsynth.app "$stage/Bloodsynth.app"
 codesign --force --sign - "$stage/Bloodsynth.app"
@@ -157,6 +172,8 @@ cp CHANGELOG.md LICENSE "$stage/"
 sed -i '' 's|\.\./fixtures/Director/|Examples/Director/|g' "$stage/Director-operations.md"
 sed -i '' 's|\.\./Licenses/|Bloodsynth.app/Contents/Resources/Licenses/|g' "$stage/Analysis.md"
 ditto fixtures/Director "$stage/Examples/Director"
+ditto fixtures/Director090 "$stage/Examples/Director090"
+ditto fixtures/Director0100 "$stage/Examples/Director0100"
 for name in PressureGlass FreightLift NightWing; do
     cp "target/Director/$name/1/Project.bloodstudio" "$stage/Examples/Director/$name.bloodstudio"
     cp "target/Director/$name/1/Preview.wav" "$stage/Examples/Director/$name.wav"
@@ -210,6 +227,8 @@ cmp target/before.csv target/after.csv
 | Bloodsynth | The [MIT license](../LICENSE) covers the original code, tools and tests. The packagers include the license inside the app and each plug-in. The developer ZIP also includes a copy at its root. |
 | Blood compiler and standard library | Pinned [upstream revision](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af). [MIT terms](licenses/blood/LICENSE), [Unicode license](licenses/blood/UNICODE-LICENSE.txt) and [complete supplied third-party notices](licenses/blood/THIRD-PARTY-NOTICES.md) are copied from the matching toolchain into the source distribution and the developer bundle. The notices cover the toolchain as a whole. The compiler and cache are excluded. |
 | Blood audio | [pkg/audio](../pkg/audio) mirrors the Blood source tree at the compiler revision above, including its DSP, SFX and tests. The build resolves both audio packages locally. |
+| Field recordings | Executables built with recording packs include compressed performances. Preserve [FoleySet attribution and selection limits](licenses/field/Record.md), [FSD50K attribution](licenses/field/Archive.md) and [the original evidence](licenses/field/Evidence.csv). Include [the expanded credits](licenses/field/Extended.md) and [the additional measurements](licenses/field/Evidence10.csv). No grant of rights in third-party recordings follows from the code licence. Keep this preview private. |
+| Earlier models | The [library notices](licenses/library/Credits.md) include the sources and licences for the 0.7 models. Keep the complete directory with the application. |
 | Bloodshot | [MIT terms](licenses/bloodshot/LICENSE) from revision `77da20a60cdfb62350a8d5d530d8c4bfa17f0304`. [pkg/cinema](../pkg/cinema) adapts the audio, time, analysis and verification code to a standalone package. No editor, movie assets or reference recordings are shipped. |
 | Apple platform | System-provided libSystem, libobjc, AppKit, Foundation, CoreFoundation, CoreGraphics, CoreMIDI, CoreAudio, AudioToolbox, ImageIO, CoreMedia, CoreVideo and AVFoundation across the tools. No frameworks or system fonts are bundled. Native declarations are inside the relevant Blood packages. |
 | Fixtures | Original numeric traces, generated PCM, image/AVC test vectors and local measurements only. No external songs, footage or sample packs. |

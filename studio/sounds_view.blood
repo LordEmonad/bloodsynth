@@ -1,0 +1,157 @@
+namespace studio
+
+priv struct Sounds {
+    models: bool = false
+    bank: Vec<LibraryModel> = []
+    section: u64 = 0
+    patch: Option<SpotSound> = .None
+    file_query: str = ""
+    file_index: u64 = 0
+    origin: str = ""
+    pinned: Option<u64> = .None
+    db: SoundIndex
+    hits: Vec<u64> = []
+    selected: u64 = 0
+    page: u64 = 0
+    query: str = ""
+    near: Option<u64> = .None
+    history: bool = false
+    starred: bool = false
+    input: u64 = 2
+    d: DnaDesk = DnaDesk {}
+}
+
+priv fn sounds_box(l: Layout,id: u64) -> Rect {
+    let x = 420.0
+    let w = l.w-x-24.0
+    if id == 1 { return row(20.0,l.h-54.0,64.0,32.0) }
+    if id == 26 { return row(258.0,l.h-54.0,134.0,32.0) }
+    if id >= 2 && id <= 7 {
+        let pitch = (w+6.0)/6.0
+        return row(x+pitch*(id-2).to_f64(),l.h-54.0,pitch-6.0,32.0)
+    }
+    if id == 8 { return row(284.0,l.h-111.0,108.0,34.0) }
+    if id == 9 { return row(x,86.0,99.0,32.0) }
+    if id == 10 { return row(x+105.0,86.0,w-252.0,32.0) }
+    if id == 11 { return row(l.w-165.0,86.0,141.0,32.0) }
+    if id >= 12 && id <= 15 {
+        let pitch = (w+8.0)/4.0
+        return row(x+pitch*(id-12).to_f64(),224.0,pitch-8.0,32.0)
+    }
+    if id == 16 || id == 17 { return row(22.0+67.0*(id-16).to_f64(),65.0,61.0,30.0) }
+    if id == 18 || id == 19 || id == 24 || id == 25 {
+        let k = if id < 20 { id-18 } else { id-22 }
+        let pitch = (w+8.0)/4.0
+        return row(x+pitch*k.to_f64(),183.0,pitch-8.0,31.0)
+    }
+    if id == 20 { return row(22.0,l.h-111.0,254.0,34.0) }
+    if id == 21 { return row(x,128.0,w,32.0) }
+    if id == 22 { return row(x,267.0,w*0.4-5.0,32.0) }
+    if id == 23 { return row(x+w*0.4+3.0,267.0,w*0.6-3.0,32.0) }
+    let pitch = (l.h-226.0)/9.0
+    row(22.0,l.h-124.0-pitch*(id-29).to_f64(),370.0,pitch-3.0)
+}
+
+priv fn sounds_hit(l: Layout,pt: Pair) -> u64 {
+    for id in 1..=38 {
+        if id > 26 && id < 30 { continue }
+        if inside(sounds_box(l,id),pt.x,pt.y) { return id }
+    }
+    0
+}
+
+priv fn sounds_short(s: str,n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let end = n
+    while end > 0 && (s.byte(end)&192)==128 { end -= 1 }
+    "${s[0..end]}…"
+}
+
+priv fn sounds_paint(panel: Id,l: Layout,b: Sounds) needs { Kit } {
+    if b.models {model7_paint(panel,l,b);return}
+    let area = row(0.0,0.0,l.w,l.h)
+    let img = layer_at(area)
+    let c = context()
+    box(c,area,CANVAS)
+    let x = 420.0
+    let w = l.w-x-24.0
+    box(c,row(405.0,66.0,1.0,l.h-145.0),EDGE)
+    editorial("Library",103.0,l.h-39.0,36.0)
+    let tab=sounds_box(l,26)
+    tile(c,tab,7.0,if b.d.hover==26 {0x244844} else {0x1c3332})
+    words("Models    ›",middle(tab).x,middle(tab).y,13.0,0.2,MINT,false,1)
+    let inputs = ["Gesture","Rack","Forge","Sound DNA","Timeline mix","Source","Selected layer","Finish"]
+    let labels = ["Back",if b.d.playing { "Stop" } else { "▶ Play" },"Loop","⠿ WAV ↗","★ Star","Similar","Versions",
+        "★  Favorites","Import…","Input   ·   ${inputs[b.input]}   ›","Capture","Save labels",
+        if b.selected < b.db.entries.len() && b.db.entries[b.selected].patch.is_none() { "Load Source" } else { "Load Forge" },
+        "4 variations","Show files","‹ Prev","Next ›"]
+    let ok = b.selected < b.db.entries.len()
+    for id in 1..=17 {
+        let r = sounds_box(l,id)
+        let active = id == 3 && b.d.looped || id == 5 && ok && b.db.entries[b.selected].favorite ||
+            id == 6 && b.near.is_some() || id == 7 && b.history || id == 8 && b.starred
+        let hot = id == 2 || id == 11
+        let dim = !ok && (id == 2 || id == 4 || id == 5 || id >= 12 && id <= 14)
+        tile(c,r,7.0,if active { WARM } else if hot && !dim { MINT } else if id == b.d.hover { 0x38383f } else { EDGE })
+        words(labels[id-1],middle(r).x,middle(r).y,12.0,0.2,if dim { DIM } else if active || hot { CANVAS } else { PAPER },false,1)
+    }
+    for id in 20..=23 {
+        let r = sounds_box(l,id)
+        tile(c,r,6.0,0x1c1c22)
+        outline(c,inset(r,0.5),5.5,0x404049,1.0)
+    }
+    for n in 0..9 {
+        let k = b.page*9+n
+        if k >= b.hits.len() { break }
+        let i = b.hits[k]
+        let e = b.db.entries[i]
+        let r = sounds_box(l,30+n)
+        let y = middle(r).y
+        if i == b.selected || b.d.hover == 30+n { tile(c,r,7.0,if i == b.selected { 0x1c3332 } else { 0x27272e }) }
+        if e.favorite { words("★",r.x+16.0,y,13.0,0.1,WARM,false,1) }
+        title(sounds_short(e.title,25),r.x+31.0,y+8.0,13.5,if i == b.selected { MINT } else { PAPER })
+        let info = if e.collection.is_empty() { sounds_words(e) } else { e.collection.clone() }
+        mono(sounds_short(info,40),r.x+31.0,y-9.0,10.5,SUB,0)
+        mono("v${e.revision}",r.x+r.w-11.0,y+8.0,11.0,SUB,2)
+    }
+    if b.hits.is_empty() {
+        title(if b.db.entries.is_empty() { "Start your library" } else { "No matches" },36.0,l.h-165.0,16.0,PAPER)
+        type_in(if b.db.entries.is_empty() { "Capture a sound or import a WAV." } else { "Clear search or change the filters." },36.0,l.h-192.0,13.0,SUB)
+    }
+    mono("${b.hits.len()} sounds    ${b.page+1} / ${std.num.max(1u64,(b.hits.len()+8)/9)}",388.0,80.0,11.0,SUB,2)
+    for id in [18u64,19,24,25] {
+        let r = sounds_box(l,id)
+        let on = id == 24 && b.pinned.is_some()
+        let dim = !ok || (id == 25 && b.pinned.is_none()) || (id==18 && b.origin=="WAV original")
+        let label = match id {
+            18 => "Verify replay", 19 => "Vary  +", 24 => if on { "Unpin recipe" } else { "Pin recipe" }, _ => "Apply recipe"
+        }
+        tile(c,r,7.0,if on { MINT } else if b.d.hover==id { 0x38383f } else { EDGE })
+        words(label,middle(r).x,middle(r).y,12.0,0.2,if on { CANVAS } else if dim { DIM } else { PAPER },false,1)
+    }
+    mono("COLLECTION",x,316.0,10.5,SUB,0)
+    mono("TAGS",x+w*0.4+3.0,316.0,10.5,SUB,0)
+    let h = l.h-487.0
+    let mid = 391.0+h*0.5
+    tile(c,row(x,391.0,w,h),9.0,0x19191e)
+    if ok {
+        let item = b.db.entries[b.selected]
+        let m = item.meter
+        title(sounds_short(item.title,32),x,l.h-98.0,18.0,PAPER)
+        mono("V${item.revision}   ·   ${seconds_text(m.frames.to_f64()/48000.0)}",l.w-24.0,l.h-98.0,11.0,MINT,2)
+        let n = std.num.min(b.d.trace.len(),w.to_u64()/2)
+        for i in 0..n {
+            let a = 0.0
+            for j in i*b.d.trace.len()/n..(i+1)*b.d.trace.len()/n { a = std.num.max(a,b.d.trace[j]) }
+            let amp = 1.0+a*(h*0.44)
+            box(c,row(x+i.to_f64()*w/n.to_f64(),mid-amp,1.5,amp*2.0),if b.d.playing && i*m.frames < n*b.d.cursor { PAPER } else { MINT })
+        }
+        mono("${short_number(m.lufs)} LUFS   /   ${short_number(m.true_peak)} dBTP   /   ${m.clicks} click flags   /   ${m.clipped} clipped",x,371.0,11.0,
+            if m.clipped > 0 || m.clicks > 0 || m.true_peak > 0.0 { WARM } else { SUB },0)
+        mono(sounds_short(sounds_words(item),37),x,350.0,11.0,PAPER,0)
+        mono(b.origin,l.w-24.0,350.0,11.0,MINT,2)
+    } else { words("Select a sound to inspect it",x+w*0.5,mid,14.0,0.14,SUB,false,1) }
+    type_in(if b.d.message.is_empty() { "⌘F   Search      ↑ ↓   Select      Space   Listen      L   Loop      Esc   Back" } else { b.d.message.clone() },24.0,31.0,13.0,SUB)
+    complete(img,panel,area)
+    Kit.accessible_value(panel,text_id("Library. ${b.hits.len()} results. ${b.d.message}"))
+}

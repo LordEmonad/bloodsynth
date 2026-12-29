@@ -1,0 +1,120 @@
+/// Internal signals only. Tool slot paths are allocated by the worker.
+/// Each replacement imports a complete, checked float print into Source.
+namespace studio
+
+priv fn pilot_extra_guide() -> str {
+    r#"source.graph input=signal text=engine.Graph JSON string up to 3000 bytes. Example text {"nodes":[{"op":"Input"},{"op":"Gain","unit":"Linear","value":0.7}],"output":1}. Optional values=[start,length] frames. source.world input=signal up to 60s name=scrape|roll|stick|tear|break|engine|gear|wind|water|fire|cloud|creature index=0..2 preset text=mix(default)|detail|bed optional values prefix [motion,grain,color,pitch,breath,voice,answer,seed,protect] (0..1, seed uint32, protect 0/1). source.shape input=gesture(default)|source name=pin|draft|delta|match-a|match-b. All three replace Source with processed 48k stereo audio and reset its Shape.
+deliver.graph input=gesture(default)|source name=draft(default)|pin writes Shape FX graph JSON. deliver.score and deliver.stems input=rack or omitted, active editable score JSON or aligned float track WAVs, hall and master. deliver.pcm24 input=signal optional values=[start,length] frames, 48k stereo dithered WAV, reject peaks above unity. Use explicit regions on long Cues or Finish."#
+}
+
+priv fn pilot_extra_world(doc: LoadedStudio,s: PilotStep) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if !timbre_args(s,"inkta") || s.index > 2 || s.values.len() > 9 || pilot_excerpt(doc,s.input) { return .None }
+    let index = timbre_index(s.name,["scrape","roll","stick","tear","break","engine","gear","wind","water","fire","cloud","creature"]) ?? return .None
+    let kind = world_kind(5+index)
+    let stem = match s.text {
+        "" | "mix" => resonance.WorldStem.Mix
+        "detail" => resonance.WorldStem.Detail
+        "bed" => resonance.WorldStem.Bed
+        _ => return .None
+    }
+    let p = resonance.world_preset(kind,s.index)
+    for i in 0..s.values.len() {
+        let x = s.values[i]
+        if i < 7 && (!x.is_finite() || x < 0.0 || x > 1.0) { return .None }
+        match i {
+            0 => { p.motion = x }
+            1 => { p.grain = x }
+            2 => { p.color = x }
+            3 => { p.pitch = x }
+            4 => { p.breath = x }
+            5 => { p.voice = x }
+            6 => { p.answer = x }
+            7 => { if !play_uint(x,4294967295) { return .None }; p.seed = x.to_u64() }
+            _ => { if !play_toggle(x) { return .None }; p.protect = x == 1.0 }
+        }
+    }
+    let b = pilot_audio(doc,s.input) ?? return .None
+    (try resonance.world_stem(b.view_of(),48000,kind,p,stem)).ok()
+}
+
+priv fn pilot_extra_patch(doc: LoadedStudio,s: PilotStep) -> Option<Patch> {
+    if !timbre_args(s,"in") || (!s.input.is_empty() && s.input != "source" && s.input != "gesture") { return .None }
+    if s.input == "source" && doc.audio.is_none() { return .None }
+    let data = if s.input == "source" { doc.work.source.patch_json } else { doc.work.field.patch_json }
+    if data.is_empty() { return .Some(patch(9)) }
+    load_patch(data)
+}
+
+priv fn pilot_extra_source(doc: LoadedStudio,s: PilotStep) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if s.op == "source.world" { return pilot_extra_world(doc,s) }
+    if s.op == "source.graph" {
+        if !timbre_args(s,"ita") || s.text.len() > 3000 { return .None }
+        let graph = std.json.decode<engine.Graph>(s.text) ?? return .None
+        let input = pilot_scene_clip(doc,s,SPOT_BUFFER) ?? return .None
+        return (try engine.graph_render(graph,input.view_of())).ok()
+    }
+    if s.op != "source.shape" { return .None }
+    let p = pilot_extra_patch(doc,s) ?? return .None
+    let mode = match s.name {
+        "pin" => Listen.Pin
+        "draft" => Listen.Draft
+        "delta" => Listen.Difference
+        "match-a" => Listen.MatchedPin
+        "match-b" => Listen.MatchedDraft
+        _ => return .None
+    }
+    let input = finish_source(doc.s,doc.work,doc.audio,if s.input == "source" { 5u64 } else { 0u64 }) ?? return .None
+    shape_render(input.view_of(),p,mode)
+}
+
+priv fn pilot_extra_track(path: str,b: audio.Buffer) -> bool needs { std.sys.Fs } {
+    let wav = resonance.stereo_wave(b.samples.view_of(),48000) ?? return false
+    shot_save_file(path,wav.view_of())
+}
+
+priv fn pilot_extra_rack(doc: LoadedStudio,s: PilotStep,slot: str,mut log: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !timbre_args(s,"i") || (!s.input.is_empty() && s.input != "rack") { return false }
+    let .Some(r) = doc.work.desks.rack_state else { return false }
+    let score = if r.loaded { r.score.clone() } else { rackdesk_sketch(r) }
+    let plan = score.validate() ?? return false
+    if s.op == "deliver.score" {
+        let text = std.json.encode(score)
+        return text.len() <= 1048576 && shot_save_file("$slot-score.json",std.bytes.of_str(text))
+    }
+    let mix = score.render() ?? return false
+    let folder = "$slot-Stems"
+    std.sys.Fs.create_dir_mode(folder,448u32) ?? return false
+    for i in 0..mix.stems.len() {
+        if !pilot_extra_track("$folder/track-${i+1}.wav",mix.stems[i]) { return false }
+    }
+    if !pilot_extra_track("$folder/hall.wav",mix.room) || !pilot_extra_track("$folder/master.wav",mix.master) { return false }
+    log.push("Rack · ${mix.stems.len()} dry tracks, hall and master · ${plan.output_frames} aligned frames")
+    true
+}
+
+priv fn pilot_extra(mut doc: LoadedStudio,s: PilotStep,slot: str,mut log: Vec<str>) -> bool needs { std.sys.Fs } {
+    if s.op.starts_with("source.") {
+        let pcm = pilot_extra_source(doc,s) ?? return false
+        let bytes = resonance.stereo_wave(pcm.view_of(),48000) ?? return false
+        if !pilot_import(mut doc,move bytes) { return false }
+        log.push("${s.op} · ${pcm.len()/2} frames imported into Source")
+        return true
+    }
+    if s.op == "deliver.graph" {
+        let p = pilot_extra_patch(doc,s) ?? return false
+        if !s.name.is_empty() && s.name != "pin" && s.name != "draft" { return false }
+        let graph = shape_plan(if s.name == "pin" && !p.punch { p.pin } else { p.draft })
+        let _ = engine.compile_graph(graph) ?? return false
+        return shot_save_file("$slot-graph.json",std.bytes.of_str(std.json.encode(graph)))
+    }
+    if s.op == "deliver.score" || s.op == "deliver.stems" {
+        return pilot_extra_rack(doc,s,slot,mut log)
+    }
+    if s.op == "deliver.pcm24" && timbre_args(s,"ia") {
+        let pcm = pilot_scene_clip(doc,s,SPOT_BUFFER) ?? return false
+        for x in pcm { if !x.is_finite() || x.abs() > 1.0 { return false } }
+        let bytes = audio.encode_wav_i24(audio.Buffer { sample_rate: 48000,samples: move pcm }) ?? return false
+        return shot_save_file("$slot-pcm24.wav",bytes.view_of())
+    }
+    false
+}

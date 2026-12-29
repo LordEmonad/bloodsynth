@@ -87,21 +87,32 @@ priv fn describe_parameter(i: u64, dest: u64) needs { Native, std.Unsafe } {
 // State is a versioned, fixed-width snapshot of the authored controls.
 // No voices, MIDI holds, raw pointers or host timing survive a project reload.
 priv fn stream_state(p: u64, stream: u64, reading: bool) -> i32 needs { Host, Native, std.Unsafe } {
-    if stream == 0 { return 2 }
-    let blob = [0u64; 10]
-    if !reading {
-        blob[0] = STATE_TAG
-        for i in 0..PUBLIC { blob[i + 1] = value(p, i).to_bits() }
-    }
-    let n = 0i32
+    if stream == 0 || word(stream) == 0 { return 2 }
     let f = method(stream, if reading { 3 } else { 4 })
-    if Host.transfer(f, stream, mut blob, 80, mut n) != 0 || n != 80 || blob[0] != STATE_TAG { return 1 }
+    if f == 0 { return 2 }
+    // State I/O is off the audio callback. A host can split the record at
+    // arbitrary byte offsets. Keep it private until every field validates.
+    let blob = Native.alloc(1,80)
+    if blob == 0 { return 1 }
+    defer Native.drop(blob)
+    if !reading {
+        put(blob,STATE_TAG)
+        for i in 0..PUBLIC { put(blob + 8 * (i + 1),value(p,i).to_bits()) }
+    }
+    let done = 0u64
+    while done < 80 {
+        let n = 0i32
+        if Host.transfer(f,stream,blob + done,(80 - done).to_i32(),mut n) != 0 ||
+            n <= 0 || n.to_u64() > 80 - done { return 1 }
+        done += n.to_u64()
+    }
     if reading {
+        if word(blob) != STATE_TAG { return 1 }
         for i in 0..PUBLIC {
-            let x = std.f64.from_bits(blob[i + 1])
+            let x = std.f64.from_bits(word(blob + 8 * (i + 1)))
             if !x.is_finite() || x < 0.0 || x > 1.0 { return 1 }
         }
-        for i in 0..PUBLIC { set_value(p, i, std.f64.from_bits(blob[i + 1])) }
+        for i in 0..PUBLIC { set_value(p, i, std.f64.from_bits(word(blob + 8 * (i + 1)))) }
     }
     0
 }

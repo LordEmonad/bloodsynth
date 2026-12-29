@@ -1,0 +1,310 @@
+/// A scene is a score of independent sources. All events share one room
+/// and time base. Roles survive export and can be soloed or moved in Cues.
+namespace studio
+
+priv struct Score9 {
+    sheet:FoleySheet
+    exclude:Vec<str>=[]
+    used:Vec<str>=[]
+    notes:Vec<str>=[]
+    seed:u64
+    space:u64
+    mass:f64
+    air:f64
+    far:f64
+    move_by:f64
+    muffled:f64
+    anchor:u64=0
+    end:u64=0
+    misses:u64=0
+    quality:f64=0.0
+    lead:str=""
+    key:str=""
+    depth:f64=1.0
+    density:f64=1.0
+    limit:u64=16
+    pieces:Vec<str>=[]
+    roles:Vec<Role10>=[]
+    decay:u64=10560
+    absorb:f64=0.0
+    hardness:f64=0.0
+    cover:f64=0.0
+}
+
+priv fn voice9(mut a:Score9,b:Vec<Stock9>,role:str,query:str,mode:str,ms:u64,span:u64,
+    gain:f64,pitch:f64=0.5,pan:f64=0.0,fallback:str="",tone:f64=0.0) {
+    // A prohibited cue must never reappear under the name of a
+    // procedural substitute. Check its purpose before picking the voice.
+    if !a.exclude.is_empty() && !query.is_empty() {
+        let head=query.split(" ")[0].replace("|"," ")
+        if scene11_forbidden(" $head ","",a.exclude) {return}
+    }
+    let index=a.sheet.cues.len()
+    let pos=a.anchor+ms*48
+    if index>=a.limit || pos+768>a.end {return}
+    let id=if index==0 {"lead"} else {"$role-${index+1}"}
+    let slot=a.seed+index*2161
+    let cycle=role=="stroke" || role=="exhaust" || role=="rotor"
+    let repeat_take=if cycle {cycle10_source(a,query,role)}
+        else if mode=="hit" {performer10(a,query,role,span,slot)} else {Option<Pick9>.None}
+    let source=if index==0 && !a.key.is_empty() {
+        let v=a.key
+        let parent=if v.starts_with("cut.") {sound.cut9_info(v).parent.clone()} else {v.clone()}
+        let fragment=v.starts_with("cut.")
+        let peak=if fragment {sound.cut9_info(v).peak} else {0u64}
+        Option<Pick9>.Some(Pick9 {key:v.clone(),parent,size:sound.model_frames(v,41),rank:30.0,fragment,peak})
+    } else if repeat_take.is_some() {repeat_take} else if !query.is_empty() {compose9_find(b,a.used,a.pieces,query,span*48,slot,mode)} else {Option<Pick9>.None}
+    let name=fallback.clone()
+    let shift=(compose9_number(slot,6)-0.5)*0.025
+    let tune=std.num.clamp(pitch-a.mass+shift,0.18,0.78)
+    let scale=0.5
+    let at=pos
+    let frames=span*48
+    let genuine=false
+    if source is .Some(hit) {
+        name=hit.key.clone()
+        if a.pieces.contains(name) && !cycle {
+            let direction:f64=if index%2==0 {-1.0} else {1.0}
+            tune=std.num.clamp(tune+direction*(0.017+compose9_number(slot,811)*0.021),0.18,0.78)
+        }
+        genuine=true
+        let speed=std.f64.pow(2.0,(tune-0.5)*2.0)
+        if mode=="hit" {
+            let advance=review10_advance(hit,speed)
+            at=std.num.max(a.anchor,pos.saturating_sub(advance))
+        }
+        if mode=="performance" || mode=="whole" || mode=="hit" || mode=="gesture" || mode=="tail" || mode=="texture" {
+            let natural=(hit.size.to_f64()/speed).to_u64()
+            frames=std.num.min(frames,natural+if a.space>0 {a.decay} else {240u64})
+        }
+    } else if name.is_empty() {return}
+    else if !query.is_empty() {
+        a.misses+=1
+        a.notes.push("Substitute $name for $query")
+    }
+    if index==0 {a.lead=name.clone()}
+    let capacity=if name.starts_with("gesture.") {sound.MAX_LENGTH} else {288000u64}
+    frames=std.num.clamp(frames,384u64,std.num.min(capacity,a.end-at))
+    let bed=role=="bed" || role=="air" || mode=="texture" || mode=="performance"
+    let u=at.to_f64()/a.sheet.frames.to_f64()
+    let offset=a.move_by*(u*1.6-0.58)
+    let place=std.num.clamp(pan+offset,-0.9,0.9)
+    let color=std.num.clamp(0.73+tone+a.air-0.28*a.mass-a.absorb+0.18*a.hardness,0.42,0.91)
+    let wet=if a.space==0 {0.035} else if a.space==4 || a.space==8 {0.44} else if a.space==3 || a.space==5 {0.31} else {0.19}
+    let vol=if index==0 {gain} else {gain+std.f64.ln(a.density)*6.0}
+    let v=SpotSound {id:id.clone(),at:session.Time {ticks:at.to_i64(),scale:48000},sound:name.clone(),length:frames,
+        seed:if genuine {41u64} else {slot%999999999},color,wetness:a.cover,force:std.num.clamp(0.68+a.mass+a.hardness,0.32,0.94),
+        field_pan:if genuine {Option<bool>.Some(true)} else {Option<bool>.None},
+        dc_filter:if genuine {Option<bool>.Some(true)} else {Option<bool>.None},
+        pitch:tune,scale,pan:place,gain_db:std.num.clamp(vol,-52.0,-3.0),
+        room:std.num.clamp(wet*a.depth,0.0,0.75),environment:a.space,distance_m:a.far,
+        obstruction:a.muffled,travel:if frames>36000 {0.58*a.move_by} else {0.0},
+        fade_in:std.num.min(frames/6,if bed {3840u64} else {34u64}),
+        fade_out:std.num.min(frames/4,if bed {11520u64} else if mode=="hit" {1120u64} else {4020u64})}
+    if !sound.valid(spot_cue(v)) {return}
+    if source is .Some(hit) {
+        a.used.push(hit.parent.clone())
+        a.pieces.push(hit.key.clone())
+        a.quality+=std.num.clamp(hit.rank/36.0,0.0,1.0)
+    } else if name.starts_with("plink.") && query.is_empty() && sound.model_valid(name) {
+        // A deliberately chosen physical voice can be the sole lead.
+        // Keep fallback substitutions out of this path.
+        a.used.push(name.clone())
+        a.pieces.push(name.clone())
+        a.quality+=0.8
+    }
+    let job=Role10 {query:query.clone(),mode:mode.clone(),target:pos,lo:a.anchor,hi:a.end,span:span*48,
+        pinned:cycle || index==0 && !a.key.is_empty()}
+    if source is .Some(hit) {
+        job.peer=hit.peer
+        job.witness=hit.witness.clone()
+        job.neighbors=hit.neighbors
+        job.rank=hit.rank
+    }
+    a.roles.push(move job)
+    a.sheet.cues.push(move v)
+}
+
+priv fn compose9_material(s:str)->str {
+    if brief_has(s,"glass|window|pane|crystal|jar|bottle|mirror|bulb|wineglass") {return "glass"}
+    if brief_has(s,"ceramic|tile|tiles|tiled|porcelain|mug|pottery|vase|china|clay") {return "ceramic"}
+    if brief_has(s,"brass|iron|steel|metal|metallic|tin|bronze|aluminium|aluminum|rusty|copper|anvil|chain|chains|sword|armor|armour|pipes|coin|coins|keyring|bolt|wrench|spanner|crowbar|nail|cutlery|spoon|fork|skillet|pan|rebar|ball bearing") {return "metal"}
+    if brief_has(s,"wood|hardwood|wooden|oak|timber|woodwork|plank|boards|floorboards|floorboard|parquet|plywood|pine|crate|barrel|pallet|log|twig|twigs|stick|branch|tree|desk|workbench") {return "wood"}
+    if brief_has(s,"plate|dish") {return "ceramic"}
+    if brief_has(s,"ice|icy|frozen|icicle") {return "ice"}
+    if brief_has(s,"rocks|rock|stone|stones|brick|boulder|masonry|marble|granite|slate|cobblestone|cobblestones|flagstone|pebble") {return "stone"}
+    if brief_has(s,"snow|snowy|powder") {return "snow"}
+    if brief_has(s,"grass|lawn|meadow") {return "grass"}
+    if brief_has(s,"gravel|pebbles|scree") {return "gravel"}
+    if brief_has(s,"leaves|leaf|twigs|undergrowth") {return "leaves"}
+    if brief_has(s,"mud|muddy|sand|earth|soil|dust|dirt") {return "dirt"}
+    if brief_has(s,"concrete|cement|pavement|asphalt|road") {return "concrete"}
+    if brief_has(s,"plastic|rubber|vinyl") {return "plastic"}
+    if brief_has(s,"cloth|fabric|towel|blanket|pillow|carpet|carpeted|rug|velvet|felt|canvas|cushion|mattress|foam") {return "cloth"}
+    if brief_has(s,"paper|cardboard|book|books|newspaper") {return "paper"}
+    if brief_has(s,"leather|hide") {return "leather"}
+    ""
+}
+
+priv fn compose9_count(phrase:str)->u64 {
+    physics11_count(phrase)
+}
+
+priv fn compose9_impact(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
+    let c=kinetic10_pair(s)
+    if physics11_scatter(mut a,b,c,s,span) {return}
+    if brief_has(s,"rope|ropes|cable|cord|mooring|net|rigging|hawser|hemp") &&
+        brief_has(s,"groans|strain|strains|straining|creak|creaks|creaking|tightens|taut|stretches") {
+        voice9(mut a,b,"lead","creak wood slow !slam !door !machine !water !car","gesture",span/8,span*3/4,-10.0,0.399,0.0,"Friction")
+        voice9(mut a,b,"motion","rubbing|cloth movement brush !rip !door !coat !jeans","gesture",span/7,span/2,-18.0,0.433,0.10,"Brush")
+        return
+    }
+    if c.body.is_empty() && brief_has(s,"bucket|pail|bin|basin|drum|lid|metal can|cans") {
+        c.body=if brief_has(s,"plastic|rubber|vinyl") {"plastic"} else {"metal"}
+        c.ring=if c.body=="metal" {518u64} else {164u64}
+    }
+    let mat=if c.body.is_empty() {c.floor} else {c.body}
+    let shatter=brief_has(s,"explode|explodes|shatter|smash|shattering|shatters|breaking|breaks|break|smashes|smashing|brittle|cracks|fracture|splintering|splinters|splitting|cracking|crushing|crush|crumbling|burst|bursts")
+    let stair=physics11_stair(s)
+    let falling=stair || brief_has(s,"fall|falls|falling|lands|landing|dropped|drop|drops|tossed|thrown|tumble|tumbles|tumbling|topples|toppling|topple|rolls off")
+    let roll=brief_has(s,"roll|rolling|rolls|wheel|wheels")
+    let drag=roll || brief_has(s,"scrape|scrapes|scraping|skid|skids|slide|slides|sliding|dragged|dragging|grinding|grinds|drag")
+    let rebound=stair || brief_has(s,"bounce|bounces|bouncing|rebound|rebounds|tumbling|tumbles|ricochet|ricochets|rattles|clatters")
+    // A body of water can be part of the location. Only a liquid action
+    // or a receiving surface should generate a splash at the contact.
+    let contact=s.clone()
+    for sep in [" near "," beside "," by "," overlooking "," above "," next to "," alongside "," across from "," beyond "] {
+        if contact.contains(sep) {contact=" ${contact.split(sep)[0]} "}
+    }
+    let fluid=brief_has(s,"splash|splashes|splashing|splatters|slosh|slush|pouring|fills|pour") ||
+        brief_has(contact,"water|pool|puddle|pond|lake|sink|liquid")
+    let coin=brief_has(s,"coin|coins|change|token")
+    let burst=brief_has(s,"explosion|exploding|detonation|blast|gunshot|cannon|thunderclap|grenade|bomb")
+    let hit=if shatter {"break"} else if falling {"drop"} else if drag {"scrape"} else {"hit"}
+    let cushioned=c.floor=="cloth" || c.floor=="snow" || c.floor=="grass" || c.floor=="dirt"
+    let bell=brief_has(s,"bell|bells|chime|chimes|church bell|gong")
+    let q=if bell {"metal tap hit single !hammer !door !bike !clatter !glass !keys !coin !rattle"}
+        else if cushioned && !burst && !shatter && !fluid {"thud soft impact thump !hammer !metal !wood !door !glass !break !ceramic !ring !clang"}
+        else if brief_has(s,"twig|branch|twigs|branches|stick|wood|wooden|timber") && brief_has(s,"cracks|crack|splits|snap|snaps|snapping|breaks") {"snap|crack|break wood twig stick branch !glass !metal !door !hammer !voice"}
+        else if coin {"coin drop bounce"} else if burst {"boom blast"}
+        else if brief_has(s,"keys|keyring|key ring") {"keys jingle"}
+        else if brief_has(s,"door|gate") && brief_has(s,"pounds|pounding|knock|knocks|knocking|fist") {"knock door $mat single !open !close !slam !creak"}
+        else if brief_has(s,"door|gate") && brief_has(s,"slam|slams|slammed") {"slam door"}
+        else if brief_has(s,"towel|cloth|blanket|cushion|pillow") {"cloth|fabric hit"}
+        else if brief_has(s,"book|books") {"book drop"}
+        else if brief_has(s,"buckle|buckles|luggage|suitcase|bag") {"thump|bag drop"}
+        else if brief_has(s,"hammer|mallet") {"hammer $mat hit"}
+        else if brief_has(s,"sword|blade|knife|dagger|axe") {"sword|knife metal $hit"}
+        else if brief_has(s,"chain|chains") {"chain metal rattle"}
+        else if brief_has(s,"knock|knocks|knocking|raps") {"knock $mat door"}
+        else if brief_has(s,"clap|slap|punch|fist|smack") {"smack|punch hit hand"}
+        else if brief_has(s,"ball|basketball|football") && mat!="metal" {"ball dropping thud sports !swish !paper !glass"}
+        else if brief_has(s,"marble|marbles|beads") && mat!="metal" {"tap|clink glass"}
+        else if brief_has(s,"can|cans|tin") {"can metal $hit"}
+        else if mat=="metal" && brief_has(s,"bucket|pail|bin|basin|drum|lid|pan") {"metal thump thud impact !cutlery !knife !coin !keys !bullet !tools !casing !hammer !glass !sword"}
+        else if mat=="metal" && (falling || rebound) && !shatter && !brief_has(s,"bullet|casing|shell") {
+            "metal drop single foley !hammer !gun !anvil !coin !keys !door !breakage !casing !bullet !carpet !paper !screws"
+        }
+        else if !mat.is_empty() {"$mat $hit impact"}
+        else if fluid {"water splash"}
+        else if drag {"scrape|scratch metal"}
+        else if shatter {"crack|break wood"} else {"thud|thump hit"}
+    q=subject10_impact(s,q,hit)
+    let flight=(1000.0*std.f64.sqrt(c.height/4.905)).to_u64()
+    let release=if drag && falling && !stair {span/4} else {0u64}
+    let at=if falling {release+std.num.min(span.saturating_sub(release+129),flight)} else if burst {97u64} else {49u64}
+    if falling && at<release+flight {a.notes.push("Flight shortened from $flight ms to fit the available time.")}
+    let n=compose9_count(s)
+    if drag && !falling && !shatter && !rebound {
+        let blocked=brief_has(s,"dents|crumples|stops against|crashes into|hits|strikes|bangs|slams|slams into|collides|thuds|runs into")
+        let stop=if blocked {span*71/100} else {span}
+        kinetic10_slide(mut a,b,c,s,at,stop-at,roll)
+        if blocked {
+            let crush=brief_has(s,"dents|crumples|crushes|flattens")
+            let q2=if crush && mat=="metal" {"can|metal crush metal single !paper !coin !glass !knife !hammer"}
+                else if crush {"crumple|crush $mat !glass !door"} else {"hit|thump $mat impact !door !hammer"}
+            voice9(mut a,b,"strike",q2,"hit",stop,span-stop,-7.0,0.51,0.24,"Thunk")
+            let ring=if mat=="metal" {"gesture.steel-shell"} else if mat=="wood" {"gesture.oak-block"} else {"Concrete strike"}
+            voice9(mut a,b,"body","","hit",stop+5,span-stop,-14.0,0.47,0.23,ring)
+            a.notes.push("Travel ends at $stop ms · contact and recoil")
+        }
+        return
+    }
+    let bounce=rebound && !shatter && !fluid
+    let count=if n>0 && !shatter && !burst {n} else if bounce {8u64} else {1u64}
+    let mode=if count>1 || bounce || bell || n>0 && !shatter && !fluid && !burst {"hit"} else if shatter || coin || fluid || burst {"whole"} else {"gesture"}
+    let solid=mat=="metal" && brief_has(s,"ball|bearing|sphere|block|weight|bar|ingot|anvil")
+    if solid && !shatter && !cushioned {q="metal hit impact thud solid !cutlery !bottle !bullet !pan !can !glass !cup !door !keys !casing !knife !hammer"}
+    let primary=if burst {"Rumble"} else if bell {"gesture.bronze-bell"} else if cushioned {"gesture.padded-drop"}
+        else if mat=="wood" {"gesture.oak-block"} else if solid {"Concrete strike"} else if mat=="metal" {"gesture.steel-shell"}
+        else if mat=="glass" || mat=="ceramic" {"gesture.glass-rim"} else if mat=="cloth" {"Fabric drag"} else {"Concrete strike"}
+    let pitch=0.493-0.025*std.f64.ln(c.kg)-if solid {0.052} else {0.0}
+    let level=std.num.clamp(-7.0+1.2*std.f64.ln(c.kg*c.height/0.52),-12.0,-4.5)
+    let sequence=kinetic10_flight(c,at,span,if bounce {count} else {1u64},if stair {0.162} else {0.0})
+    if sequence.is_empty() {return}
+    if !bounce {
+        let gap=std.num.min(if brief_has(s,"fast|rapid|quick") {201u64} else {431u64},span.saturating_sub(at+78)/count)
+        for i in 1..count {sequence.push(Pulse10 {at:at+i*gap,rate:sequence[0].rate})}
+    }
+    let budget=std.num.min(sequence.len(),a.limit.saturating_sub(a.sheet.cues.len()))
+    for i in 0..budget {
+        let e=sequence[i]
+        let ratio=e.rate/sequence[0].rate
+        let db=level+8.68589*std.f64.ln(ratio)
+        let pan=if bounce {0.043*i.to_f64()} else {0.04}
+        let len=if i+1<budget {sequence[i+1].at-e.at} else if budget>1 {429u64} else {span}
+        voice9(mut a,b,"strike",q,mode,e.at,if bell {std.num.min(len,151u64)} else {len},db-if bell {8.0} else {0.0},pitch,pan,"Impact",c.color-0.12*(1.0-ratio))
+        if a.limit.saturating_sub(a.sheet.cues.len())>=budget-i {
+            let prior=a.sheet.cues.len()
+            let compact=mat=="metal" && c.kg<0.19
+            let ring=if burst {2300u64} else if bell {3270u64} else if compact || solid {std.num.min(c.ring,278u64)} else {c.ring}
+            let trim=if bell {4.0} else if compact {23.0} else if solid {5.0} else if coin {17.0} else {11.5}
+            voice9(mut a,b,"body","","hit",e.at+3,ring,db-trim,pitch-0.078,pan,primary,c.color)
+            kinetic10_surface(mut a,prior,c.floor,s,1,0.73*ratio,0.50+0.055*std.f64.ln(c.kg))
+        }
+    }
+    let object=if c.body.is_empty() {"object"} else {c.body}
+    let target=if c.floor.is_empty() {"default surface"} else {c.floor}
+    a.notes.push("$budget contact(s) · $object → $target · ${match8_value(c.kg)} kg · effective drop ${match8_value(c.height)} m · e ${match8_value(c.restitution)} · first $at ms")
+    if release>0 {kinetic10_slide(mut a,b,c,s,0,release,roll)}
+    if falling && !stair && (c.height>=2.5 || brief_has(s,"hurled|thrown|tossed")) {
+        voice9(mut a,b,"air","whoosh short !splash !water !sword !metal","gesture",release,at-release,-24.0,0.58,-0.16,"Swipe")
+    }
+    if brief_has(s,"buckle|buckles|tools|jingling|keys|key ring") {
+        voice9(mut a,b,"detail","keys|tools jingle metal","gesture",at+16,839,-11.0,0.54,0.11,"Key tick")
+    }
+    if brief_has(s,"leaf|leaves|foliage|rustle|rustling") {
+        voice9(mut a,b,"detail","rustle|leaves forest","gesture",at+58,1250,-13.0,0.42,0.21,"Brush")
+    }
+    if brief_has(s,"fire|flames|campfire|burning|embers") {
+        voice9(mut a,b,"body","sizzle|hiss steam","gesture",at+111,1640,-12.5,0.49,0.09,"Vent")
+    }
+    if brief_has(s,"ice|ice cubes") {
+        voice9(mut a,b,"detail","ice clink glass","gesture",at+106,933,-12.0,0.55,-0.18,"Glass ring")
+    }
+    if !fluid && brief_has(s,"mud|muddy|muck|slush|sodden|boggy|soaked") && falling {
+        voice9(mut a,b,"detail","splash water short !toilet !sink !drain","hit",at+17,313,-15.0,0.34,0.06,"Bubble plume",-0.15)
+    }
+    if fluid && !scene11_forbidden(" splash ","",a.exclude) {
+        voice9(mut a,b,"detail","splash water","whole",at+15,1340,-10.0,0.50,0.09,"Bubble plume")
+        voice9(mut a,b,"tail","drip water","hit",at+518,822,-17.0,0.55,-0.19)
+    }
+    if shatter || burst {
+        let debris=if mat=="glass" || mat=="ceramic" {"glass break clink"} else if mat=="wood" {"crack wood snap"} else {"crunch|stone crack"}
+        c.height=std.num.clamp(c.height*0.14,0.045,0.48)
+        let bits=kinetic10_flight(c,at+51,span,5,0.0)
+        for i in 0..bits.len() {
+            let e=bits[i]
+            let spread=compose9_number(a.seed,i+3)-0.5
+            voice9(mut a,b,"strike",debris,"hit",e.at,269,-14.0+8.68589*std.f64.ln(e.rate/bits[0].rate),0.59+spread*0.12,spread*0.73,"Tap")
+        }
+    } else if !bounce && !fluid && !bell && count==1 && !c.floor.is_empty() && c.floor!=mat {
+        // The moving object's high modes survive briefly even on padding.
+        // The floor resonance at this instant is the same contact.
+        let detail=if cushioned && mat=="metal" {"gesture.steel-shell"}
+            else if cushioned && mat=="glass" {"gesture.glass-rim"} else if c.floor=="wood" {"gesture.oak-block"}
+            else if c.floor=="metal" {"gesture.steel-shell"} else if c.floor=="glass" {"gesture.glass-rim"}
+            else if cushioned {"gesture.padded-drop"} else {"Concrete strike"}
+        voice9(mut a,b,"detail","","hit",at+4,if cushioned {83u64} else {273u64},if cushioned {-26.0} else {-19.0},pitch,0.08,detail,c.color)
+    }
+}

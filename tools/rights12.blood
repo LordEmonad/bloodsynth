@@ -1,0 +1,86 @@
+/// Standalone tool.main for a frozen Bloodsynth 0.11 archive. Required
+/// capabilities .Env, .Fs and .Stdio. See docs/Distribution-0120.md.
+/// Never writes into the input tree or opens a recording for playback.
+namespace tool
+
+priv fn deliver(path:str,s:str,create:bool)->bool needs {std.sys.Fs} {
+    if !create {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,s.len()) ?? return false
+        return bytes.len()==s.len() && (bytes.to_str() ?? return false)==s
+    }
+    let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384u32) ?? return false
+    let bytes=std.bytes.of_str(s)
+    let written=try std.sys.Fs.write_all(fd,bytes.view_of())
+    let closed=try std.sys.Fs.close(move fd)
+    !written.is_err() && !closed.is_err()
+}
+
+priv fn export_files(dir:str,out:Output,refs:str,create:bool)->bool needs {std.sys.Fs,std.sys.Stdio} {
+    let names=["All.tsv","Cuts.tsv","Exclusions.tsv","Essential.keys","Essential.tsv","EssentialCuts.tsv","Notices.md","References.tsv","Summary.txt"]
+    let props=std.sys.Fs.lstat(dir) ?? return false
+    if props.kind!=.Dir {return false}
+    let files=std.sys.Fs.list(dir) ?? return false
+    if files.len()!=(if create {0u64} else {names.len()+1}) {
+        std.sys.Stdio.eprintln("Use an empty export directory for create and the exact same set of files for verify.")
+        return false
+    }
+    let hashes="blake3\tbytes\tfile\n"
+    for i in 0..names.len() {
+        let name=names[i]
+        let body=match i {
+            0=>out.full
+            1=>out.cuts
+            2=>out.excluded
+            3=>out.keys
+            4=>out.selected
+            5=>out.starter_cuts
+            6=>out.notes
+            7=>refs
+            _=>out.report
+        }
+        if !deliver("$dir/$name",body,create) {std.sys.Stdio.eprintln("Failed $name");return false}
+        hashes.push("${digest(body)}\t${body.len()}\t$name\n")
+    }
+    deliver("$dir/Checksums.tsv",hashes,create)
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=3 || (args[0]!="create" && args[0]!="verify" && args[0]!="starter") {
+            std.sys.Stdio.eprintln("Usage  Rights12 create|verify ARCHIVE_ROOT EXPORT_DIR  or  Rights12 starter SOURCE_ROOT PACK_DIR")
+            return 1
+        }
+        let root=args[1]
+        let data=inputs(root) ?? return 2
+        let table=credits(data) ?? {std.sys.Stdio.eprintln("Invalid credit table");return 3}
+        let bank=Catalog {}
+        if !catalog(mut bank,table,data[3],data[5],"field8") || !catalog(mut bank,table,data[4],data[6],"field10") {
+            std.sys.Stdio.eprintln("Invalid catalog or evidence")
+            return 4
+        }
+        if args[0]!="starter" && (!models(root,bank,"field8",0,5854) || !models(root,bank,"field10",5854,6733)) {return 5}
+        let cuts=intervals(bank,data) ?? {std.sys.Stdio.eprintln("Invalid cut index");return 6}
+        let out=tables(bank,table,cuts) ?? return 7
+        if args[0]=="starter" {
+            if !verify_starter(args[2],bank,out.keys,data) {
+                std.sys.Stdio.eprintln("Pack differs from the reviewed Essential selection or its credits.")
+                return 9
+            }
+            std.sys.Stdio.write_out("Verified Essential recording bytes, names, source mapping and credits.\n")?
+            return 0
+        }
+        let index=std.sys.Fs.read_regular_bounded_nofollow("$root/sound/ref7_index.blood",200000)?
+        let labels=std.sys.Fs.read_regular_bounded_nofollow("$root/docs/licenses/library/Credits.md",500000)?
+        let refs=reference_rows(index.to_str() ?? return 10,labels.to_str() ?? return 10) ?? {
+            std.sys.Stdio.eprintln("Legacy take index and credits disagree.")
+            return 10
+        }
+        if !export_files(args[2],out,refs,args[0]=="create") {
+            std.sys.Stdio.eprintln("Could not ${args[0]} export")
+            return 8
+        }
+        std.sys.Stdio.write_out(out.report)?
+        0
+    }
+}

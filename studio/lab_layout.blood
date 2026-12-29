@@ -11,7 +11,11 @@ priv struct Desks {
 }
 
 priv struct Lab {
+    nav: DeskNav = DeskNav {}
     desks: Desks = Desks {}
+    // Source can be an embedded clip with no filename. Origin is an editor
+    // choice and cannot be inferred from the presence of a link path.
+    source_backed: bool = false
     session_cut: Option<Cut> = .None
     p: Patch
     baseline: str = ""
@@ -19,6 +23,7 @@ priv struct Lab {
     bands: Vec<f64>
     trace: Vec<f64>
     deck: device.Transport
+    preview_changed: bool = false
     listen: SourceUi
     undo: Vec<str> = []
     frozen: Option<Vec<u8>> = .None
@@ -47,7 +52,7 @@ priv struct Lab {
     mode: u64 = 0
 }
 
-priv fn lab_model(s: session.Source, move p: Patch) -> Option<Lab> {
+priv fn lab_model(s: session.Source, move p: Patch, source_backed: bool = false) -> Option<Lab> {
     let .Some(input) = lab_input(s) else { return .None }
     let bands = resonance.overview(input.view_of())
     let trace = Vec.filled<f64>(760, 0.0)
@@ -63,9 +68,9 @@ priv fn lab_model(s: session.Source, move p: Patch) -> Option<Lab> {
         peak = std.num.max(peak, trace[j])
     }
     if peak > 0.0 { for i in 0..760 { trace[i] = std.f64.sqrt(trace[i] / peak) } }
-    let label = if s.link_path.is_empty() { "GESTURE" } else { "SOURCE" }
+    let label = if source_backed || !s.link_path.is_empty() { "SOURCE" } else { "GESTURE" }
     let bank = p.draft.model / 17
-    .Some(Lab { bank, deck: device.Transport.new(), p: move p, bands: move bands, trace: move trace, input: move input, listen: source_model(s),
+    .Some(Lab { bank, source_backed, deck: device.Transport.new(), p: move p, bands: move bands, trace: move trace, input: move input, listen: source_model(s),
         label: "$label    /    $frames FR    /    48 kHz" })
 }
 
@@ -77,6 +82,7 @@ priv fn lab_remember(mut q: Lab) {
     }
     q.message = ""
     q.frozen = .None
+    lab_changed(mut q)
 }
 
 priv fn lab_revert(mut q: Lab) {
@@ -87,6 +93,7 @@ priv fn lab_revert(mut q: Lab) {
         q.learn = false
         q.bank = q.p.draft.model / 17
         q.message = "Previous patch restored"
+        lab_changed(mut q)
     }
 }
 
@@ -157,6 +164,7 @@ priv fn lab_box(l: Layout, id: u64) -> Rect {
         89 => row(right, 90.0, 62.0, 28.0)
         90 => row(right + 68.0, 90.0, 67.0, 28.0)
         91 => row(right + 141.0, 90.0, 70.0, 28.0)
+        96 => row(672.0,37.0,52.0,35.0)
         30 => row(x, top - 38.0, 78.0, 26.0)
         _ => row(0.0, 0.0, 0.0, 0.0)
     }

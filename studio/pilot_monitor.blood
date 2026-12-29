@@ -1,0 +1,83 @@
+/// Long timelines are never implicitly cropped for a print, source or bounce.
+/// The monitor follows the playhead. A region tool uses absolute frame pairs.
+namespace studio
+
+priv const PILOT_WINDOW: u64 = 20 * 48000
+
+priv fn pilot_excerpt(doc: LoadedStudio,input: str) -> bool {
+    let .Some(c) = doc.work.desks.session_cues else { return false }
+    if input == "cues" { return c.sheet.frames > SPOT_BUFFER }
+    if input != "finish" { return false }
+    let .Some(f) = doc.work.finish else { return false }
+    f.input == 4 && c.sheet.frames > 60*48000
+}
+
+priv fn pilot_offset(doc: LoadedStudio,input: str) -> u64 {
+    if !pilot_excerpt(doc,input) { return 0 }
+    let .Some(c) = doc.work.desks.session_cues else { return 0 }
+    std.num.min(c.head,c.sheet.frames.saturating_sub(PILOT_WINDOW))
+}
+
+priv fn pilot_strip(mut d: CueDesk,s: PilotStep) -> bool {
+    if !timbre_args(s,"ktav") || d.selected >= d.sheet.cues.len() { return false }
+    let t = timeline_get(d,d.selected)
+    if s.op == "timeline.unmask" {
+        if !s.values.is_empty() || !pilot_scene_integer(s.value,0.0,15.0) { return false }
+        let _ = t.masks.remove(s.value.to_u64()) ?? return false
+    } else {
+        if s.values.len() != 1 || !pilot_scene_integer(s.values[0],0.0,3.0) { return false }
+        let i = s.values[0].to_u64()
+        if s.op == "timeline.swap" {
+            if !pilot_scene_integer(s.value,0.0,3.0) { return false }
+            let a = t.fx[i]
+            t.fx[i] = t.fx[s.value.to_u64()]
+            t.fx[s.value.to_u64()] = move a
+        } else if s.op == "timeline.bypass" {
+            if !pilot_scene_integer(s.value,0.0,1.0) || t.fx[i].kind == 0 { return false }
+            t.fx[i].bypass = s.value == 1.0
+        } else { return false }
+    }
+    if !timeline_strip_ok(t) { return false }
+    timeline_put(mut d,move t)
+    true
+}
+
+priv fn pilot_monitor(doc: LoadedStudio,s: PilotStep) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    if s.op != "inspect.layer" && s.op != "deliver.layer" {
+        if s.values.is_empty() { return pilot_audio(doc,s.input) }
+        return pilot_scene_clip(doc,s,SPOT_BUFFER)
+    }
+    if !timbre_args(s,"kta") { return .None }
+    let .Some(c) = doc.work.desks.session_cues else { return .None }
+    let i = pilot_scene_index(c.sheet,s) ?? return .None
+    let d = c.clone()
+    let strip = timeline_get(d,i)
+    strip.solo = false
+    strip.mute = false
+    d.timeline.strips = []
+    timeline_put(mut d,move strip)
+    d.sheet.cues = [c.sheet.cues[i].clone()]
+    d.selected = 0
+    let first = pilot_offset(doc,"cues")
+    let length = if c.sheet.frames > SPOT_BUFFER { PILOT_WINDOW } else { c.sheet.frames }
+    if !s.values.is_empty() {
+        if s.values.len() != 2 || !pilot_scene_integer(s.values[0],0.0,c.sheet.frames.to_f64()) ||
+            !pilot_scene_integer(s.values[1],1.0,SPOT_BUFFER.to_f64()) || s.values[0]+s.values[1] > c.sheet.frames.to_f64() { return .None }
+        first = s.values[0].to_u64()
+        length = s.values[1].to_u64()
+    } else if s.op == "deliver.layer" && c.sheet.frames > SPOT_BUFFER { return .None }
+    spot_segment(d,first,length)
+}
+
+// A window boundary inside a continuous sound is not a cut in the print.
+// Keep the measured numbers intact, suppress only misleading edge advice.
+priv fn pilot_range_flags(doc: LoadedStudio,input: str,reading: EarReport) -> Vec<str> {
+    if !pilot_excerpt(doc,input) { return pilot_flags(reading) }
+    let .Some(c) = doc.work.desks.session_cues else { return pilot_flags(reading) }
+    let first = pilot_offset(doc,input)
+    let a = reading.clone()
+    if first > 0 { a.start_peak = -120.0 }
+    let end = if input == "finish" && doc.work.finish is .Some(f) { finish_total(c.sheet.frames,f) } else { c.sheet.frames }
+    if first+reading.frames < end { a.end_peak = -120.0 }
+    pilot_flags(a)
+}

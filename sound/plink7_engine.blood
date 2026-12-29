@@ -1,0 +1,247 @@
+// Classic firing and pipe model adapted from Engine Sound Synth.
+// Copyright 2026 RawCommit, MIT license, revision b246ec1795f6.
+// This is a fixed-rate, deterministic offline voice. No WebAudio or
+// samples are involved. See docs/Plink-070.md for adaptation details.
+namespace sound
+
+@derive(Copy)
+priv struct Plink7Crank {
+    base:f64
+    depth:f64
+    rate:f64
+    divisor:f64
+}
+
+// The integral of a sinusoidal rev trajectory gives crank phase at any
+// frame. Seek cost stays bounded even after minutes of running.
+priv fn plink7_crank(r:Plink7Crank,s:f64) -> f64 {
+    (r.base*s-r.depth*std.f64.sin(r.rate*s)/r.rate)/r.divisor
+}
+
+priv fn plink7_at_fire(r:Plink7Crank,turn:f64,first:f64,last:f64) -> f64 {
+    if turn == 0.0 { return 0.0 }
+    let a = first
+    let b = last
+    for _ in 0..26 {
+        let m = (a+b)*0.5
+        if plink7_crank(r,m) < turn { a = m } else { b = m }
+    }
+    (a+b)*0.5
+}
+
+@derive(Copy)
+priv struct Plink7PipeInput {
+    port:f64 = 0.0
+    body:f64 = 0.0
+    front:f64 = 0.0
+    click:f64 = 0.0
+}
+
+priv fn plink7_combust(mut dst:Vec<Plink7PipeInput>,p:Plink7Motor,c:Cue,slot:u64,bank:bool,serial:u64,t:f64,rpm:f64) {
+    let seed = plink7_seed(c.seed ^ serial,7919,slot.to_u32()+17)
+    let cyl = p.order[slot].to_u64()-1
+    let power = (rpm-p.idle)/(p.red-p.idle)
+    let interval = p.turns*60.0/(rpm*p.order.len().to_f64())
+    let timing = p.headers.get(cyl) ?? 0.0
+    let delay = 0.02*plink7_noise(mut seed)*p.jitter*interval+
+        0.001*(timing+if bank { p.bank_delay } else { 0.0 })
+    let origin = t+delay*48000.0
+    if origin >= dst.len().to_f64() { return }
+    let lf = p.load_shape*(2.0*c.force-1.0)
+    let amount = p.scatter*(1.0-0.23*c.force)*(1.0-0.18*power)
+    let q = amount*(plink7_noise(mut seed)*2.0-1.0)
+    let shape = amount*(plink7_noise(mut seed)*2.0-1.0)
+    let burn = amount*(plink7_noise(mut seed)*2.0-1.0)
+    let semis = (if bank { p.bank_interval } else { 0.0 })+p.rise*std.f64.pow(power,0.85)+
+        0.26*(plink7_noise(mut seed)*2.0-1.0)+0.6*q
+    let f0 = p.base*std.f64.pow(2.0,semis/12.0)
+    let sweep = 0.001*p.sweep_ms
+    let separation = std.num.clamp(interval/(1.5*sweep),0.15,1.0)
+    let fd = f0*(p.sweep-1.0)*(1.0-p.adapt*(1.0-separation))*
+        std.num.max(0.15,(1.0+0.7*shape+0.3*q)*(1.0+0.25*lf))
+    let sm = std.f64.exp(-3.0/(sweep*48000.0))
+    let decay = std.num.min(0.001*p.decay_ms*std.num.max(0.3,(1.0+0.5*burn+0.25*q)*(1.0+0.3*lf)),interval*p.overlap*0.6)
+    let dm = std.f64.exp(-1.0/(std.num.max(0.0008,decay)*48000.0))
+    let duration = std.num.max(16.0,std.num.min(0.006*p.decay_ms,interval*p.overlap)*48000.0)
+    let fade = std.num.max(8.0,duration*0.35)
+    let width = std.num.max(2.0,std.num.min(0.042/p.base,interval*0.34)*(1.0-0.25*lf+0.45*shape)*48000.0)
+    let pressure = p.pressure*(0.8+0.55*c.force)*(1.0+0.45*burn)
+    let pm = std.f64.exp(-1.0/width)
+    let idle = std.num.max(0.0,1.0-5.0*power)
+    let attack = std.num.max(1.0,std.num.min((10.08+17.28*idle)*(1.0-0.55*lf),(0.36+0.23*idle)*width))
+    let amp = (1.0+p.vary*(2.0*plink7_noise(mut seed)-1.0))*(p.levels.get(cyl) ?? 1.0)*std.num.max(0.2,1.0+0.45*q)
+    let click = p.click*(0.8+0.4*plink7_noise(mut seed))*std.num.max(0.0,1.0+0.96*q+0.6*lf)
+    let env = 1.0f64
+    let phase = 0.0f64
+    let end = std.num.min(dst.len(),std.f64.ceil(origin+duration).to_u64())
+    for i in std.f64.ceil(origin).to_u64()..end {
+        let u = i.to_f64()-origin
+        let rise = std.num.min(1.0,u/attack)
+        let rem = duration-u
+        let taper = if rem < fade { 0.5-0.5*std.f64.cos(std.f64.PI*rem/fade) } else { 1.0 }
+        let a = rise*rise*(3.0-2.0*rise)*amp*taper
+        phase += TAU*(f0+fd)/48000.0
+        fd *= sm
+        let s = std.f64.sin(phase)
+        s += p.harmonics*(s*std.f64.cos(phase)+0.3*(3.0*s-4.0*s*s*s))
+        dst[i].port += s*a*env
+        dst[i].front += (1.0-u/width)*pressure*a
+        dst[i].body += (2.0*plink7_noise(mut seed)-1.0)*env*a*p.body
+        dst[i].click += (2.0*plink7_noise(mut seed)-1.0)*a*click
+        if p.knock > 0.0 {
+            dst[i].click += 2.0*std.f64.sin(0.72*u)*p.knock*click*a
+        }
+        env *= dm
+        pressure *= pm
+        click *= 0.9885
+    }
+}
+
+priv struct Plink7Comb {
+    line:Vec<f32>
+    index:u64 = 0
+    low:f64 = 0.0
+    delay:f64 = 100.0
+}
+
+priv fn plink7_comb(mut f:Plink7Comb,x:f64,d:f64,feedback:f64,lpc:f64) -> f64 {
+    f.delay += 0.002*(d-f.delay)
+    let rp = f.index.to_f64()+2048.0-f.delay
+    let i = rp.to_u64()
+    let a = f.line[i%2048].to_f64()
+    let b = f.line[(i+1)%2048].to_f64()
+    f.low += (a+(b-a)*(rp-i.to_f64())-f.low)*lpc
+    let y = x+feedback*f.low
+    f.line[f.index] = y.to_f32()
+    f.index = (f.index+1)%2048
+    y
+}
+
+priv struct Plink7Pipe {
+    runner:Plink7Comb
+    direct:Plink7Comb
+    echo:Plink7Comb
+    body:f64 = 0.0
+    click:f64 = 0.0
+    muff:f64 = 0.0
+    dc:f64 = 0.0
+}
+
+priv fn plink7_exhaust() -> Plink7Pipe {
+    Plink7Pipe {
+        runner:Plink7Comb { line:Vec.filled<f32>(2048,0.0) },
+        direct:Plink7Comb { line:Vec.filled<f32>(2048,0.0) },
+        echo:Plink7Comb { line:Vec.filled<f32>(2048,0.0) }
+    }
+}
+
+@derive(Copy)
+priv struct Plink7Tailpipe {
+    length:f64
+    cutoff:f64
+    feedback:f64
+    scale:f64
+    low:f64
+    muff:f64
+    gain:f64
+    ratio:f64
+}
+
+priv fn plink7_pipe(mut f:Plink7Pipe,x:Plink7PipeInput,k:Plink7Tailpipe,hiss:f64) -> f64 {
+    f.body += k.low*(x.body-f.body)
+    f.click += 0.5*(x.click-f.click)
+    let port = plink7_comb(mut f.runner,x.front,k.length*0.19,-0.36,0.69)
+    let inlet = (x.port+2.2*f.body)*0.41+port*0.85+f.click*0.08+hiss
+    let a = plink7_comb(mut f.direct,inlet,k.length,k.feedback,k.cutoff)
+    let b = plink7_comb(mut f.echo,inlet,k.length*k.ratio,k.feedback*0.75,k.cutoff)
+    let y = (inlet*0.55+(a+b)*0.5)*k.scale
+    f.muff += k.muff*(std.f64.tanh(y*k.gain)-f.muff)
+    f.dc += 0.002876*(f.muff-f.dc)
+    f.muff-f.dc
+}
+
+priv fn plink7_motor_render(id:u64,c:Cue,start:u64,total:u64) -> audio.Buffer {
+    let p = plink7_motor(id)
+    let n = p.order.len()
+    let dual = !p.bank.is_empty()
+    let output = Vec.filled<f32>(2*c.length,0.0)
+    let finish = start+c.length
+    let period = std.num.clamp(total.to_f64(),128.0,288000.0)
+    let range = c.pitch*(p.red-p.idle)
+    let r = Plink7Crank {
+        base:p.idle+range*(0.5+0.5*c.evolution),depth:range*(0.5-0.5*c.evolution),
+        rate:TAU/period,divisor:60.0*48000.0*p.turns
+    }
+    let size = std.f64.pow(2.0,c.scale-0.5)
+    let bright = std.f64.pow(2.0,2.5*(c.color-0.73))
+    let cutoff = std.num.clamp((900.0+9000.0*(1.0-p.damping))*p.diameter/60.0,300.0,21600.0)
+    let left = Plink7Tailpipe {
+        length:p.length*200.0*size*std.f64.sqrt(900.0/(560.0+600.0*c.force)),
+        cutoff:1.0-std.f64.exp(-TAU*cutoff/48000.0),feedback:-p.feedback,
+        scale:(1.0-0.6*p.feedback)*std.f64.sqrt(p.diameter/60.0),
+        low:1.0-std.f64.exp(-TAU*p.base*9.0/48000.0),
+        muff:1.0-std.f64.exp(-TAU*14000.0*std.f64.pow(0.07,p.muffler)*bright/48000.0),
+        gain:p.drive*(0.5+0.5*c.force),ratio:1.37
+    }
+    let right = left
+    right.length *= 1.0+p.bank_length/100.0
+    right.ratio = 1.41
+    let gain = 0.65*c.force*(1.0-0.45*p.muffler)
+    // Stable one-second block boundaries keep different page sizes in
+    // agreement. Warm each network by 1/2 second for the echo tail.
+    let block = start/48000*48000
+    while block < finish {
+        let first = block-std.num.min(block,24000u64)
+        let end = std.num.min(block+48000,finish)
+        let a = Vec.filled<Plink7PipeInput>(end-first,Plink7PipeInput {})
+        let b = Vec.filled<Plink7PipeInput>(if dual { end-first } else { 0 },Plink7PipeInput {})
+        let from = plink7_crank(r,first.to_f64())
+        let to = plink7_crank(r,end.to_f64())
+        for cycle in from.to_u64()..(to.to_u64()+1) {
+            for slot in 0..n {
+                let pos = if slot == 1 && !p.intervals.is_empty() { p.intervals[0]/720.0 } else { slot.to_f64()/n.to_f64() }
+                let turn = cycle.to_f64()+pos
+                if turn < from || turn >= to { continue }
+                let s = plink7_at_fire(r,turn,first.to_f64(),(block+48000).to_f64())
+                let rpm = r.base-r.depth*std.f64.cos(r.rate*s)
+                let bank = dual && !p.bank.contains(p.order[slot])
+                if bank {
+                    plink7_combust(mut b,p,c,slot,true,cycle*n+slot,s-first.to_f64(),rpm)
+                } else {
+                    plink7_combust(mut a,p,c,slot,false,cycle*n+slot,s-first.to_f64(),rpm)
+                }
+            }
+        }
+        let pipe_a = plink7_exhaust()
+        let pipe_b = plink7_exhaust()
+        for s in first..end {
+            let rpm = r.base-r.depth*std.f64.cos(r.rate*s.to_f64())
+            let frac = (rpm-p.idle)/(p.red-p.idle)
+            let seed = plink7_seed(s ^ c.seed,10007,73)
+            let noise = 2.0*plink7_noise(mut seed)-1.0
+            let hiss = noise*p.noise*0.065*frac*bright
+            let x = plink7_pipe(mut pipe_a,a[s-first],left,hiss)
+            let y = if dual { plink7_pipe(mut pipe_b,b[s-first],right,hiss) } else { x }
+            if s < block || s < start { continue }
+            let accessory = 0.0f64
+            if p.charger {
+                let phase = plink7_crank(r,s.to_f64())*p.turns*p.sc_ratio
+                accessory += 0.12*p.sc_level*frac*std.f64.sin(TAU*phase)
+            }
+            if p.turbo && rpm > p.spool {
+                let strength = (rpm-p.spool)/(p.red-p.spool)
+                let frac_integral = (plink7_crank(r,s.to_f64())*r.divisor-p.idle*s.to_f64())/(p.red-p.idle)
+                let phase = p.turbo_lo*s.to_f64()+(p.turbo_hi-p.turbo_lo)*frac_integral
+                accessory += 0.09*p.turbo_level*strength*(noise+0.55*std.f64.sin(TAU*phase/48000.0))
+            }
+            let edge = std.num.min(1.0,std.num.min(s.to_f64()/288.0,(total-1-s).to_f64()/2100.0))
+            let mono = (x+y)*(if dual { 0.63 } else { 0.50 })+accessory
+            let side = (x-y)*0.12
+            output[2*(s-start)] = ((mono+side)*edge*gain).to_f32()
+            output[2*(s-start)+1] = ((mono-side)*edge*gain).to_f32()
+        }
+        block += 48000
+    }
+    cinema.position(mut output[0..(2*c.length)],c.pan,1.0)
+    audio.Buffer { sample_rate:48000,samples:move output }
+}

@@ -1,0 +1,166 @@
+namespace tool
+
+test "Trial 10 merges slices and full recordings by their source numbers" {
+    assert recording("field.r.footstep-walk-wood-barefoot-396055")==.Some("396055")
+    assert recording("field.x.frog-396055")==.Some("396055")
+    assert recording("cut.396055.1")==recording("field.a.anything-396055")
+    assert recording("cut.396055.2")==recording("cut.396055.1")
+    assert recording("cut.396055.0").is_none()
+    assert recording("cut.0001.3").is_none()
+    assert recording("field.r.missing").is_none()
+    assert recording("ref.silence").is_none()
+    assert recording("object.impact-100-wood").is_none()
+}
+
+test "Trial 10 separates scale changes from changed timing and reversed polarity" {
+    let a=[0.1f32,0.2,0.3,-0.2]
+    let b=[0.2f32,0.4,0.6,-0.4]
+    let c=[0.0f32,0.1,0.2,0.3]
+    let d=[-0.1f32,-0.2,-0.3,0.2]
+    assert residual(a,b)<1e-10
+    assert residual(a,c)>0.1
+    assert residual(a,d)==1.0
+    assert residual(a,b[0..3])==1.0
+    assert residual(a,[0.0,0.0,0.0,0.0])==1.0
+}
+
+test "Trial 10 reel spacing preserves the source and uses a stereo clock" {
+    let clip=audio.Buffer {sample_rate:48000,samples:[0.1f32,-0.2,0.3,-0.4]}
+    let out=audio.Buffer.silent(48000,0)
+    append(mut out,clip)
+    assert out.frames()==28802 && out.samples[0]==0.1f32 && out.samples[3]== -0.4f32
+    assert out.samples[4]==0.0 && out.samples[out.samples.len()-1]==0.0
+    assert stamp(out.frames())=="0:00.6" && stamp(2879999)=="0:59.9" && stamp(2880000)=="1:00.0"
+    append(mut out,clip)
+    assert out.samples[28802*2]==0.1f32
+    assert (energy(out)-2.0*energy(clip)).abs()<1e-10
+}
+
+test "Trial 10 source presence threshold uses energy and maintains a null floor" {
+    assert (to_db(0.01)+20.0).abs()<1e-10
+    assert to_db(0.0)== -180.0
+    assert to_db(1.0)==0.0
+    let v=Vec.new<str>()
+    add_once(mut v,"first")
+    add_once(mut v,"another")
+    add_once(mut v,"first")
+    assert v.len()==2
+}
+
+test "Trial 10 preserves the preselected pair per family" {
+    for family in 0..5 {
+        let count=0u64
+        for j in 0..40 {
+            let i=family*40+j+1
+            let word=if i<10 {"00$i"} else if i<100 {"0$i"} else {"$i"}
+            if chosen(word) {count+=1}
+        }
+        assert count==2
+    }
+}
+
+test "Trial 10 uses disjoint blocks for fallback clips" {
+    let used=Vec.new<str>()
+    let samples=0u64
+    for i in 0..20 {
+        if chosen(number(pick(i,0)+1)) {samples+=1}
+        for j in 0..10 {
+            let n=pick(i,j)
+            assert n/10==i
+            add_once(mut used,number(n+1))
+        }
+    }
+    assert used.len()==200 && samples==10
+    assert used.contains("001") && used.contains("200")
+}
+
+test "Trial 10 level matching keeps a 700 ms gap and preserves identical prints" {
+    let w=audio.Buffer.silent(48000,24000)
+    let quiet=audio.Buffer.silent(48000,24000)
+    assert level_match(w,quiet).is_none()
+    for i in 0..w.samples.len() {
+        let y=if (i/100)%2==0 {0.8f32} else {-0.8f32}
+        w.samples[i]=y
+        quiet.samples[i]=0.5*y
+    }
+    if level_match(w,quiet) is .Some(p) {
+        assert p.wave.frames()==81600
+        assert p.first_gain< -6.0 && p.first_gain> -6.1
+        assert (p.first_lufs-p.second_lufs).abs()<=0.1
+        assert p.first_peak<= -3.0 && p.second_peak<= -3.0
+        for i in 48000..115200 {assert p.wave.samples[i]==0.0}
+    } else {assert false}
+    if level_match(w,w) is .Some(same) {
+        assert same.first_gain==same.second_gain && same.first_gain<0.0
+        assert same.wave.samples.view_of()[0..48000]==same.wave.samples.view_of()[115200..]
+    } else {assert false}
+}
+
+test "Trial 10 requires a single valid grade and a unique listening note for each print" {
+    let counts=Grades {}
+    assert add_grade(mut counts,"partial")
+    assert add_grade(mut counts,"unavailable")
+    assert !add_grade(mut counts,"unclear")
+    assert counts.partial==1 && counts.missing==1 && counts.miss==0 && counts.strong==0
+    let rows:Vec<str>=["001\tclick\tmiss\tno match","002\thiss\tpartial\tno tail","001\tbuzz\tpartial\tno tail"]
+    assert assigned(rows,"002").is_some()
+    assert assigned(rows,"001").is_none()
+    assert assigned(rows,"003").is_none()
+}
+
+test "Trial 10 decodes first, second and tie votes only after joining unique keys" {
+    let rows:Vec<str>=["key","005\ttake\tbaseline\t0\t0\t-20\t-20\t-3\t-3","177\tbaseline\ttake\t0\t0\t-20\t-20\t-3\t-3","088\ttake\tbaseline\t0\t0\t-20\t-20\t-3\t-3"]
+    let votes:Vec<str>=["177\tsecond\tlonger","005\tfirst\tclearer","088\ttie\tsimilar"]
+    let report=""
+    let page=""
+    let result=""
+    assert decide("Versions",rows,votes,mut report,mut page,mut result)
+    assert report.contains("| 2 | 0 | 1 | 17 |")
+    assert result.contains("177\tsecond\tbaseline\ttake\ttake\tlonger")
+    assert result.contains("088\ttie\ttake\tbaseline\ttie\tsimilar")
+    assert !decide("Edits",rows,votes,mut report,mut page,mut result)
+    assert !decide("Versions",rows,[],mut report,mut page,mut result)
+}
+
+test "Trial 10 temporal diagnostics use a fixed subset and include single-event controls" {
+    let counted=0u64
+    let changes=0u64
+    let single=0u64
+    for i in 1..201 {
+        let id=number(i)
+        if expected(id)>0 {counted+=1}
+        if expected(id)==1 {single+=1}
+        if !direction(id).is_empty() {changes+=1;assert expected(id)==0}
+    }
+    assert counted==20 && single==4 && changes==6
+}
+
+test "Trial 10 counts stereo peaks and checks threshold sensitivity without summing phase" {
+    let w=audio.Buffer.silent(48000,48000)
+    assert pulses(w).is_none()
+    for i in [10u64,30,50,70] {
+        w.samples[i*960]=0.5
+        w.samples[i*960+1]= -0.5
+    }
+    if pulses(w) is .Some(p) {
+        assert p.nominal==4 && p.broad==4 && p.narrow==4
+        assert p.spacing==200 && p.spread==600
+    } else {assert false}
+    w.samples[90*960]=0.05
+    w.samples[90*960+1]= -0.05
+    if pulses(w) is .Some(p) {
+        assert p.nominal==4 && p.broad==5 && p.narrow==4
+    } else {assert false}
+}
+
+test "Trial 10 temporal diagnostics ignore duplicate peaks 60 ms apart and detect level changes" {
+    let w=audio.Buffer.silent(48000,48000)
+    w.samples[20*960]=0.1
+    w.samples[26*960]=0.1
+    w.samples[70*960]=0.2
+    w.samples[76*960]=0.2
+    if pulses(w) is .Some(p) {
+        assert p.nominal==2 && p.spacing==500
+        assert p.shift>6.0 && p.shift<6.1
+    } else {assert false}
+}

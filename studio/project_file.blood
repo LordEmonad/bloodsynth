@@ -65,9 +65,9 @@ priv fn project_get(b: [u8], mut pos: u64, cap: u64) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-priv fn project_pcm(mut b: Vec<u8>, pcm: Vec<f32>) -> bool {
+priv fn project_pcm(mut b: Vec<u8>, pcm: Vec<f32>,limit:u64=12000000) -> bool {
     if pcm.is_empty() { b.push_u64_le(0); return true }
-    if pcm.len() > 12000000 || pcm.len() % 2 != 0 || b.len() + pcm.len()*4 + 8 > PROJECT_MAX { return false }
+    if pcm.len() > limit || pcm.len() % 2 != 0 || b.len() + pcm.len()*4 + 8 > PROJECT_MAX { return false }
     b.push_u64_le(pcm.len()*4)
     for v in pcm.view_of() {
         if !v.is_finite() { return false }
@@ -159,17 +159,24 @@ priv fn project_bytes(s: Studio, w: Workspace, audio: Option<session.Source>) ->
     .Some(move data)
 }
 
-priv fn project_decode(bytes: [u8], cache: str) -> Option<LoadedStudio> needs { std.sys.Fs } {
+priv fn project_header12(bytes:[u8])->Option<ProjectHeader> {
     if bytes.len < 82 || bytes.len > PROJECT_MAX || !std.bytes.eq(bytes[0..8],std.bytes.of_str("BSSTUDIO").view_of()) { return .None }
     let end = bytes.len - 72
     let n = std.bytes.load_u64_le(bytes, end)
     if n > PROJECT_JSON || n > end - 8 { return .None }
     let digest = std.enc.hex_32(std.hash.blake3(bytes[0..end+8]))
     if !std.bytes.eq(bytes[end+8..bytes.len],std.bytes.of_str(digest).view_of()) { return .None }
+    let text = std.text.from_utf8_slice(bytes[end-n..end]) ?? return .None
+    .Some(std.json.decode<ProjectHeader>(text) ?? return .None)
+}
+
+priv fn project_decode(bytes: [u8], cache: str, embedded: bool = false) -> Option<LoadedStudio> needs { std.sys.Fs } {
+    let h=project_header12(bytes) ?? return .None
+    let end=bytes.len-72
+    let digest=std.text.from_utf8_slice(bytes[end+8..bytes.len]) ?? return .None
+    let n=std.bytes.load_u64_le(bytes,end)
     let b = bytes[0..end-n]
     let pos = 8u64
-    let text = std.text.from_utf8_slice(bytes[end-n..end]) ?? return .None
-    let h = std.json.decode<ProjectHeader>(text) ?? return .None
     let s = project_transport(h) ?? return .None
     if h.finish is .Some(f) && !finish_valid(f) { return .None }
     if !pilot_history_ok(h.pilot) { return .None }
@@ -191,7 +198,22 @@ priv fn project_decode(bytes: [u8], cache: str) -> Option<LoadedStudio> needs { 
     if h.rack is .Some(r) { w.desks.rack_state = .Some(project_unrack(r) ?? return .None) }
     if h.mix is .Some(m) { w.desks.session_mix = .Some(project_unmix(m, b, mut pos) ?? return .None) }
     if h.cues is .Some(c) { w.desks.session_cues = .Some(project_uncues(c) ?? return .None) }
-    if h.direction is .Some(d) { w.desks.direction = .Some(project_undirect(d, b, mut pos) ?? return .None) }
-    if !project_unmedia(mut w.desks, h.media, b, mut pos, cache, digest) || pos != b.len { return .None }
+    if h.direction is .Some(d) {
+        let room = project_undirect(d, b, mut pos) ?? return .None
+        if w.desks.session_cues is .Some(cues) {
+            if !d.scoped && (!cues.layout.paths.is_empty() || !cues.timeline.strips.is_empty()) {
+                let legacy=CueDesk {sheet:cues.sheet.clone(),timeline:cues.timeline.clone()}
+                if room.source==director_source(legacy) {room.source=director_source(cues)}
+                for entry in mut room.takes {
+                    // Earlier versions stored prints and recipes but no
+                    // per-take processing. Preserve audition and export.
+                    entry.print.info.legacy_routing=true
+                }
+            }
+            if !cues.undo.is_empty() && room.source==director_source(cues) {room.applied=1}
+        }
+        w.desks.direction = .Some(move room)
+    }
+    if !project_unmedia(mut w.desks, h.media, b, mut pos, cache, digest,embedded) || pos != b.len { return .None }
     .Some(LoadedStudio { s: move s, work: move w, audio: move input })
 }

@@ -1,0 +1,244 @@
+/// A gait is a succession of loads, not repeated single impacts. Heel,
+/// forefoot and final toe contact excite separate noise and body responses.
+/// Footprints are numbered from the original cue origin.
+namespace sound
+
+// Air and loose cloth follow the swing before a landing. Use a separate
+// event seed so skipping the approaching rustle cannot change the tread.
+priv fn tread_swing(mut data: Vec<f32>,phase: u64,stop: u64,at: u64,key: u64,left: f64,right: f64,grit: f64) {
+    let rng = std.rand.seeded(std.rand.splitmix_word(key,349))
+    let duration = rng.range_f64(3080.0,8120.0).to_u64()
+    if at < phase || at-duration >= stop { return }
+    let level = (0.21+0.79*grit)*rng.range_f64(0.012,0.050)
+    let cloth = 0.0f64
+    let edge = 0.0f64
+    let body = 0.0f64
+    for i in 0..duration {
+        let t = at-duration+i
+        if t >= stop { break }
+        let x = rng.range_f64(-1.0,1.0)
+        cloth += 0.18*(x-cloth)
+        edge += 0.057*(cloth-edge)
+        body += 0.017*(edge-body)
+        if t >= phase {
+            let u = i.to_f64()/duration.to_f64()
+            let gate = world_curve(u*1.52)*world_curve((1.0-u)*3.2)
+            let signal = gate*level*(cloth-edge+0.55*(edge-body))
+            physical_stereo(mut data,t-phase,signal,left,right)
+        }
+    }
+}
+
+priv fn tread_field(mut data: Vec<f32>,c: Cue,phase: u64,total: u64) {
+    let b = physical_surface(c,1)
+    let run = c.sound == "Run"
+    let gait = run || c.sound == "Walk"
+    let film = if c.surface == 12 { 0.78+0.22*c.wetness } else { c.wetness }
+    let wet = if gait && c.surface != 12 { film*(0.34+0.41*film) } else { film }
+    let period = if run { 0.416-0.173*c.pitch } else if gait { 0.741-0.314*c.pitch } else { 0.79-0.48*c.pitch }
+    let stride = (48000.0*period*(0.92+0.16*c.scale)).to_u64()
+    let stop = phase+c.length
+    let first = (phase/stride).saturating_sub(2)
+    let soil = c.surface == 9 || c.surface == 10 || c.surface == 11
+    let wood = c.surface == 15 || c.surface == 1 || c.surface == 0
+    let hard = b.hardness*(1.0-0.47*wet)
+    let flakes = b.grains*if soil { 1.03 } else { 0.14 }
+    let base = std.num.clamp(b.hz,87.0,292.0)/(0.85+0.77*c.scale)
+    let width = 0.048+0.39*c.color*(0.32+hard)
+    let damping = if c.surface >= 13 { 0.25 } else { 0.118 }
+    for foot in first..=(stop/stride)+1 {
+        if foot > 0 && total <= 15360 { break }
+        let key = std.rand.splitmix_word(c.seed,foot)
+        let rng = std.rand.seeded(key)
+        let sway = world_waypoint(c.seed^4291,foot,4)
+        let side = if foot%2 == 0 { -1.0f64 } else { 1.0f64 }
+        let at = foot*stride + if foot == 0 { 0u64 } else {
+            (stride.to_f64()*(rng.range_f64(0.0,0.184)+0.16+0.104*sway+0.048*side)).to_u64()
+        }
+        // Initial acceleration shortens successive steps. Keep the timing
+        // offset below one period so a seek requires only local neighbours.
+        let effort = if gait { world_curve(foot.to_f64()/7.0)*c.evolution } else { 0.0f64 }
+        let balance = if gait { (0.75+0.25*effort)*world_waypoint(c.seed^86925,foot,3) } else { 0.0f64 }
+        if gait && foot > 0 {
+            let inertia = if run { 0.21f64 } else { 0.094 }
+            let startup = inertia*world_curve(1.0-foot.to_f64()/4.0)
+            let lag = 0.086+0.051*side+0.052*balance+0.084*effort+startup
+            at = foot*stride+(stride.to_f64()*std.num.max(0.0,lag+rng.range_f64(-0.043,0.043))).to_u64()
+        }
+        let duration = (stride.to_f64()*rng.range_f64(0.78,1.06)*(if run { 0.71f64 } else { 1.0 })).to_u64()
+        if at+duration <= phase || foot > 0 && at+4000 >= total { continue }
+        let pan = side*rng.range_f64(0.09,0.26)+sway*0.09
+        let load = (0.46+0.88*c.force)*rng.range_f64(0.65,1.10)*(1.0+0.077*side)
+        if gait {
+            load *= (if run { 1.25f64 } else { 0.97 })*(1.0+0.17*side*balance-0.08*effort)
+        }
+        let left = std.f64.sqrt(1.0-pan)*load
+        let right = std.f64.sqrt(1.0+pan)*load
+        if foot > 0 { tread_swing(mut data,phase,stop,at,key,left,right,c.roughness) }
+        if at >= stop { continue }
+        let heel_t = rng.range_f64(0.019,0.041)*(1.36-hard*0.71)
+        let ball = stride.to_f64()*rng.range_f64(0.085,0.179)
+        if run { ball *= 0.46; heel_t *= 0.65 }
+        let rise = (duration.to_f64()*rng.range_f64(0.52,0.78)).to_u64()
+        let scuff = (0.21+c.roughness*0.87)*rng.range_f64(0.33,1.12)
+        let contact = PhysicalMode {}
+        let resonant = rng.range_f64(0.87,1.21)*base
+        physical_tune(mut contact,resonant,(0.041+damping*hard)*(1.0-0.47*wet),0.10*hard)
+        let heel = rng.range_f64(0.73,1.0)
+        let bounce = rng.range_f64(0.33,0.78)
+        let drag_lift = rng.range_f64(0.11,0.63)
+        let slide = rng.range_f64(0.16,0.72)
+        let toe_transfer = rng.range_f64(0.18,0.88)
+        if gait {
+            // Running compresses the forefoot first and leaves a flight
+            // phase. A walking step rolls more gradually across the sole.
+            heel *= if run { 0.42 } else { 1.12 }
+            toe_transfer *= if run { 1.63 } else { 0.87 }
+            bounce *= if run { 1.47 } else { 0.83 }
+            drag_lift *= (if run { 0.47f64 } else { 1.05 })+0.24*effort
+            slide *= if run { 0.53 } else { 0.77+0.23*effort }
+        }
+        let load_rate = rng.range_f64(0.00079,0.0023)
+        let arch = PhysicalMode {}
+        physical_tune(mut arch,3.39*resonant,0.043,0.09*hard)
+        // The struck plank and a neighbour have distinct bending modes.
+        // Their placement stays tied to foot index, including after a seek.
+        let timber = std.rand.seeded(std.rand.splitmix_word(key,840))
+        let joist = PhysicalMode {}
+        let board = PhysicalMode {}
+        let edge = PhysicalMode {}
+        let nail = PhysicalMode {}
+        let droplet = PhysicalMode {}
+        let length_bias = timber.range_f64(0.86,1.12)
+        let root = (if c.surface == 15 { 172.0f64 } else { 221.0 })*length_bias/(0.88+0.36*c.scale)
+        let damp = (1.0-0.63*wet)*(if c.surface == 15 { 1.0f64 } else { 0.64 })
+        physical_tune(mut joist,root*0.58,0.21*damp,0.107)
+        physical_tune(mut board,root,0.16*damp,0.118)
+        physical_tune(mut edge,root*timber.range_f64(2.57,3.43),0.083*damp,0.118)
+        physical_tune(mut nail,root*timber.range_f64(4.91,6.22),0.048*damp,0.089)
+        physical_tune(mut droplet,timber.range_f64(720.0,1690.0),0.017,0.19)
+        if gait {
+            physical_tune(mut joist,root*0.57,0.17*damp,0.071)
+            physical_tune(mut board,root,0.127*damp,0.096)
+            physical_tune(mut nail,root*timber.range_f64(4.91,6.22),0.046*damp,0.047)
+            physical_tune(mut contact,resonant,0.078*(1.0-0.32*wet),0.056*hard)
+        }
+        let touch = timber.range_f64(179.0,359.0).to_u64()
+        let pressure_point = timber.range_f64(0.48,0.94)
+        let load_point = timber.range_f64(0.20,0.75)
+        let tight = timber.range_f64(0.15,0.99)*c.roughness
+        let release_at = ball.to_u64()+timber.range_f64(664.0,3220.0).to_u64()
+        let next_creak = release_at
+        let slip = 0.0f64
+        let compress = 0.0f64
+        let flexure = 0.0f64
+        let dc = 0.0f64
+        let tube = 0.0f64
+        let skin = 0.0f64
+        let ankle_noise = 0.0f64
+        let pick = 0.0f64
+        let toe = 0.0f64
+        let crush = 0.0f64
+        let grain = 0.0f64
+        let body = 0.0f64
+        let pressure = 0.0f64
+        let ankle = 0.0f64
+        let floor = 0.0f64
+        let rub = 0.0f64
+        let friction = 0.0f64
+        let spray = 0.0f64
+        let sole = 0.0f64
+        let ripple = 0.0f64
+        let air = 0.0f64
+        let creak = PhysicalMode {}
+        physical_tune(mut creak,(1.61+0.43*side)*resonant,0.082,0.23*hard)
+        let flick = 0.0f64
+        let heel_loss = std.f64.exp(-1.0/(heel_t*48000.0))
+        let cutoff = 0.009+0.016*(1.0-c.scale)+0.009*hard
+        let grain_loss = std.f64.exp(-1.0/(17.0+106.0*b.grains))
+        for j in 0..std.num.min(duration,stop-at) {
+            let x = rng.range_f64(-1.0,1.0)
+            let y = rng.range_f64(-1.0,1.0)
+            let bolt = if j == 0 { 0.77 } else if j == ball.to_u64() { 1.18*toe_transfer } else { 0.0 }
+            if j == ball.to_u64() { toe = bounce }
+            if j == rise { flick = drag_lift }
+            // A softer sole rounds the attack. Body and airborne grit
+            // have different spectra as the sole flattens under load.
+            let strike = heel+toe
+            pressure += load_rate*(strike-pressure)
+            let bending = 0.0f64
+            if wood {
+                let drive = if j == touch { pressure_point } else if j == ball.to_u64() { load_point }
+                    else if j == touch+513 { -0.29*pressure_point } else { 0.0 }
+                if j == next_creak && j < release_at+2700 {
+                    slip = tight*timber.range_f64(0.12,0.81)
+                    next_creak += timber.range_f64(90.0,610.0).to_u64()
+                }
+                slip *= 0.975
+                compress += (0.13+0.09*c.color)*(drive-compress)
+                flexure += 0.049*(compress-flexure)
+                let bearing = physical_tick(mut joist,flexure)
+                let knock = physical_tick(mut board,compress)
+                let flexed = physical_tick(mut edge,compress+0.32*slip*x)
+                let creaking = physical_tick(mut nail,0.76*compress+0.41*slip*x)
+                bending = 0.54*bearing+0.77*knock+1.28*flexed+1.45*creaking
+            }
+            let drag = world_curve(j.to_f64()/ball)*world_curve((duration-j).to_f64()/(duration-rise).to_f64())
+            let roll = 0.20*scuff*drag*(0.16+0.75*pressure)
+            let excitation = 0.9*pressure + roll + flick*0.31
+            if y > 1.0-(0.002+0.042*flakes)*excitation { grain = 0.13+0.73*x.abs() }
+            crush += 0.031*(grain-crush)
+            body += cutoff*(x-body)
+            ankle += 0.37*cutoff*(body-ankle)
+            floor += 0.005*(ankle-floor)
+            let thud = (1.41+1.23*c.scale)*(body-ankle+1.71*(ankle-floor))*pressure
+            let vibration = physical_tick(mut contact,bolt+0.022*x*pressure)
+            let grain_power = grain + 0.34*crush
+            let flex = physical_tick(mut creak,0.28*bolt+(0.026*roll+0.011*grain_power)*x)
+            friction += width*(y-friction)
+            rub += 0.07*(friction-rub)
+            let grit = (0.11+flakes)*(0.36*grain+0.32*crush)+0.09*roll
+            ripple += 0.00068*(x-ripple)
+            air += 0.005*(rub-air)
+            let grab = std.num.clamp(0.91+16.0*ripple,0.0,1.55)
+            // Lift scrapes across the floor instead of triggering a
+            // second short air burst. Vary grip through the stance.
+            sole += 0.00081*(flick-sole)
+            let scour = 0.32*slide*scuff*grab*(0.82*sole+0.25*drag+0.44*strike)
+            let skid = (friction-rub)*(grit+0.39*scour+0.091*strike*hard)+(rub-air)*scour
+            // The shoe edge scuffs the floor while the sole rolls
+            // forward. A few small ridges stick and release in clusters.
+            let transfer = world_curve(j.to_f64()/ball)*world_curve((1.8*ball-j.to_f64())/ball)
+            let shear = (0.32+scuff)*transfer*toe_transfer
+            pick += 0.025*(grain-pick)
+            skin += 0.24*(x-skin)
+            ankle_noise += 0.051*(skin-ankle_noise)
+            let ridges = (skin-ankle_noise)*(0.13*shear*(0.3+grab)+pick*scuff*0.4)
+            let crackle = physical_tick(mut arch,0.19*bolt+0.19*ridges)
+            spray += 0.57*(x-spray)
+            let splash = wet*(x-spray)*(0.82*crush+0.24*pressure+0.17*flick)
+            let bead = if y > 1.0-wet*0.016*(pressure+sole) { x } else { 0.0 }
+            tube += 0.28*(bead-tube)
+            let drip = physical_tick(mut droplet,tube)
+            let env = world_curve(j.to_f64()/315.0)*world_curve((duration-1-j).to_f64()/1370.0)
+            let sole_noise = if wood { 0.36 } else if soil { 0.88 } else { 0.52f64 }
+            let body_noise = if wood { 0.45 } else { 0.80f64 }
+            let shoe = body_noise*thud+vibration+flex+sole_noise*(skid+ridges+crackle)
+            let tip = if gait && c.surface != 12 { 0.21*wet*drip } else { wet*drip }
+            let weight = if gait { 0.78*shoe+0.89*bending+0.48*(skid+0.46*crackle)+0.32*ridges } else { shoe+bending }
+            let spray_gain = if gait && c.surface != 12 { 0.29f64 } else { 0.61 }
+            let sample = env*(weight+spray_gain*splash+tip)
+            // Remove slow pressure drift before rounding large loads.
+            dc += 0.0034*(sample-dc)
+            let voice = 2.03*load*(sample-dc)
+            let force = if gait {
+                1.92*voice/std.f64.sqrt(1.0+15.0*voice*voice)
+            } else { voice/std.f64.sqrt(1.0+8.0*voice*voice) }
+            if at+j >= phase { physical_stereo(mut data,at+j-phase,force/load,left,right) }
+            heel *= heel_loss
+            toe *= 0.99938
+            flick *= 0.99961
+            grain *= grain_loss
+        }
+    }
+}

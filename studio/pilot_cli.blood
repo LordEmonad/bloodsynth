@@ -2,16 +2,47 @@ namespace studio
 
 priv fn pilot_options(args: Vec<str>, mut r: PilotRequest, mut bounce: bool) -> bool needs { std.sys.Fs } {
     let i = 5u64
+    let focus = false
+    let bank = ""
+    let family = ""
+    let settings = CreativeSetup {}
     while i < args.len() {
         let opt = args[i]
         i += 1
         if opt == "--variants" { r.variants = true; continue }
         if opt == "--history" { r.share_history = true; continue }
+        if opt == "--learn" { r.learn = true; continue }
         if opt == "--bounce" { bounce = true; continue }
         if i >= args.len() || args[i].trim().is_empty() { return false }
         let v = args[i]
         i += 1
-        if opt == "--focus" { r.focus = v.clone() }
+        if opt == "--passes" {
+            r.passes = std.num.parse_u64(v) ?? return false
+            if r.passes > 3 { return false }
+        }
+        else if opt == "--rounds" {
+            r.reviews = std.num.parse_u64(v) ?? return false
+            if r.reviews < 1 || r.reviews > 3 { return false }
+        }
+        else if opt == "--lab" && r.panel_summary.is_empty() { r.panel_summary = lab_summary(v) ?? return false }
+        else if opt == "--bank" && bank.is_empty() { bank = v.clone() }
+        else if opt == "--family" && family.is_empty() { family = v.clone() }
+        else if opt == "--depth" && settings.depth.is_empty() { settings.depth = v.clone() }
+        else if opt == "--space" && settings.space.is_none() { settings.space = .Some(scene_read(v) ?? return false) }
+        else if opt == "--fingerprint" && settings.fingerprint.is_none() { settings.fingerprint = .Some(fingerprint_read(v) ?? return false) }
+        else if opt == "--memory" && settings.memory.is_none() { settings.memory = .Some(creative_memory(v) ?? return false) }
+        else if opt == "--taste" && r.targets.is_none() {
+            let profile = taste_load(v) ?? return false
+            r.targets = .Some(taste_goal(profile,EarGoal { lufs: 0.0 }))
+        }
+        else if opt == "--library" && r.library.is_empty() { r.library = v.clone() }
+        else if opt == "--focus" { r.focus = v.clone(); focus = true }
+        else if opt == "--only-layer" && r.only.is_none() {
+            let index = std.num.parse_u64(v) ?? return false
+            if index >= 512 { return false }
+            r.only = .Some(index)
+            if !focus { r.focus = "cues" }
+        }
         else if opt == "--lock" { r.locks.push(v.clone()) }
         else if opt == "--model-id" && r.model.is_empty() { r.model = v.clone() }
         else if opt == "--provider" && r.provider.is_empty() && (v == "audio" || director_provider(v)) { r.provider = v.clone() }
@@ -23,7 +54,20 @@ priv fn pilot_options(args: Vec<str>, mut r: PilotRequest, mut bounce: bool) -> 
             r.brief = "Local plan"
         } else { return false }
     }
-    !r.brief.is_empty() && (r.provider.is_empty() || r.recipe.is_empty())
+    if !r.panel_summary.is_empty() && !director_provider(r.provider) { return false }
+    if !setup_valid(settings) { return false }
+    if !settings.depth.is_empty() || settings.space.is_some() || settings.fingerprint.is_some() || settings.memory.is_some() {
+        r.setup = .Some(move settings)
+    }
+    if !bank.is_empty() {
+        if r.targets.is_some() { return false }
+        if family.is_empty() { family = design_family(r.brief) }
+        let profile = family_profile(bank,family) ?? return false
+        r.targets = .Some(taste_goal(profile,EarGoal { lufs:0.0 }))
+    } else if !family.is_empty() { return false }
+    (r.reviews == 1 || director_provider(r.provider) && !r.variants) &&
+        !r.brief.is_empty() && (r.provider.is_empty() || r.recipe.is_empty()) &&
+        (!r.learn || r.provider.is_empty() && r.recipe.is_empty() && !r.brief.trim().starts_with("{"))
 }
 
 priv fn pilot_cleanup_cache(path: str) -> bool needs { std.sys.Fs } {

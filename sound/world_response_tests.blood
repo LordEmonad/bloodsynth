@@ -1,0 +1,93 @@
+namespace sound
+
+priv fn response_power(data: [f32],start: u64,end: u64) -> f64 {
+    let total = 0.0
+    for i in 2*start..2*end { total += data[i].to_f64()*data[i].to_f64() }
+    total
+}
+
+test "Diffuse returns keep an impulse in time and decay faster in a booth" {
+    let c = Cue { sound:"Wood knock",length:144000,environment:8,room:0.3 }
+    let dry = Vec.filled<f32>(2*c.length,0.0)
+    dry[4800] = 1.0
+    dry[4801] = 1.0
+    let atrium = dry.clone()
+    assert finish(mut atrium,c,0,0,0)
+    c.environment = 9
+    let booth = dry.clone()
+    assert finish(mut booth,c,0,0,0)
+    for i in 0..4800 { assert atrium[i] == 0.0f32 && booth[i] == 0.0f32 }
+    for i in 4800..4802 { assert atrium[i] == 0.92f32 && booth[i] == 0.92f32 }
+    let a = response_power(atrium.view_of(),24000,48000)
+    let b = response_power(booth.view_of(),24000,48000)
+    assert a > 0.00001 && b < a*0.0001
+    assert response_power(atrium.view_of(),108000,132000) < a*0.002
+    let different = 0u64
+    for i in 24000..48000 {
+        if (atrium[2*i]-atrium[2*i+1]).abs() > 0.000001f32 { different += 1 }
+    }
+    assert different > 18000
+    assert atrium[287999] == 0.0f32 && booth[287999] == 0.0f32
+}
+
+test "Diffuse environments and panel surfaces keep quiet linked audio silent and check edge positions" {
+    for environment in 8..=9 {
+        for surface in 13..=15 {
+            let c = Cue { sound:"Sample",body:"floor",length:19000,surface,environment,room:1.0 }
+            let silent = Vec.filled<f32>(2*c.length,0.0)
+            assert finish(mut silent,c,0,0,0)
+            assert response_power(silent.view_of(),0,c.length) == 0.0
+            c.sound = "Driving rain"
+            c.body = ""
+            c.seed = 18446744073709551615
+            c.evolution = 1.0
+            c.roughness = 1.0
+            c.color = 1.0
+            c.force = 1.0
+            for pan in [-1.0f64,1.0] {
+                c.pan = pan
+                c.distance_m = if pan < 0.0 { 1.0 } else { 200.0 }
+                c.pitch = if pan < 0.0 { 1.0 } else { 0.0 }
+                c.scale = 1.0-c.pitch
+                c.wetness = c.pitch
+                let .Some(wave) = render(c) else { assert false; return }
+                let .Some(replay) = render(c) else { assert false; return }
+                assert wave.all_finite() && replay.samples == wave.samples
+                assert response_power(wave.samples.view_of(),0,c.length) > 0.001
+            }
+        }
+    }
+}
+
+test "Panel strike position selects modes and water damps the resonance" {
+    for surface in 13..=15 {
+        let c = Cue { sound:"Wood knock",surface,interaction:1,length:48000 }
+        let dry = Vec.filled<f32>(2*c.length,0.0)
+        let wet = dry.clone()
+        let varied = dry.clone()
+        assert finish(mut dry,c,0,0,0)
+        c.wetness = 1.0
+        assert finish(mut wet,c,0,0,0)
+        c.wetness = 0.0
+        c.seed = 907
+        assert finish(mut varied,c,0,0,0)
+        assert dry != varied
+        let power = response_power(dry.view_of(),4800,21600)
+        assert power > 0.000001
+        assert response_power(wet.view_of(),4800,21600) < power*0.15
+    }
+}
+
+test "A panel walk seeks by absolute stance and never restarts its gait on a page" {
+    let c = Cue { sound:"Wood knock",surface:15,interaction:6,length:120000,seed:119 }
+    let all = Vec.filled<f32>(2*c.length,0.0)
+    assert finish(mut all,c,0,c.seed,c.length)
+    let original = c.seed
+    let offset = 30037u64
+    c.length = 70000
+    c.seed = std.rand.splitmix_word(c.seed,offset)
+    let page = Vec.filled<f32>(2*c.length,0.0)
+    assert finish(mut page,c,offset,original,120000)
+    for i in 0..2*(c.length-768) { assert page[i] == all[i+2*offset] }
+    assert response_power(page.view_of(),0,70000) > 0.01
+}

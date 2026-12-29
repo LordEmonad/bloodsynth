@@ -1,0 +1,59 @@
+namespace studio
+
+priv struct CreativeFit {
+    action:str
+    memory:Option<CreativeMemory> = .None
+    capture:Option<AcousticFingerprint> = .None
+}
+
+pub fn explore_budget(text:str) -> u64 {
+    match text {
+        "quick" => 6
+        "studio" => 24
+        "deep" => 108
+        _ => 0
+    }
+}
+
+priv fn act_fit(r:Direction,action:str) -> CreativeFit {
+    CreativeFit { action:action.clone(),memory:r.memory.clone(),capture:r.capture.clone() }
+}
+
+priv fn performance_loss(pcm:[f32],s:FoleySheet,f:str,t:str,fit:CreativeFit) -> Option<f64> {
+    let q = council_review(pcm,.Some(s.clone()),f,t,fit.action,fit.memory) ?? return .None
+    let cost = q.loss+if q.rejected { 6.0 } else { 0.0 }
+    if fit.capture is .Some(c) { cost += 1.7*capture_loss(pcm,c) }
+    if !cost.is_finite() { return .None }
+    .Some(cost+delivery_error(pcm))
+}
+
+priv fn performance_notes(mut info:DirectionReport,pcm:[f32],s:FoleySheet,r:Direction,actions:Vec<str>) -> bool {
+    let review = council_review(pcm,.Some(s.clone()),info.family,info.intent,actions[0],r.memory) ?? return false
+    info.performance = actions[0].clone()
+    info.delivery_loss = delivery_error(pcm)
+    info.design_loss += info.delivery_loss
+    if info.delivery_loss > 0.0 { info.judgment.push("Delivery warning. Check quiet transitions, levels and boundaries with Analyze.") }
+    info.design_loss += review.loss+if review.rejected { 6.0 } else { 0.0 }
+    info.dissent = review.rejected
+    info.space = r.space.clone()
+    let phase = 0u64
+    for c in s.cues {
+        if c.id != "contact" && !c.id.starts_with("phase-") { continue }
+        if phase >= actions.len() { return false }
+        let tick = c.at.samples() ?? return false
+        info.phases.push("${actions[phase]} at ${short_number(tick.to_f64()/48.0)} ms")
+        phase += 1
+    }
+    if phase != actions.len() { return false }
+    if r.capture is .Some(c) {
+        info.physical_match = capture_loss(pcm,c)
+        if !info.physical_match.is_finite() { return false }
+        info.design_loss += 1.7*info.physical_match
+        info.judgment.push("Recording fit · ${short_number(info.physical_match)} error on a 0–10 scale. Lower is closer.")
+        for n in capture_notes(c) { info.judgment.push(n.clone()) }
+    }
+    if r.space is .Some(room) { for line in environment_notes(room) { info.judgment.push(line.clone()) } }
+    for note in review.notes { info.judgment.push(note.clone()) }
+    info.council = .Some(move review)
+    true
+}

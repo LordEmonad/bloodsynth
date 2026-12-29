@@ -1,0 +1,123 @@
+/// Opaque scene revision and numeric event selectors. User text, named
+/// actors, source paths and strip labels stay in the local document.
+namespace studio
+
+priv fn pilot_event_op(op:str)->bool {
+    op=="director.move" || op=="director.place" || op=="director.level" ||
+        op=="director.opening" || op=="director.pin" || op=="director.repair"
+}
+
+priv fn pilot_event_guide()->str {
+    "\nInspect offline actions with inspect.scene (no args). For inspect.event use name=exact current revision, index=event, both required. inspect.passage name=revision values=[start,length] in 48000 Hz frames, max 576000, compares the selected passage against its previous take when available. For one event change per proposal use name=revision, index=event and explicit value. director.move signed integer frames, director.place absolute frame at first contact, director.level signed dB from -24 to 6, director.opening obstruction 0..1 where 1 is closed, director.repair conservative reduction by 0.25..6 dB (positive value), director.pin value 1 locks every occurrence of that actor as the final step. Read the new revision before editing again.\n"
+}
+
+priv fn pilot_event_revision(c:CueDesk)->str {
+    let data=std.bytes.of_str(director_source(c))
+    std.enc.hex_32(std.hash.blake3(data.view_of()))
+}
+
+priv fn pilot_event_line(c:CueDesk,i:u64)->str {
+    let e=c.scene[i]
+    let actor=i
+    for j in 0..i {
+        if !e.actor.is_empty() && c.scene[j].actor==e.actor {actor=j;break}
+    }
+    let family=if timbre_index(e.family,["impact","weather","steps","creature","machine","rest"]).is_some() {e.family.clone()} else {"general"}
+    let ids=Vec.new<u64>()
+    for j in 0..c.sheet.cues.len() {if e.cues.contains(c.sheet.cues[j].id) {ids.push(j)}}
+    "Event $i actor $actor $family [${e.first},${e.end}) layers ${std.json.encode(ids)}"
+}
+
+priv fn pilot_scene_context(c:CueDesk)->str {
+    if c.scene.is_empty() || c.scene.len()>48 {return ""}
+    let text="\nScene revision ${pilot_event_revision(c)}"
+    for i in 0..c.scene.len() {text.push("\n${pilot_event_line(c,i)}")}
+    move text
+}
+
+priv fn pilot_read_event(doc:LoadedStudio,s:PilotStep,slot:str,mut log:Vec<str>)->bool needs {std.sys.Fs} {
+    let .Some(c)=doc.work.desks.session_cues else {return false}
+    if c.scene.is_empty() || c.scene.len()>48 || s.setup.is_some() {return false}
+    if s.op=="inspect.scene" {
+        if !timbre_args(s,"") {return false}
+        let text=pilot_scene_context(c)
+        log.push("\nScene revision ${pilot_event_revision(c)} · ${c.scene.len()} events")
+        return shot_save_file("$slot-scene.txt",std.bytes.of_str(text))
+    }
+    let revision=pilot_event_revision(c)
+    if s.name!=revision {return false}
+    if s.op=="inspect.event" {
+        if !timbre_args(s,"nk") || s.index>=c.scene.len() {return false}
+        let line=pilot_event_line(c,s.index)
+        log.push(line.clone())
+        return shot_save_file("$slot-event.txt",std.bytes.of_str(line))
+    }
+    if !timbre_args(s,"na") || s.values.len()!=2 || !pilot_scene_integer(s.values[0],0.0,c.sheet.frames.to_f64()) ||
+        !pilot_scene_integer(s.values[1],1.0,576000.0) {return false}
+    let at=s.values[0].to_u64()
+    let n=s.values[1].to_u64()
+    let pcm=director_region(c,at,n) ?? return false
+    let meter=ear_measure(pcm.view_of()) ?? return false
+    let line="Passage $at + $n · ${short_number(meter.lufs)} LUFS · ${meter.clipped} clipped"
+    if doc.work.desks.direction is .Some(d) {
+        if d.selected<d.takes.len() && d.source==director_source(c) {
+            let t=d.takes[d.selected].print
+            if t.original.len()>=2*(at+n) && t.samples.len()>=2*(at+n) && t.samples.slice(2*at,2*(at+n))==pcm {
+                let base=t.original.slice(2*at,2*(at+n))
+                let old=ear_measure(base.view_of()) ?? return false
+                line.push(" · A ${short_number(old.lufs)} LUFS · identical ${base==pcm}")
+            }
+        }
+    }
+    log.push(line.clone())
+    shot_save_file("$slot-passage.txt",std.bytes.of_str(line))
+}
+
+priv fn pilot_event_change(mut doc:LoadedStudio,s:PilotStep,mut log:Vec<str>)->bool needs {std.sys.Fs} {
+    if !pilot_event_op(s.op) || !timbre_args(s,"nkv") || s.setup.is_some() || !s.value.is_finite() {return false}
+    let .Some(base)=doc.work.desks.session_cues else {return false}
+    if base.scene.len()>48 || s.index>=base.scene.len() || s.name!=pilot_event_revision(base) {return false}
+    let scene=scene_relink(base.scene,base.sheet)
+    if std.json.encode(scene)!=std.json.encode(base.scene) || scene[s.index].cues.is_empty() {return false}
+    let selected=scene[s.index].clone()
+    let delta=SceneDelta {ids:selected.cues.clone()}
+    let amount=s.value
+    if s.op=="director.pin" {
+        if selected.actor.is_empty() || amount!=1.0 {return false}
+        let d=std.mem.replace(mut doc.work.desks.direction,Option<DirectorRoom>.None) ?? DirectorRoom {}
+        for e in scene {
+            if e.actor!=selected.actor {continue}
+            for id in e.cues {if !d.locks.contains(id) {d.locks.push(id.clone())}}
+        }
+        log.push("Pinned performances · ${d.locks.len()} protected layers")
+        doc.work.desks.direction=.Some(move d)
+        return true
+    }
+    if s.op=="director.move" || s.op=="director.place" {
+        if !pilot_scene_integer(amount.abs(),0.0,STORY10_LIMIT.to_f64()) {return false}
+        if s.op=="director.move" {delta.shift=amount.to_i64()}
+        else if amount>=0.0 {delta.position=.Some(amount.to_u64())} else {return false}
+    } else if s.op=="director.opening" && amount>=0.0 && amount<=1.0 {delta.obstruction=.Some(amount)}
+    else if s.op=="director.level" && amount>= -24.0 && amount<=6.0 {delta.gain=amount}
+    else if s.op=="director.repair" && amount>=0.25 && amount<=6.0 {delta.gain= -amount}
+    else {return false}
+    let r=Direction {brief:s.op.clone(),sheet:base.sheet.clone(),root:base.root.clone(),scene:move scene,
+        scene_key:base.scene_key.clone(),layout:base.layout.clone(),timeline:director_settings(base.sheet,base.timeline)}
+    if doc.work.desks.direction is .Some(room) {r.locks=room.locks.clone();r.seed=room.seed}
+    let result=direction_patch(r,base.timeline,delta)
+    if result.samples.is_empty() {return false}
+    result.info.spatial=base.layout.clone()
+    result.info.processing=r.timeline.clone()
+    result.info.scene_key=r.scene_key.clone()
+    let c=std.mem.replace(mut doc.work.desks.session_cues,Option<CueDesk>.None) ?? return false
+    let d=std.mem.replace(mut doc.work.desks.direction,Option<DirectorRoom>.None) ?? DirectorRoom {}
+    d.source=director_source(c)
+    d.root=c.root.clone()
+    d.request=s.op.clone()
+    log.push(result.info.message.clone())
+    review_receive(mut d,move result)
+    let ok=review_commit(mut d,mut c)
+    doc.work.desks.session_cues=.Some(move c)
+    doc.work.desks.direction=.Some(move d)
+    ok
+}

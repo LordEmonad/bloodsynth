@@ -81,7 +81,7 @@ priv fn project_checkpoint(mut book: StudioBook, mut s: Studio, work: Workspace,
 {
     book.due = 0.0
     let .Some(bytes) = project_bytes(s,work,audio) else {
-        s.notice = "Checkpoint failed. Check media and project size."
+        s.notice = "Checkpoint failed. Check media and project size. For WAVs over 128 MiB use ⌘S in Timeline."
         return false
     }
     // A snapshot becomes a possible undo destination and recovery copy.
@@ -163,7 +163,20 @@ priv fn project_basename(path: str) -> str {
 priv fn project_command(id: u64, mut book: StudioBook, mut s: Studio, mut work: Workspace, mut audio: Option<session.Source>)
     -> bool needs { Kit, std.sys.Fs }
 {
-    if !project_checkpoint(mut book,mut s,work,audio) { return false }
+    if !project_checkpoint(mut book,mut s,work,audio) {
+        if id == 11 || book.pages.is_empty() || book.pages[book.active].history.is_empty() { return false }
+        if !confirm_loss("Cannot save this project. Check linked media, the 128 MiB per WAV limit and 512 MiB project limit. Cancel and use ⌘S in Timeline to save linked edits separately. Restore the last checkpoint and discard changes made since then?", "Restore checkpoint") {
+            return false
+        }
+        let page = book.active
+        let at = book.pages[page].at
+        if !project_move(mut book,page,at,mut s,mut work,mut audio) {
+            s.notice = "Cannot reopen the checkpoint. Current session preserved."
+            return false
+        }
+        s.notice = "Restored the last valid checkpoint. Choose the project command again to continue."
+        return true
+    }
     let i = book.active
     let at = book.pages[i].at
     if id == 11 {
@@ -217,8 +230,8 @@ priv fn project_command(id: u64, mut book: StudioBook, mut s: Studio, mut work: 
     let next = book.pages.len()
     book.pages.push(move page)
     if !project_move(mut book,next,0,mut s,mut work,mut audio) {
-        let _ = book.pages.pop() ?? return false
-        s.notice = "Invalid project. Current session preserved."
+        let refused = book.pages.pop() ?? return false
+        s.notice = edition12_notice(refused.history[0].view_of())
         return false
     }
     // Earlier schemas have no Director history. Keep the initial clean snapshot

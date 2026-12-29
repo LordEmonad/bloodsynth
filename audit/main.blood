@@ -8,7 +8,7 @@ priv fn allowed_file(name: str) -> bool {
         name == "LICENSE" || name == ".DS_Store"
 }
 
-// The two README illustrations are native, offscreen renders of the
+// The original README illustrations are native, offscreen renders of the
 // example session. Review replacements explicitly, like other fixtures.
 priv fn screenshot_digest(path: str) -> str {
     match path {
@@ -64,6 +64,27 @@ priv fn scan(dir: str, depth: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } f
                 continue
             }
             if !scan(file, depth + 1)? { pass = false }
+        } else if entry.kind == .File && file == "./fixtures/Director0100/Briefs.tsv" {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(file,160000)?
+            if std.enc.hex_32(std.hash.blake3(raw.view_of())) != "074017b6a9471cc044f4a51876606729f484e184166f9a587f90ba9bdf72eb34" {
+                std.sys.Stdio.eprintln("audit refused changed Director challenge $file")
+                pass = false
+            }
+        } else if entry.kind == .File && file == "./fixtures/Director090/Briefs.tsv" {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(file,160000)?
+            if std.enc.hex_32(std.hash.blake3(raw.view_of())) != "dfa04811a2e71fe5db891e2ec8cd2c4366e0904d28efeaf0e09cc4b913318fb4" {
+                std.sys.Stdio.eprintln("audit refused changed Director challenge $file")
+                pass = false
+            }
+        } else if entry.kind == .File && (file == "./.github/workflows/mac-core.yml" || file == "./docs/screens/Welcome.png") {
+            // Allow only the reviewed automation and the native Core welcome render.
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(file,1000000)?
+            let expected = if file.ends_with(".yml") {"128a945125e16ad8673a92ef2fbf6f7f66044349244baa0f66c5cdb2837e90cd"}
+                else {"a8efb8ca7488b6a809de5b447d3a9bdae7fcb3c3a742a9c3dcd01ff80e444ea9"}
+            if std.enc.hex_32(std.crypto.sha256(raw.view_of())) != expected {
+                std.sys.Stdio.eprintln("audit refused changed fixture or workflow $file")
+                pass = false
+            }
         } else if entry.kind == .File && !screenshot_digest(file).is_empty() {
             let image = std.sys.Fs.read_regular_bounded_nofollow(file,1000000)?
             if std.enc.hex_32(std.hash.blake3(image.view_of())) != screenshot_digest(file) {
@@ -165,6 +186,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         }
         if !args.is_empty() && args[0] == "--plugins" {
             if args.len() != 4 || !resolved()? { return 1u8 }
+            // Blood emits only class metadata and a relocation to its
+            // factory initializer. Admit exactly the reviewed object.
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("target/au-entry.o", 1376)?
+            if bytes.len() != 1376 || std.enc.hex_32(std.hash.blake3(bytes.view_of())) !=
+                "076e09007a7ff075bcd29cdc8298a9163a5b3136d8a57eb841060ac9ead26638" { return 1u8 }
             for name in ["au.dylib", "vst.dylib", "au-host", "vstbundle"] {
                 let map = std.sys.Fs.read_text("${args[3]}/$name.map")?
                 let identity = if name.ends_with(".dylib") { "@rpath/$name" } else { "" }

@@ -1,0 +1,110 @@
+/// Six directional returns precede the late reverberator. Width/depth
+/// represent distance to the reflecting boundary, in metres. A forest
+/// sends back scattered highs, a tunnel stronger repeated side returns.
+namespace sound
+
+priv fn world_reflect(mut data: Vec<f32>, c: Cue, phase:u64, duration:u64) {
+    let k = c.environment-1
+    let paths: [f64;6] = match c.environment {
+        1 => [2.8,5.4,8.9,13.8,19.5,27.2]
+        2 => [1.7,2.3,3.9,5.6,7.9,12.0]
+        3 => [2.5,2.8,4.7,5.1,7.8,13.7]
+        4 => [6.3,8.1,13.6,17.2,29.8,38.7]
+        5 => [3.1,5.6,6.8,9.2,13.2,16.9]
+        6 => [1.1,1.7,2.6,3.2,4.4,5.9]
+        _ => [0.31,0.57,0.68,0.81,1.15,1.72]
+    }
+    let reflect = [0.12f64,0.32,0.38,0.31,0.24,0.22,0.19][k]
+    let absorb = [0.22f64,0.76,0.57,0.39,0.48,0.83,0.33][k]
+    let delay = [0u64;6]
+    let gain = [0.0f64;6]
+    let memory = [0.0f64;6]
+    // At hard left with a 1 m listener the far cavern wall returns after
+    // more than 12,288 samples. Size the ring for the longest actual path.
+    let size = 1u64
+    let dist = c.distance_m
+    for j in 0..6 {
+        let side = if j%2 == 0 { 1.0f64 } else { -1.0f64 }
+        let width = 2.0*paths[j]*(1.0+0.18*c.pan*side)
+        let path = std.f64.sqrt(dist*dist+width*width)
+        delay[j] = std.num.max(3u64, std.f64.round((path-dist)*48000.0/343.0).to_u64())
+        size = std.num.max(size,delay[j]+1)
+        gain[j] = reflect/(1.0+0.25*j.to_f64()+0.012*path)
+    }
+    let ring = Vec.filled<f64>(size,0.0)
+    for i in 0..c.length {
+        let l = data[2*i].to_f64()
+        let r = data[2*i+1].to_f64()
+        ring[i%size] = (l+r)*0.5
+        let sum = [0.0f64;2]
+        for j in 0..6 {
+            let x = ring[(i+size-delay[j])%size]
+            memory[j] += absorb*(x-memory[j])
+            sum[j%2] += gain[j]*memory[j]
+        }
+        data[2*i] = (0.92*l+sum[0]+0.27*sum[1]).to_f32()
+        data[2*i+1] = (0.92*r+sum[1]+0.27*sum[0]).to_f32()
+    }
+    let listener = c.clone()
+    let late = [0.11f64,0.34,0.60,0.86,0.66,0.27,0.08][k]
+    listener.room = late+(1.0-late)*c.room
+    world_listen(mut data,listener,phase,duration)
+}
+
+// Read by absolute time so a seek, an overlap or a longer print preserves
+// the same weather fronts. Three independent clocks avoid a repeating LFO.
+priv fn world_waypoint(seed: u64, frame: u64, period: u64) -> f64 {
+    let n = frame/period
+    let a = std.rand.seeded(std.rand.splitmix_word(seed,n))
+    let b = std.rand.seeded(std.rand.splitmix_word(seed,n+1))
+    let start = a.range_f64(-1.0,1.0)
+    start + (b.range_f64(-1.0,1.0)-start)*world_curve((frame%period).to_f64()/period.to_f64())
+}
+
+priv fn world_front(seed: u64, frame: u64) -> f64 {
+    0.46*world_waypoint(seed,frame,913321)+
+    0.37*world_waypoint(seed^71278,frame,83017)+
+    0.17*world_waypoint(seed^8745,frame,19819)
+}
+
+// The nearest ear stays on the sample clock. Travel shadows the far ear
+// with a continuously interpolated delay and a gentle head low-pass.
+priv fn world_motion(mut data: Vec<f32>, c: Cue, seed: u64, phase: u64, span: u64) {
+    let air = [0.0f64;2]
+    let ring = [0.0f64;80]
+    let drift = if c.sound == "Lightning" || c.sound == "Tower bell" { 0.12 } else { 1.0 }
+    let zone = phase-phase%480
+    let prev = world_front(seed,zone)
+    let next = world_front(seed,zone+480)
+    for i in 0..c.length {
+        let t = phase+i
+        if t == zone+480 {
+            zone = t
+            prev = next
+            next = world_front(seed,zone+480)
+        }
+        let curve = prev+(next-prev)*(t-zone).to_f64()/480.0
+        let front = std.num.clamp(0.57 + 0.86*curve, 0.0, 1.0)
+        let travel = if span == 0 { world_waypoint(seed^381,t,379631) } else { 2.0*world_curve(t.to_f64()/span.to_f64())-1.0 }
+        let bearing = c.travel*travel
+        for k in 0..2 {
+            let far = std.num.max(0.0, if k == 0 { bearing } else { -bearing })
+            let dry = data[2*i+k].to_f64()
+            ring[2*(i%40)+k] = dry
+            let delay = 28.0*far
+            let step = delay.to_u64()
+            let frac = delay-step.to_f64()
+            let delayed = (1.0-frac)*ring[2*((i+40-step)%40)+k]+frac*ring[2*((i+39-step)%40)+k]
+            // Preserve the attack of discrete contacts. A slow weather
+            // front should not turn a near lightning stroke into a rumble.
+
+            let stop = (1.0-0.79*far)*(1.0-drift*c.evolution*0.76*(1.0-front))
+            air[k] += stop*(delayed-air[k])
+            let bias = if k == 0 { 0.07 } else { -0.07 }
+            let pressure = 1.0 + drift*c.evolution*((front-0.62)*1.04 + bias*curve)
+            let level = pressure*(1.0-0.61*far)
+            let end = if c.travel == 0.0 { 1.0 } else { world_curve((c.length-1-i).to_f64()/128.0) }
+            data[2*i+k] = (level*air[k]*end).to_f32()
+        }
+    }
+}

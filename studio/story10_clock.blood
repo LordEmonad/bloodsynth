@@ -1,0 +1,97 @@
+/// One clock for the complete audition. Short sections keep the solo cache
+/// and listening search local. Times here and on the cue sheet are samples.
+namespace studio
+
+priv const STORY10_ACTIONS:u64=48
+priv const STORY10_LIMIT:u64=14400000
+priv const STORY10_WINDOW:u64=576000
+
+priv fn story10_length_issue()->str {
+    "Director previews run up to ${STORY10_LIMIT/48000} seconds. Use Timeline for longer scenes."
+}
+
+priv fn story10_parts(words:str)->Vec<str> {
+    let s=words.replace(" followed by "," then ").replace(" and then "," then ").replace(" after that "," then ")
+    // A coordinated return and handoff describes two different motions.
+    // Leave combinations such as "rain and wind" on the same clock.
+    if sky10_match(s) {
+        for verb in ["dropping","drops","drop","releasing","releases","setting it down","lowering","returning to earth","coming back","taking off","takes off","experiments on","experimenting on"] {
+            s=s.replace(" and $verb "," then $verb ")
+        }
+    }
+    s.split(" then ")
+}
+
+priv fn story10_stage(w:str)->str {
+    if brief_has(w,"experiment|experiments|experimenting|examine|examines|examining|laboratory|lab|tests on|testing on|testing the cow|medical tests|probe|probes|probing|scan|scans|scanning|operate on|operating on") {return "laboratory"}
+    if brief_has(w,"drop off|drop it|drops it|dropping it|drops off|dropping off|dropping the|drops the|drop the|deliver|delivering|release|releasing|releases|lower|lowers|lowering|sets down|sets it down|setting it down|putting it back|puts it back|beams down|beam down|beams it down") {return "release"}
+    if brief_has(w,"back to earth|comes back|come back|coming back|returns|returning|return to|back home|reentry|re entry|reenter|reenters|reentering|re enters|re entering|back through the atmosphere|descending to earth") {return "return"}
+    if !sky10_lift(w) && brief_has(w,"takeoff|take off|takes off|taking off|launches|launching|launch|into space|to space|into orbit|flying off|flies off|blasts off|blasting off|departing|leaving earth") {return "launch"}
+    ""
+}
+
+priv fn story10_weight(stage:str)->u64 {
+    match stage {
+        "launch"=>5500
+        "laboratory"=>7800
+        "return"=>5800
+        "release"=>6100
+        _=>0
+    }
+}
+
+priv struct Story10Time {
+    frames:u64=0
+    latest:u64=0
+    error:str=""
+}
+
+priv fn story10_factor(unit:str)->f64 {
+    if unit=="min" || unit=="mins" || unit=="minute" || unit=="minutes" {2880000.0} else {brief_time_factor(unit)}
+}
+
+priv fn story10_time(words:str)->Story10Time {
+    let plan=Story10Time {}
+    let units=words.replace(" one minute "," 1 minute ").replace(" two minutes "," 2 minutes ").trim().split(" ")
+    for i in 1..units.len() {
+        let scale=story10_factor(units[i])
+        if scale==0.0 {continue}
+        let n=std.num.parse_f64(units[i-1]) ?? continue
+        let ticks=n*scale
+        let mark=i>1 && units[i-2]=="at"
+        if !ticks.is_finite() || ticks<0.0 || ticks>STORY10_LIMIT.to_f64() || !mark && ticks<1.0 {
+            plan.error=story10_length_issue()
+            break
+        }
+        let t=std.f64.round(ticks).to_u64()
+        if mark {plan.latest=std.num.max(plan.latest,t);continue}
+        if plan.frames!=0 {
+            plan.error="Give one total duration. Use “then at 10 seconds” to place the next action."
+            break
+        }
+        plan.frames=t
+    }
+    plan
+}
+
+priv fn story10_requested(w:str)->bool {
+    let time=story10_time(w)
+    let sequence=brief_has(w,"then|followed by|after that")
+    sequence || time.frames>STORY10_WINDOW || time.latest>=STORY10_WINDOW || !time.error.is_empty()
+}
+
+priv fn story10_problem(w:str)->str {
+    let t=story10_time(w)
+    let parts=story10_parts(w)
+    if parts.len()>STORY10_ACTIONS {return "This request has ${parts.len()} actions. Use up to $STORY10_ACTIONS per take."}
+    if !t.error.is_empty() {return t.error.clone()}
+    for i in 0..parts.len() {
+        if parts[i].trim().is_empty() {return "Describe action ${i+1} after “then”."}
+    }
+    if t.frames!=0 && t.frames<24000*parts.len() {return "Allow at least half a second for each action."}
+    if t.latest>0 && (t.latest+24000>STORY10_LIMIT || t.frames>0 && t.latest+24000>t.frames) {
+        return "The last action needs at least half a second after its start. Move its mark or extend the scene."
+    }
+    if w.contains(" at ") {return "Check the action times. Allow half a second per sound. Independent actions may start together."}
+    "I couldn't build every action. Name the source and its motion in each part, separated by “then”."
+}

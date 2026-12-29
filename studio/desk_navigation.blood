@@ -1,0 +1,225 @@
+/// A navigation session never outlives its instrument or Source window.
+/// Only the front editor or this parked monitor can own the output.
+namespace studio
+
+priv struct DeskNav {
+    current: u64 = 0
+    next: u64 = 0
+    history: Vec<u64> = []
+    external: bool = true
+    bounces: BounceQueue = BounceQueue {}
+    bounce_note: str = ""
+    bounce_until: f64 = 0.0
+    owner: u64 = 0
+    monitor: DeskMonitor = DeskMonitor {}
+    queued: Option<DeskPrint> = .None
+    rack_history: Option<RackEdits> = .None
+    rack_draft: Option<DeskDraft> = .None
+    parked: Option<device.Transport> = .None
+    watch: DeckWatch = DeckWatch {}
+    view: TimelineView = TimelineView {}
+    scene: Option<CueDesk> = .None
+    caption: u64 = 0
+    shape_mode: u64 = 0
+    shape_cycle: bool = false
+    finish_cycle: bool = false
+    finish_bypass: bool = false
+    finish_stream: Option<FinishCursor> = .None
+    library_cycle: bool = false
+    library_index: u64 = std.u64.MAX
+    library_search: str = ""
+    arrange_wraps: u64 = 0
+    review_origin: u64 = 0
+    review_frames: u64 = 0
+    review_solo: bool = false
+    cue_job: Option<DirectionJob> = .None
+    cue_deadline: f64 = 0.0
+    project_review: Option<PilotSession> = .None
+}
+
+priv fn lab_tool(entry: u64) -> u64 {
+    match entry { 84 => 1, 85 => 2, 86 => 3, 87 => 4, 88 => 5, 15 => 6, 94 => 9, 95 => 24, _ => 7 }
+}
+
+priv fn lab_target(tool: u64) -> u64 {
+    match tool { 1 => 84, 2 => 85, 3 => 86, 4 => 87, 5 => 88, 6 => 15, 9 => 94, 24 => 95, _ => 0 }
+}
+
+priv fn local_tool(tool: u64) -> bool { tool == 7 || lab_target(tool) != 0 }
+
+priv fn preview_owner(tool: u64) -> u64 { if tool == 24 { 1u64 } else { tool } }
+
+// Reopening a desk already in the trail unwinds it. Repeated shortcuts
+// cannot accumulate nested AppKit loops or strand Back in a two-desk cycle.
+priv fn desk_advance(mut n: DeskNav) {
+    let target = n.next
+    n.next = 0
+    if target == 0 { n.current = n.history.pop() ?? 0u64; return }
+    if target == n.current { return }
+    if n.history.contains(target) {
+        while !n.history.is_empty() {
+            let old = n.history.pop() ?? break
+            if old == target { break }
+        }
+    } else if n.current != 0 { n.history.push(n.current) }
+    n.current = target
+}
+
+priv fn desk_jump(n: DeskNav, code: u16, mods: u64) -> u64 {
+    let target = studio_shortcut(code,mods)
+    if code == 35 && mods & 0x1e0000 == 0x100000 { return 7 }
+    if local_tool(target) || (n.external && (target == 10 || target == 21 || target == 23 || target == 25)) { target }
+    else { 0u64 }
+}
+
+priv fn desk_stop(mut n: DeskNav) needs { device.Output } {
+    let parked = std.mem.replace(mut n.parked,Option<device.Transport>.None)
+    if parked is .Some(deck) { deck.close() }
+    if n.owner == 21 { n.finish_stream = .None }
+    if n.owner == 1 {
+        n.scene = .None
+        n.view.playing = false
+        n.view.pending = false
+        n.view.restart = false
+    }
+    n.owner = 0
+    n.watch = DeckWatch {}
+    n.monitor = DeskMonitor {}
+    n.queued = .None
+}
+
+priv fn desk_park(mut n: DeskNav, mut deck: device.Transport, owner: u64, label: str = "", cursor: u64 = 0) needs { device.Output } {
+    if !deck.active() { return }
+    desk_stop(mut n)
+    n.parked = .Some(std.mem.replace(mut deck,device.Transport.new()))
+    n.owner = preview_owner(owner)
+    let phase = if n.parked is .Some(player) { player.progress() } else { device.Progress {} }
+    if n.parked is .Some(player) && player.pending() { phase.position = std.num.min(cursor,phase.length) }
+    n.monitor = DeskMonitor { label: if label.is_empty() { tool_name(n.owner) } else { label.clone() },phase }
+}
+
+priv fn desk_resume(mut n: DeskNav, mut deck: device.Transport, owner: u64) -> bool {
+    if n.owner != preview_owner(owner) || n.parked.is_none() || deck.active() { return false }
+    let parked = std.mem.replace(mut n.parked,Option<device.Transport>.None)
+    n.owner = 0
+    n.monitor = DeskMonitor {}
+    n.queued = .None
+    n.watch = DeckWatch {}
+    deck = move parked ?? device.Transport.new()
+    deck.active()
+}
+
+priv fn desk_tick(mut n: DeskNav, win: Id, active: bool, now: f64) needs { Kit, device.Output, std.sys.Fs } {
+    if !active && n.owner != 0 { desk_stop(mut n) }
+    if queue_advance(mut n.bounces,mut n.bounce_note) { n.bounce_until = now+4.0 }
+    if n.cue_deadline != 0.0 && now > n.cue_deadline { room_expire(mut n) }
+    if n.project_review is .Some(saved) && saved.room.busy { pilot_background(mut n,now) }
+    if n.parked.is_some() {
+        let deck = std.mem.replace(mut n.parked,Option<device.Transport>.None) ?? device.Transport.new()
+        let ok = deck.active()
+        if ok && n.owner == 1 {
+            if n.scene is .Some(d) {
+                if n.view.pending && !deck.pending() { ok = timeline_submit(mut n.view,d,mut deck) }
+                if ok { ok = timeline_pump(mut n.view,d,mut deck) }
+            } else { ok = false }
+        }
+        if ok && n.owner == 21 && deck.window_needed() {
+            let stream = std.mem.replace(mut n.finish_stream,Option<FinishCursor>.None)
+            if stream is .Some(cursor) {
+                ok = finish_pump(mut cursor,mut deck)
+                n.finish_stream = .Some(move cursor)
+            } else { ok = false }
+        }
+        if ok && n.queued.is_some() && !deck.pending() {
+            let update = std.mem.replace(mut n.queued,Option<DeskPrint>.None)
+            if update is .Some(change) { ok = deck.replace_print(change.pcm.view_of(),change.restart) }
+        }
+        if ok {
+            let p = deck.progress()
+            if deck.pending() || n.queued.is_some() { p.position = 0 }
+            else { n.monitor.phase = p }
+            ok = !deck_done(mut n.watch,p,now)
+        }
+        n.parked = .Some(move deck)
+        if !ok { desk_stop(mut n) }
+    }
+    if n.owner != 0 && n.caption != n.owner {
+        Kit.title(win,text_id("▶  ${n.monitor.label}   ·   Space to stop"))
+        Kit.hide_title(win,0)
+        n.caption = n.owner
+    } else if n.owner == 0 && n.caption != 0 {
+        Kit.hide_title(win,1)
+        Kit.title(win,text_id("Bloodsynth"))
+        n.caption = 0
+    }
+}
+
+priv fn desk_end(mut n: DeskNav,win: Id) needs { Kit,device.Output,std.sys.Fs } {
+    desk_stop(mut n)
+    room_forget(mut n)
+    pilot_forget(mut n)
+    if n.caption != 0 { Kit.hide_title(win,1); Kit.title(win,text_id("Bloodsynth")) }
+}
+
+priv fn desk_session(app: Id,win: Id,tool: u64,mut s: Studio,mut work: Workspace,mut source: Option<session.Source>,
+    mut book: StudioBook,mut queue: BounceQueue,mut live: device.Live,mut mon: Monitor) -> bool
+    needs { Kit,device.Output,std.sys.Fs,std.sys.Env,picture.Reader,picture.Media,picture.GuideMedia,std.Unsafe }
+{
+    let nav = DeskNav { current:tool,bounces:std.mem.replace(mut queue,BounceQueue {}) }
+    defer {
+        queue = std.mem.replace(mut nav.bounces,BounceQueue {})
+        if !nav.bounce_note.is_empty() && queue.pending.is_empty() &&
+            (s.notice.is_empty() || s.notice.starts_with("Queued") || s.notice.starts_with("Rendering in background")) {
+            s.notice = nav.bounce_note.clone()
+        }
+        desk_end(mut nav,win)
+        Kit.use_cursor(Kit.arrow(Kit.cursor_class()))
+        let _ = Kit.responder(win,.None)
+    }
+    while nav.current != 0 {
+        if !Kit.visible(win) && !Kit.minimized(win) { return false }
+        if !Kit.key_window(win) { desk_stop(mut nav) }
+        let _ = Kit.responder(win,.None)
+        if local_tool(nav.current) {
+            s.pcm24 = false
+            if render_take(s) is .Some(wav) {
+                if (try session.Source.take(move wav)) is .Ok(clip) {
+                    if !shape_window(app,win,clip,false,mut work.field,mut work.desks,mut nav) { return false }
+                    continue
+                }
+            }
+            s.notice = "Unable to render this gesture."
+        } else if nav.current == 25 {
+            if project_checkpoint(mut book,mut s,work,source) &&
+                !sounds_window(app,win,mut s,mut work,mut source,mut nav) { return false }
+        } else if nav.current == 21 {
+            if !finish_window(app,win,s,mut work,source,mut nav) { return false }
+        } else if nav.current == 10 {
+            if !dna_window(app,win,mut work.dna,mut nav) { return false }
+        } else if nav.current == 23 && project_checkpoint(mut book,mut s,work,source) {
+            live.close()
+            mon = Monitor {}
+            s.sound = false
+            s.armed = false
+            if !pilot_window(app,win,mut book,mut s,mut work,mut source,mut nav) { return false }
+        }
+        desk_advance(mut nav)
+    }
+    true
+}
+
+// Text fields handle typing and IME composition before this router.
+priv fn desk_event(mut n: DeskNav, win: Id, e: Id, held: u64) -> bool needs { Kit, device.Output } {
+    if Kit.event_type(e) != 10 { return false }
+    if !Kit.key_window(win) { return true }
+    let code = Kit.key(e)
+    let mods = Kit.modifiers(e)
+    if code == 49 && mods & 0x1e0000 == 0 && n.owner != 0 {
+        if !Kit.repeat_key(e) { desk_stop(mut n) }
+        return true
+    }
+    let target = desk_jump(n,code,mods)
+    if target == 0 { return false }
+    if held == 0 && !Kit.repeat_key(e) && target != n.current { n.next = target }
+    true
+}

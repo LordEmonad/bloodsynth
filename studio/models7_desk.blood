@@ -1,0 +1,126 @@
+namespace studio
+
+priv fn model7_group(section:u64)->str {
+    ["","materials","objects","interactions","generators","references"][section].clone()
+}
+
+priv fn model7_preview(mut b:Sounds,move v:SpotSound) {
+    let .Some(wave)=sound.render(spot_cue(v)) else {
+        b.d.message="This model could not be rendered."
+        return
+    }
+    b.patch=.Some(move v)
+    b.d.pcm=move wave.samples
+    b.d.cursor=0
+    dna_trace(mut b.d)
+    b.d.pending=b.d.playing
+}
+
+priv fn model7_choose(mut b:Sounds,index:u64) {
+    b.d.message=""
+    b.patch=.None
+    b.d.pcm=[]
+    b.d.trace=[]
+    b.d.cursor=0
+    b.selected=b.bank.len()
+    b.page=0
+    if index>=b.hits.len() {return}
+    b.page=index/9
+    b.selected=b.hits[index]
+    let sheet=model7_sheet(b.bank[b.selected].key,41) ?? return
+    model7_preview(mut b,sheet.cues[0].clone())
+}
+
+priv fn model7_wave(b:Sounds)->Option<Vec<u8>> {
+    if b.patch.is_none() || b.d.pcm.is_empty() {return .None}
+    (try audio.encode_wav_f32(audio.Buffer {sample_rate:48000,samples:b.d.pcm.clone()})).ok()
+}
+
+// Preserve all existing layers, paths, media, automation and the playhead.
+// Validate the proposed sheet before spending an undo slot or touching state.
+priv fn model7_transfer(mut slot:Option<CueDesk>,v:SpotSound)->bool {
+    let next=FoleySheet {frames:v.length,cues:[]}
+    let tick=0i64
+    if slot is .Some(d) {
+        if d.sheet.cues.len()>=sound.MAX_CUES || d.head>=d.sheet.frames {return false}
+        next=d.sheet.clone()
+        next.frames=std.num.max(next.frames,d.head+v.length)
+        tick=d.sheet.start+d.head.to_i64()
+    }
+    let layer=v.clone()
+    layer.at=session.Time {ticks:tick,scale:48000}
+    let label=model7_label(v.sound)
+    let n=next.cues.len()+1
+    for _ in 0..513 {
+        layer.id="$label $n"
+        if for old in next.cues {if old.id==layer.id {break false}} else {true} {break}
+        n+=1
+    }
+    next.cues.push(move layer)
+    if !spot_valid(next) {return false}
+    if slot is .Some(d) {if !timeline_valid(next,d.timeline) {return false}}
+    if std.mem.replace(mut slot,Option<CueDesk>.None) is .Some(old) {
+        let desk=move old
+        cue_remember(mut desk)
+        desk.sheet=move next
+        desk.selected=desk.sheet.cues.len()-1
+        slot=.Some(move desk)
+    } else {slot=.Some(CueDesk {sheet:move next})}
+    true
+}
+
+priv fn model7_action(mut b:Sounds,fields:[Id;4],id:u64,mut w:Workspace) needs {Kit,std.sys.Fs} {
+    if id==21 {field_toggle(mut b);return}
+    if id==27 {field_by_wav(mut b,fields);return}
+    if id==8 {b.section=(b.section+1)%6;sounds_search(mut b,fields);return}
+    if id==5 {
+        let wav=source_pick(true) ?? return
+        let pcm=lab_input(wav) ?? {b.d.message="Use a WAV of up to 60 seconds.";return}
+        let key=sound.modal7_fit(pcm.view_of()) ?? {b.d.message="No usable signal. Try a clear isolated sound with a little decay.";return}
+        let index=b.bank.len()
+        for i in 0..index {if b.bank[i].key==key {index=i;break}}
+        if index==b.bank.len() {
+            let row=model7_entry(key)
+            row.label="${model7_label(key)} ${index-sound.model_keys().len()+1}"
+            b.bank.push(move row)
+        }
+        Kit.set_text(fields[0],text_id("captured"))
+        b.section=5
+        sounds_search(mut b,fields)
+        for j in 0..b.hits.len() {if b.hits[j]==index {model7_choose(mut b,j);break}}
+        b.d.message="Local analysis. Add to Cues or save a sheet to keep this model after leaving Library."
+        return
+    }
+    let .Some(c)=b.patch else {return}
+    let v=c.clone()
+    if id==4 || id==10 || id==11 {
+        let result=0u64
+        if id==4 {
+            let data=model7_wave(b) ?? return
+            result=save_wav("Model ${v.seed}.wav",data.view_of())
+        } else if id==10 {
+            let text=std.json.encode_pretty(FoleySheet {frames:v.length,cues:[v.clone()]})
+            result=save_wav("Model ${v.seed}.json",std.bytes.of_str(text))
+        } else {
+            let text=model7_export(v) ?? {b.d.message="Source export unavailable.";return}
+            result=save_wav("instrument.blood",std.bytes.of_str(text))
+        }
+        b.d.message=match result {1=>"Saved.",2=>"Could not save this file.",_=>"Cancelled."}
+        return
+    }
+    if id==7 {
+        b.d.message=if model7_transfer(mut w.desks.session_cues,v) {"Added at the playhead. Open Cues with ⌘1 to edit or undo."}
+            else {"Cues unchanged. Check the project duration and layer limit."}
+        return
+    }
+    match id {
+        6=>{v.seed+=1;v.length=sound.model_frames(v.sound,v.seed)}
+        9=>{v=(model7_sheet(v.sound,41) ?? return).cues[0].clone()}
+        12|18=>{v.pitch=brief_clip(v.pitch+if id==18 {-0.05} else {0.05})}
+        13|19=>{v.force=brief_clip(v.force+if id==19 {-0.05} else {0.05})}
+        14|24=>{v.color=brief_clip(v.color+if id==24 {-0.05} else {0.05})}
+        15|25=>{v.room=brief_clip(v.room+if id==25 {-0.05} else {0.05})}
+        _=>{return}
+    }
+    model7_preview(mut b,move v)
+}

@@ -1,0 +1,436 @@
+/// Split on actual clause boundaries before normalization erases punctuation.
+/// Periods within numbers and adjacent account-free catalog terms stay intact.
+namespace studio
+
+// Attach a shared time unit to both ends of a range. Rotation belongs
+// to the machine, including when a separate picture mark precedes it.
+priv fn scene11_units(words:str)->str {
+    let s=words.replace(" revolutions per minute "," rpm ").replace(" revs per minute "," rpm ")
+        .replace(" rotations per minute "," rpm ").replace(" r p m "," rpm ").replace(" beats per minute "," bpm ")
+        .replace(" until at "," until ").replace(" at the same moment "," simultaneously ")
+        .replace(" at the same instant "," simultaneously ").replace(" and simultaneously "," simultaneously ")
+        .replace(" followed immediately by "," then ").replace(" afterwards "," then ").replace(" right after "," after ")
+        .replace(" absolute quiet "," absolute silence ").replace(" dead silence "," silence ")
+        .replace(" for the first "," for ").replace(" during the first "," for ")
+        .replace(" from the start "," from 0 seconds ").replace(" from the beginning "," from 0 seconds ")
+        .replace(" the entire time "," throughout ").replace(" the whole time "," throughout ")
+        .replace(" keeps going "," continues ").replace(" all the time "," throughout ")
+        .replace(" together throughout "," throughout ").replace(" all the way through "," throughout ")
+        .replace(" rather than "," without ").replace(" instead of "," without ").replace(" neither "," without ")
+        .replace(" but without "," without ").replace(" but no "," without ").replace(" except for any "," without ")
+        .replace(" and no "," without ").replace(" and without "," without ")
+    let words2=s.trim().split(" ")
+    let out=" "
+    let i=0u64
+    while i<words2.len() {
+        let w=words2[i]
+        if w=="zero" && i+1<words2.len() && scene11_aliases(words2[i+1])!=words2[i+1] {
+            out.push("without ")
+            i+=1
+            continue
+        }
+        if w=="at" && i+2<words2.len() && (words2[i+2]=="rpm" || words2[i+2]=="bpm") && kinetic10_quantity(words2[i+1]).is_some() {
+            i+=1
+            continue
+        }
+        if (w=="from" || w=="between") && i+4<words2.len() &&
+            (words2[i+2]=="to" || words2[i+2]=="and" || words2[i+2]=="until") && story10_factor(words2[i+4])>0.0 {
+            let a=kinetic10_quantity(words2[i+1]) ?? return " invalidclock "
+            let b=kinetic10_quantity(words2[i+3]) ?? return " invalidclock "
+            let unit=words2[i+4]
+            out.push("from $a $unit until $b $unit ")
+            i+=5
+            continue
+        }
+        out.push("$w ")
+        i+=1
+    }
+    out
+}
+
+// Convert each timecode into an exact sample count before ordinary word
+// processing can reuse the minute and second fields as contact counts.
+priv fn scene11_times(words:str)->str {
+    let s=words.replace(" a quarter of a second "," 0.25 seconds ").replace(" quarter of a second "," 0.25 seconds ")
+        .replace(" half a second "," 0.5 seconds ").replace(" a half second "," 0.5 seconds ").replace(" half second "," 0.5 seconds ")
+    if !s.contains(" clockseparator ") && !s.contains(" and a half ") {return s}
+    let tokens=s.trim().split(" ")
+    let out=" "
+    let i=0u64
+    while i<tokens.len() {
+        let w=tokens[i]
+        if i+2<tokens.len() && tokens[i+1]=="clockseparator" {
+            let .Ok(minutes)=(try std.num.parse_f64(w)) else {return " invalidclock "}
+            let .Ok(seconds)=(try std.num.parse_f64(tokens[i+2])) else {return " invalidclock "}
+            if !minutes.is_finite() || minutes<0.0 || minutes>5.0 || std.f64.round(minutes)!=minutes ||
+                !seconds.is_finite() || seconds<0.0 || seconds>=60.0 {return " invalidclock "}
+            let frame=std.f64.round((minutes*60.0+seconds)*48000.0).to_u64()
+            out.push("$frame samples ")
+            i+=3
+            continue
+        }
+        if w=="clockseparator" {return " invalidclock "}
+        if i+4<tokens.len() && tokens[i+1]=="and" && tokens[i+2]=="a" && tokens[i+3]=="half" && story10_factor(tokens[i+4])>0.0 {
+            let n=kinetic10_quantity(w) ?? return " invalidclock "
+            if !n.is_finite() || n<0.0 || n>14400000.0 {return " invalidclock "}
+            let frame=std.f64.round((n+0.5)*story10_factor(tokens[i+4])).to_u64()
+            out.push("$frame samples ")
+            i+=5
+            continue
+        }
+        out.push("$w ")
+        i+=1
+    }
+    out
+}
+
+priv fn scene11_sentences(text:str)->str {
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c=text.byte(i)
+        if c==59 || c==10 || c==33 || c==46 && (i+1==text.len() || text.byte(i+1)<=32) {
+            bytes.push_str(" clausebreak ")
+        } else if c==58 && i>0 && i+1<text.len() && brief_digit(text.byte(i-1)) && brief_digit(text.byte(i+1)) {
+            bytes.push_str(" clockseparator ")
+        } else if c==44 {bytes.push_str(" phrasebreak ")}
+        else {bytes.push_byte(c)}
+    }
+    let words=scene11_times(scene11_units(brief_words(bytes.to_str() ?? "")))
+    if compose9_trigger(words) {
+        for prefix in [" compose "," combine "," build from recordings "] {
+            if words.starts_with(prefix) {words=" ${words[prefix.len()..words.len()]}";break}
+        }
+    }
+    let out=" "
+    for raw in words.split(" clausebreak ") {
+        let s=" ${raw.trim()} "
+        if s.trim().is_empty() {continue}
+        let connect=out.len()>1 && !brief_has(" ${s.trim().split(" ")[0]} ","then|while|meanwhile|simultaneously|until|cc|duration|total|for|over|followed|next|after|and")
+        if connect {out.push("then ")}
+        if s.starts_with(" when ") || s.starts_with(" as ") || s.starts_with(" while ") || s.starts_with(" after ") {
+            let halves=s.split(" phrasebreak ")
+            if halves.len()>1 {
+                let join=if s.starts_with(" after ") {"then"} else if s.starts_with(" while ") {"while"} else {"when"}
+                let start=halves[0].trim().split(" ")
+                for j in 1..start.len() {out.push("${start[j]} ")}
+                out.push("$join ")
+                s=std.text.join(halves.slice(1,halves.len())," phrasebreak ")
+            }
+        }
+        let previous=""
+        for part in s.split(" phrasebreak ") {
+            let fragment=part.trim()
+            if fragment.is_empty() {continue}
+            let ready= !previous.is_empty() && !phrase10_actor(" $previous ").is_empty()
+            let subject=fragment.starts_with("a ") || fragment.starts_with("an ") || fragment.starts_with("the ") || fragment.starts_with("another ")
+            let start=fragment.starts_with("at ") && story10_time(" $fragment ").latest>0
+            let named= !phrase10_actor(" $fragment ").is_empty()
+            let action=named && scene11_own_beat(" $fragment ") && !brief_has(" ${fragment.split(" ")[0]} ","and|while|when|until|then|as|under|over|with|but|in|on|after|before|during|without|no")
+            if ready && !out.ends_with(" then ") && !out.ends_with(" when ") && !out.ends_with(" while ") &&
+                (start || subject && named || action || fragment.starts_with("next ")) {out.push("then ")}
+            out.push("$fragment ")
+            previous=fragment.clone()
+        }
+    }
+    out.replace(" and then "," then ").replace(" after that "," then ").replace(" followed by "," then ")
+        .replace(" and meanwhile "," meanwhile ").replace(" and at "," then at ").replace(" and while "," while ")
+        .replace(" then when "," when ").replace(" then as "," as ").replace(" then meanwhile "," meanwhile ")
+        .replace(" simultaneously with "," while ").replace(" at the same time as "," while ")
+        .replace(" together with "," while ").replace(" next comes "," then ").replace(" then next "," then ")
+        .replace(" and finally "," then ").replace(" finally "," then ").replace(" then then "," then ").replace(" half a second "," 0.5 seconds ")
+        .replace(" one minute "," 1 minute ").replace(" two minutes "," 2 minutes ").replace(" three minutes "," 3 minutes ")
+        .replace(" four minutes "," 4 minutes ").replace(" five minutes "," 5 minutes ")
+}
+
+priv fn scene11_negation(s:str)->bool {
+    brief_has(s,"no|without|never|omit|excluding|exclude|dont|not|avoid|except")
+}
+
+priv fn scene11_negative(mut p:Phrase10)->str {
+    let words=p.words.replace(" cc 0 only "," ").replace(" cc0 only "," ").replace(" no attribution "," ").replace(" without attribution "," ").replace(" never stops "," continues ")
+        .replace(" dont include "," without ").replace(" do not include "," without ").replace(" do not add "," without ")
+        .replace(" dont add "," without ").replace(" no sound "," silence ").replace(" room tone "," ambience ")
+        .replace(" background noise "," ambience ").replace(" background sounds "," ambience ").replace(" background noises "," ambience ")
+        .replace(" room echo "," echo ").replace(" added reverb "," reverb ").replace(" any reverb "," reverb ")
+        .replace(" no more "," without ").replace(" in place of "," without ")
+    if !scene11_negation(words) {p.words=words.clone();return ""}
+    let tokens=words.trim().split(" ")
+    let keep=" "
+    let skip=false
+    let previous=false
+    for i in 0..tokens.len() {
+        let w=tokens[i]
+        if scene11_negation(" $w ") {
+            if skip {return "Name one sound to exclude after each negative."}
+            skip=true
+            continue
+        }
+        if previous && (w=="or" || w=="nor" || w=="and" && i+1<tokens.len() && !brief_has(" ${tokens[i+1]} ","a|an|the|then")) {
+            previous=false
+            skip=true
+            continue
+        }
+        if !skip {keep.push("$w ");previous=false;continue}
+        if brief_has(" $w ","a|an|the|any|other|more|extra|loud|distant|nearby|background noises|additional|added|audible|including|even|play|use|include|add|playing|sound|of") {continue}
+        if w=="changing" || w=="edit" || w=="touching" {return "Use Revise to preserve an existing layer."}
+        if w=="tractor" && i+1<tokens.len() && tokens[i+1]=="beam" {continue}
+        if scene11_aliases(w)==w && !brief_has(" $w ","owl|owls|clank|motor|rattle|door|doors|gate|chain|horn|horns|siren|alarm|sirens|water|people|crowd|claps|blast|rumble|beam|gun|muzzle|fire|fireworks|keys|meow|growling|howl|hoot|click|clicks|metal|metallic|glass|wood|noise|bass|drums|echo|clatter|bounce|bounces|rebound|drips|storm|birdsong|impact|impacts|speech|roar|hiss|squealing|squeal|leaves|dogs|splashing|brakes|sheep|goat|wolf|rooster|ducks|voices") {
+            return "I cannot reliably exclude “$w”. Name a specific source, such as thunder or footsteps."
+        }
+        if !p.exclude.contains(w) {p.exclude.push(w.clone())}
+        skip=false
+        previous=true
+    }
+    if skip {return "Name the sound to exclude."}
+    for term in p.exclude {
+        if brief_has(keep,scene11_aliases(term)) {return "“$term” is both requested and excluded in the same action. Separate the actions."}
+    }
+    p.words=move keep
+    ""
+}
+
+priv fn scene11_clock(mut reading:SceneReading,mut p:Phrase10,multi:bool)->str {
+    let tokens=p.words.trim().split(" ")
+    let keep=" "
+    let i=0u64
+    while i<tokens.len() {
+        let t=tokens[i]
+        let prefix=brief_has(" $t ","at|after|until|for|from|in|over|duration|lasting|lasts|total|by") || t=="to" && p.marked
+        let n=if prefix {i+1} else {i}
+        if t=="at" && n<tokens.len() && kinetic10_quantity(tokens[n]).is_some() &&
+            (n+1==tokens.len() || brief_has(" ${tokens[n+1]} ","in|then|total|while|and|with|a|an|the")) {
+            return "Add a unit after the number. Use at 2 seconds for a start time."
+        }
+        if n+1>=tokens.len() || story10_factor(tokens[n+1])==0.0 {
+            keep.push("$t ")
+            i+=1
+            continue
+        }
+        let .Some(value)=kinetic10_quantity(tokens[n]) else {
+            if prefix && t=="at" {return "Give each start as a number and a unit, like at 3 seconds."}
+            keep.push("$t ")
+            i+=1
+            continue
+        }
+        let amount=value*story10_factor(tokens[n+1])
+        if !amount.is_finite() || amount<0.0 || amount>STORY10_LIMIT.to_f64() {return story10_length_issue()}
+        let frame=std.f64.round(amount).to_u64()
+        let next=if n+2<tokens.len() {tokens[n+2].clone()} else {""}
+        let delay=t=="after" || next=="later" || next=="afterward" || next=="afterwards"
+        if delay || t=="at" || t=="from" {
+            if p.marked || p.fixed_delay {return "Give one start per action. Use while for simultaneous events."}
+            if delay {p.fixed_delay=true;p.delay=frame} else {p.marked=true;p.first=frame}
+        } else if t=="until" || t=="by" || t=="to" {
+            if frame==0 || p.stop!=0 || p.span!=0 {return "Give each action one stop time or one duration."}
+            p.stop=frame
+        } else if multi && (t=="for" || t=="lasting" || t=="lasts" || next=="of" && n+3<tokens.len() &&
+            (tokens[n+3]=="silence" || tokens[n+3]=="quiet" || tokens[n+3]=="absolute" && n+4<tokens.len() && tokens[n+4]=="silence")) {
+            if p.span!=0 || p.stop!=0 || frame==0 {return "Give each action one positive duration."}
+            p.span=frame
+        } else {
+            if reading.total || frame==0 {return "Give one total duration. Use at for start times or for to set one action’s length."}
+            reading.frames=frame
+            reading.total=true
+        }
+        i=n+2
+        if delay && (next=="later" || next=="afterward" || next=="afterwards") {i+=1}
+    }
+    p.words=keep.replace(" total duration "," ").replace(" total "," ").replace(" in all "," ")
+    ""
+}
+
+// A named bed with its own duration or intensity must not inherit the
+// foreground actor's obstruction or movement. Leave single-weather recipes
+// such as rain with distant thunder together on their propagation clock.
+priv fn scene11_bed_clause(line:str)->str {
+    let s=" ${line.trim()} "
+    for link in [" under "," over "," beneath "," against "," with "," behind "] {
+        if !s.contains(link) {continue}
+        let parts=s.split(link)
+        if parts.len()!=2 {continue}
+        let a=" ${parts[0].trim()} "
+        let b=" ${parts[1].trim()} "
+        if scene11_negation(a) || sky10_match(a) || !compose9_ok(a) {continue}
+        if compose9_family(a)=="weather" {
+            if brief_has(b,"barks|howls|growls|walks|knocks|footsteps|footfalls|slams|idles|passes|rumbles past|rings|hoots|calls|meows") {
+                return "${a.trim()} while ${b.trim()}"
+            }
+            continue
+        }
+        if brief_has(b,"rain|wind|drizzle|surf|ocean|rainfall|waves|rainstorm|fireplace|campfire|crickets|birdsong") &&
+            !brief_has(b,"rain boots|wind chimes|rain drops|wind up|wind turbine|over the waves") &&
+            (brief_has(b,"steady|constant|background|continuous|continuing|light|gentle|soft|throughout|keeps|distant|pouring|heavy|continues|persistent") || link==" under ") {
+            return "${a.trim()} while ${b.trim()}"
+        }
+    }
+    line.clone()
+}
+
+priv fn scene11_clauses(words:str)->Vec<str> {
+    let w=words.replace(" as soon as "," when ").replace(" at the same time "," simultaneously ")
+    // "Except for" can introduce the last few audible contacts of an
+    // otherwise stopped source. Keep ordinary exclusions negative.
+    if w.contains(" except for ") && brief_has(w,"stops|ends|dies|falls silent|ceases|fades") &&
+        brief_has(w,"last|final|remaining") && brief_has(w,"drips|drops|clicks|taps|knocks|splashes") {
+        w=w.replace(" except for "," then ")
+    }
+    // A pause between performances carries its own duration. Preserve
+    // subsequent counts instead of treating both as one phrase.
+    w=w.replace(" pauses and then "," then pause then ").replace(" pauses then "," then pause then ")
+        .replace(" pauses and "," then pause then ").replace(" and then pause "," then pause ")
+    let expanded=Vec.new<str>()
+    for line in w.split(" then ") {expanded.push(scene11_bed_clause(line))}
+    w=" ${std.text.join(expanded," then ").trim()} "
+    for marker in ["while","as","when","during","meanwhile","simultaneously","because","until","before","after"] {
+        if !w.contains(" $marker ") {continue}
+        let chunks=w.split(" $marker ")
+        w=chunks[0].clone()
+        for i in 1..chunks.len() {
+            let part=chunks[i]
+            let first=part.trim().split(" ")[0]
+            let timing=(marker=="after" || marker=="until") && (try std.num.parse_f64(first)).is_ok()
+            let condition=" ${part.split(" then ")[0].trim()} "
+            let modifier=(marker=="when" || marker=="as" || marker=="until") &&
+                brief_has(condition,"is tight|becomes tight|is full|reaches capacity|hits the limit|under load|is empty|is loose|gets tight|is stuck|it winds down|it slows down|it runs down")
+            if !modifier && !timing && !w.ends_with(" then") && !w.trim().is_empty() {w.push(" then")}
+            w.push(" $marker $part")
+        }
+    }
+    let result=Vec.new<str>()
+    for line in story10_parts(w) {
+        let pieces=" ${line.trim()} ".split(" and ")
+        let current=pieces[0].clone()
+        for i in 1..pieces.len() {
+            let next=" ${pieces[i].trim()} "
+            let join=scene11_join(" ${current.trim()} ",next)
+            let appliance=brief_has(" $current ","machine|dispenser|hopper|chute|loader|press|robot|conveyor|ejector|compartment")
+            if appliance && brief_has(next,"releases|dispenses|ejects|spits out|drops") &&
+                brief_has(next,"can|coffee|bottle|box|bag|packet|coin|cup|crate|package|carton|parcel|container|barrel") {
+                result.push(current.trim())
+                current="machine ${next.trim()}"
+            } else if !join.is_empty() {
+                result.push(current.trim())
+                current=if join=="then" {next.trim()} else {"while ${next.trim()}"}
+            } else {
+                current.push(" and ${pieces[i].trim()}")
+            }
+        }
+        result.push(current.trim())
+    }
+    result
+}
+
+// A quantity describing people is separate from the number of footsteps.
+// Keep the same marks and surface on both tracks but give each performer
+// a separate lead, phase and direction. Explicit tempos take precedence.
+priv fn scene11_pairs(mut r:SceneReading) {
+    let result=Vec.new<Phrase10>()
+    for event in r.events {
+        let people=""
+        let source=""
+        for actor in ["runners","walkers","hikers","joggers","pedestrians","marchers"] {
+            for number in ["two","2","pair of"] {
+                if event.words.contains(" $number $actor ") {people=actor.clone();source=" $number $actor ";break}
+            }
+            if !people.is_empty() {break}
+        }
+        if people.is_empty() {result.push(event.clone());continue}
+        let running=people=="runners" || people=="joggers" || brief_has(event.words,"run|rush|sprint|running")
+        let gait=if running {"runner running"} else {"walker walking"}
+        let crossing=brief_has(event.words,"each other|one another|opposite|either side|cross|crossing|meet|towards each|head on")
+        let paced=physics11_period(event.words)>0
+        for i in 0..2 {
+            let p=event.clone()
+            p.words=p.words.replace(source,if i==0 {" $gait "} else {" another $gait "})
+            if !paced {
+                let bpm=if running {if i==0 {196u64} else {214u64}} else if i==0 {109u64} else {122u64}
+                p.words.push("at $bpm bpm ")
+            }
+            p.pair=if crossing {"crossing"} else {"together"}
+            if i>0 {p.fixed_delay=false;p.delay=0;p.relation="while"}
+            p.notes.push("$people · performer ${i+1} · ${p.pair}")
+            result.push(move p)
+        }
+    }
+    r.events=move result
+    if r.events.len()>STORY10_ACTIONS {r.issue="This scene has ${r.events.len()} performances. Use up to $STORY10_ACTIONS per take."}
+}
+
+priv fn scene11_read(text:str)->SceneReading {
+    let words=scene11_sentences(text)
+    let parts=scene11_clauses(words)
+    let r=SceneReading {cc0:find10_cc0(words)}
+    if brief_has(words,"invalidclock") {r.issue="Use minutes and seconds, for example at 1:23.5, or a duration in seconds.";return r}
+    let global=Vec.new<str>()
+    for i in 0..parts.len() {
+        let raw=parts[i].trim()
+        if raw=="no attribution" || raw=="without attribution" || raw=="cc 0 only" || raw=="cc 0" {continue}
+        let p=Phrase10 {words:" $raw ",original:raw.clone(),family:"",relation:if r.events.is_empty() {"start"} else {"then"}}
+        for marker in ["while","as","when","during","meanwhile","simultaneously","until","after","before","because"] {
+            if !p.words.starts_with(" $marker ") {continue}
+            let rest=p.words[marker.len()+2..p.words.len()].trim()
+            if marker=="after" && (try std.num.parse_f64(rest.split(" ")[0])).is_ok() {continue}
+            p.words=" $rest "
+            p.relation=marker.clone()
+            break
+        }
+        r.issue=scene11_negative(mut p)
+        if !r.issue.is_empty() {return r}
+        r.issue=scene11_clock(mut r,mut p,parts.len()>1)
+        if !r.issue.is_empty() {return r}
+        // A final total can accompany an exclusion-only sentence. Remove
+        // both kinds of direction before deciding if a source is missing.
+        if p.words.trim().is_empty() && !p.exclude.is_empty() {
+            for term in p.exclude {if !global.contains(term) {global.push(term.clone())}}
+            continue
+        }
+        if p.words.trim().is_empty() {
+            r.issue="Describe action ${i+1}. Say what should make the sound."
+            return r
+        }
+        r.issue=physics11_issue(p.words)
+        if !r.issue.is_empty() {return r}
+        if (p.relation=="after" || p.relation=="because") && !r.events.is_empty() {
+            let previous=r.events.pop() ?? return r
+            let subject=phrase10_actor(previous.words)
+            if !subject.is_empty() && phrase10_actor(p.words).is_empty() &&
+                (scene11_animal(subject) && brief_has(p.words,"croak|call|roar|growl|howl|hoot|bark|squeak|bleat|hiss|snort|whinny") ||
+                    scene11_vehicle(subject) && brief_has(p.words,"start|rev|stall|ignition|turn|sputter")) {
+                p.words=" $subject ${p.words.trim()} "
+            }
+            previous.relation=if p.relation=="because" {"reaction"} else {"after"}
+            p.relation=if r.events.is_empty() {"start"} else {"then"}
+            r.events.push(move p)
+            r.events.push(move previous)
+        } else {r.events.push(move p)}
+    }
+    for i in 0..r.events.len() {
+        for term in global {
+            if brief_has(r.events[i].words,scene11_aliases(term)) {
+                r.issue="Action ${i+1} asks for “$term”, which is excluded from the scene."
+                return r
+            }
+            if !r.events[i].exclude.contains(term) {r.events[i].exclude.push(term.clone())}
+        }
+    }
+    scene11_endpoints(mut r)
+    scene11_pairs(mut r)
+    r
+}
+
+priv fn scene11_problem(text:str)->str {
+    let r=scene11_read(text)
+    if !r.issue.is_empty() {return r.issue.clone()}
+    if r.events.is_empty() {return "Name the source and action."}
+    if r.events.len()>1 || r.total {
+        scene11_prepare(mut r,"",false)
+        if !r.issue.is_empty() {return r.issue.clone()}
+    }
+    for p in r.events {
+        if !p.exclude.is_empty() {return "No suitable recording or design met the exclusions for “${p.original}”."}
+    }
+    if story10_time(brief_words(text)).error.is_empty() && r.events.len()==1 {
+        return story10_problem(brief_words(text))
+    }
+    "I could not place every action. Check the subjects, overlaps and start times. Each sounding action needs half a second."
+}

@@ -1,0 +1,196 @@
+namespace studio
+
+priv fn listening_tone(hz: f64,frames: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(frames*2)
+    for i in 0..frames {
+        let v = (0.35*std.f64.sin(std.f64.TAU*i.to_f64()*hz/48000.0)).to_f32()
+        out.push(v)
+        out.push(v)
+    }
+    out
+}
+
+test "Listening print is invariant under gain, measures frequency and ranks a timbral change" {
+    let x = listening_tone(970.0,48000)
+    let y = listening_tone(3600.0,48000)
+    let .Some(a) = listening_print(x.view_of()) else { assert false; return }
+    for v in mut x { v *= 0.125f32 }
+    let .Some(b) = listening_print(x.view_of()) else { assert false; return }
+    let .Some(c) = listening_print(y.view_of()) else { assert false; return }
+    assert a == b && listening_valid(b) && listening_distance(a,b) == 0.0
+    assert (a.centroid_hz-970.0).abs() < 15.0 && (c.centroid_hz-3600.0).abs() < 15.0
+    assert a.ring > 0.9 && (a.ring_hz-970.0).abs() < 20.0
+    assert a.bands[3] > 0.95 && c.bands[5] > 0.95 && a.rolloff_hz < 1100.0
+    assert listening_distance(a,c) > 0.27 && listening_distance(a,c) == listening_distance(c,a)
+    assert c.harshness > 0.95 && a.harshness < 0.02 && !listening_warnings(c).is_empty()
+    assert a.mono_loss_db < 0.01 && a.small_loss_db < 1.5
+    let e = std.json.decode<ListeningPrint>(std.json.encode(b))?
+    assert e == b && listening_valid(e) && !listening_summary(e).is_empty()
+}
+
+test "Listening print separates stereo cancellation, lateral motion and small speaker bass loss" {
+    let x = listening_tone(54.0,96000)
+    let .Some(a) = listening_print(x.view_of()) else { assert false; return }
+    assert a.small_loss_db > 17.0 && a.mono_loss_db < 0.01 && a.bands[0] > 0.95
+    let y = listening_tone(930.0,96000)
+    for i in 0..96000 { y[i*2+1] *= -1.0f32 }
+    let .Some(b) = listening_print(y.view_of()) else { assert false; return }
+    assert b.width > 0.99 && b.mono_loss_db > 95.0 && b.small_loss_db > 95.0 && b.bands[3] > 0.98
+    assert !listening_warnings(a).is_empty() && !listening_warnings(b).is_empty()
+    for i in 0..96000 {
+        if i < 48000 { y[i*2+1] = 0.0 } else { y[i*2] = 0.0 }
+    }
+    let .Some(c) = listening_print(y.view_of()) else { assert false; return }
+    assert c.movement > 0.96 && c.balance.abs() < 0.01 && (c.mono_loss_db-3.01).abs() < 0.02
+}
+
+test "Listening detects repeated contacts and finds displaced and masked hits within the correct sheet clock" {
+    let x = Vec.filled<f32>(2*96000,0.0)
+    for i in 0..8 { x[2*(i*12000+4321)] = 0.4 }
+    let .Some(p) = listening_print(x.view_of()) else { assert false; return }
+    assert p.transients == 8 && p.onset_frame == 4321 && p.end_frame == 88322
+    assert p.repetition > 0.65 && p.period_frames == 12000 && p.attacks.len() == 8
+    let c = SpotSound { id:"knock",sound:"Wood knock",length:24000,at:session.Time { ticks:-2400,scale:48000 } }
+    let sheet = FoleySheet { frames:96000,start:-2400,cues:[c.clone()] }
+    let flags = listening_physics(sheet,p)
+    assert !flags.is_empty() && flags[0].contains("after the contact")
+    sheet.cues[0].at.ticks += 4321
+    assert listening_physics(sheet,p).is_empty()
+    let another = c.clone()
+    another.id = "other"
+    another.at.ticks += 9000
+    sheet.cues.push(move another)
+    let check = listening_physics(sheet,p)
+    assert check.len() == 1 && check[0].contains("masking")
+    sheet.frames -= 1
+    assert listening_physics(sheet,p)[0].contains("spans differ")
+}
+
+test "One-frame and silent prints are defined, invalid JSON descriptors and malformed PCM are refused" {
+    assert listening_print([]).is_none() && listening_print([0.0f32]).is_none()
+    assert listening_print([0.0f32,std.f32.from_bits(0x7fc00000)]).is_none()
+    assert listening_print([65537.0f32,0.0f32]).is_none()
+    let .Some(silence) = listening_print([0.0f32,0.0f32]) else { assert false; return }
+    let .Some(hit) = listening_print([0.0f32,0.25f32]) else { assert false; return }
+    assert listening_valid(silence) && silence.silent && listening_valid(hit) && !hit.silent
+    assert listening_distance(silence,hit) == 1.0 && listening_distance(silence,silence) == 0.0
+    let bad = hit.clone()
+    bad.frames = 18446744073709551615
+    assert !listening_valid(bad)
+    bad = hit.clone()
+    bad.bands.clear()
+    assert !listening_valid(bad) && listening_distance(bad,hit) == 1.0
+    bad = hit.clone()
+    bad.envelope[0] = std.f64.from_bits(0x7ff8000000000000)
+    assert !listening_valid(bad)
+    bad = hit.clone()
+    bad.attacks.push(1)
+    assert !listening_valid(bad)
+    bad = hit.clone()
+    bad.small_loss_db = -0.1
+    assert !listening_valid(bad)
+    bad = hit.clone()
+    bad.period_frames = 480
+    assert !listening_valid(bad)
+    bad = hit.clone()
+    bad.ring_hz = std.f64.from_bits(0x7ff8000000000000)
+    assert !listening_valid(bad)
+    bad = hit.clone()
+    bad.attack_ms = 0.01
+    assert !listening_valid(bad)
+    bad = hit.clone()
+    bad.attacks[0] = 18446744073709551615
+    assert !listening_valid(bad)
+    bad = silence.clone()
+    bad.roughness = 0.01
+    assert !listening_valid(bad)
+}
+
+test "A short hit keeps its shape across block boundaries and leading silence" {
+    let a = Vec.filled<f32>(2000,0.0)
+    let b = a.clone()
+    for i in 0..160 {
+        let x = ((i+1)%29+1).to_f32()*0.01f32
+        a[2*(i+30)] = x
+        b[2*(i+170)] = x
+    }
+    let .Some(p) = listening_print(a.view_of()) else { assert false; return }
+    let .Some(q) = listening_print(b.view_of()) else { assert false; return }
+    assert p.onset_frame+140 == q.onset_frame && p.end_frame+140 == q.end_frame
+    for i in 0..16 {
+        assert p.envelope[i] > 0.0 && (p.envelope[i]-q.envelope[i]).abs() < 0.000001
+    }
+    assert listening_distance(p,q) < 0.03
+}
+
+test "A rendered knock distinguishes rooms and ranks the same performance at a different level closer" {
+    provide { std.sys.Host } {
+        let c = SpotSound { id:"door",sound:"Wood knock",at:session.Time { ticks:0,scale:48000 },
+            environment:8,room:0.6,length:96000 }
+        let sheet = FoleySheet { frames:96000,cues:[move c] }
+        let wet = spot_mix(sheet,".")?
+        let .Some(a) = listening_print(wet.view_of()) else { assert false; return }
+        assert listening_physics(sheet,a).is_empty()
+        for v in mut wet { v *= 0.47f32 }
+        let .Some(b) = listening_print(wet.view_of()) else { assert false; return }
+        sheet.cues[0].environment = 9
+        let dry = spot_mix(sheet,".")?
+        let .Some(d) = listening_print(dry.view_of()) else { assert false; return }
+        assert a.tail > d.tail && a.decay_ms > d.decay_ms && a.width > d.width
+        assert listening_distance(a,b) < 0.0001 && listening_distance(a,d) > 0.01
+    }
+}
+
+test "Outlying soft and hard contacts prompt a check without attributing the full mix to one layer" {
+    let c = SpotSound { id:"plate",sound:"Steel plate",at:session.Time { ticks:0,scale:48000 },
+        environment:8,length:48000 }
+    let sheet = FoleySheet { frames:48000,cues:[c.clone()] }
+    let dull = listening_tone(106.0,48000)
+    for i in 2800..dull.len() { dull[i] = 0.0 }
+    let .Some(a) = listening_print(dull.view_of()) else { assert false; return }
+    let flags = listening_physics(sheet,a)
+    assert flags.len() == 2 && flags[0].contains("return") && flags[1].contains("upper ring")
+    let bright = listening_tone(4000.0,48000)
+    let .Some(b) = listening_print(bright.view_of()) else { assert false; return }
+    sheet.cues[0].environment = 0
+    sheet.cues[0].surface = 5
+    let soft = listening_physics(sheet,b)
+    assert soft.len() == 1 && soft[0].contains("soft surface")
+    c.id = "layer"
+    sheet.cues.push(move c)
+    assert listening_physics(sheet,b).is_empty()
+}
+
+test "A narrow mode across repeated step contacts is distinguished from matched broadband impulses" {
+    let c = SpotSound { id:"walk",sound:"Wood knock",at:session.Time { ticks:0,scale:48000 },
+        surface:1,interaction:6,length:192000 }
+    let sheet = FoleySheet { frames:192000,cues:[move c] }
+    let pitched = listening_tone(440.0,192000)
+    let pop = Vec.filled<f32>(384000,0.0)
+    for i in 0..192000 {
+        if i%24000 >= 4800 { pitched[2*i] = 0.0; pitched[2*i+1] = 0.0 }
+        if i%24000 == 0 { pop[2*i] = 0.5 }
+    }
+    let .Some(a) = listening_print(pitched.view_of()) else { assert false; return }
+    let .Some(b) = listening_print(pop.view_of()) else { assert false; return }
+    assert a.transients == 8 && b.transients == 8 && a.ring > 0.8 && b.ring < 0.001
+    let flags = listening_physics(sheet,a)
+    assert flags.len() == 2 && flags[1].contains("pitched knock")
+    assert listening_physics(sheet,b).len() == 1
+}
+
+test "The bounded rise log reports no invented misses after the last retained entry" {
+    let pcm = Vec.filled<f32>(2*480000,0.0)
+    for i in 0..80 { pcm[2*i*6000] = 0.5 }
+    let .Some(p) = listening_print(pcm.view_of()) else { assert false; return }
+    assert p.transients == 80 && p.attacks.len() == 64 && listening_valid(p)
+    let c = SpotSound { id:"one",sound:"Wood knock",at:session.Time { ticks:0,scale:48000 } }
+    let d = c.clone()
+    d.id = "two"
+    d.at.ticks = 472000
+    let sheet = FoleySheet { frames:480000,cues:[move c,move d] }
+    assert listening_physics(sheet,p).is_empty()
+    assert p.attacks.pop()? == 378000
+    assert !listening_valid(p)
+    assert listening_physics(sheet,p)[0].contains("Invalid")
+}

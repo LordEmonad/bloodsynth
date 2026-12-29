@@ -1,0 +1,91 @@
+/// Offline comparative evidence. Scores are within-brief penalties.
+/// Event confidence estimates local changes, not source recognition.
+namespace studio
+
+@derive(std.Json,Eq)
+pub struct Council {
+    pub action: str = ""
+    pub family: str = ""
+    pub intent: str = ""
+    pub loss: f64 = 0.0
+    pub notes: Vec<str> = []
+    pub rejected: bool = false
+    pub evidence: Vec<f64> = []
+    pub trace: Vec<u64> = []
+    pub roles: Vec<str> = []
+    pub penalties: Vec<f64> = []
+    pub focus: u64 = 0
+    pub events: u64 = 0
+    pub recovery_db: f64 = 0.0
+    pub masking_db: f64 = 0.0
+    pub interval_ms: f64 = 0.0
+    pub repetition: f64 = 0.0
+    pub material: u64 = 0
+    pub offset_ms: f64 = 0.0
+    pub anchored: bool = false
+    pub memory_gap: f64 = -1.0
+    pub marks: Vec<u64> = []
+    pub levels_db: Vec<f64> = []
+    pub missing: u64 = 0
+}
+
+// Each word encodes eight frequency regions in one of 48 time slices.
+// Compare root powers after each map has been normalized to a common
+// energy. Scaling every sample by a constant gives no distance bonus.
+pub fn council_difference(a:Council,b:Council) -> f64 {
+    if a.trace.len() != 48 || b.trace.len() != 48 { return 1.0 }
+    let aa = 0.0f64
+    let bb = 0.0f64
+    let cross = 0.0f64
+    for i in 0..48 {
+        for j in 0..8 {
+            let shift = (j*8).to_u32()
+            let x = ((a.trace[i] >> shift)&255).to_f64()
+            let y = ((b.trace[i] >> shift)&255).to_f64()
+            aa += x*x
+            bb += y*y
+            cross += x*y
+        }
+    }
+    if aa*bb == 0.0 { return if aa+bb == 0.0 { 0.0 } else { 1.0 } }
+    std.f64.sqrt(ear_unit(1.0-cross/std.f64.sqrt(aa*bb)))
+}
+
+priv fn council_review(pcm:[f32],sheet:Option<FoleySheet>,family:str,intent:str,action:str,memory:Option<CreativeMemory> = .None) -> Option<Council> {
+    if pcm.len == 0 || pcm.len%2 != 0 || pcm.len > STORY10_LIMIT * 2 { return .None }
+    if sheet is .Some(s) && (!spot_valid(s) || s.frames != pcm.len/2) { return .None }
+    if memory is .Some(m) && !memory_valid(m,family,intent) { return .None }
+    let c = Council { family:family.clone(),intent:intent.clone(),action:action.clone() }
+    let e = council_ear(pcm) ?? return .None
+    c.focus = e.peak_row*512
+    let scale = -1.0f64
+    if sheet is .Some(s) {
+        if critic_anchor(s,family) is .Some(at) {
+            c.anchored = true
+            c.focus = at
+            for cue in s.cues {
+                if (cue.at.samples() ?? continue) != s.start+at.to_i64() { continue }
+                c.material = cue.surface
+                scale = cue.scale
+                if cue.id == "contact" { break }
+            }
+        }
+    }
+    c.trace = council_trace(e)
+    let clarity = if e.peak > 0.0 {
+        council_events(mut e,mut c)
+        council_focus(e,mut c)
+    } else { 0.0f64 }
+    c.evidence = council_axes(e,c,clarity)
+    if sheet is .Some(s) && e.peak > 0.0 { council_phases(e,s,mut c) }
+    council_material(e,mut c,scale)
+    council_perform(e,mut c)
+    council_art(e,mut c)
+    council_mix(e,mut c)
+    council_safety(e,mut c)
+    council_listener(mut c,memory)
+    if !c.loss.is_finite() { return .None }
+    c.loss = std.num.min(10.0,c.loss)
+    if c.loss >= 6.0 { c.rejected = true }
+    .Some(move c)
+}

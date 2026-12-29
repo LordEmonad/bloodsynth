@@ -6,6 +6,7 @@ namespace studio
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
 pub struct Direction {
+    pub group: str = ""
     pub brief: str
     pub sheet: FoleySheet
     pub selected: u64 = 0
@@ -18,10 +19,24 @@ pub struct Direction {
     pub selection: str = ""
     pub locks: Vec<str> = []
     pub reference: Option<EarGoal> = .None
+    pub reference_print: Option<ListeningPrint> = .None
+    pub taste: Option<TasteProfile> = .None
+    pub timeline: str = ""
+    pub budget: u64 = 6
+    pub space: Option<AcousticScene> = .None
+    pub capture: Option<AcousticFingerprint> = .None
+    pub memory: Option<CreativeMemory> = .None
+    pub family: str = ""
+    pub intent: str = ""
+    pub compose: bool = false
+    pub scene_key: str = ""
+    pub scene: Vec<SceneEvent> = []
+    pub layout: GameLayout = GameLayout {}
 }
 
 @derive(std.Json)
 pub struct DirectionReport {
+    pub legacy_routing:bool=false
     pub action: str
     pub title: str
     pub message: str
@@ -36,6 +51,32 @@ pub struct DirectionReport {
     pub attempts: u64 = 0
     pub accepted: u64 = 0
     pub trials: Vec<EarTrial> = []
+    pub flags: Vec<str> = []
+    pub heard: Option<ListeningPrint> = .None
+    pub judgment: Vec<str> = []
+    pub match_before: f64 = -1.0
+    pub match_after: f64 = -1.0
+    pub family: str = ""
+    pub intent: str = ""
+    pub rank: u64 = 0
+    pub design: str = ""
+    pub alternatives: Vec<DesignRating> = []
+    pub critical: Option<CriticalReview> = .None
+    pub design_loss: f64 = 0.0
+    pub delivery_loss: f64 = 0.0
+    pub council: Option<Council> = .None
+    pub performance: str = ""
+    pub phases: Vec<str> = []
+    pub space: Option<AcousticScene> = .None
+    pub physical_match: f64 = -1.0
+    pub findings: Vec<SceneFinding> = []
+    pub dissent: bool = false
+    pub scene_key: str = ""
+    pub scene: Vec<SceneEvent> = []
+    // Serialized local routing. Never included in a provider prompt.
+    @std.Json(omit_empty)
+    pub processing: str = ""
+    pub spatial: GameLayout = GameLayout {}
 }
 
 pub struct Directed {
@@ -80,17 +121,23 @@ pub fn director_reference(r: EarReport) -> EarGoal {
         punch: r.punch, tail: r.tail, lufs: std.num.clamp(r.lufs, -32.0, -14.0) }
 }
 
-pub fn director_listen(brief: str, samples: [f32], model: bool, provider: str = "", selection: str = "") -> Option<DirectionReport>
+pub fn director_listen(brief: str, samples: [f32], model: bool, provider: str = "", selection: str = "",
+    reference: Option<ListeningPrint> = .None,family: str = "",intent: str = "") -> Option<DirectionReport>
     needs { Kit, std.sys.Env, std.sys.Process, std.sys.Fs }
 {
     if model && !provider.is_empty() || provider.is_empty() && !selection.is_empty() { return .None }
     let .Some(m) = ear_measure(samples) else { return .None }
-    let result = DirectionReport { action: "critique", title: "Listening notes", message: ear_critique(m),
+    let result = DirectionReport { action: "critique", title: "Listening notes", message: ear_critique(m), flags: pilot_flags(m),
         original: m.clone(), before: m.clone(), after: m.clone() }
+    if reference is .Some(ref) { if !listening_valid(ref) || ref.silent { return .None } }
+    result.family = family.clone()
+    result.intent = intent.clone()
+    director_judge(mut result,samples,.None,reference)
+    if result.critical.is_none() { return .None }
     if !provider.is_empty() {
         let route = account_resolve(provider, selection)
         if !route.issue.is_empty() { result.action = "error"; result.feedback = route.issue; return .Some(move result) }
-        let v = account_propose(route.model, brief, FoleySheet { frames: samples.len / 2, cues: [] }, m, [], false, true, 0)
+        let v = account_propose(route.model, brief, FoleySheet { frames: samples.len / 2, cues: [] }, m, [], false, true, 0,std.json.encode(result.judgment))
         if !v.ok { result.action = "error" }
         result.feedback = v.message
         result.model = route.model
@@ -114,18 +161,77 @@ priv fn direct_unknown_action(r: Direction) -> str {
 }
 
 pub fn direct(r: Direction) -> Directed needs { std.sys.Fs, std.sys.Env, std.sys.Process, Kit } {
-    if !spot_valid(r.sheet) || r.selected >= r.sheet.cues.len() || r.seed > 1000000000 || r.passes > 12 ||
+    let result = direct_propose(r)
+    if result.info.action == "create" && !r.locks.is_empty() {return direction_failure(r,"Unlock the protected layers before creating a new scene.")}
+    if result.info.action=="create" && result.info.scene.is_empty() && !result.samples.is_empty() {
+        coverage12_direct(mut result.info,result.sheet,r.brief)
+    }
+    if result.info.action == "create" || result.info.action == "error" || result.info.action == "unknown" || result.info.action == "help" {
+        return move result
+    }
+    let mix = if r.timeline.is_empty() { TimelineMix {} } else {
+        std.json.decode<TimelineMix>(r.timeline) ?? return direction_failure(r,"Cannot restore source processing.")
+    }
+    let desk = CueDesk { sheet: result.sheet.clone(), timeline: move mix, layout: r.layout.clone() }
+    retain_layout(mut desk)
+    result.info.processing = director_settings(result.sheet,desk.timeline)
+    result.info.spatial = move desk.layout
+    result.info.scene_key = r.scene_key.clone()
+    if result.info.scene.is_empty() { result.info.scene = scene_relink(r.scene,result.sheet) }
+    move result
+}
+
+priv fn direct_propose(r: Direction) -> Directed needs { std.sys.Fs, std.sys.Env, std.sys.Process, Kit } {
+    if r.taste is .Some(t) { if !taste_valid(t) { return direction_failure(r,"Check the local taste profile.") } }
+    if r.reference_print is .Some(ref) {
+        if ref.silent || !listening_valid(ref) || r.reference.is_none() { return direction_failure(r,"Choose a valid, audible reference.") }
+    }
+    if !spot_valid(r.sheet) || r.selected >= r.sheet.cues.len() || r.seed > 1000000000 || r.passes > EAR_SEARCH_MAX ||
         r.brief.trim().is_empty() || r.brief.len() > 3000 || r.brief.contains("\u{0}") ||
         (r.mode != "auto" && r.mode != "create" && r.mode != "edit" && r.mode != "critique" && r.mode != "refine") {
         return direction_failure(r, "Check the sheet, selected layer, brief and pass count.")
     }
+    let strips = TimelineMix {}
+    if !r.timeline.is_empty() {
+        if r.timeline.len() > 4194304 { return direction_failure(r,"Timeline is too large to review.") }
+        strips = std.json.decode<TimelineMix>(r.timeline) ?? return direction_failure(r,"Invalid timeline settings.")
+        if !timeline_valid(r.sheet,strips) { return direction_failure(r,"Check the timeline and cue links.") }
+    }
+    if !r.layout.paths.is_empty() { let _ = game_layout(r.sheet,r.layout) ?? return direction_failure(r,"Check the spatial paths.") }
     let named = !r.provider.is_empty()
     if named && (r.model || !director_provider(r.provider)) || !named && !r.selection.is_empty() {
         return direction_failure(r, "Choose just one provider.")
     }
     let assisted = r.model || named
     if r.model && !director_model_ready() { return direction_failure(r, "No audio model configured. Use Local or configure the provider.") }
-    let p = director_plan(r.sheet, r.selected, r.brief, r.seed)
+    if !assisted && (r.mode=="auto" || r.mode=="edit") && !r.compose {
+        if precise_direction(r,strips) is .Some(proposal) { return move proposal }
+    }
+    let p = director_plan(r.sheet, r.selected, r.brief, r.seed,r.mode == "create")
+    let words10=brief_words(r.brief)
+    let explicit10=r.compose || words10.starts_with(" new scene ") || ((r.mode=="auto" || r.mode=="create") && compose9_trigger(words10))
+    let composition=explicit10 || request10_scene(r,p,words10)
+    let composed=Vec.new<SceneEvent>()
+    if composition {
+        if !r.locks.is_empty() || (r.mode!="auto" && r.mode!="create") {return direction_failure(r,"Compose makes a new scene. Unlock the layers first.")}
+        if compose9_run(r.brief,r.family,r.seed,r.passes) is .Some(scene) {
+            if !assisted && r.reference.is_none() && r.taste.is_none() && r.intent.is_empty() {return move scene}
+            if !assisted {composed=move scene.info.scene}
+            p=DirectorPlan {action:"create",title:scene.info.title.clone(),message:scene.info.message.clone(),sheet:move scene.sheet,goal:scene.info.goal}
+        } else {
+            return direction_failure(r,request10_error(scene11_problem(r.brief)))
+        }
+    }
+    if !composition && !assisted && r.locks.is_empty() && (r.mode == "create" || r.mode == "auto") {
+        let w = brief_words(r.brief)
+        let physical = brief_has(w,"crack|cracking|cracks|shatter|shattering|shatters|howl|howls|howling|roar|roars|roaring|growl|growls|growling|walking|running|sprinting|opening|closing|drizzle|drizzling|downpour")
+        let from_bank=p.action=="create" && !p.sheet.cues.is_empty() && sound.model_valid(p.sheet.cues[0].sound)
+        if !from_bank && physical && (p.action == "create" || r.mode == "create" || p.action == "help" && !brief_question(w,r.brief)) &&
+            !brief_has(w,"layer|layers|edit|change|remove|delete|move|except|lock the|overlay|insert|add") {
+            if director_explore(r) is .Some(picks) { return picks.remove(0) ?? direction_failure(r,"No eligible performance.") }
+            if w.contains(" then ") { return direction_failure(r,"Use up to five distinct actions separated by then. Give each phase enough time.") }
+        }
+    }
     if r.mode == "critique" { p.action = "critique" }
     if r.mode == "refine" && p.action != "critique" {
         p.action = "refine"
@@ -139,7 +245,8 @@ pub fn direct(r: Direction) -> Directed needs { std.sys.Fs, std.sys.Env, std.sys
         out.info.action = p.action
         return out
     }
-    if assisted && p.action == "unknown" {
+    let unknown = p.action == "unknown"
+    if assisted && unknown {
         p.action = direct_unknown_action(r)
         p.sheet = r.sheet.clone()
         p.title = "Audio direction"
@@ -148,6 +255,7 @@ pub fn direct(r: Direction) -> Directed needs { std.sys.Fs, std.sys.Env, std.sys
     if r.mode == "create" && p.action != "create" { return direction_failure(r, "Describe a new sound to create.") }
     if r.mode == "edit" && p.action == "create" { return direction_failure(r, "That sounds like a new scene. Use a new take or describe an edit.") }
     if !spot_valid(p.sheet) { return direction_failure(r, "This draft falls outside the cue sheet limits.") }
+    if p.action=="create" && !r.locks.is_empty() {return direction_failure(r,"Unlock the protected layers before creating a new scene.")}
     let changed_lock = p.action == "edit" && !direct_protected(r.sheet, p.sheet, r.locks)
     if p.action == "edit" || p.action == "refine" {
         for cue in r.sheet.cues {
@@ -164,8 +272,9 @@ pub fn direct(r: Direction) -> Directed needs { std.sys.Fs, std.sys.Env, std.sys
     if !direct_protected(r.sheet, p.sheet, r.locks) && p.action != "critique" {
         return direction_failure(r, "This would change a locked layer or its timeline. Unlock it to continue.")
     }
-    let original = if p.action == "create" { spot_mix(p.sheet, r.root) ?? return direction_failure(r, "Cannot render the draft.") }
-        else { spot_mix(r.sheet, r.root) ?? return direction_failure(r, "Could not render the source. Check linked WAVs.") }
+    if p.action == "create" { strips = TimelineMix {} }
+    let original = if p.action == "create" { director_mix(p.sheet,r.root,strips) ?? return direction_failure(r, "Cannot render the draft.") }
+        else { director_mix(r.sheet,r.root,strips) ?? return direction_failure(r, "Could not render the source. Check linked WAVs.") }
     let .Some(first) = ear_measure(original.view_of()) else { return direction_failure(r, "Could not measure the current take.") }
     let feedback = ""
     let provider = if r.model { director_model_name() } else { "" }
@@ -175,8 +284,13 @@ pub fn direct(r: Direction) -> Directed needs { std.sys.Fs, std.sys.Env, std.sys
         provider = route.model
     }
     if p.action == "critique" {
+        let info = DirectionReport { action: "critique", title: "Listening notes", message: ear_critique(first),
+            original: first.clone(), before: first.clone(), flags: pilot_flags(first), after: first.clone() }
+        info.family = r.family.clone()
+        info.intent = if r.intent.is_empty() { design_intent(r.brief) } else { r.intent.clone() }
+        director_judge(mut info,original.view_of(),.Some(r.sheet.clone()),r.reference_print)
         if named {
-            let reply = account_propose(provider, r.brief, r.sheet, first, r.locks, false, true, r.selected)
+            let reply = account_propose(provider, r.brief, r.sheet, first, r.locks, false, true, r.selected,std.json.encode(info.judgment))
             if !reply.ok { return direction_failure(r, reply.message) }
             feedback = reply.message
         } else if r.model {
@@ -184,21 +298,25 @@ pub fn direct(r: Direction) -> Directed needs { std.sys.Fs, std.sys.Env, std.sys
             if !reply.ok { return direction_failure(r, reply.message) }
             feedback = reply.message
         }
-        return Directed { sheet: r.sheet.clone(), original: move original, samples: [],
-            info: DirectionReport { action: "critique", title: "Listening notes", message: ear_critique(first),
-                original: first.clone(), before: first.clone(), after: move first, feedback, model: provider } }
+        info.feedback = move feedback
+        info.model = move provider
+        return Directed { sheet: r.sheet.clone(), original: move original, samples: [], info:move info }
     }
     for id in r.locks { if !p.locked.contains(id) { p.locked.push(id.clone()) } }
     if r.reference is .Some(goal) { p.goal = goal }
+    if r.taste is .Some(t) { p.goal = taste_goal(t,p.goal) }
+    if !r.intent.is_empty() && r.reference.is_none() { design_targets(mut p.goal,r.intent) }
     if !p.goal.valid() { return direction_failure(r, "The requested target is outside the supported range.") }
     if assisted {
         // Measure the complete draft. An edit may only modify unlocked
         // layers and never supplies file paths. Recheck locks locally as well.
-        let seed = spot_mix(p.sheet, r.root) ?? return direction_failure(r, "Could not render the model preview.")
+        let seed = director_mix(p.sheet,r.root,strips) ?? return direction_failure(r, "Could not render the model preview.")
         let .Some(meter) = ear_measure(seed.view_of()) else { return direction_failure(r, "Could not measure the model preview.") }
+        let create = !composition && director_generate(r,p,unknown)
         let reply = if named {
-            account_propose(provider, r.brief, p.sheet, meter, p.locked, p.action == "create", false, r.selected)
-        } else if p.action == "create" {
+            let audit = director_context(seed.view_of(),p.sheet,p.goal,r.reference_print,r.passes)
+            account_propose(provider, r.brief, p.sheet, meter, p.locked, create, false, r.selected,audit)
+        } else if create {
             director_model_create(r.brief, p.sheet, seed.view_of(), meter)
         } else {
             director_model_locked(r.brief, p.sheet, seed.view_of(), meter, false, p.locked)
@@ -215,17 +333,27 @@ pub fn direct(r: Direction) -> Directed needs { std.sys.Fs, std.sys.Env, std.sys
             if p.action == "create" { p.title = "Audio direction" }
         }
     }
-    let .Some(take) = ear_refine(p.sheet, r.root, p.goal, p.locked, r.passes) else {
+    let family = if r.family.is_empty() && !r.intent.is_empty() { design_class(p.sheet) } else { r.family.clone() }
+    let style = if r.intent.is_empty() && !family.is_empty() { design_intent(r.brief) } else { r.intent.clone() }
+    let refined = ear_refine_mix(p.sheet,r.root,p.goal,p.locked,r.passes,director_strips(p.sheet,strips),r.reference_print,r.brief,family,style)
+    let .Some(take) = move refined else {
         return direction_failure(r, "Cannot refine this arrangement. Check the links and render budget.")
     }
     if !spot_valid(take.sheet) || !direct_protected(p.sheet, take.sheet, p.locked) ||
         !direct_protected(r.sheet, take.sheet, r.locks) {
         return direction_failure(r, "Rejected a change to a protected layer.")
     }
-    Directed { info: DirectionReport { action: p.action, title: p.title, message: p.message,
+    let info = DirectionReport { action: p.action, title: p.title, message: p.message,
         feedback: if feedback.is_empty() { take.summary } else { "$feedback  ${take.summary}" },
         original: move first, model: provider, revision: r.seed, locks: move p.locked,
-        before: move take.before, after: move take.after, goal: p.goal, trials: move take.trials,
-        attempts: take.attempts, accepted: take.accepted },
-        original: move original, samples: move take.samples, sheet: move take.sheet }
+        before: move take.before, flags: pilot_flags(take.after), after: move take.after, goal: p.goal, trials: move take.trials,
+        attempts: take.attempts, accepted: take.accepted, match_before:take.match_before }
+    info.family = r.family.clone()
+    info.intent = if r.intent.is_empty() { design_intent(r.brief) } else { r.intent.clone() }
+    director_judge(mut info,take.samples.view_of(),.Some(take.sheet.clone()),r.reference_print)
+    if info.action=="create" && !composed.is_empty() {
+        info.scene=scene_relink(composed,take.sheet)
+    }
+    if !take.stop.is_empty() { info.judgment.push(take.stop.clone()) }
+    Directed { info:move info,original: move original, samples: move take.samples, sheet: move take.sheet }
 }

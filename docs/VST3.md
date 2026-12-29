@@ -1,6 +1,6 @@
 # Bloodsynth VST3 for Apple silicon
 
-**Developer build 0.1.0** · One instrument track, sixteen MIDI channels, stereo output. The plug-in plays the same [24-voice engine](Voices.md) as live keys in Shape. It starts silent. The host controls playback, sample rate and audio routing. Opening the plug-in does not start a standalone audio device.
+**[Developer build 0.3.0, build 18](Plugin-030.md)** · One instrument track, sixteen MIDI channels, stereo output. The plug-in plays the same [24-voice engine](Voices.md) as live keys in Shape. It starts silent. The host controls playback, sample rate and audio routing. Opening the plug-in does not start a standalone audio device.
 
 ## Play it
 

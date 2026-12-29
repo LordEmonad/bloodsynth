@@ -1,0 +1,246 @@
+/// Resolve edits against committed recipes, never the random search roster.
+/// The original is rendered once. Re-sum just the union of old/new spans
+/// in Timeline order to preserve float rounding and untouched samples.
+namespace studio
+
+priv struct SceneDelta {
+    ids: Vec<str> = []
+    shift: i64 = 0
+    gain: f64 = 0.0
+    obstruction: Option<f64> = .None
+    pan: Option<f64> = .None
+    position: Option<u64> = .None
+    issue: str = ""
+}
+
+priv fn direction_subject(e:SceneEvent, key:str)->bool {
+    let w=brief_words("${e.words} ${e.actor}")
+    let roots=["bark|barks|barking","bell|bells|chime","knock|knocks|knocking","step|steps|footstep|footsteps|boots|footfall","rain|rainfall","meow|meows|meowing","slam|slams","hoot|hoots","engine|motor","impact|impacts|hit|hits|strike|strikes","call|calls|calling","tap|taps","growl|growls|growling","hooves|hoof|hoofbeats"]
+    for group in roots {
+        if brief_has(key,group) {return brief_has(w,group)}
+    }
+    for token in brief_words(e.actor).trim().split(" ") {
+        if token.len()>=3 && brief_has(key,token) {return true}
+    }
+    false
+}
+
+priv fn direction_primary(c:SpotSound)->bool {
+    let part=c.id.split("-")
+    part[0]=="lead" || part[0]=="strike" || part[0]=="step" || part[0]=="stroke"
+}
+
+priv fn direction_ordinal(s:str)->u64 {
+    let n=0u64
+    for term in ["first","second","third","fourth","fifth","sixth","seventh","eighth","ninth","tenth","eleventh","twelfth"] {
+        n+=1
+        if brief_has(s,term) {return n}
+    }
+    if brief_has(s,"last|final") {return 513}
+    0
+}
+
+priv fn direction_targets(r:Direction,s:str,mut change:SceneDelta) {
+    let order=direction_ordinal(s)
+    if brief_has(s,"selected|this layer|this cue") {
+        if !r.group.is_empty() {
+            for e in r.scene {if e.id==r.group {change.ids=e.cues.clone();break}}
+            if change.ids.is_empty() {change.issue="Select a sounding event first."}
+            return
+        }
+        change.ids.push(r.sheet.cues[r.selected].id.clone())
+        return
+    }
+    let pool=Vec.new<str>()
+    for event in r.scene {
+        if !direction_subject(event,s) {continue}
+        for id in event.cues {if !pool.contains(id) {pool.push(id.clone())}}
+    }
+    if pool.is_empty() {
+        change.issue="I couldn’t identify that event. Select its layer and say “move the selected layer 250 ms later”."
+        return
+    }
+    if order==0 {
+        change.ids=move pool
+        return
+    }
+    let primary=Vec.new<u64>()
+    for i in 0..r.sheet.cues.len() {
+        let c=r.sheet.cues[i]
+        if pool.contains(c.id) && direction_primary(c) {primary.push(i)}
+    }
+    primary.sort_by { a,b =>
+        let left=spot_first(r.sheet.cues[a]) ?? 0i64
+        let right=spot_first(r.sheet.cues[b]) ?? 0i64
+        if left<right {.Less} else if left>right {.Greater} else {.Equal}
+    }
+    let index=if order==513 {primary.len()} else {order}
+    if index==0 || index>primary.len() {
+        change.issue="I found ${primary.len()} individually editable contacts for that request."
+        return
+    }
+    let main=r.sheet.cues[primary[index-1]]
+    change.ids.push(main.id.clone())
+    // Keep the local object's resonant body and the foot's secondary
+    // contact with it. Never move another foreground or room bed.
+    for e in r.scene {
+        if !e.cues.contains(main.id) {continue}
+        for j in primary[index-1]+1..r.sheet.cues.len() {
+            let c=r.sheet.cues[j]
+            if !e.cues.contains(c.id) || direction_primary(c) {break}
+            if !(c.id.starts_with("body-") || c.id.starts_with("detail-") || c.id.starts_with("motion-")) {continue}
+            let offset=(spot_first(c) ?? 0i64)-(spot_first(main) ?? 0i64)
+            if offset>= -2400 && offset<=7200 {change.ids.push(c.id.clone())}
+        }
+        break
+    }
+}
+
+priv fn direction_change(r:Direction,w:str)->SceneDelta {
+    let s=w.replace(" half a second "," 0.5 seconds ").replace(" half second "," 0.5 seconds ")
+        .replace(" a quarter of a second "," 0.25 seconds ").replace(" a second later "," 1 seconds later ")
+        .replace(" a second earlier "," 1 seconds earlier ")
+    for marker in [" keep "," leave "," without changing "," and preserve "] {
+        if s.contains(marker) {s=" ${s.split(marker)[0].trim()} "}
+    }
+    let change=SceneDelta {}
+    let tokens=s.trim().split(" ")
+    let duration=false
+    let gain=false
+    let label=" "
+    for i in 0..tokens.len() {
+        let unit=tokens[i]
+        let scale=brief_time_factor(unit)
+        if i==0 || (unit!="db" && scale==0.0) {label.push("$unit ");continue}
+        let value=std.num.parse_f64(tokens[i-1]) ?? {label.push("$unit ");continue}
+        if !value.is_finite() || value.abs()>STORY10_LIMIT.to_f64() {change.issue="Check the time or gain amount.";return change}
+        if unit=="db" {
+            if gain || value.abs()>60.0 {change.issue="Give one change of up to 60 dB.";return change}
+            change.gain=if brief_has(s,"down|lower|quieter|softer|reduce") {-value.abs()} else {value}
+            gain=true
+        } else {
+            let ticks=std.f64.round(value*scale)
+            if duration || ticks.abs()>STORY10_LIMIT.to_f64() {change.issue="Give one time within the scene.";return change}
+            duration=true
+            if brief_has(s,"earlier|sooner|advance") {change.shift= -ticks.abs().to_i64()}
+            else if brief_has(s,"later|delay|back by|forward by") {change.shift=ticks.to_i64()}
+            else if ticks>=0.0 && i>1 && (tokens[i-2]=="at" || tokens[i-2]=="to") {change.position=.Some(ticks.to_u64())}
+            else {change.issue="Say “earlier”, “later” or “to” with a time.";return change}
+        }
+    }
+    if !gain {
+        if brief_has(s,"quieter|softer|lower|reduce") {change.gain= -3.0}
+        else if brief_has(s,"louder|boost|raise") {change.gain=3.0}
+    }
+    if brief_has(s,"behind a closed door|behind the closed door|behind a door|behind the door|muffle|muffled") {change.obstruction=.Some(0.71)}
+    if brief_has(s,"unmuffle|unmuffled|through the open door|through an open door|unobstructed") {change.obstruction=.Some(0.0)}
+    if brief_has(s,"to the left|on the left|pan left") {change.pan=.Some(-0.7)}
+    if brief_has(s,"to the right|on the right|pan right") {change.pan=.Some(0.7)}
+    if !duration && change.gain==0.0 && change.obstruction.is_none() && change.pan.is_none() {
+        change.issue="Specify a time, gain, pan or door position for the event."
+        return change
+    }
+    if brief_has(s,"earlier|sooner|later|delay|advance") && !duration ||
+        brief_has(s,"earlier|sooner") && brief_has(s,"later") || brief_has(s,"louder") && brief_has(s,"quieter") ||
+        brief_has(s,"replace|delete|remove|duplicate|repeat|reverse|pitch|faster|slower|twice|semitones") {
+        change.issue="Give one unambiguous edit. I can move, pan, adjust gain or change the obstruction."
+        return change
+    }
+    direction_targets(r,label,mut change)
+    move change
+}
+
+priv fn direction_patch(r:Direction,mix:TimelineMix,delta:SceneDelta)->Directed needs {std.sys.Fs} {
+    if !delta.issue.is_empty() {return direction_failure(r,delta.issue)}
+    if delta.ids.is_empty() || r.sheet.frames>STORY10_LIMIT {return direction_failure(r,"Select an event in a Director scene.")}
+    let sheet=r.sheet.clone()
+    let shift=delta.shift
+    let first=sheet.frames
+    let end=0u64
+    let hits=0u64
+    if delta.position is .Some(pos) {
+        for c in sheet.cues {
+            if c.id==delta.ids[0] {shift=sheet.start+pos.to_i64()-(spot_first(c) ?? return direction_failure(r,"Invalid contact position."));break}
+        }
+    }
+    for c in mut sheet.cues {
+        if !delta.ids.contains(c.id) {continue}
+        if r.locks.contains(c.id) {return direction_failure(r,"That performance includes a locked layer. No change.")}
+        let old=(spot_first(c) ?? return direction_failure(r,"Invalid layer clock."))-sheet.start
+        let at=old+shift
+        if at<0 || at+c.length.to_i64()>sheet.frames.to_i64() {return direction_failure(r,"That move would cut a layer outside the scene.")}
+        for e in r.scene {
+            if shift!=0 && e.family=="rest" && e.focus!="quiet" && at.to_u64()<e.end && at.to_u64()+c.length>e.first {
+                return direction_failure(r,"That move would break a protected silence.")
+            }
+        }
+        if shift!=0 {
+            let base=c.at.samples() ?? return direction_failure(r,"Invalid time base.")
+            c.at=session.Time {ticks:base+shift,scale:48000}
+        }
+        c.gain_db+=delta.gain
+        if delta.pan is .Some(pan) {c.pan=pan}
+        if delta.obstruction is .Some(amount) {
+            c.obstruction=amount
+            if c.motion is .Some(path) {let m=path;m.obstruction_end=.Some(amount);c.motion=.Some(m)}
+        }
+        first=std.num.min(first,std.num.max(0i64,std.num.min(old,at)).to_u64())
+        end=std.num.max(end,std.num.min(sheet.frames.to_i64(),std.num.max(old,at)+c.length.to_i64()).to_u64())
+        hits+=1
+    }
+    if hits!=delta.ids.len() || !spot_valid(sheet) || !direct_protected(r.sheet,sheet,r.locks) || end<=first {
+        return direction_failure(r,"Check the event, its locks and the available gain range.")
+    }
+    let original=director_mix(r.sheet,r.root,mix) ?? return direction_failure(r,"Cannot render the current Timeline.")
+    let revised=CueDesk {sheet:sheet.clone(),timeline:mix.clone(),root:r.root.clone()}
+    let block=director_region(revised,first,end-first) ?? return direction_failure(r,"Cannot render this passage.")
+    let samples=original.clone()
+    for i in 0..block.len() {samples[2*first+i]=block[i]}
+    if samples==original {return direction_failure(r,"This edit makes no audible change. Check mute, solo and the selected control.")}
+    let before=ear_measure(original.view_of()) ?? return direction_failure(r,"Cannot measure the source.")
+    let after=ear_measure(samples.view_of()) ?? return direction_failure(r,"Cannot measure the revision.")
+    if after.clipped>0 || after.true_peak>0.0 && after.true_peak>before.true_peak {return direction_failure(r,"This edit would overload the mix. Reduce the gain.")}
+    let unit=if hits==1 {"layer"} else {"layers"}
+    let message="Changed $hits $unit · ${first/48}–${end/48} ms · Other layers preserved"
+    let info=DirectionReport {action:"edit",design:"revision",revision:r.seed,title:"Local revision",message:message.clone(),
+        feedback:message.clone(),before:before.clone(),original:move before,after:move after,scene:scene_relink(r.scene,sheet),locks:r.locks.clone()}
+    info.judgment.push(message)
+    for e in mut info.scene {
+        let touched=false
+        let all=true
+        let links=e.cues.clone()
+        for id in links {if delta.ids.contains(id) {touched=true} else {all=false}}
+        if !touched {continue}
+        if all && shift!=0 {
+            e.first=std.num.max(0i64,e.first.to_i64()+shift).to_u64()
+            e.end=std.num.min(sheet.frames.to_i64(),e.end.to_i64()+shift).to_u64()
+        }
+        for c in sheet.cues {
+            if !links.contains(c.id) {continue}
+            let pos=std.num.max(0i64,(spot_first(c) ?? sheet.start)-sheet.start).to_u64()
+            e.first=std.num.min(e.first,pos)
+            e.end=std.num.max(e.end,std.num.min(sheet.frames,pos+c.length))
+        }
+        e.notes.push("Manual revision · ${first/48}–${end/48} ms")
+    }
+    Directed {sheet:move sheet,info:move info,original:move original,samples:move samples}
+}
+
+priv fn precise_direction(r:Direction,mix:TimelineMix)->Option<Directed> needs {std.sys.Fs} {
+    let s=brief_words(r.brief)
+    if s.starts_with(" continue scene ") || s.starts_with(" continue with ") || s.starts_with(" continue the scene ") {
+        return .Some(direction_continue(r,mix))
+    }
+    if s.starts_with(" revise selection ") {
+        return .Some(direction_patch(r,mix,direction_change(r," selected ${s[18..s.len()]} ")))
+    }
+    if !r.scene.is_empty() && !brief_question(s,r.brief) && (!brief_has(s,"layer|cue|track") || brief_has(s,"selected")) {
+        let first=s.trim().split(" ")[0]
+        if brief_has(" $first ","move|delay|shift|advance|lower|raise|reduce|boost|pan|muffle|unmuffle|make|put|push|bring") &&
+            !brief_has(s,"make it|make this|make that|make a|make an|new scene|variation") &&
+            (direction_ordinal(s)>0 || brief_has(s,"earlier|later|quieter|louder|behind the door|db|selected|unobstructed") || s.starts_with(" move ")) {
+            return .Some(direction_patch(r,mix,direction_change(r,s)))
+        }
+    }
+    .None
+}

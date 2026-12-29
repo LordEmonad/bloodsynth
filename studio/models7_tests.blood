@@ -1,0 +1,104 @@
+namespace studio
+
+test "Models preserve counts and declared sources across all five sections" {
+    let list=model7_list()
+    let totals=[30u64,1832,12,598,309+sound.field8_names().len()+sound.cut9_names().len()]
+    let takes=0u64
+    for i in 0..5 {assert model7_find(list,"",model7_group(i+1)).len()==totals[i]}
+    for row in list {takes+=row.takes;assert !row.family.is_empty() && sound.model_valid(row.key)}
+    // Procedural gestures have no source recordings. The 692 legacy takes stay fixed.
+    assert takes==692+sound.field8_names().len()+sound.cut9_names().len()
+    assert model7_entry("foley.wood_knock").family=="FoleyKit"
+    assert model7_entry("foley.motor").family=="sfxwright"
+    assert model7_entry("foley.forge_impact").family=="SFX Forge"
+}
+
+test "Models support exact and natural offline requests, event handoff, and protected adds" {
+    let base=spot_example()
+    for name in ["ref.door.shut","foley.wood_bounce","object.impact-1-glass","plink.doorClose","object.glass"] {
+        let a=director_plan(base,0,"create $name",42)
+        assert a.action=="create" && a.sheet.cues.len()==1
+        assert a.sheet.cues[0].sound==name && a.sheet.cues[0].seed==42
+        let .Some(events)=sound_events(a.sheet) else {assert false;return}
+        let .Some(back)=sound_sheet(events.view_of(),a.sheet.frames) else {assert false;return}
+        assert back.cues[0].sound==name && back.cues[0].seed==42
+        let b=director_plan(base,0,"add $name",42)
+        assert b.action=="edit" && b.sheet.cues.len()==base.cues.len()+1
+        assert b.locked.len()==base.cues.len() && b.sheet.cues[base.cues.len()].sound==name
+    }
+    let prompts=["a dog barking","a wooden door closing","footsteps on pebbles","a kettle boiling"]
+    let old=["ref.dog.bark","ref.door.shut","ref.step.pebbles","ref.kettle.boil"]
+    for j in 0..4 {
+        let words=brief_words(prompts[j])
+        assert model7_fallback(words)==.Some(old[j].clone())
+        let next=director_plan(base,0,prompts[j],41)
+        let v=next.sheet.cues[0]
+        assert next.action=="create" && v.sound.starts_with("field.") && v.seed==41
+        let tags=" ${sound.field8_meta(v.sound).tags} "
+        for word in field_terms(words) {assert field_hit(tags,word)}
+        assert v.pitch==0.5 && v.length==sound.model_frames(v.sound,41)
+    }
+    let door=director_plan(base,0,prompts[1],41).sheet.cues[0].sound.clone()
+    let seq=director_plan(base,0,"a dog barking then a wooden door closing then ref.lock.key",41)
+    assert seq.sheet.cues.len()==3 && seq.sheet.cues[1].sound==door && seq.sheet.cues[2].seed==43
+    assert seq.sheet.cues[1].at.samples()? > seq.sheet.cues[0].length.to_i64()
+    assert director_plan(base,0,"replace layer 2 with object.impact-100-steel.",41).sheet.cues[1].sound=="object.impact-100-steel"
+    provide {std.sys.Host,Kit} {
+        let real=direct(Direction {sheet:base.clone(),brief:"a wooden door closing",mode:"create",passes:0})
+        assert real.info.action=="create" && real.sheet.cues[0].sound==door
+    }
+    assert !sound.valid(sound.Cue {sound:"ref.door.shut",body:"linked.wav"})
+    assert !sound.valid(sound.Cue {sound:"object.impact-9-invalid"})
+    assert !sound.valid(sound.Cue {sound:"fit.1.invalid"})
+}
+
+test "Models list, audition, editable transfer and undo preserve the original project" {
+    let b=Sounds {db:SoundIndex {root:""},bank:model7_list(),models:true}
+    for section in 1..6 { assert !model7_find(b.bank,"",model7_group(section)).is_empty() }
+    b.hits=model7_find(b.bank,"ref.door.shut","references")
+    assert b.hits.len()==1 && b.bank[b.hits[0]].takes>0
+    model7_choose(mut b,0)
+    let .Some(v)=b.patch else {assert false;return}
+    let .Some(wave)=model7_wave(b) else {assert false;return}
+    let restored=audio.decode_wav(wave.view_of())?
+    assert restored.samples==b.d.pcm && b.d.peak>0.001
+    let orig=cue_model()
+    orig.head=9000
+    let slot=Option<CueDesk>.Some(orig.clone())
+    assert model7_transfer(mut slot,v)
+    let .Some(d)=slot else {assert false;return}
+    assert d.selected==orig.sheet.cues.len() && d.sheet.cues[d.selected].at.samples()?==9000
+    cue_undo(mut d)
+    assert std.json.encode(d.sheet)==std.json.encode(orig.sheet)
+    let empty=Option<CueDesk>.None
+    assert model7_transfer(mut empty,v)
+    let .Some(added)=empty else {assert false;return}
+    assert timeline_valid(added.sheet,added.timeline) && added.sheet.cues.len()==1
+    provide {std.sys.Host} {assert spot_mix(added.sheet,"")?==b.d.pcm}
+}
+
+test "Models in the project protocol survive a saved session and never expose a fitted signature in provider context" {
+    provide {std.sys.Host, Kit} {
+        let raw=pilot_test_snapshot()
+        let .Some(doc)=project_decode(raw.view_of(),"") else {assert false;return}
+        let dir=std.r#test.TempDir.new_in("/private/tmp","bs-models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log=Vec.new<str>()
+        assert pilot_inspect(doc,PilotStep {op:"inspect.models",input:"references",name:"door"},"${dir.path()}/query",mut log)
+        assert log[0].contains("ref.door.shut")
+        let step=PilotStep {op:"cue.add",input:"object.glass",name:"ringing",values:[0.0,92000.0,-8.0]}
+        assert pilot_allowed(doc,step,[],["landing"]) && pilot_step(mut doc,step,"")
+        let fit=PilotStep {op:"cue.fit",name:"recovered",input:"layer"}
+        assert !pilot_allowed(doc,fit,["cues"],[]) && pilot_allowed(doc,fit,[],["landing"])
+        assert pilot_step(mut doc,fit,"")
+        let sheet=pilot_sheet(doc)
+        let key=sheet.cues[sheet.cues.len()-1].sound
+        assert key.starts_with("fit.") && !pilot_context(doc,true).contains(key)
+        assert pilot_guard(doc,spot_example(),["landing"])
+        let .Some(bytes)=project_bytes(doc.s,doc.work,doc.audio) else {assert false;return}
+        let .Some(back)=project_decode(bytes.view_of(),"") else {assert false;return}
+        assert std.json.encode(pilot_sheet(back))==std.json.encode(sheet)
+        let .Some(pcm)=pilot_audio(back,"cues") else {assert false;return}
+        assert pcm==spot_mix(sheet,"")?
+    }
+}

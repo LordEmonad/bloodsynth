@@ -1,0 +1,81 @@
+/// A round owns one completed worker and its previews. Keep branches on
+/// disk while reviewing, with independent selections and a bounded cache.
+namespace studio
+
+priv struct PilotRound {
+    job: DirectionJob
+    report: PilotReport
+    number: u64
+    selected: u64
+    before: str
+    assessment: str
+    focus: u64
+}
+
+priv fn pilot_pack(mut v: PilotReview) -> Option<PilotRound> {
+    let .Some(job) = std.mem.replace(mut v.done,Option<DirectionJob>.None) else { return .None }
+    .Some(PilotRound { job, report: std.mem.replace(mut v.report,PilotReport {}),
+        number: v.round, selected: v.selected, before: v.before.clone(), assessment: v.assessment.clone(), focus: v.focus })
+}
+
+priv fn pilot_release(v: PilotReview) needs { Kit,std.sys.Fs } {
+    if v.done is .Some(j) { job_cleanup(j) }
+    for saved in v.rounds { job_cleanup(saved.job) }
+}
+
+// Delete redundant scratch copies before measuring the archive. Assets
+// already travel inside each self-contained snapshot. If a worker cannot
+// be archived, discard that round rather than leaking its task or media.
+priv fn pilot_store(mut v: PilotReview) needs { Kit,std.sys.Fs } {
+    let .Some(round) = pilot_pack(mut v) else { return }
+    let dir = round.job.dir
+    let clean = pilot_cleanup_cache("$dir/Read")
+    if (try std.sys.Fs.remove("$dir/Base.bloodstudio")).is_err() { clean = false }
+    for i in 0..round.report.choices.len() {
+        if !pilot_cleanup_cache("$dir/${i+1}/Assets") || !pilot_cleanup_cache("$dir/${i+1}/Media") { clean = false }
+    }
+    if !clean { job_cleanup(round.job); return }
+    v.rounds.push(move round)
+    while !v.rounds.is_empty() {
+        let bytes = 0u64
+        let oldest = 0u64
+        for i in 0..v.rounds.len() {
+            if v.rounds[i].number < v.rounds[oldest].number { oldest = i }
+            let r = v.rounds[i].report
+            bytes += 8*r.before.frames
+            for choice in r.choices {
+                bytes += choice.project_bytes + 8*choice.after.frames
+                if choice.difference is .Some(m) { bytes += 8*m.frames }
+            }
+        }
+        if bytes <= 268435456 && v.rounds.len() <= 4 { break }
+        let old = v.rounds.remove(oldest) ?? return
+        job_cleanup(old.job)
+    }
+}
+
+priv fn pilot_revisit(mut v: PilotReview, mut d: DirectorRoom, later: bool, audio: bool) -> bool {
+    if !pilot_ready(v) || d.busy { return false }
+    let next = v.rounds.len()
+    for i in 0..v.rounds.len() {
+        let n = v.rounds[i].number
+        if (later && n <= v.round) || (!later && n >= v.round) { continue }
+        if next == v.rounds.len() || (later && n < v.rounds[next].number) || (!later && n > v.rounds[next].number) { next = i }
+    }
+    if next >= v.rounds.len() { return false }
+    let .Some(old) = pilot_pack(mut v) else { return false }
+    let restored = std.mem.replace(mut v.rounds[next],move old)
+    v.done = .Some(move restored.job)
+    v.report = move restored.report
+    v.selected = restored.selected
+    v.round = restored.number
+    v.before = move restored.before
+    v.assessment = move restored.assessment
+    if !audio { v.focus = restored.focus }
+    v.span = 0.0
+    d.scroll = 0
+    d.comparing = false
+    d.position = 0.0
+    d.status = "Round ${v.round}   ·   Proposal ${v.selected+1}   ·   Use From proposal to revise this branch."
+    true
+}

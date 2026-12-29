@@ -44,10 +44,16 @@ pub fn Transport.progress(t: Transport) -> Progress needs { Output } {
     // has no published position in that print until the callback ACK.
     let waiting = t.pending()
     let cursor = take_word(b, PLAYHEAD)
-    Progress { position: if waiting { 0u64 } else { cursor & 0xffffff }, length: t.frames, callbacks: take_word(b, CALLS),
-        wraps: cursor >> 24, muted: take_word(b, MUTED) == 1, energized: take_word(b, ENERGIZED) == 1,
+    let windows = take_word(b, WINDOW_SIZE) != 0
+    Progress { position: if waiting { 0u64 } else if windows { cursor & 0xffffffff } else { cursor & 0xffffff }, length: t.frames, callbacks: take_word(b, CALLS),
+        wraps: if windows { cursor >> 32 } else { cursor >> 24 }, muted: take_word(b, MUTED) == 1, energized: take_word(b, ENERGIZED) == 1,
         delivered: take_word(b, DELIVERED), worst_ns: take_word(b, BODY_MAX), late: take_word(b, BODY_LATE),
         error: if take_word(b, FAULT) != 0 { BAD_LAYOUT } else { 0 } }
+}
+
+pub fn Transport.looping(t: Transport) -> bool needs { Output } {
+    let .Some(c) = t.context else { return false }
+    take_word(c.raw(),CONTROL) == 1
 }
 
 pub fn Transport.repeat(mut t: Transport, on: bool) needs { Output } {
@@ -81,7 +87,7 @@ priv fn seed_transport(pcm: [f32], channels: u64, cap: u64, wrap: bool, mute: bo
     -> Option<std.ffi.MutPtr<u8>> needs { Output }
 {
     if pcm.len == 0 || pcm.len % 2 != 0 || pcm.len > PROGRAM_LIMIT * 2 { return .None }
-    // Only interactive Rack editing needs the second slot. calloc reserves
+    // Editable audition uses a second slot. calloc reserves
     // address space. The owner writes each sample before publishing a slot.
     let stride = if replaceable { PROGRAM_LIMIT * 8 } else { 0u64 }
     let bytes = if replaceable { stride * 2 } else { pcm.len * 4 }
@@ -106,6 +112,11 @@ pub fn Transport.play(mut t: Transport, pcm: [f32], wrap: bool) -> bool needs { 
 /// Opt into an editable preview. Only this mode reserves a second print.
 pub fn Transport.play_editable(mut t: Transport, pcm: [f32], wrap: bool) -> bool needs { Output } {
     transport_start(mut t, pcm, wrap, false, true)
+}
+
+/// Diagnostic only. Silence is immutable across subsequent print changes.
+pub fn Transport.muted_loop(mut t: Transport,pcm: [f32]) -> bool needs { Output } {
+    transport_start(mut t,pcm,true,true,true)
 }
 
 priv fn safe_print(pcm: [f32]) -> bool {
@@ -134,7 +145,7 @@ pub fn Transport.replace_print(mut t: Transport, pcm: [f32], restart: bool) -> b
     true
 }
 
-priv fn transport_start(mut t: Transport, pcm: [f32], wrap: bool, mute: bool, replaceable: bool = false) -> bool needs { Output } {
+priv fn transport_start(mut t: Transport, pcm: [f32], wrap: bool, mute: bool, replaceable: bool = false, overall: u64 = 0, offset: u64 = 0) -> bool needs { Output } {
     if t.active() || !safe_print(pcm) { return false }
     let desc: [u32; 5] = [0x61756F75u32, 0x64656620u32, 0x6170706Cu32, 0u32, 0u32]
     let .Some(component) = Output.find(.None, desc) else { t.code = -1; return false }
@@ -143,14 +154,15 @@ priv fn transport_start(mut t: Transport, pcm: [f32], wrap: bool, mute: bool, re
     if status != 0 || unit == 0 { t.code = if status == 0 { -2 } else { status }; return false }
     let r = Run {}
     transport_client(unit, mut r)
-    let ctx = if r.ready { seed_transport(pcm, r.channels.to_u64(), r.cap.to_u64(), wrap, mute, replaceable) }
+    let ctx = if r.ready && overall != 0 { seed_window(pcm, overall, offset, r.channels.to_u64(), r.cap.to_u64(), wrap, mute) }
+        else if r.ready { seed_transport(pcm, r.channels.to_u64(), r.cap.to_u64(), wrap, mute, replaceable) }
         else { Option<std.ffi.MutPtr<u8>>.None }
     if ctx is .Some(c) {
         attach(unit, c, Output.transport_address().raw(), mut r)
         if r.started {
             r.status = await_prime(c.raw(), 350000000)
             if r.status == 0 {
-                t = Transport { unit, context: ctx, frames: pcm.len / 2 }
+                t = Transport { unit, context: ctx, frames: if overall != 0 { overall } else { pcm.len / 2 } }
                 return true
             }
         }
@@ -186,6 +198,7 @@ priv fn transport_pair(source: std.ffi.Ptr<f32>, at: u64, left: std.ffi.MutPtr<f
 }
 
 priv fn transport_span(base: u64, list: u64, count: u64) -> bool needs { Output, std.Unsafe } {
+    if take_word(base, WINDOW_SIZE) != 0 { return window_span(base, list, count) }
     let planes = std.ffi.Ptr.from_raw<Plane>(list + 8)
     let first = planes.read()
     let n = std.ffi.Ptr.from_raw<u32>(list).read()
@@ -214,7 +227,9 @@ priv fn transport_span(base: u64, list: u64, count: u64) -> bool needs { Output,
     if changed {
         let length = request >> 2
         if length == 0 || length > PROGRAM_LIMIT || stride == 0 { put_word(base, FAULT, 1); return false }
-        pos = if request & 2 != 0 || pos >= frames { 0 } else { pos * length / frames }
+        // A one-shot can finish while the editor renders the replacement.
+        // Keep its cursor at the end unless the user explicitly retriggered.
+        pos = if request & 2 != 0 { 0 } else { pos * length / frames }
         // Finish the transition inside both one-shot prints. For loops
         // keep reading the old slot across its seam until the final blend.
         fade = if prior == frames { 0u64 } else { std.num.min(count, 64u64) }
@@ -250,18 +265,10 @@ pub fn transport_checked(ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.
         let .Some(c) = ctx else { return BAD_LAYOUT }
         let base = c.raw()
         if base == 0 || base % 8 != 0 { return BAD_LAYOUT }
+        // Keep timing at the audited entry. Rendering itself never reads a clock.
         let started = Output.ticks(8)
         let list = if data is .Some(ptr) { ptr.raw() } else { 0u64 }
-        if !clear_output(list, frames) || bus != 0 || frames.to_u64() > take_word(base, CAP) {
-            put_word(base, FAULT, 1)
-            return BAD_LAYOUT
-        }
-        let sounding = transport_span(base, list, frames.to_u64())
-        if flags is .Some(f) {
-            if f.raw() != 0 && f.raw() % 4 == 0 {
-                f.write(if sounding { f.read() & 0xFFFF_FFEFu32 } else { f.read() | 16u32 })
-            }
-        }
+        if !transport_core(base, flags, bus, frames, list) { return BAD_LAYOUT }
         let cost = Output.ticks(8) - started
         put_word(base, BODY_MAX, std.num.max(cost, take_word(base, BODY_MAX)))
         if frames > 0 && cost > frames.to_u64() * 1000000000 / 48000 {
@@ -270,6 +277,22 @@ pub fn transport_checked(ctx: Option<std.ffi.MutPtr<u8>>, flags: Option<std.ffi.
         put_word(base, CALLS, take_word(base, CALLS) + 1)
         if take_word(base, FAULT) == 0 { 0i32 } else { BAD_LAYOUT }
     }
+}
+
+priv fn transport_core(base: u64, flags: Option<std.ffi.MutPtr<u32>>, bus: u32, frames: u32, list: u64)
+    -> bool needs { Output, std.Unsafe }
+{
+    if !clear_output(list,frames) || bus != 0 || frames.to_u64() > take_word(base,CAP) {
+        put_word(base,FAULT,1)
+        return false
+    }
+    let sounding = transport_span(base,list,frames.to_u64())
+    if flags is .Some(f) {
+        if f.raw() != 0 && f.raw() % 4 == 0 {
+            f.write(if sounding { f.read() & 0xFFFF_FFEFu32 } else { f.read() | 16u32 })
+        }
+    }
+    true
 }
 
 /// Send only zeros to the hardware. Sleep through many odd-length loops

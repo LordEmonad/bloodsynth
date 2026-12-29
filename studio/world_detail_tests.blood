@@ -1,0 +1,240 @@
+namespace studio
+
+priv fn world_example(id: u64, count: u64) -> SpotSound {
+    SpotSound { id: "world", sound: spot_name(id), length: count, at: session.Time { ticks: 0, scale: 48000 } }
+}
+
+test "World surfaces and gestures give 105 distinct finite deterministic contact renders" {
+    provide { std.sys.Host } {
+        let c = world_example(60,23760)
+        let seen = Vec.new<str>()
+        for surface in 1..=sound.LAST_SURFACE {
+            c.surface = surface
+            for gesture in 0..=6 {
+                c.interaction = gesture
+                let a = spot_render(".",c,60)?
+                let b = spot_render(".",c,60)?
+                assert a.samples == b.samples && a.all_finite()
+                let (peak,rms) = levels(a.samples)
+                assert peak < 1.5 && rms > 0.0001 && a.samples[a.samples.len()-1] == 0.0f32
+                let bytes = resonance.stereo_wave(a.samples.view_of(),48000)?
+                let key = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+                assert !seen.contains(key)
+                seen.push(move key)
+            }
+        }
+        assert seen.len() == 105
+        let hard = spot_render(".",c,60)?
+        c.wetness = 1.0
+        c.scale = 0.0
+        c.roughness = 1.0
+        let wet = spot_render(".",c,60)?
+        assert wet.all_finite() && wet.samples != hard.samples
+        c.surface = 3
+        c.pitch = 1.0
+        c.force = 1.0
+        let fast = spot_render(".",c,60)?
+        assert fast.all_finite() && fast.samples != wet.samples
+    }
+}
+
+test "World return paths leave the first sample anchored and travel moves the leading ear" {
+    let c = world_example(55,48000)
+    let echoes = Vec.new<u64>()
+    for k in 1..=sound.LAST_ENVIRONMENT {
+        c.environment = k
+        let data = Vec.filled<f32>(96000,0.0)
+        data[0] = 1.0
+        data[1] = 1.0
+        world_finish(mut data,c,55,0,0,0)
+        assert data[0] > 0.9 && data[1] > 0.9
+        let first = for i in 1..48000 { if data[2*i].abs() > 0.000001f32 { break i } } else { 0u64 }
+        assert first > 0 && !echoes.contains(first) && data[95999] == 0.0f32
+        echoes.push(first)
+    }
+    c.environment = 0
+    c.travel = 1.0
+    let left = Vec.filled<f32>(96000,0.3)
+    world_finish(mut left,c,55,0,0,0)
+    assert left[1000] > left[1001] && left[92000] < left[92001]
+    c.travel = -1.0
+    let right = Vec.filled<f32>(96000,0.3)
+    world_finish(mut right,c,55,0,0,0)
+    assert right[1000] == left[1001] && right[92001] == left[92000]
+    c.evolution = 1.0
+    c.travel = 0.0
+    let continuous = Vec.filled<f32>(96000,0.42)
+    world_finish(mut continuous,c,55,0,2431,96000)
+    c.length = 24000
+    let piece = Vec.filled<f32>(48000,0.42)
+    world_finish(mut piece,c,55,13275,2431,96000)
+    for i in 1200..48000 { assert piece[i] == continuous[i+26550] }
+}
+
+test "World material bank, Project Director and cue model share range checks and project state" {
+    provide { std.sys.Host, Kit } {
+        let d = cue_model()
+        cue_action(mut d,29,false)
+        assert d.world_mode && d.focus == 6
+        cue_set(mut d,10,1.0)
+        cue_set(mut d,11,0.0)
+        cue_action(mut d,29,false)
+        assert d.focus == 12
+        cue_edit(mut d,19,false)
+        assert d.sheet.cues[0].surface == 1
+        cue_edit(mut d,20,false)
+        assert d.focus == 13
+        cue_set(mut d,13,0.5)
+        assert d.sheet.cues[0].interaction == 3
+        for i in 14..18 { cue_set(mut d,i,0.8); assert cue_param(d.sheet.cues[0],i) == 0.8 }
+        cue_action(mut d,29,false)
+        assert !d.world_mode && d.focus == 0
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        doc.work.desks.session_cues = .Some(move d)
+        for name in ["surface","interaction","scale","roughness","wetness","environment","travel","evolution"] {
+            let discrete = name == "surface" || name == "interaction" || name == "environment"
+            let x = if discrete { 4.0f64 } else { 0.61f64 }
+            assert pilot_scene(mut doc,PilotStep { op: "cue.set",index: 0,name: name.clone(),value: x })
+            let bad = if discrete { 0.3f64 } else { 1.01f64 }
+            assert !pilot_scene(mut doc,PilotStep { op: "cue.set",index: 0,name: name.clone(),value: bad })
+            assert model_instructions(true,false).contains(name) && model_instructions(false,false).contains(name)
+        }
+        let sheet = pilot_sheet(doc)
+        let .Some(controls) = model_controls(sheet,[],false) else { assert false; return }
+        assert controls[0].surface == 4 && controls[0].travel == 0.61 && controls[0].environment == 4
+        let .Some(bytes) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let .Some(reopened) = project_decode(bytes.view_of(),".") else { assert false; return }
+        assert std.json.encode(pilot_sheet(reopened)) == std.json.encode(sheet)
+        let edit = ModelEdit { layer: 1, interaction: .Some(1), surface: .Some(6), environment: .Some(2),
+            roughness: .Some(0.24), wetness: .Some(0.05), scale: .Some(0.7), travel: .Some(-0.4), evolution: .Some(0.33) }
+        let .Some(change) = model_change(sheet,[edit.clone()],[]) else { assert false; return }
+        assert change.cues[0].surface == 6 && change.cues[0].interaction == 1 && change.cues[0].travel == -0.4
+        assert model_change(sheet,[edit.clone()],["lead"]).is_none()
+        assert model_change(sheet,[ModelEdit { layer: 1,surface: .Some(16) }],[]).is_none()
+        let layer = ModelLayer { sound: "Hearth",offset: 0,length: 48000,environment: 7,travel: 0.7,evolution: 0.63 }
+        let a = model_build(sheet,ModelAnswer {ticket: 12,analysis: "scene",frames: 48000,layers: [layer]},"")
+        let .Some(p) = a.proposal else { assert false; return }
+        assert p.cues[0].environment == 7 && p.cues[0].evolution == 0.63
+    }
+}
+
+test "World local direction recognizes named surfaces, travel, weather, and isolated edits" {
+    let sheet = spot_example()
+    let w = director_plan(sheet,0,"Wet gravel footsteps in a tunnel moving left to right",92)
+    assert w.action == "create" && w.sheet.cues[0].interaction == 6 && w.sheet.cues[0].surface == 10
+    assert w.sheet.cues[0].wetness > 0.5 && w.sheet.cues[0].environment == 3 && w.sheet.cues[0].travel > 0.0
+    let rain = director_plan(sheet,0,"Evolving rain on a tin roof in a forest",92)
+    assert rain.action == "create" && rain.sheet.cues[0].evolution > 0.6 && rain.sheet.cues[0].environment == 1
+    assert rain.sheet.cues[0].surface == 4 && rain.sheet.cues[0].sound == "Driving rain"
+    let hard = director_plan(sheet,0,"Realistic downpour in a thunderstorm",41)
+    assert hard.action == "create"
+    for cue in hard.sheet.cues {
+        if cue.sound == "Driving rain" || cue.sound == "Rainfall" {
+            assert cue.wetness < 0.3 && cue.surface == 2 && cue.evolution > 0.5
+        }
+    }
+    let puddle = director_plan(sheet,0,"Evolving rain on puddles",92)
+    assert puddle.sheet.cues[0].surface == 12 && puddle.sheet.cues[0].wetness > 0.5
+    let b = director_plan(rain.sheet,0,"Set selected layer surface to ceramic",82)
+    assert b.action == "edit" && b.sheet.cues[0].surface == 6
+    let d = director_plan(b.sheet,0,"Set layer 1 interaction to bounce",82)
+    assert d.action == "edit" && d.sheet.cues[0].interaction == 2
+    let e = director_plan(d.sheet,0,"Set layer 1 evolution to 0.25",84)
+    assert e.action == "edit" && e.sheet.cues[0].evolution == 0.25
+    let f = director_plan(e.sheet,0,"Set layer 1 travel to -0.51",80)
+    assert f.action == "edit" && f.sheet.cues[0].travel == -0.51
+    for text in ["Set layer 1 roughness to 1.2","Set layer 1 surface to 16","Set layer 1 scale to -0.1",
+        "Set layer 1 interaction to 5.5","Set layer 1 environment to 10"] {
+        assert director_plan(sheet,0,text,1).action == "unknown"
+    }
+}
+
+test "Panel and diffuse space IDs travel from the UI and both Directors through the portable sheet" {
+    let desk = cue_model()
+    let sheet = spot_example()
+    for i in 13..=15 {
+        cue_set(mut desk,12,i.to_f64()/world_choices(12))
+        cue_set(mut desk,10,8.0/world_choices(10))
+        assert desk.sheet.cues[0].surface == i && desk.sheet.cues[0].environment == 8
+        let key = world_item(12,i)
+        let plan = director_plan(sheet,0,"Rain on $key in an atrium",902)
+        assert plan.action == "create" && plan.sheet.cues[0].surface == i && plan.sheet.cues[0].environment == 8
+        let revise = director_plan(plan.sheet,0,"Put layer 1 in a booth",902)
+        assert revise.action == "edit" && revise.sheet.cues[0].environment == 9 && revise.sheet.cues[0].surface == i
+        let .Some(events) = sound_events(revise.sheet) else { assert false; return }
+        let .Some(roundtrip) = sound_sheet(events.view_of(),revise.sheet.frames) else { assert false; return }
+        assert roundtrip.cues[0].surface == i && roundtrip.cues[0].environment == 9
+    }
+    provide { std.sys.Host, Kit } {
+        let doc = LoadedStudio { s:initial(),work:Workspace {} }
+        doc.work.desks.session_cues = .Some(move desk)
+        assert pilot_scene(mut doc,PilotStep { op:"cue.set",index:0,name:"surface",value:14.0 })
+        assert pilot_scene(mut doc,PilotStep { op:"cue.set",index:0,name:"environment",value:9.0 })
+        let directed = pilot_sheet(doc)
+        assert directed.cues[0].surface == 14 && directed.cues[0].environment == 9
+    }
+}
+
+test "World evolving bell leaves headroom in a resonant nave and lightning preserves its sample" {
+    provide { std.sys.Host } {
+        let c = world_example(65,288000)
+        c.pan = 0.09
+        c.seed = 3108
+        c.pitch = 0.34
+        c.color = 0.61
+        c.force = 0.91
+        c.gain_db = -5.0
+        c.room = 0.72
+        c.environment = 5
+        c.evolution = 1.0
+        let bell = spot_mix(FoleySheet { frames: c.length, cues: [c.clone()] },".")?
+        let .Some(m) = ear_measure(bell.view_of()) else { assert false; return }
+        assert m.true_peak < -1.0 && m.clipped == 0 && m.lufs > -36.0
+        let flash = world_example(66,192000)
+        let dry = spot_render(".",flash,66)?
+        flash.evolution = 0.94
+        let shot = spot_render(".",flash,66)?
+        let .Some(a) = ear_measure(dry.samples.view_of()) else { assert false; return }
+        let .Some(b) = ear_measure(shot.samples.view_of()) else { assert false; return }
+        assert shot.samples[0] == dry.samples[0] && b.rms < a.rms
+        let scene = director_plan(spot_example(),0,"Realistic cathedral thunderstorm at exactly 12 seconds",41)
+        assert scene.action == "create" && scene.sheet.cues[brief_first(scene.sheet)].at.samples()? == 576000
+        let rendered = spot_mix(scene.sheet,".")?
+        let .Some(r) = ear_measure(rendered.view_of()) else { assert false; return }
+        assert r.true_peak < -0.1 && r.clipped == 0 && r.lufs > -36.0
+    }
+}
+
+test "World hybrid reads the correct recording slice and evolves continuously with bounded storage" {
+    let recorded = world_example(41,4096)
+    recorded.body = "quiet.wav"
+    recorded.surface = 4
+    let quiet = Vec.filled<f32>(8192,0.0)
+    world_finish(mut quiet,recorded,41,0,0,0)
+    for v in quiet { assert v == 0.0f32 }
+    let c = world_example(55,96000)
+    c.body = "recorded.wav"
+    c.blend = 1.0
+    let src = Vec.new<f32>()
+    for i in 0..30000 {
+        src.push((0.2*std.f64.sin(i.to_f64()*0.43)).to_f32())
+        src.push((0.2*std.f64.sin(i.to_f64()*0.47)).to_f32())
+    }
+    let all = world_render(c,55,src.view_of())
+    c.length = 19000
+    let chunk = world_render(c,55,src.view_of(),true,15227,96000)
+    for i in 0..chunk.samples.len() { assert chunk.samples[i] == all.samples[30454+i] }
+    c.blend = 0.4
+    c.evolution = 0.87
+    c.environment = 1
+    c.travel = -0.9
+    let .Some(air) = air_prime(c,src.clone()) else { assert false; return }
+    let .Some(replay) = air_prime(c,src.clone()) else { assert false; return }
+    assert air.ring == replay.ring && air.recording == src
+    assert air_fill(mut air)
+    assert air.ring != replay.ring && air.recording == src && air.previous.len() == AIR_BLEND*2
+    for x in air.ring { assert x.is_finite() && x.abs() <= 0.25 }
+    c.body = ""
+    c.sound = "Gale rise"
+    assert air_supported(c)
+}

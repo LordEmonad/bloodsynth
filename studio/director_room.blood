@@ -2,6 +2,7 @@ namespace studio
 
 priv struct ReviewTake {
     saved: bool = false
+    vote: TasteVote = TasteVote {}
     print: Directed
     brief: str
     trace: Vec<f64>
@@ -10,6 +11,21 @@ priv struct ReviewTake {
 }
 
 priv struct DirectorRoom {
+    // These controls belong only to this visit, never to a project.
+    entrance:u64=0
+    guide:bool=false
+    examples:Welcome12=Welcome12 {}
+    guide_edit:str=""
+    route: u64 = 0
+    groups: bool = false
+    event: u64 = 0
+    finding: u64 = 0
+    eviction: str = ""
+    explore: DesignPanel = DesignPanel {}
+    acoustics: Option<AcousticScene> = .None
+    signature: Option<AcousticFingerprint> = .None
+    preference: Option<CreativeMemory> = .None
+    explore_notice: str = ""
     source: str = ""
     root: str = ""
     takes: Vec<ReviewTake> = []
@@ -25,6 +41,11 @@ priv struct DirectorRoom {
     provider: str = "Off"
     picker: ProviderPicker = ProviderPicker {}
     reference: Option<EarGoal> = .None
+    reference_print: Option<ListeningPrint> = .None
+    taste: TastePanel = TastePanel {}
+    passes: u64 = 6
+    searching: bool = false
+    critique: Vec<str> = []
     remote: bool = false
     held: u64 = 0
     hover: u64 = 0
@@ -34,6 +55,8 @@ priv struct DirectorRoom {
     looping: bool = false
     position: f64 = 0.0
     busy: bool = false
+    opening: Vec<f32> = []
+    transferring: bool = false
     job: Option<DirectionJob> = .None
     waiting: str = ""
     review: bool = false
@@ -56,6 +79,9 @@ priv fn director_trace(pcm: Vec<f32>) -> Vec<f64> {
 
 priv fn review_pick(mut d: DirectorRoom, index: u64) {
     d.selected = index
+    d.groups = d.takes[index].print.info.scene.len()>1
+    d.event = 0
+    d.finding = 0
     d.comparing = false
     d.position = 0.0
     d.scroll = 0
@@ -65,6 +91,8 @@ priv fn review_pick(mut d: DirectorRoom, index: u64) {
     let text = t.print.info.feedback
     d.note = if text.is_empty() { t.print.info.message.clone() } else { text.clone() }
     d.review = false
+    d.searching = false
+    d.critique = t.print.info.judgment.clone()
 }
 
 priv fn review_evict(mut takes: Vec<ReviewTake>) -> Option<ReviewTake> { .Some(takes.remove(0) ?? return .None) }
@@ -74,11 +102,14 @@ priv fn review_receive(mut d: DirectorRoom, move result: Directed) {
     d.waiting = ""
     let action = result.info.action.clone()
     if action == "error" || action == "unknown" || action == "help" {
-        d.status = result.info.message
+        d.status = if action=="help" && brief_help(brief_words(d.request)) {result.info.message.clone()} else {request10_error(result.info.message)}
         return
     }
     if action == "critique" && !d.takes.is_empty() {
+        d.guide=false
         d.note = if result.info.feedback.is_empty() { result.info.message.clone() } else { result.info.feedback.clone() }
+        d.critique = move result.info.judgment
+        d.searching = false
         d.status = "Review only   ·   No changes made"
         d.review = true
         d.scroll = 0
@@ -89,22 +120,41 @@ priv fn review_receive(mut d: DirectorRoom, move result: Directed) {
         result.original = []
         result.info.title = "Current cues"
     }
-    let name = if action == "critique" { "Source" } else { "Take ${d.seed - 40}" }
+    if action == "create" {
+        result.info.processing = ""
+        result.info.spatial = GameLayout {}
+        let data = std.bytes.of_str(std.json.encode(result.sheet))
+        result.info.scene_key = "scene-${d.seed}-${std.enc.hex_32(std.hash.blake3(data.view_of()))}"
+    }
+    let name = if action == "critique" { "Source" } else if result.info.rank > 0 { "Pick ${result.info.rank}" } else { "Take ${d.seed - 40}" }
     let trace = director_trace(result.samples)
     let first = director_trace(result.original)
     // Limit both the take count and the resident A/B audio.
+    d.eviction = ""
     let remaining = (result.samples.len() + result.original.len()).to_i64()
     for t in d.takes { remaining += (t.print.samples.len() + t.print.original.len()).to_i64() }
-    while d.takes.len() >= 5 || (remaining > 36000000 && !d.takes.is_empty()) {
+    while d.takes.len() >= 5 || (remaining > DIRECTOR_RESIDENT.to_i64() && !d.takes.is_empty()) {
+        if remaining>DIRECTOR_RESIDENT.to_i64() && d.takes.len()>=1 && !d.takes[0].print.original.is_empty() {
+            remaining-=d.takes[0].print.original.len().to_i64()
+            d.takes[0].print.original=[]
+            d.takes[0].first=director_trace([])
+            d.eviction="Older A preview released to keep the B take."
+            continue
+        }
         let old = review_evict(mut d.takes) ?? return
+        d.eviction="${old.name} left the five-take history."
         remaining -= (old.print.samples.len() + old.print.original.len()).to_i64()
     }
     d.takes.push(ReviewTake { print: move result, brief: d.request.clone(), name, trace: move trace, first: move first })
     if action != "critique" { d.seed += 1 }
     let index = d.takes.len() - 1
     review_pick(mut d, index)
+    if d.groups {
+        d.event=room_event_index(d.takes[index].print,d.layer)
+    }
     if action == "create" {
         d.layer = brief_first(d.takes[index].print.sheet)
+        if d.groups {d.event=room_event_index(d.takes[index].print,d.layer)}
         d.locks = []
     }
 }
@@ -129,29 +179,48 @@ priv fn review_request(d: DirectorRoom, c: CueDesk, brief: str, remote: bool) ->
     for cue in sheet.cues { if d.locks.contains(cue.id) { locks.push(cue.id.clone()) } }
     let selected = std.num.min(d.layer, sheet.cues.len() - 1)
     let named = remote && director_provider(d.picker.active)
-    Direction { sheet: move sheet, selected, root: d.root.clone(), brief: brief.clone(), model: remote && !named,
+    let timeline = director_settings(sheet,c.timeline)
+    let scene_key = c.scene_key.clone()
+    let scene = scene_relink(c.scene,sheet)
+    let layout = c.layout.clone()
+    if !d.takes.is_empty() {
+        let info = d.takes[d.selected].print.info
+        timeline = info.processing.clone()
+        layout = info.spatial.clone()
+        scene_key = info.scene_key.clone()
+        scene = scene_relink(info.scene,sheet)
+    }
+    Direction { sheet: move sheet, selected, timeline, scene_key, scene, layout, root: d.root.clone(), brief: brief.clone(), model: remote && !named,
         provider: if named { d.picker.active.clone() } else { "" }, selection: if named { d.picker.model.clone() } else { "" },
-        seed: d.seed, reference: d.reference, locks: move locks, passes: 6 }
+        seed: d.seed, reference: d.reference,reference_print:d.reference_print.clone(),
+        taste:taste_selected(d,remote),locks: move locks, passes: d.passes }
 }
 
 priv fn review_commit(mut d: DirectorRoom, mut c: CueDesk) -> bool {
     if d.takes.is_empty() || d.busy { return false }
-    if d.source != std.json.encode(c.sheet) || d.root != c.root {
+    if d.source != director_source(c) || d.root != c.root {
         d.status = "Cues changed. Reopen Director for the updated sheet."
         return false
     }
     let t = d.takes[d.selected].print
+    if t.info.legacy_routing {d.status="Older take without a saved mix. Export the WAV or use Cues for edits.";return false}
     if !spot_valid(t.sheet) || t.samples.len() != 2 * t.sheet.frames { return false }
     let next = std.json.encode(t.sheet)
-    if next != d.source {
+    let mix = take_strips(t) ?? { d.status = "This take has invalid processing."; return false }
+    let _ = game_layout(t.sheet,t.info.spatial) ?? return false
+    if next != std.json.encode(c.sheet) || c.scene_key != t.info.scene_key ||
+        std.json.encode(c.timeline) != std.json.encode(mix) || std.json.encode(c.layout) != std.json.encode(t.info.spatial) {
         cue_remember(mut c)
         d.applied = std.num.min(24u64, d.applied + 1)
         c.sheet = t.sheet.clone()
-        retain_layout(mut c)
+        c.scene_key = t.info.scene_key.clone()
+        c.scene = scene_relink(t.info.scene,c.sheet)
+        c.timeline = move mix
+        c.layout = t.info.spatial.clone()
         c.selected = std.num.min(c.sheet.cues.len() - 1, d.layer)
         c.head = std.num.min(c.sheet.frames - 1, t.info.after.peak_frame)
         c.message = "Director take applied. Z undoes the entire change."
-        d.source = next
+        d.source = director_source(c)
     }
     d.comparing = false
     if d.takes[d.selected].saved { c.saved = std.json.encode(c.sheet) }
@@ -163,8 +232,11 @@ priv fn can_match(t: Directed) -> bool {
     !t.original.is_empty() && t.info.original.lufs > -70.0 && t.info.after.lufs > -70.0
 }
 
-priv fn review_audio(t: Directed, original: bool) -> Vec<f32> {
-    let pcm = if original { t.original.clone() } else { t.samples.clone() }
+priv fn review_block(t:Directed,original:bool,start:u64,frames:u64)->Vec<f32> {
+    let source = if original { t.original.view_of() } else { t.samples.view_of() }
+    if start >= source.len/2 { return [] }
+    let stop = std.num.min(source.len/2,start+frames)
+    let pcm = Vec.with_capacity<f32>((stop-start)*2)
     let a = t.info.original
     let b = t.info.after
     let paired = can_match(t)
@@ -174,6 +246,18 @@ priv fn review_audio(t: Directed, original: bool) -> Vec<f32> {
     let ceiling = std.num.max(1.0f32, std.num.max(audio.db_to_lin(a.true_peak.to_f32()) * ga,
         audio.db_to_lin(b.true_peak.to_f32()) * gb))
     let gain = 0.25f32 * (if original { ga } else { gb }) / ceiling
-    for v in mut pcm { v *= gain }
+    for i in start*2..stop*2 {pcm.push(source[i]*gain)}
     pcm
+}
+
+priv fn review_audio(t:Directed,original:bool)->Vec<f32> {
+    review_block(t,original,0,std.num.max(t.samples.len(),t.original.len())/2)
+}
+
+priv fn room_pump(d:DirectorRoom,mut deck:device.Transport)->bool needs {device.Output} {
+    if !deck.window_needed() {return true}
+    if d.takes.is_empty() {return false}
+    let next=deck.window_offset()
+    let pcm=review_block(d.takes[d.selected].print,d.comparing,next,TIMELINE_PAGE)
+    deck.enqueue_window(pcm.view_of(),next)
 }

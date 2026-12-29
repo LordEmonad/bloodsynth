@@ -1,0 +1,176 @@
+// Creature effects from cportka/8bit-sfx monster.js (MIT, Chris Portka).
+namespace sound
+
+priv fn chip7_creature_noise(mut r:u32,low:u64,count:u64) -> Chip7Noise {
+    let period = low+chip7_index(mut r,count)
+    chip7_noise(mut r,period)
+}
+
+priv fn chip7_monster(mut r:u32) -> Vec<f64> {
+    let style = chip7_index(mut r,7)
+    let y = Vec.new<f64>()
+    if style <= 2 || style == 6 {
+        let roar = style == 0
+        let high = style == 1
+        let n = if roar { chip7_span(mut r,0.9,1.7) } else if style == 6 { chip7_span(mut r,0.5,1.1) } else { chip7_span(mut r,0.45,1.0) }
+        let base = if style == 6 { chip7_uniform(mut r,70.0,150.0) } else {
+            chip7_midi([26.0f64,76.0,31.0][style]+chip7_index(mut r,if high { 17 } else { 13 }).to_f64())
+        }
+        let duty = if style == 6 { 0.5 } else { [0.25f64,0.5][chip7_index(mut r,2)]*(if high { 0.5 } else { 1.0 }) }
+        let det = if roar { chip7_uniform(mut r,1.006,1.02) } else { 1.0 }
+        let arc = if high { chip7_uniform(mut r,0.2,0.6) } else if style == 6 { chip7_uniform(mut r,0.35,0.6) } else { 0.0 }
+        let step = if style == 2 { chip7_span(mut r,0.018,0.045) } else { 1u64 }
+        let rate = match style {
+            0 => chip7_uniform(mut r,4.5,9.0)
+            1 => chip7_uniform(mut r,14.0,32.0)
+            2 => 0.0
+            _ => chip7_uniform(mut r,5.0,12.0)
+        }
+        let depth = match style {
+            0 => chip7_uniform(mut r,0.05,0.14)
+            1 => chip7_uniform(mut r,0.1,0.28)
+            2 => chip7_uniform(mut r,0.12,0.35)
+            _ => chip7_uniform(mut r,0.2,0.45)
+        }
+        let growl = if roar { chip7_uniform(mut r,16.0,34.0) } else { 0.0 }
+        let trem = if roar { chip7_uniform(mut r,0.25,0.5) } else { 0.0 }
+        let sag = if roar { chip7_uniform(mut r,0.2,0.45) } else { 0.0 }
+        let breaks = high && chip7_uniform(mut r,0.0,1.0) < 0.5
+        let alt = if high { chip7_midi(84.0+chip7_index(mut r,16).to_f64()) } else { base }
+        let change = if high { chip7_uniform(mut r,7.0,15.0) } else { 0.0 }
+        let noise = match style {
+            0 => chip7_creature_noise(mut r,6,7)
+            1 => chip7_creature_noise(mut r,1,2)
+            2 => chip7_creature_noise(mut r,8,13)
+            _ => chip7_creature_noise(mut r,12,13)
+        }
+        let coeff = if style == 6 { chip7_uniform(mut r,0.02,0.08) } else { 0.0 }
+        let amount = match style {
+            0 => chip7_uniform(mut r,0.15,0.3)
+            1 => chip7_uniform(mut r,0.08,0.22)
+            2 => chip7_uniform(mut r,0.3,0.55)
+            _ => chip7_uniform(mut r,0.5,1.0)
+        }
+        let splat = if style == 6 { chip7_creature_noise(mut r,2,3) } else { Chip7Noise {} }
+        let decay = if style == 6 { chip7_uniform(mut r,35.0,80.0) } else { 0.0 }
+        let gain = if style == 6 { chip7_uniform(mut r,0.4,0.8) } else { 0.0 }
+        let rise = if style == 2 && chip7_uniform(mut r,0.0,1.0) < 0.35 { 0.5 } else { 0.0 }
+        let atk = match style {
+            0 => chip7_span(mut r,0.03,0.09)
+            1 => 264u64
+            2 => chip7_span(mut r,0.015,0.05)
+            _ => 176u64
+        }
+        let rel = match style {
+            0 => chip7_span(mut r,0.18,0.35)
+            1 => chip7_span(mut r,0.08,0.2)
+            2 => chip7_span(mut r,0.08,0.22)
+            _ => chip7_span(mut r,0.1,0.25)
+        }
+        let ph = 0.0f64
+        let second = 0.0f64
+        let low = 0.0f64
+        let f = base
+        for i in 0..n {
+            let u = i.to_f64()/n.to_f64()
+            let t = i.to_f64()/22050.0
+            let vib = 1.0+depth*std.f64.sin(TAU*rate*t+if style == 6 { 3.0*u } else { 0.0 })
+            match style {
+                0 => { f = base*(1.0-sag*u*u)*vib }
+                1 => { f = (if breaks && (t*change).to_u64()%2 == 1 { alt } else { base })*(1.0+arc*std.f64.sin(std.f64.PI*u))*vib }
+                2 => { if i%step == 0 { f = base*(1.0+rise*u+chip7_uniform(mut r,-depth,depth)) } }
+                _ => { f = base*(1.0-arc*u)*vib }
+            }
+            ph += f/22050.0
+            second += f*det/22050.0
+            let air = chip7_next(mut noise)
+            low += coeff*(air-low)
+            let v = match style {
+                0 => (0.6*chip7_pulse(ph,duty)+0.4*chip7_pulse(second,duty)+amount*air)*(1.0-trem*(0.5+0.5*std.f64.sin(TAU*growl*t)))
+                1 => chip7_pulse(ph,duty)+amount*air
+                2 => chip7_pulse(ph,duty)*(1.0-amount+amount*(0.5+0.5*air))
+                _ => chip7_triangle(ph)*(1.0-0.4*u)+amount*low+gain*chip7_next(mut splat)*std.f64.exp(-decay*t)
+            }
+            y.push(v*std.num.min(1.0,std.num.min(i.to_f64()/atk.to_f64(),(n-i).to_f64()/rel.to_f64())))
+        }
+    }
+    if style == 3 || style == 6 {
+        let bubbles = style == 6
+        let dur = if bubbles { 0.0 } else { chip7_uniform(mut r,0.45,1.1) }
+        let count = if bubbles { 2+chip7_index(mut r,4) } else { 6+chip7_index(mut r,9) }
+        let period = dur/count.to_f64()
+        let tri = bubbles || chip7_index(mut r,2) == 1
+        let base = if bubbles { 0.0 } else { 76.0+chip7_index(mut r,20).to_f64() }
+        let drift = if bubbles { 0.0 } else { [-4.0f64,-2.0,0.0,0.0,2.0][chip7_index(mut r,5)] }
+        let pos = 0u64
+        for k in 0..count {
+            let n = if bubbles { chip7_span(mut r,0.03,0.07) } else { (chip7_len(period).to_f64()*chip7_uniform(mut r,0.3,0.55)).to_u64() }
+            if bubbles { pos = 1102+chip7_index(mut r,y.len()-n-1102) }
+            let f = if bubbles { chip7_uniform(mut r,180.0,480.0) } else { chip7_midi(base+drift*k.to_f64()/count.to_f64()+chip7_uniform(mut r,-2.0,2.0)) }
+            let bend = if bubbles { chip7_uniform(mut r,1.2,2.5) } else { chip7_uniform(mut r,-0.35,0.5) }
+            let gain = if bubbles { 0.5 } else { chip7_uniform(mut r,0.7,1.0) }
+            chip7_pad(mut y,pos+n)
+            let ph = 0.0f64
+            for i in 0..n {
+                let u = i.to_f64()/n.to_f64()
+                ph += f*(1.0+bend*u)/22050.0
+                y[pos+i] += gain*(if tri { chip7_triangle(ph) } else { chip7_pulse(ph,0.125) })*std.f64.sin(std.f64.PI*u)
+            }
+            if !bubbles { pos += chip7_len(period*chip7_uniform(mut r,0.8,1.2)) }
+        }
+        if !bubbles { chip7_silence(mut y,661) }
+    }
+    if style == 4 {
+        let pair = chip7_uniform(mut r,0.0,1.0) < 0.45
+        let gap = chip7_span(mut r,0.18,0.4)
+        let count = if pair { 2u64 } else { 1u64 }
+        for k in 0..count {
+            let n = if pair { chip7_span(mut r,0.3,0.5) } else { chip7_span(mut r,0.4,0.7) }
+            let hi = chip7_uniform(mut r,85.0,150.0)
+            let lo = chip7_uniform(mut r,28.0,48.0)
+            let rate = chip7_uniform(mut r,6.0,14.0)
+            let body = chip7_uniform(mut r,5.0,10.0)
+            let crunch = chip7_creature_noise(mut r,10,13)
+            let amount = chip7_uniform(mut r,0.3,0.6)
+            let dec = chip7_uniform(mut r,25.0,60.0)
+            let gain = if k == 0 { 1.0 } else { chip7_uniform(mut r,0.6,0.95) }
+            chip7_pad(mut y,k*gap+n)
+            let ph = 0.0f64
+            for i in 0..n {
+                let t = i.to_f64()/22050.0
+                ph += (lo+(hi-lo)*std.f64.exp(-rate*t))/22050.0
+                let s = chip7_triangle(ph)*std.f64.exp(-body*t)+amount*chip7_next(mut crunch)*std.f64.exp(-dec*t)
+                y[k*gap+i] += gain*s*std.num.min(1.0,(n-i).to_f64()/441.0)
+            }
+        }
+    }
+    if style == 5 {
+        let count = 2+chip7_index(mut r,4)
+        let rate = chip7_uniform(mut r,0.16,0.3)
+        while rate*count.to_f64() < 0.45 { count += 1 }
+        let sub = chip7_uniform(mut r,0.15,0.35)
+        let base = chip7_uniform(mut r,45.0,75.0)
+        for k in 0..count {
+            let n = chip7_len(rate*chip7_uniform(mut r,0.85,1.08))
+            let noise = chip7_creature_noise(mut r,2,5)
+            let peak = chip7_uniform(mut r,0.2,0.4)
+            let gain = chip7_uniform(mut r,0.7,1.0)*(if k+1 < count { 1.0 } else { 0.85 })
+            let f = base*chip7_uniform(mut r,0.9,1.15)
+            let pos = k*chip7_len(rate)
+            chip7_pad(mut y,pos+n)
+            let ph = 0.0f64
+            for i in 0..n {
+                let u = i.to_f64()/n.to_f64()
+                let e = if u < peak { u/peak } else { 1.0-(u-peak)/(1.0-peak) }
+                ph += f/22050.0
+                y[pos+i] += (chip7_next(mut noise)+sub*chip7_triangle(ph))*e*e*gain
+            }
+        }
+    }
+    chip7_pad(mut y,chip7_len(0.42))
+    while y.len() > chip7_len(1.78) { let _ = y.pop() ?? 0.0 }
+    chip7_end(mut y,132)
+    for i in 0..132 { y[i] *= i.to_f64()/132.0 }
+    chip7_scale(mut y,chip7_uniform(mut r,0.78,0.95))
+    move y
+}

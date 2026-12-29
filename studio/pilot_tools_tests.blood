@@ -1,0 +1,174 @@
+namespace studio
+
+test "Long Project Director monitors from playhead, selects and edits an isolated late layer and exports explicit excerpts only" {
+    provide { std.sys.Host, Kit } {
+        let doc = LoadedStudio { s: initial(),work: Workspace {} }
+        let start = 72*60*48000u64
+        let make = PilotStep { op:"cue.new",name:"tap",input:"Wood knock",value:SPOT_FRAMES.to_f64(),
+            values:[start.to_f64(),48000.0,-8.0] }
+        assert pilot_scene(mut doc,make)
+        for s in [
+            PilotStep { op:"cue.set", name:"surface",value:3.0 },
+            PilotStep { op:"cue.set", name:"evolution",value:0.9 },
+            PilotStep { op:"cue.select" },
+            PilotStep { op:"timeline.loop",value:1.0 },
+            PilotStep { op:"timeline.seek",value:start.to_f64() },
+            PilotStep { op:"timeline.fx",name:"width",values:[0.0],value:0.5 },
+            PilotStep { op:"timeline.swap",values:[0.0],value:2.0 },
+            PilotStep { op:"timeline.bypass",values:[2.0],value:1.0 },
+            PilotStep { op:"timeline.spectrum",values:[0.0,0.5,100.0,300.0],value:-8.0 },
+            PilotStep { op:"timeline.unmask" }
+        ] { assert pilot_unfrozen(s,[]) && pilot_scene(mut doc,s) }
+        assert !pilot_scene(mut doc,PilotStep { op:"timeline.seek",value:SPOT_FRAMES.to_f64() })
+        let .Some(d) = doc.work.desks.session_cues else { assert false; return }
+        assert d.head == start && d.cycle && d.sheet.cues[0].surface == 3 && timeline_get(d,0).fx[2].bypass
+        assert pilot_offset(doc,"cues") == start
+        let .Some(preview) = pilot_audio(doc,"cues") else { assert false; return }
+        assert preview.len() == 2*PILOT_WINDOW
+        let slice_range: Vec<f64> = [start.to_f64(),48000.0]
+        let .Some(layer) = pilot_monitor(doc,PilotStep { op:"inspect.layer",values:slice_range.clone() }) else { assert false; return }
+        assert layer == preview.slice(0,96000)
+        assert !pilot_step(mut doc,PilotStep { op:"source.load",input:"cues" },"")
+        assert pilot_step(mut doc,PilotStep { op:"source.load",input:"cues",values:move slice_range },"")
+        assert !pilot_allowed(doc,PilotStep { op:"timeline.swap",values:[0.0],value:1.0 },[],["tap"])
+        assert pilot_allowed(doc,PilotStep { op:"timeline.seek",value:120.0 },[],["tap"])
+    }
+}
+
+test "Project Director proposals stage native library versions, variations, plots and MIDI privately and enforce read grants" {
+    provide { std.sys.Host, Kit } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let raw = pilot_test_snapshot()
+        let steps: Vec<PilotStep> = [
+            PilotStep { op:"forge.preset",index:58 },
+            PilotStep { op:"forge.favorite",index:58,value:1.0 },
+            PilotStep { op:"source.load",input:"forge" },
+            PilotStep { op:"source.sampler",input:"source",name:"grains",values:[0.9,1500.0,24000.0,4.0,0.4,0.1,17.0] },
+            PilotStep { op:"midi.notes",index:1,values:[0.0,200.0,50.0,80.0] },
+            PilotStep { op:"library.capture",input:"forge",name:"Lens" },
+            PilotStep { op:"library.label",input:"FX",name:"Lens",text:"air",value:1.0 },
+            PilotStep { op:"library.batch",name:"Lens",value:2.0 },
+            PilotStep { op:"inspect.spectrum",input:"source" },
+            PilotStep { op:"inspect.compare",input:"source",name:"forge" },
+            PilotStep { op:"inspect.layer",index:1 },
+            PilotStep { op:"inspect.measure",input:"forge" },
+            PilotStep { op:"deliver.wav",input:"source" },
+            PilotStep { op:"deliver.midi",input:"midi" },
+            PilotStep { op:"deliver.layer",index:1 },
+            PilotStep { op:"deliver.master",values:[-18.0,-1.5] }
+        ]
+        let plan = std.json.encode(PilotOption { listen:"source",steps:move steps })
+        let report = pilot_test_run(raw.view_of(),root,plan,[])
+        if !report.issue.is_empty() { std.sys.Stdio.eprintln(report.issue) }
+        assert report.issue.is_empty() && report.choices.len() == 1
+        let tools = "$root/1/Tools"
+        for file in ["Library/1.json","Library/2.json","8-Variations","9-spectrum.png","9-analysis.json","10-reference.json","11-meter.json","12-meter.json","13.wav","14.mid","15.wav","16-levels.json","16.wav"] {
+            assert std.sys.Fs.exists("$tools/$file")?
+        }
+        let doc = LoadedStudio { s:initial(),work: Workspace {} }
+        let log = Vec.new<str>()
+        for op in ["library.forge","library.source","library.similar"] {
+            let s = PilotStep { op:op.clone(),name:"air",value:1.0 }
+            if op == "library.similar" { s.input = "forge" }
+            assert !pilot_library(mut doc,s,"",tools,"",mut log)
+            assert pilot_library(mut doc,s,"$tools/Library",tools,"",mut log)
+            if op != "library.forge" { assert !pilot_unfrozen(s,["shape"]) && !pilot_unfrozen(s,["arrange"]) }
+        }
+        assert doc.audio.is_some() && doc.work.desks.forge.is_some()
+        assert !std.sys.Fs.exists("$tools/Library/3.json")?
+        assert !pilot_prompt(doc,PilotRequest { brief:"check",library:"/private/path-Lens" },EarReport {},17).contains("path-Lens")
+    }
+}
+
+test "Project Director keeps failed delivery transactions private and recognizes observation-only work" {
+    provide { std.sys.Host, Kit } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let raw = pilot_test_snapshot()
+        let steps: Vec<PilotStep> = [PilotStep { op:"deliver.bloodshot" },PilotStep { op:"deliver.game" },PilotStep { op:"deliver.layout" }]
+        assert !pilot_edits(steps) && pilot_outputs(steps)
+        let bad = steps.clone()
+        bad.push(PilotStep { op:"forge.preset",index:71 })
+        let plan = std.json.encode(PilotOption { listen:"gesture",steps:move bad })
+        let report = pilot_test_run(raw.view_of(),root,plan,[])
+        assert report.issue.contains("after delivery") && !std.sys.Fs.exists("$root/1")?
+        let clean = std.r#test.TempDir.new_in("/private/tmp","bs-clean")?
+        defer std.r#test.TempDir.close_quiet(move clean)
+        let dest = clean.path()
+        let pass = pilot_test_run(raw.view_of(),dest,std.json.encode(PilotOption { listen:"cues",steps:move steps }),[])
+        assert pass.issue.is_empty() && std.sys.Fs.exists("$dest/1/Tools/1-Bloodshot/edit.json")?
+        assert std.sys.Fs.exists("$dest/1/Tools/2-Game")?
+        assert std.sys.Fs.exists("$dest/1/Tools/3-layout.json")?
+        let .Some(doc) = project_read("$dest/1/Project.bloodstudio","") else { assert false; return }
+        assert doc.work.pilot.is_empty()
+    }
+}
+
+test "Project Director review keeps original on regressions and allows only bounded same-route incremental replies" {
+    let r = PilotRequest { brief:"Make the sound brighter",provider:"chatgpt",reviews:2 }
+    let a = PilotChoice { listen:"forge",note:"",after:EarReport { frames:48000,lufs:-20.0,peak:-6.0,true_peak:-5.0,brightness:0.1 },
+        steps:[PilotStep { op:"forge.preset",index:71 },PilotStep { op:"deliver.wav",input:"forge" }] }
+    let plan = PilotPlan { listen:"forge",steps:[PilotStep { op:"forge.set",name:"tone",value:0.6 }] }
+    let .Some(p) = pilot_extend(a,plan) else { assert false; return }
+    assert p.steps.len() == 3 && p.steps[1].op == "forge.set" && p.steps[2].op == "deliver.wav"
+    let b = a.clone()
+    b.after.brightness = 0.24
+    assert pilot_better(a,b,r,a.after)
+    b.after.clipped = 1
+    assert !pilot_better(a,b,r,a.after)
+    plan.listen = "rack"
+    assert pilot_extend(a,plan).is_none()
+    plan.listen = "forge"
+    plan.steps = [PilotStep { op:"cue.new" }]
+    assert pilot_extend(a,plan).is_none()
+    assert !pilot_unfrozen(PilotStep { op:"take.apply" },["cues"])
+    assert !pilot_unfrozen(PilotStep { op:"director.match" },["take"])
+}
+
+test "Cue selection carries omitted indices without overriding explicit zero, other desks, variants or locks" {
+    provide { std.sys.Host } {
+        let text = r#"{"listen":"cues","steps":[{"op":"cue.select","index":2},{"op":"cue.set","name":"gain","value":-7},{"op":"cue.set","index":0,"name":"gain","value":-17},{"op":"inspect.layer"},{"op":"timeline.seek","value":120}],"alternatives":[{"listen":"cues","steps":[{"op":"cue.set","name":"gain","value":-11}]}]}"#
+        let .Some(plan) = pilot_plan(text,0) else { assert false; return }
+        assert plan.steps[1].index == 2 && plan.steps[2].index == 0 && plan.steps[3].index == 2 && plan.steps[4].index == 0
+        assert plan.alternatives[0].steps[0].index == 0
+        let .Some(again) = pilot_plan(std.json.encode(plan),0) else { assert false; return }
+        assert std.json.encode(again) == std.json.encode(plan)
+        let doc = LoadedStudio { s:initial(),work:Workspace {} }
+        doc.work.desks.session_cues = .Some(cue_model())
+        let before = pilot_sheet(doc)
+        assert !pilot_allowed(doc,plan.steps[1],[],[before.cues[2].id.clone()])
+        assert pilot_scene(mut doc,plan.steps[0]) && pilot_scene(mut doc,plan.steps[1])
+        let after = pilot_sheet(doc)
+        assert after.cues[2].gain_db == -7.0
+        for i in 0..before.cues.len() { if i != 2 { assert std.json.encode(before.cues[i]) == std.json.encode(after.cues[i]) } }
+    }
+}
+
+test "Project Director selects and commits compatible takes and measures an internal reference" {
+    provide { std.sys.Host,Kit } {
+        let doc = LoadedStudio { s:initial(),work:Workspace {} }
+        assert pilot_step(mut doc,PilotStep { op:"director.scene",text:"A rainstorm" },"")
+        assert pilot_step(mut doc,PilotStep { op:"take.select",index:0 },"")
+        assert pilot_step(mut doc,PilotStep { op:"take.apply",index:0 },"")
+        assert pilot_step(mut doc,PilotStep { op:"forge.preset",index:58 },"")
+        assert pilot_step(mut doc,PilotStep { op:"director.match",input:"forge" },"")
+        assert pilot_audio(doc,"take").is_some()
+        assert project_bytes(doc.s,doc.work,doc.audio).is_some()
+    }
+}
+
+test "Full length project monitor keeps interior signal edges separate from delivery warnings" {
+    let a = EarReport { frames:PILOT_WINDOW,lufs:-18.0,peak:-4.0,true_peak:-3.0,start_peak:-5.0,end_peak:-7.0 }
+    let doc = LoadedStudio { s:initial(),work:Workspace {} }
+    let d = cue_model()
+    d.sheet.frames = SPOT_FRAMES
+    d.head = 6000000
+    doc.work.desks.session_cues = .Some(move d)
+    assert pilot_range_flags(doc,"cues",a).is_empty()
+    assert pilot_range_flags(doc,"gesture",a).len() == 2
+    let w = PilotRequest { brief:"" }
+    assert w.reviews == 1 && w.library.is_empty()
+}

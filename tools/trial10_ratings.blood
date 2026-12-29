@@ -1,0 +1,136 @@
+/// Join subjective notes to concealed IDs after listening. Reject missing,
+/// duplicate or unknown votes. An absent print remains in the denominator.
+namespace tool
+
+@derive(Copy)
+priv struct Grades {
+    strong:u64=0
+    partial:u64=0
+    miss:u64=0
+    missing:u64=0
+}
+
+priv fn add_grade(mut counts:Grades,grade:str)->bool {
+    match grade {
+        "strong"=>{counts.strong+=1}
+        "partial"=>{counts.partial+=1}
+        "miss"=>{counts.miss+=1}
+        "unavailable"=>{counts.missing+=1}
+        _=>{return false}
+    }
+    true
+}
+
+priv fn score(label:str,counts:Grades)->str {
+    "| $label | ${counts.strong} | ${counts.partial} | ${counts.miss} | ${counts.missing} |\n"
+}
+
+priv fn assigned(notes:Vec<str>,id:str)->Option<Vec<str>> {
+    let found=Vec.new<str>()
+    for row in notes {
+        let values=row.split("\t")
+        if values[0]!=id {continue}
+        if !found.is_empty() {return .None}
+        found=move values
+    }
+    if found.is_empty() {return .None}
+    .Some(move found)
+}
+
+priv fn decide(trial:str,order:Vec<str>,votes:Vec<str>,mut summary:str,mut page:str,mut result:str)->bool {
+    if order.len()<2 || order.len()>21 || order.len()!=votes.len()+1 {return false}
+    let edits=trial=="Edits"
+    let folder=if edits {"Audit"} else {"Comparison"}
+    let comparison=if edits {"Original print"} else {"0.9 final"}
+    let reference=if edits {"original"} else {"baseline"}
+    let base=0u64
+    let preferred=0u64
+    let ties=0u64
+    page.push("\n## $comparison compared with the final take\n\n| ID | Choice | Heard first | Heard second | Preferred | Why |\n| --- | --- | --- | --- | --- | --- |\n")
+    let seen=Vec.new<str>()
+    for i in 1..order.len() {
+        let fields=order[i].split("\t")
+        if fields.len()!=9 {return false}
+        let id=fields[0]
+        if seen.contains(id) || fields[1]==fields[2] {return false}
+        seen.push(id.clone())
+        for name in [fields[1].clone(),fields[2].clone()] {
+            if name!="take" && name!=reference {return false}
+        }
+        let cols=assigned(votes,id) ?? return false
+        if cols.len()!=3 || cols[2].is_empty() {return false}
+        let chosen=match cols[1] {
+            "first"=>fields[1].clone()
+            "second"=>fields[2].clone()
+            "tie"=>"tie"
+            _=>{return false}
+        }
+        if chosen=="tie" {ties+=1} else if chosen=="take" {preferred+=1} else {base+=1}
+        result.push("$trial\t$id\t${cols[1]}\t${fields[1]}\t${fields[2]}\t$chosen\t${cols[2]}\n")
+        page.push("| [$id](../$folder/Pairs/$id.wav) | ${cols[1]} | ${fields[1]} | ${fields[2]} | $chosen | ${cols[2]} |\n")
+    }
+    summary.push("| $comparison | $preferred | $base | $ties | ${20-votes.len()} |\n")
+    true
+}
+
+priv fn ratings(rows:Vec<str>,root:str,out:str,notes:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let cards=(read_text("$root/Audit/BlindKey.tsv") ?? return 2).trim().split("\n")
+    let first=(read_text("$notes/First.tsv") ?? return 2).trim().split("\n")
+    let second=(read_text("$notes/Second.tsv") ?? return 2).trim().split("\n")
+    if cards.len()!=first.len()+second.len()+1 || first.len()!=100 || second.len()>100 {return 2}
+    let print=Vec.new<str>()
+    for i in 0..200 {print.push("")}
+    for j in 1..cards.len() {
+        let fields=cards[j].split("\t")
+        if fields.len()!=5 || fields[0]!=number(j) {return 2}
+        let i=std.num.parse_u64(fields[1]) ?? return 2
+        if i==0 || i>200 || !print[i-1].is_empty() || cards[j]!="${fields[0]}\t${rows[i-1]}" {return 2}
+        print[i-1]=fields[0].clone()
+    }
+    let total=Grades {}
+    let group=Grades {}
+    let report="# Listening to 200 requests\n\nThe development team’s agent reviews used the masked full takes. The first impression was recorded before checking the brief. The grade compares the impression and listening criterion with the request. There was no independent human panel. Strong requires the main event and another detail in a plausible sequence. Partial indicates an audible part of the request with a missing or distracting feature. Miss means unrelated, unrecognizable or unusable. Missing results remain in the count.\n\n| Family | Strong | Partial | Miss | Unavailable |\n| --- | ---: | ---: | ---: | ---: |\n"
+    let table="id\tfamily\trequest\tcriterion\tblind\timpression\tgrade\treason\n"
+    let page=""
+    for i in 0..200 {
+        let fields=rows[i].split("\t")
+        let id=fields[0]
+        let label=fields[1]
+        if i%40==0 {
+            group=Grades {}
+            page.push("\n## [$label](../Audit/$label.wav)\n\n| ID | Request | First impression | Grade | Reason |\n| --- | --- | --- | --- | --- |\n")
+        }
+        let key=print[i]
+        let grade="unavailable"
+        if key.is_empty() {
+            table.push("${rows[i]}\t\t\tunavailable\tNo valid print\n")
+            page.push("| $id | ${fields[2]} | | Unavailable | No valid print |\n")
+        } else {
+            let which=std.num.parse_u64(key) ?? return 2
+            let assignment=if which<=100 {assigned(first,key)} else {assigned(second,key)}
+            let cols=assignment ?? return 2
+            if cols.len()!=4 || cols[1].is_empty() || cols[3].is_empty() || cols[2]=="unavailable" {return 2}
+            grade=cols[2].clone()
+            table.push("${rows[i]}\t$key\t${cols[1]}\t$grade\t${cols[3]}\n")
+            page.push("| [$id](../Takes/$id/Take.wav) | ${fields[2]} | ${cols[1]} | $grade | ${cols[3]} |\n")
+        }
+        if !add_grade(mut total,grade) || !add_grade(mut group,grade) {return 2}
+        if i%40==39 {report.push(score(label,group))}
+    }
+    report.push(score("Total",total))
+    report.push("\nThe paired review used the request and concealed print order. The comparison was either the initial print or the previous build. A tie means no clear preference. Consult [the source notes](Results.tsv) or [the paired votes](Votes.tsv) for the individual judgments.\n\n| Comparison | Preferred final | Preferred comparison | Tie | Unavailable |\n| --- | ---: | ---: | ---: | ---: |\n")
+    let results="test\tid\tchoice\tfirst\tsecond\tpreferred\treason\n"
+    for trial in ["Edits","Versions"] {
+        let folder=if trial=="Edits" {"Audit"} else {"Comparison"}
+        let order=(read_text("$root/$folder/Reveal.tsv") ?? return 2).trim().split("\n")
+        let votes=(read_text("$notes/$trial.tsv") ?? return 2).trim().split("\n")
+        if !decide(trial,order,votes,mut report,mut page,mut results) {return 2}
+    }
+    std.sys.Stdio.write_out(report)?
+    report.push(page)
+    report.push(CREDITS)
+    std.sys.write_text("$out/Results.tsv",table)?
+    std.sys.write_text("$out/Votes.tsv",results)?
+    std.sys.write_text("$out/README.md",report)?
+    0u8
+}

@@ -14,6 +14,7 @@ priv fn desk_key(mut d: MixDesk, key: u64) -> u64 {
         35 => 34
         53 => 1
         49 => 2
+        37 => 35
         36 => 3
         14 => 4
         15 => 5
@@ -70,11 +71,43 @@ priv fn desk_export(mut d: MixDesk) needs { Kit, std.sys.Fs } {
         else { "Could not save. Choose a new filename on a writable volume." }
 }
 
+priv fn mixdesk_monitor(mut d: MixDesk) -> Option<Vec<f32>> {
+    if !mixdesk_render(mut d) || d.print.is_empty() { return .None }
+    let pcm = d.print.clone()
+    for x in mut pcm { x *= 0.25 }
+    .Some(move pcm)
+}
+
+priv fn mixdesk_submit(mut d: MixDesk,mut deck: device.Transport) -> bool needs { device.Output } {
+    let pcm = mixdesk_monitor(mut d) ?? return false
+    if deck.active() { return deck.replace_print(pcm.view_of(),false) }
+    deck.play_editable(pcm.view_of(),d.looped)
+}
+
 priv fn desk_loop(app: Id, win: Id, mut q: Lab, mut d: MixDesk) -> bool needs { Kit, std.sys.Fs, device.Output } {
-    let panel = export_plane(Kit.content(win),"Mix. H routes Shape, C Cues, K Rack, P inspects the master. V loads voice, B bed, I room. Space plays. Return measures. E exports. Escape returns.")
+    let panel = export_plane(Kit.content(win),"Mix. H routes Shape, C Cues, K Rack, P inspects the master. V loads voice, B bed, I room. Space plays. Return measures. E exports. Command Z undoes. Shift Command Z redoes. Escape returns.")
     defer Kit.detach(panel)
-    defer q.deck.close()
+    let label = desk_back(q.nav)
+    let transport = plane(Kit.content(win),"Preview transport")
+    defer Kit.detach(transport)
+    let owner = 0u64
+    let paint_due = 0.0
+    let bounce_until = 0.0
+    d.playing = desk_resume(mut q.nav,mut q.deck,3)
+    let pending = d.playing
+    defer {
+        if q.deck.active() {
+            desk_park(mut q.nav,mut q.deck,3,if d.looped { "Mix  ↻" } else { "Mix" },d.position)
+            if pending || d.report.is_none() {
+                if mixdesk_monitor(mut d) is .Some(pcm) {
+                    q.nav.queued = .Some(DeskPrint { pcm:move pcm,restart:false })
+                } else { desk_stop(mut q.nav) }
+            }
+        }
+    }
     let clock = Kit.process(Kit.process_class())
+    let edits = MixEdits { key: mixdesk_key(d, 0) }
+    let draft = desk_draft("Mix", "bloodstudio", edits.key)
     let mode = text_id("kCFRunLoopDefaultMode")
     let watch = DeckWatch {}
     let width = -1.0
@@ -85,47 +118,84 @@ priv fn desk_loop(app: Id, win: Id, mut q: Lab, mut d: MixDesk) -> bool needs { 
         defer Kit.drain(pool)
         let l = geometry(win,false)
         let active = Kit.key_window(win)
+        let now = Kit.uptime(clock)
+        desk_tick(mut q.nav,win,active,now)
+        let notice = if now < q.nav.bounce_until || q.nav.bounces.task.is_some() { q.nav.bounce_until } else { 0.0 }
+        if notice != bounce_until { bounce_until = notice; dirty = true }
+        if owner != q.nav.owner { owner = q.nav.owner; dirty = true }
         if !active || width != l.w || height != l.h { d.held = 0 }
+        if !mixdesk_recover(mut draft, mut edits, d, Kit.uptime(clock)) {
+            d.message = "Could not save Mix recovery. Your session is intact."
+            dirty = true
+        }
+        if active && d.playing && d.held == 0 && (pending || d.report.is_none()) && !q.deck.pending() {
+            pending = false
+            watch = DeckWatch {}
+            if !mixdesk_submit(mut d,mut q.deck) {
+                q.deck.close()
+                d.playing = false
+                if d.message.is_empty() { d.message = "Unable to refresh the mix." }
+            }
+            dirty = true
+        }
         if d.playing {
             let t = q.deck.progress()
-            d.position = t.position
+            if !pending && !q.deck.pending() { d.position = t.position }
             if !active || deck_done(mut watch,t,Kit.uptime(clock)) {
                 q.deck.close()
                 d.playing = false
                 d.message = if active && (t.position < t.length || t.error != 0) { "Audio device stopped" } else { "" }
             }
-            dirty = true
+            if !d.playing || now >= paint_due { dirty = true }
         }
-        if dirty || l.w != width || l.h != height {
-            mixdesk_paint(panel,l,d)
+        let redraw = dirty || l.w != width || l.h != height
+        if redraw {
+            mixdesk_paint(panel,l,d,label,q.nav.monitor.label,if notice != 0.0 { q.nav.bounce_note.clone() } else { "" })
+        }
+        if redraw || (owner != 0 && now >= paint_due) {
+            monitor_paint(transport,l,q.nav,false,d.hover == 36)
             Kit.update(app)
             width = l.w
             height = l.h
             dirty = false
+            paint_due = now+0.030
         }
-        let delay = if d.playing { 0.033 } else { 0.1 }
+        let delay = if d.playing || owner != 0 { 0.033 } else { 0.1 }
         let .Some(e) = Kit.next(app,std.u64.MAX,Kit.after(Kit.date_class(),delay),mode,true) else { continue }
         let typ = Kit.event_type(e)
+        if (Kit.event_window(e) ?? Id { raw:0 }).raw == win.raw && desk_event(mut q.nav,win,e,d.held) {
+            if q.nav.next != 0 { return true }
+            continue
+        }
         if typ == 10 && (Kit.modifiers(e)&0x100000) != 0 {
             if Kit.key(e) == 13 || Kit.key(e) == 12 { return false }
+            if Kit.key(e) == 6 && (Kit.event_window(e) ?? Id { raw: 0 }).raw == win.raw {
+                let action = desk_history_key(Kit.key(e), Kit.modifiers(e), d.held, Kit.repeat_key(e))
+                if active && action != 0 {
+                    if mixdesk_history(mut d, mut edits, action == 91) { d.playing = q.deck.active() }
+                    else { d.message = if action == 91 { "Nothing to redo" } else { "Nothing to undo" } }
+                    dirty = true
+                }
+                continue
+            }
             Kit.dispatch(app,e)
             continue
         }
         if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app,e); continue }
         let id = 0u64
         if typ == 10 {
+            if !active || (d.held != 0 && Kit.key(e) != 53) { continue }
             let key = Kit.key(e).to_u64()
             dirty = true
             if key >= 123 && key <= 126 {
-                q.deck.close()
-                d.playing = false
+                mixdesk_begin(mut edits, d)
                 let step: f64 = if d.focus < 13 { 0.5/60.0 } else { 0.01 }
                 let focus = d.focus; let current = desk_value(d,focus); desk_adjust(mut d,focus,current+(if key == 123 || key == 125 { -step } else { step }))
             } else if !Kit.repeat_key(e) { id = desk_key(mut d,key) }
         } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
             let pt = Kit.location(e)
             if !pt.x.is_finite() || !pt.y.is_finite() { continue }
-            let hit = desk_hit(l,pt)
+            let hit = if owner != 0 && inside(monitor_stop(l,false),pt.x,pt.y) { 36u64 } else { desk_hit(l,pt) }
             if export_event(panel, e, typ, hit, d.held, 4) is .Some(first) {
                 d.held = 0
                 d.hover = 0
@@ -143,8 +213,7 @@ priv fn desk_loop(app: Id, win: Id, mut q: Lab, mut d: MixDesk) -> bool needs { 
             }
             let drag = d.held >= 10 && d.held <= 22
             if drag {
-                q.deck.close()
-                d.playing = false
+                mixdesk_begin(mut edits, d)
                 let control = d.held
                 let r = desk_box(l,control)
                 let u = if control < 13 { (pt.y-r.y-14.0)/(r.h-28.0) } else { (pt.x-r.x-6.0)/(r.w-12.0) }
@@ -161,22 +230,30 @@ priv fn desk_loop(app: Id, win: Id, mut q: Lab, mut d: MixDesk) -> bool needs { 
         } else { Kit.dispatch(app,e) }
         if id == 0 { continue }
         if id == 1 { return true }
+        if id == 5 || (id >= 23 && id <= 28) { mixdesk_begin(mut edits, d) }
+        else if id == 6 || id == 7 { mixdesk_begin(mut edits, d, 3) }
+        else if id == 8 || id == 9 { mixdesk_begin(mut edits, d, id - 7) }
+        else if id == 29 || id == 30 { mixdesk_begin(mut edits, d, id - 28) }
+        else if id >= 31 && id <= 33 { mixdesk_begin(mut edits, d, 0) }
         dirty = true
-        let was = d.playing
-        q.deck.close()
-        d.playing = false
         d.message = ""
-        if id == 2 && was { continue }
+        if id == 36 { desk_stop(mut q.nav); continue }
+        if id == 35 { d.looped = !d.looped; q.deck.repeat(d.looped); continue }
+        if id == 2 && d.playing { q.deck.close(); d.playing = false; pending = false; continue }
         if id == 34 {
             if !mixdesk_render(mut d) { continue }
             let .Some(s) = scope_build(d.print.clone(), "Mix master") else { d.message = "Master analysis unavailable"; continue }
-            if !scope_events(app, win, mut s) { return false }
+            desk_park(mut q.nav,mut q.deck,3)
+            if !scope_events(app, win, mut s,mut q.nav) { return false }
+            if q.nav.next != 0 { return true }
+            d.playing = desk_resume(mut q.nav,mut q.deck,3)
+            watch = DeckWatch {}
             d.hover = 0
             d.held = 0
             continue
         }
         if id >= 31 {
-            if desk_route(mut d, mut q, id - 31) { let _ = mixdesk_render(mut d) }
+            if desk_route_live(mut d, mut q, id - 31) && !d.playing { let _ = mixdesk_render(mut d) }
             continue
         }
         if id >= 23 { desk_switch(mut d,id); continue }
@@ -186,28 +263,47 @@ priv fn desk_loop(app: Id, win: Id, mut q: Lab, mut d: MixDesk) -> bool needs { 
         if !mixdesk_render(mut d) { continue }
         if id == 4 { desk_export(mut d) }
         if id == 2 {
-            let pcm = d.print.clone()
-            for x in mut pcm { x *= 0.25 }
             watch = DeckWatch {}
-            d.position = 0
-            d.playing = q.deck.play(pcm.view_of(),false)
-            if !d.playing { d.message = "Output unavailable" }
+            let position = q.nav.monitor.phase.position
+            let switched = d.source == 2 && d.frozen_fx.is_empty() && monitor_handoff(mut q.nav,mut q.deck,2,d.looped,d.print.len()/2)
+            d.position = if switched { position } else { 0u64 }
+            if !switched { desk_stop(mut q.nav) }
+            pending = switched && q.deck.pending()
+            d.playing = pending || mixdesk_submit(mut d,mut q.deck)
+            if !d.playing { q.deck.close(); d.message = "Output unavailable" }
         }
     }
     false
 }
 
-priv fn mixdesk_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
-    q.deck.close()
-    let d = std.mem.replace(mut q.desks.session_mix,Option<MixDesk>.None) ?? MixDesk {}
-    let which = d.source
-    if desk_route(mut d, mut q, which) { let _ = mixdesk_render(mut d) }
-    let run = desk_loop(app,win,mut q,mut d)
+priv fn mixdesk_park(mut q: Lab, move d: MixDesk) {
     d.playing = false
     d.held = 0
     d.hover = 0
     desk_invalidate(mut d)
-    d.lanes[0].audio = []
+    // Project Shape normally means the instrument gesture. Source → Shape
+    // has a different input and patch. Carry exactly what fed the FX fader
+    // through project save, bounce and Project Director until rerouted.
+    if q.source_backed && d.source == 0 && !d.lanes[0].audio.is_empty() {
+        d.frozen_fx = std.mem.replace(mut d.lanes[0].audio, Vec.new<f32>())
+    } else { d.lanes[0].audio = [] }
     q.desks.session_mix = .Some(move d)
+}
+
+priv fn mixdesk_arrive(mut q: Lab) -> MixDesk {
+    let previous = std.mem.replace(mut q.desks.session_mix,Option<MixDesk>.None)
+    if previous is .Some(mix) { return move mix }
+    if q.nav.owner == 2 && q.desks.rack_state is .Some(r) && r.frames > 0 && r.frames <= 5856000 {
+        return MixDesk { source:2,looped:r.looped }
+    }
+    MixDesk {}
+}
+
+priv fn mixdesk_window(app: Id, win: Id, mut q: Lab) -> bool needs { Kit, std.sys.Fs, device.Output } {
+    let d = mixdesk_arrive(mut q)
+    let which = d.source
+    if desk_route(mut d, mut q, which) { let _ = mixdesk_render(mut d) }
+    let run = desk_loop(app,win,mut q,mut d)
+    mixdesk_park(mut q, move d)
     run
 }

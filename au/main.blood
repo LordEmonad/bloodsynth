@@ -10,8 +10,8 @@ priv fn manifest() -> str {
 <key>CFBundleName</key><string>Bloodsynth</string>
 <key>CFBundleExecutable</key><string>Bloodsynth</string>
 <key>CFBundlePackageType</key><string>BNDL</string>
-<key>CFBundleVersion</key><string>13</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>18</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>AudioComponents</key><array><dict>
 <key>name</key><string>Bloodsynth: Bloodsynth</string>
@@ -20,7 +20,7 @@ priv fn manifest() -> str {
 <key>type</key><string>aumu</string>
 <key>subtype</key><string>Bsyn</string>
 <key>manufacturer</key><string>Blda</string>
-<key>version</key><integer>256</integer>
+<key>version</key><integer>768</integer>
 <key>sandboxSafe</key><true/>
 <key>tags</key><array><string>Synthesizer</string></array>
 </dict></array></dict></plist>"#
@@ -129,7 +129,9 @@ priv fn host_test(component: u64, rate: u64, planar: bool, depth: f32) -> f64 ne
     for i in 0..8 {
         let data = [0u64; 13]
         n = 104
-        assert Probe.get(u, 4, 0, i.to_u32(), mut data, mut n) == 0 && data[0] != 0 && data[12] == 0xC0000000
+        assert Probe.get(u, 4, 0, i.to_u32(), mut data, mut n) == 0 && data[0] == 0 && data[12] == 0xC8000010
+        assert data[9] != 0 && CF.type_id(data[9]) == CF.string_type()
+        CF.release(data[9])
     }
     let list = [0u64]
     n = 8
@@ -145,6 +147,26 @@ priv fn host_test(component: u64, rate: u64, planar: bool, depth: f32) -> f64 ne
         CF.release(preset[1])
     }
     CF.release(list[0])
+    // A host may save ClassInfo under a new name, then discard all inputs
+    // before asking for the preset again. Exercise both retrieval routes.
+    let label = CF.key(0,c"Probe <A> & B",0x08000100)
+    let key = CF.key(0,c"name",0x08000100)
+    assert label != 0 && key != 0
+    defer CF.release(label)
+    defer CF.release(key)
+    assert Probe.set(u,36,0,0,[0xffffffffu64,label],16) == 0
+    let custom = [0u64]
+    n = 8
+    assert Probe.get(u,0,0,0,mut custom,mut n) == 0 && custom[0] != 0
+    let retained = CF.find(custom[0],key)
+    assert retained != 0 && CF.equal(retained,label) != 0
+    assert Probe.set(u,36,0,0,[1u64,0u64],16) == 0
+    assert Probe.set(u,0,0,0,custom,8) == 0
+    CF.release(custom[0])
+    n = 16
+    assert Probe.get(u,36,0,0,mut preset,mut n) == 0 && preset[0] == 0xffffffff && preset[1] != 0
+    assert CF.equal(preset[1],label) != 0
+    CF.release(preset[1])
     assert Probe.set(u, 36, 0, 0, [0u64, 0u64], 16) == 0
     assert Probe.param(u, 7, 0, 0, depth, 0) == 0
     let state = [0u64]
@@ -196,7 +218,7 @@ priv fn verify_plugin(editor: bool) needs { Probe, std.Unsafe, CF, Presets, std.
     let name = CF.key(0, c"Bloodsynth: Bloodsynth", 0x08000100)
     assert name != 0
     defer CF.release(name)
-    let component = Probe.register([0x61756d75u32, 0x4273796eu32, 0x426c6461u32, 2u32, 0u32], name, 10, entry)
+    let component = Probe.register([0x61756d75u32, 0x4273796eu32, 0x426c6461u32, 2u32, 0u32], name, 768, entry)
     assert component != 0
     std.sys.Stdio.write_out("AudioToolbox registered aumu Bsyn Blda inside this process.\n")?
     if editor {
@@ -215,10 +237,17 @@ priv fn verify_plugin(editor: bool) needs { Probe, std.Unsafe, CF, Presets, std.
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, Probe, CF, Presets, std.Unsafe, Ui, Listener, Native } {
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "--entry" {
+            let bytes = factory_object()
+            std.sys.Fs.write("target/au-entry.o", bytes)?
+            std.sys.Stdio.write_out("${std.enc.hex_32(std.hash.blake3(bytes.view_of()))}\n")?
+            return 0u8
+        }
+        if args.len() == 1 && args[0] == "--cold" { cold_test()?; return 0u8 }
         if args.len() == 1 && args[0] == "--bundle" { assemble()?; return 0u8 }
         if args.len() == 1 && args[0] == "--check" { verify_plugin(false)?; return 0u8 }
         if args.len() == 1 && args[0] == "--editor" { verify_plugin(true)?; return 0u8 }
-        std.sys.Stdio.eprintln("Usage: target/au-host --bundle | --check | --editor")
+        std.sys.Stdio.eprintln("Usage: target/au-host --entry | --bundle | --cold | --check | --editor")
         2u8
     }
 }

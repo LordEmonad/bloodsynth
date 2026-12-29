@@ -1,0 +1,181 @@
+namespace studio
+
+priv struct TimelineCache {
+    key: str = ""
+    offset: u64 = 0
+    frames: u64 = 0
+    peaks: Vec<f32> = []
+}
+
+priv struct TimelineView {
+    pages: TimelinePages = TimelinePages {}
+    clips: Vec<TimelineCache> = []
+    heat: Vec<f64> = []
+    heat_key: str = ""
+    refresh: bool = true
+    playing: bool = false
+    pending: bool = false
+    restart: bool = false
+    origin: u64 = 0
+    first: u64 = 0
+    end: u64 = 0
+    view_start: u64 = 0
+    view_frames: u64 = 0
+    down: f64 = 0.0
+    at: i64 = 0
+    tab: u64 = 0
+    grid: bool = false
+    depth: u64 = 1
+    from: u64 = 0
+    changed: bool = false
+    ax: f64 = 0.0
+    ay: f64 = 0.0
+    bx: f64 = 0.0
+    by: f64 = 0.0
+}
+
+priv fn timeline_save(mut d: CueDesk) -> str needs { Kit, std.sys.Fs } {
+    let text = std.json.encode(project_cues(d))
+    if text.len() > 8388608 || !timeline_valid(d.sheet, d.timeline) { return "Timeline is too large. Save a studio project." }
+    let .Some(panel) = Kit.save_panel(Kit.save_panel_class()) else { return "Cannot open save panel" }
+    Kit.file_types(panel, Kit.array_one(Kit.array_class(), text_id("json")))
+    Kit.save_name(panel, text_id("Timeline.json"))
+    if Kit.save_modal(panel) != 1 { return "Save cancelled" }
+    let .Some(url) = Kit.save_url(panel) else { return "No file chosen" }
+    let .Some(path) = Kit.path_of(url) else { return "Cannot resolve file" }
+    let file = native_text(path)
+    let parent = std.path.parent(file) ?? return "Cannot resolve folder"
+    let name = std.path.file_name(file) ?? return "Cannot resolve filename"
+    if timeline_linked(d.sheet,d.root,file) { return "Choose a destination other than a linked recording." }
+    for c in d.sheet.cues {
+        if c.body.is_empty() { continue }
+        let dest = std.sys.Fs.resolve(parent) ?? return "Cannot resolve folder"
+        let src = std.sys.Fs.resolve(d.root) ?? return "Missing source folder"
+        if dest != src || name == c.body || name == c.edge { return "Save beside the linked WAVs or use a studio project to embed media." }
+    }
+    if write_wav(url, std.bytes.of_str(text).view_of()) != 1 { return "Could not save Timeline" }
+    d.saved = std.json.encode(d.sheet)
+    d.spatial_saved = std.json.encode(d.layout)
+    d.timeline_saved = std.json.encode(d.timeline)
+    "Saved Timeline, cues and spatial settings. Press O to reopen this JSON."
+}
+
+priv fn timeline_changed(mut t: TimelineView) {
+    t.refresh = true
+    if t.playing { t.pending = true }
+}
+
+priv fn timeline_toggle(mut t: TimelineView, mut d: CueDesk, id: u64) {
+    if id == 6 {
+        d.cycle = !d.cycle
+        d.recovery.revision += 1
+        if t.playing { t.pending = true }
+    } else if t.playing || t.pending {
+        t.playing = false
+        t.pending = false
+        t.restart = false
+    } else {
+        t.pending = true
+        t.restart = true
+    }
+}
+
+// Only visible waveforms are refreshed. A long voice shows the current
+// detailed section in its actual position, never a stretched thumbnail.
+priv fn timeline_refresh(mut t: TimelineView, d: CueDesk) needs { std.sys.Fs } {
+    let frames = d.sheet.frames
+    if t.first >= frames || (t.end != 0 && (t.end > frames || t.first >= t.end)) {
+        t.first = 0
+        t.end = 0
+        t.restart = true
+    }
+    if t.clips.is_empty() { t.pages = TimelinePages {} }
+    let count = d.sheet.cues.len()
+    if count != t.clips.len() { t.clips = Vec.filled<TimelineCache>(count, TimelineCache {}) }
+    let first = d.selected / 5 * 5
+    for i in first..std.num.min(first+5,count) {
+        let c = d.sheet.cues[i]
+        let s = timeline_get(d,i)
+        let contact = (spot_first(c) ?? d.sheet.start) - d.sheet.start
+        let position = std.num.max(0i64,d.head.to_i64()-contact).to_u64()
+        let span = if c.length <= SPOT_DIRECT { c.length } else { TIMELINE_PAGE }
+        let a = std.num.min(c.length-span,position/TIMELINE_PAGE*TIMELINE_PAGE)
+        let key = "${timeline_key_for(d.root,c,s)}\n$a"
+        if key == t.clips[i].key && !t.clips[i].peaks.is_empty() &&
+            (i != d.selected || t.tab != 2 || (t.heat_key == key && !t.heat.is_empty())) { continue }
+        let cache = TimelineCache { key: key.clone(), offset:a, frames:span }
+        if timeline_region(d,c,s,a,span,mut t.pages) is .Some(data) {
+            cache.peaks = Vec.filled<f32>(1024,0.0)
+            let top = 0.00001f32
+            for j in 0..span {
+                let bin = 1024*j/span
+                let v = std.num.max(data[2*j].abs(),data[2*j+1].abs())
+                cache.peaks[bin] = std.num.max(cache.peaks[bin],v)
+                top = std.num.max(top,v)
+            }
+            for x in mut cache.peaks { x /= top }
+            if i == d.selected && t.tab == 2 {
+                t.heat = timeline_heat(data.view_of())
+                t.heat_key = key
+            }
+        } else if i == d.selected { t.heat.clear(); t.heat_key = "" }
+        t.clips[i] = move cache
+    }
+}
+
+priv fn timeline_length(t: TimelineView, d: CueDesk) -> u64 {
+    let end = if t.end == 0 { d.sheet.frames } else { t.end }
+    if end > d.sheet.frames || t.first >= end { 0u64 } else { end-t.first }
+}
+
+priv fn timeline_chunk(overall: u64, offset: u64) -> u64 {
+    if offset >= overall { return 0 }
+    let remaining = overall-offset
+    if remaining > TIMELINE_PAGE && remaining < TIMELINE_PAGE*2 { return remaining/2 }
+    std.num.min(remaining,TIMELINE_PAGE)
+}
+
+priv fn timeline_monitor(mut t: TimelineView, d: CueDesk, offset: u64 = 0)
+    -> Option<Vec<f32>> needs { std.sys.Fs }
+{
+    let n = timeline_length(t,d)
+    let count = timeline_chunk(n,offset)
+    if count == 0 { return .None }
+    let pcm = timeline_segment(d,t.first+offset,count,.None,mut t.pages) ?? return .None
+    // Fixed monitor gain, stereo-linked overload protection. No gain
+    // changes or fade at page boundaries. Taper only the actual loop cut.
+    let fade = if d.cycle { std.num.min(96u64,n/4) } else { 0u64 }
+    for i in 0..count {
+        let edge = std.num.min(offset+i,n-offset-i-1)
+        let v = if edge < fade { edge.to_f32()/fade.to_f32() } else { 1.0f32 }
+        let peak = std.num.max(1.0f32,std.num.max(pcm[2*i].abs(),pcm[2*i+1].abs()))
+        let g = 0.25f32*v/peak
+        pcm[2*i] *= g
+        pcm[2*i+1] *= g
+    }
+    .Some(move pcm)
+}
+
+priv fn timeline_submit(mut t: TimelineView, d: CueDesk, mut deck: device.Transport) -> bool
+    needs { std.sys.Fs, device.Output }
+{
+    t.pending = false
+    if t.refresh || t.clips.is_empty() { timeline_refresh(mut t,d); t.refresh = false }
+    let n = timeline_length(t,d)
+    let position = if deck.active() { deck.progress().position } else { 0u64 }
+    let restart = t.restart || position >= n
+    let offset = if restart || n <= TIMELINE_PAGE { 0u64 } else { position }
+    let pcm = timeline_monitor(mut t,d,offset) ?? return false
+    t.origin = t.first
+    t.restart = false
+    deck.play_window(pcm.view_of(),n,offset,device.WindowMode { cycle:d.cycle, restart })
+}
+
+priv fn timeline_pump(mut t: TimelineView,d: CueDesk,mut deck: device.Transport)
+    -> bool needs { std.sys.Fs, device.Output }
+{
+    if t.pending || !deck.window_needed() { return true }
+    let offset = deck.window_offset()
+    let pcm = timeline_monitor(mut t,d,offset) ?? return false
+    deck.enqueue_window(pcm.view_of(),offset)
+}

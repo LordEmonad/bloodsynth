@@ -1,0 +1,159 @@
+/// The challenge and comparisons have separate keys. A pair has only
+/// gain adjustments and one silent gap.
+namespace tool
+
+priv const CREDITS:str="\n## Recording credits\n\nBloodsynth uses excerpts, filtering, timing, pitch and gain changes, and layering. The Freesound IDs in the parent_set column of Metrics.tsv identify the sources of final mixes. See the accompanying [FSD50K credits](../Credits/Archive.md), [FoleySet credits](../Credits/Record.md), [extended credits](../Credits/Extended.md), [source ledger](../Credits/Evidence.csv) and [extended ledger](../Credits/Evidence10.csv) for attribution and licenses. Keep those documents with the audio.\n"
+
+priv fn number(n:u64)->str {
+    if n<10 {"00$n"} else if n<100 {"0$n"} else {"$n"}
+}
+
+/// Sort on rendered audio. Equal waveforms remain distinct test cases.
+priv fn masked(cards:Vec<str>,rows:Vec<str>,root:str,out:str)->bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    let sorted=cards.clone()
+    sorted.sort()
+    let key="blind\tid\tfamily\trequest\tcriterion\n"
+    std.sys.Fs.create_dir_mode("$out/Blind",448u32)?
+    for i in 0..sorted.len() {
+        let id=sorted[i].split("\t")[1].clone()
+        let label=number(i+1)
+        let n=std.num.parse_u64(id) ?? return false
+        let take=read_wav("$root/$id/Take.wav") ?? return false
+        let data=audio.encode_wav_f32(take) ?? return false
+        if std.enc.hex_32(std.hash.blake3(data.view_of()))!=sorted[i].split("\t")[0] {return false}
+        std.sys.Fs.write("$out/Blind/$label.wav",data)?
+        key.push("$label\t${rows[n-1]}\n")
+    }
+    std.sys.write_text("$out/BlindKey.tsv",key)?
+    true
+}
+
+/// A fixed primary pick from each block. Fall forward cyclically inside
+/// the same block only when a print is missing or unmeasurable.
+priv fn pick(block:u64,skip:u64)->u64 {
+    let initial=[6u64,3,6,1,8,6,2,2,3,3,6,8,3,3,7,7,6,3,3,4]
+    block*10+(initial[block]-1+skip)%10
+}
+
+priv struct Pair {
+    wave:audio.Buffer
+    first_gain:f32
+    second_gain:f32
+    first_lufs:f32
+    second_lufs:f32
+    first_peak:f32
+    second_peak:f32
+}
+
+priv fn level_match(first:audio.Buffer,second:audio.Buffer)->Option<Pair> {
+    let a=audio.measure_lufs(first.samples.view_of(),48000)
+    let b=audio.measure_lufs(second.samples.view_of(),48000)
+    let target=std.num.min(a.integrated_lufs,b.integrated_lufs)
+    if target< -85.0 || !target.is_finite() {return .None}
+    let high=std.num.max(a.true_peak_dbtp+(target-a.integrated_lufs),b.true_peak_dbtp+(target-b.integrated_lufs))
+    let plan=target-std.num.max(0.0f32,high+3.01)
+    let db1=plan-a.integrated_lufs
+    let db2=plan-b.integrated_lufs
+    let ga=audio.db_to_lin(db1)
+    let gb=audio.db_to_lin(db2)
+    let pair=audio.Buffer.silent(48000,0)
+    for y in first.samples {pair.samples.push(ga*y)}
+    for _ in 0..67200 {pair.samples.push(0.0)}
+    for y in second.samples {pair.samples.push(gb*y)}
+    let cut=first.frames()
+    let x=audio.measure_lufs(pair.samples.view_of()[0..cut*2],48000)
+    let y=audio.measure_lufs(pair.samples.view_of()[(cut+33600)*2..],48000)
+    if !x.integrated_lufs.is_finite() || !y.integrated_lufs.is_finite() ||
+        (x.integrated_lufs-y.integrated_lufs).abs()>0.1 || x.true_peak_dbtp> -3.0 || y.true_peak_dbtp> -3.0 {return .None}
+    .Some(Pair {wave:move pair,first_gain:db1,second_gain:db2,first_lufs:x.integrated_lufs,second_lufs:y.integrated_lufs,first_peak:x.true_peak_dbtp,second_peak:y.true_peak_dbtp})
+}
+
+priv fn matched_pair(out:str,id:str,reference:audio.Buffer,current:audio.Buffer,version:bool,mut reveal:str)->bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    let bytes=audio.encode_wav_f32(current) ?? return false
+    let hash=std.hash.blake3(bytes.view_of())
+    let initial=if version {hash[1]<128} else {hash[0]<128}
+    let left=if version {"baseline"} else {"original"}
+    let first=if initial {left.clone()} else {"take"}
+    let second=if initial {"take"} else {left}
+    let candidate=if initial {level_match(reference,current)} else {level_match(current,reference)}
+    let p=candidate ?? return false
+    if !reel("$out/Pairs/$id.wav",p.wave)? {return false}
+    reveal.push("$id\t$first\t$second\t${p.first_gain}\t${p.second_gain}\t${p.first_lufs}\t${p.second_lufs}\t${p.first_peak}\t${p.second_peak}\n")
+    true
+}
+
+priv fn pairs(rows:Vec<str>,root:str,out:str,baseline:str)->u64 needs {std.sys.Fs} fails {std.sys.IoError} {
+    let version=!baseline.is_empty()
+    let comparison=if version {"0.9 final and 0.10 final"} else {"Initial print and final take"}
+    std.sys.Fs.create_dir_mode("$out/Pairs",448u32)?
+    let page="# $comparison\n\nCompare each pair in order. There is 700 ms of silence between prints. Choose first, second or tie and write down the main audible reason before [checking the order](Reveal.tsv). The two prints should be within 0.1 LU of each other with true peaks at or below −3 dBTP. The key reports gain adjustment and measured levels in playback order. The primary ID is printed even when a fallback in the same block was necessary.\n\n| Primary | Played | Request | Listen for |\n| --- | --- | --- | --- |\n"
+    let reveal="id\tfirst\tsecond\tfirst_gain_db\tsecond_gain_db\tfirst_lufs\tsecond_lufs\tfirst_dbtp\tsecond_dbtp\n"
+    let total=0u64
+    for block in 0..20 {
+        let primary=number(pick(block,0)+1)
+        let found=false
+        for skip in 0..10 {
+            let cols=rows[pick(block,skip)].split("\t")
+            let id=cols[0]
+            let t=read_trial("$root/$id") ?? continue
+            let success=if version {
+                let old=read_trial("$baseline/$id") ?? continue
+                matched_pair(out,id,old.take,t.take,true,mut reveal)?
+            } else {matched_pair(out,id,t.original,t.take,false,mut reveal)?}
+            if !success {continue}
+            page.push("| $primary | [$id](Pairs/$id.wav) | ${cols[2]} | ${cols[3]} |\n")
+            found=true
+            total+=1
+            break
+        }
+        if !found {page.push("| $primary | Unavailable | | |\n")}
+    }
+    page.push(CREDITS)
+    std.sys.write_text("$out/Reveal.tsv",reveal)?
+    std.sys.write_text("$out/Pairs.md",page)?
+    total
+}
+
+priv fn comparisons(rows:Vec<str>,root:str,out:str,baseline:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    if baseline.is_empty() {return 2}
+    let both=0u64
+    let gained=0u64
+    let lost=0u64
+    let neither=0u64
+    let same=0u64
+    let level=0u64
+    let shape=0u64
+    let table="id\tfamily\tavailability\tbaseline_family\tcurrent_family\tbaseline_frames\tcurrent_frames\tgain_free_residual\tchange\n"
+    for row in rows {
+        let cols=row.split("\t")
+        let id=cols[0]
+        let old=read_trial("$baseline/$id")
+        let now=read_trial("$root/$id")
+        table.push("$id\t${cols[1]}\t")
+        if old is .Some(a) && now is .Some(b) {
+            both+=1
+            let x=a.take.samples.view_of()
+            let y=b.take.samples.view_of()
+            let equal=x==y
+            let r=if equal {0.0} else {residual(x,y)}
+            let change=if equal {same+=1;"same"} else if r<=0.00001 {level+=1;"gain"} else {shape+=1;"shape"}
+            table.push("both\t${a.review.family}\t${b.review.family}\t${a.take.frames()}\t${b.take.frames()}\t$r\t$change\n")
+        } else if old is .Some(a) {
+            lost+=1
+            table.push("baseline\t${a.review.family}\t\t${a.take.frames()}\t\t\t\n")
+        } else if now is .Some(b) {
+            gained+=1
+            table.push("current\t\t${b.review.family}\t\t${b.take.frames()}\t\t\n")
+        } else {
+            neither+=1
+            table.push("neither\t\t\t\t\t\t\n")
+        }
+    }
+    let count=pairs(rows,root,out,baseline)?
+    let report="# Baseline and new version\n\nOf 200 requests, $both had both results available. $gained had a complete result only in the new version, $lost only in the baseline and $neither in neither. Of those available in both, $same were sample-identical, $level differed only in gain within tolerance and $shape changed in shape or length. Any change can be for better or worse.\n\n[Listen to $count concealed pairs](Pairs.md) and record preferences before consulting the [availability and waveform changes](Compare.tsv).\n"
+    report.push(CREDITS)
+    std.sys.write_text("$out/Compare.tsv",table)?
+    std.sys.write_text("$out/README.md",report)?
+    std.sys.Stdio.write_out(report)?
+    if count==20 && lost==0 && neither==0 {0u8} else {1u8}
+}

@@ -1,0 +1,209 @@
+/// blood run tools/pack12.blood -- prepare [PACK ...]
+/// Data only. Ordinals, sizes and coefficient digests come from the pinned catalog.
+/// Preparation is offline. No search paths, code imports or callback I/O.
+namespace pack12
+
+priv const ORIGINAL:u64=5854
+priv const TOTAL:u64=12587
+priv const PARTS:u64=525
+priv const FIRST_PARTS:u64=244
+priv const FORMAT:str="Bloodsynth recordings 1\n"
+priv const CREDITS: [str;3]=["Record.md","Archive.md","Extended.md"]
+
+priv struct Clip {
+    key:str
+    size:u64
+    digest:str
+}
+
+priv fn read_text(path:str,limit:u64)->Option<str> needs {std.sys.Fs} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? return .None
+    .Some(bytes.to_str() ?? return .None)
+}
+
+priv fn catalog()->Option<Vec<Clip>> needs {std.sys.Fs} {
+    let bank=Vec.new<Clip>()
+    for second in [false,true] {
+        let which=if second {"Evidence10.csv"} else {"Evidence.csv"}
+        let pin=if second {"430b32c88d9fdf98186b1513ef67f1a2d0b8e45c142cb891d947b8a298913c76"} else {"6f739689f290b2b095a981a604a613ee5399784ca1685961ef9b7ce24ffe4114"}
+        let raw=std.sys.Fs.read_regular_bounded_nofollow("docs/licenses/field/$which",4000000) ?? return .None
+        if std.enc.hex_32(std.crypto.sha256(raw.view_of()))!=pin {return .None}
+        let text=raw.to_str() ?? return .None
+        for line in text.lines() {
+            if line.starts_with("key,") || line.is_empty() {continue}
+            let cols=line.split(",")
+            if cols.len()<6 {return .None}
+            let n=std.num.parse_u64(cols[5]) ?? return .None
+            if n==0 || n>500000 || cols[4].len()!=64 || !cols[0].starts_with("field.") {return .None}
+            bank.push(Clip {key:cols[0].clone(),size:n,digest:cols[4].clone()})
+        }
+        if bank.len()!=(if second {TOTAL} else {ORIGINAL}) {return .None}
+    }
+    .Some(move bank)
+}
+
+priv fn accept(data:str,item:Clip)->bool {
+    if data.len()!=item.size {return false}
+    for b in data.chars() {
+        // The codec alphabet excludes quotes, escapes, interpolation and newlines.
+        if b<37 || b==92 || b>126 {return false}
+    }
+    let bytes=std.bytes.of_str(data)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))==item.digest
+}
+
+priv fn listing(bank:Vec<Clip>,sources:Vec<u64>,owner:u64)->str {
+    let s=FORMAT.clone()
+    for i in 0..bank.len() {
+        if sources[i]==owner {s.push("$i\t${bank[i].key}\t${bank[i].size}\t${bank[i].digest}\n")}
+    }
+    s
+}
+
+priv fn select_list(bank:Vec<Clip>,text:str,mut sources:Vec<u64>,owner:u64)->bool {
+    if !text.starts_with(FORMAT) || text.len()<=FORMAT.len() {return false}
+    let next=0u64
+    for row in text[FORMAT.len()..text.len()].lines() {
+        if row.is_empty() {continue}
+        let cols=row.split("\t")
+        if cols.len()!=4 {return false}
+        let n=std.num.parse_u64(cols[0]) ?? return false
+        if n<next || n>=bank.len() || sources[n]!=0 {return false}
+        sources[n]=owner
+        next=n+1
+    }
+    next>0 && text==listing(bank,sources,owner)
+}
+
+priv fn block(part:u64)->(u64,u64,u64,str) {
+    if part<FIRST_PARTS {
+        (part*24,std.num.min(ORIGINAL,part*24+24),0u64,"field8_set_$part")
+    } else {
+        let n=part-FIRST_PARTS
+        (ORIGINAL+n*24,std.num.min(TOTAL,ORIGINAL+n*24+24),ORIGINAL,"field10_set_$n")
+    }
+}
+
+priv fn archive(bank:Vec<Clip>,source:str,folder:str,list:str,omit:bool)->bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    if std.sys.Fs.exists(folder)? {return false}
+    let selected=Set.new<str>()
+    if !list.is_empty() {
+        let keys=read_text(list,1500000) ?? return false
+        for k in keys.lines() {if !k.is_empty() && !selected.insert(k.clone()) {return false}}
+        if selected.is_empty() {return false}
+    }
+    let subset=Vec.filled<u64>(TOTAL,0)
+    let named=0u64
+    let used=0u64
+    for i in 0..TOTAL {
+        let yes=selected.contains(bank[i].key)
+        if yes {named+=1}
+        if list.is_empty() || yes!=omit {subset[i]=1;used+=1}
+    }
+    if named!=selected.len() || used==0 {return false}
+    let (pid,nonce)=std.sys.Fs.temp_seed("collection")
+    let tmp="$folder.partial-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(tmp,448u32)?
+    for part in 0..PARTS {
+        let (start,stop,base,name)=block(part)
+        let rows=read_text("$source/$name.blood",13000000) ?? return false
+        let pieces=rows.lines()
+        let body=std.bytes.Bytes.new()
+        for n in start..stop {
+            if subset[n]==0 {continue}
+            let prefix="        ${n-base} => \""
+            let code=for line in pieces {
+                if line.starts_with(prefix) && line.ends_with("\"") && line.len()>prefix.len()+1 {break line[prefix.len()..line.len()-1].clone()}
+            } else {return false}
+            if !accept(code,bank[n]) {return false}
+            body.push_str(code)
+        }
+        if body.len()>0 {std.sys.Fs.write("$tmp/$part.bsd",std.bytes.Bytes.into_vec(move body))?}
+    }
+    for doc in CREDITS {
+        if std.sys.Fs.copy_file_with("docs/licenses/field/$doc","$tmp/$doc",std.sys.CopyOptions {})?==0 {return false}
+    }
+    std.sys.write_text("$tmp/Contents.tsv",listing(bank,subset,1))?
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp),std.path.OsPath.from_str(folder))?
+    true
+}
+
+priv fn process(bank:Vec<Clip>,dirs:Vec<str>,write:bool)->bool needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let dest="sound/records12"
+    if dirs.len()>8 || write && std.sys.Fs.exists(dest)? {
+        std.sys.Stdio.eprintln("Use a fresh source tree with no sound/records12 folder and up to eight non-overlapping packs.")
+        return false
+    }
+    let sources=Vec.filled<u64>(TOTAL,0)
+    for i in 0..dirs.len() {
+        let text=read_text("${dirs[i]}/Contents.tsv",3000000) ?? return false
+        if !select_list(bank,text,mut sources,i+1) {return false}
+        for doc in CREDITS {
+            let expected=read_text("docs/licenses/field/$doc",4000000) ?? return false
+            let supplied=read_text("${dirs[i]}/$doc",4000000) ?? return false
+            if expected!=supplied {return false}
+        }
+    }
+    let (pid,nonce)=std.sys.Fs.temp_seed("recordings")
+    let tmp="target/Library.noindex/stage-$pid-$nonce"
+    if write {
+        std.sys.Fs.make_dir_all("target/Library.noindex")?
+        std.sys.Fs.create_dir_mode(tmp,448u32)?
+    }
+    let count=0u64
+    let size=0u64
+    let mask=std.bytes.Bytes.new()
+    for part in 0..PARTS {
+        let (start,stop,base,name)=block(part)
+        let lines=Vec.filled<str>(stop-start,"")
+        for i in 0..dirs.len() {
+            let needed=0u64
+            for n in start..stop {if sources[n]==i+1 {needed+=bank[n].size}}
+            if needed==0 {continue}
+            let raw=std.sys.Fs.read_regular_bounded_nofollow("${dirs[i]}/$part.bsd",needed) ?? return false
+            if raw.len()!=needed {return false}
+            let p=0u64
+            for n in start..stop {
+                if sources[n]!=i+1 {continue}
+                let end=p+bank[n].size
+                let code=std.text.from_utf8_slice(raw.view_of()[p..end]) ?? return false
+                if !accept(code,bank[n]) {std.sys.Stdio.eprintln("Damaged recording ${bank[n].key}");return false}
+                if write {lines[n-start]="        ${n-base} => \"$code\"\n"}
+                size+=bank[n].size
+                count+=1
+                p=end
+            }
+        }
+        for n in start..stop {mask.push_byte(if sources[n]!=0 {49u8} else {48u8})}
+        if write {
+            let body=std.text.join(lines,"")
+            let fntext=if body.is_empty() {"priv fn $name(_i:u64)->str { \"\" }\n"} else {"priv fn $name(i:u64)->str {\n    match i {\n$body        _ => \"\"\n    }\n}\n"}
+            std.sys.write_text("$tmp/$name.blood","/// Generated by tools/pack12.blood. See docs/licenses/field.\nnamespace sound\n\n$fntext")?
+        }
+    }
+    let flags=mask.to_str() ?? return false
+    let id=std.enc.hex_32(std.hash.blake3(mask.view_of()))
+    if write {
+        std.sys.write_text("$tmp/availability.blood","/// Generated immutable edition.\nnamespace sound\n\npub fn field12_size()->u64 {$count}\npub fn field12_id()->str {\"$id\"}\npriv fn included12(id:u64)->bool {id>0 && id<=12587 && \"$flags\".byte(id-1)==49}\n")?
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp),std.path.OsPath.from_str(dest))?
+    }
+    std.sys.Stdio.write_out("Verified $count recordings · $size coefficient bytes · edition $id\n")?
+    true
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        let bank=catalog() ?? {std.sys.Stdio.eprintln("Catalog identity mismatch. Run from the Bloodsynth root.");return 1}
+        let ok=if args.len()>=1 && (args[0]=="prepare" || args[0]=="verify" && args.len()>1) {
+            process(bank,args.slice(1,args.len()),args[0]=="prepare")?
+        } else if args.len()>=3 && args.len()<=5 && args[0]=="archive" && (args.len()!=5 || args[4]=="omit") {
+            archive(bank,args[1],args[2],if args.len()>=4 {args[3]} else {""},args.len()==5)?
+        } else {
+            std.sys.Stdio.eprintln("Use prepare [PACK ...], verify PACK ... or archive SOURCE NEW_PACK [KEYS [omit]]")
+            return 2
+        }
+        if !ok {std.sys.Stdio.eprintln("Refused the pack or destination. Check the source, credits, unique contents and hashes. No edition published.");return 1}
+        0
+    }
+}

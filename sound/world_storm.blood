@@ -1,0 +1,99 @@
+/// Supplement the low bell with a clapper transient, a minor-third tierce,
+/// split nominal and upper partials. Independent losses make the perceived
+/// strike pitch move into the lower body as the upper pairs die away.
+namespace sound
+
+priv fn world_bronze(mut data: Vec<f32>, c: Cue) {
+    let rng = std.rand.seeded(std.rand.splitmix_word(c.seed,9027))
+    let fundamental = 214.0*std.f64.pow(2.0,2.2*c.pitch-1.1)*rng.range_f64(0.977,1.023)
+    let partials = [1.0f64,1.004,1.196,1.202,1.505,1.99,2.003,2.66,2.673,3.015,4.04,5.43,6.87,8.21]
+    let weights = [0.078f64,0.064,0.079,0.045,0.051,0.16,0.125,0.078,0.044,0.07,0.064,0.038,0.028,0.021]
+    let scale = 1.0-0.42*c.evolution
+    for i in 0..c.length*2 { data[i] *= scale.to_f32() }
+    for j in 0..partials.len() {
+        let angle = TAU*fundamental*partials[j]/48000.0
+        let seconds = (8.5+4.2*c.color)/(0.93+0.105*partials[j]*partials[j])
+        let r = std.f64.exp(-6.907755279/(48000.0*seconds))
+        let a = 2.0*r*std.f64.cos(angle)
+        let b = r*r
+        let x = weights[j]*c.evolution*std.f64.sin(angle)
+        let y = 0.0
+        let pan = rng.range_f64(-0.42,0.42)
+        let n = std.num.min(c.length,(48000.0*seconds).to_u64())
+        for i in 0..n {
+            data[2*i] += (x*(1.0-pan)).to_f32()
+            data[2*i+1] += (x*(1.0+pan)).to_f32()
+            let prior = x
+            x = a*x-b*y
+            y = prior
+        }
+    }
+}
+
+// Vary channel length and return time. Thin the low-frequency mass between
+// strokes, and send each high-frequency tear to a different stereo position.
+priv fn world_strokes(mut data: Vec<f32>, c: Cue) {
+    let rng = std.rand.seeded(std.rand.splitmix_word(c.seed,3711))
+    let amount = c.evolution
+    let t = 0u64
+    let duration = 0u64
+    let strength = 0.0f64
+    let pan = 0.0f64
+    let smooth = 0.0
+    let low = [0.0f64;2]
+    let front = 1.0
+    for i in 0..c.length {
+        if i == t {
+            strength = if i == 0 { 1.0 } else { rng.range_f64(0.14,0.64)*front }
+            duration = rng.range_f64(124.0,1180.0).to_u64()
+            t += rng.range_f64(1500.0,9700.0).to_u64()
+            pan = rng.range_f64(-0.78,0.78)
+        }
+        let n = rng.range_f64(-1.0,1.0)
+        smooth += (0.11+0.26*front)*(n-smooth)
+        let crack = (n-smooth)*strength*amount*(0.12+0.31*c.color)
+        for k in 0..2 {
+            let f = data[2*i+k].to_f64()
+            low[k] += 0.028*(f-low[k])
+            let v = (1.0-amount*(0.72-0.41*front))*f-amount*0.19*low[k]
+            data[2*i+k] = (v+crack*(if k == 0 { 1.0-pan } else { 1.0+pan })).to_f32()
+        }
+        if duration > 0 { strength *= 0.992; duration -= 1 } else { strength *= 0.975 }
+        front *= 0.999893
+    }
+}
+
+// A few nearby larger beads land in clusters above the fine diffuse rain.
+// Their radii set the bubble pitch. A delayed secondary splash decays into
+// the sheet, with angular scatter and a separate time scale from the bed.
+priv fn world_drops(mut data: Vec<f32>, c: Cue) {
+    let rng = std.rand.seeded(std.rand.splitmix_word(c.seed,41688))
+    let scale = (1.0-0.38*c.evolution).to_f32()
+    for i in 0..2*c.length { data[i] *= scale }
+    let at = 0u64
+    while at < c.length {
+        let size = rng.range_f64(0.8,4.6)
+        let step = TAU*3250.0*(0.69+0.64*c.pitch)/(48000.0*size)
+        let amplitude = c.evolution*(0.09+0.085*size)*rng.range_f64(0.48,1.0)
+        let side = rng.range_f64(-0.89,0.89)
+        let a = amplitude*std.f64.sqrt(1.0-side)
+        let b = amplitude*std.f64.sqrt(1.0+side)
+        let life = 520.0+278.0*size
+        let loss = std.f64.exp(-7.0/life)
+        let energy = 1.0f64
+        let jet = 0.0f64
+        let spray = 0.0f64
+        let bounce = (life*rng.range_f64(0.18,0.33)).to_u64()
+        for j in 0..std.num.min(c.length-at,life.to_u64()) {
+            if j == bounce { energy += 0.23 }
+            spray += (0.21+0.50*c.color)*(rng.range_f64(-1.0,1.0)-spray)
+            let p = world_curve(j.to_f64()/14.0)*energy*(0.91*spray+(0.13+0.15*c.wetness)*std.f64.sin(jet))
+            data[(at+j)*2] += (p*a).to_f32()
+            data[(at+j)*2+1] += (p*b).to_f32()
+            energy *= loss
+            jet += step*(1.33-0.31*energy)
+        }
+        let scatter = -std.f64.ln(rng.range_f64(0.001,1.0))
+        at += 120 + (48000.0*scatter/(5.0+16.0*c.force)).to_u64()
+    }
+}

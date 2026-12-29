@@ -1,0 +1,151 @@
+/// Blind assignment for already rendered stereo material. Nothing from
+/// the source name, metadata or filesystem timestamp goes into Listen.
+namespace studio
+
+priv const PANEL_FAMILIES: [str;5] = ["impact","steps","machine","weather","creature"]
+priv const PANEL_REASONS: [str;13] = ["weight","brightness","width","punch","tail","realism",
+    "clarity","timing","space","texture","character","similar","other"]
+priv const PANEL_LIMIT: u64 = 32
+
+priv fn panel_index(family: str) -> Option<u64> {
+    for i in 0..5 { if PANEL_FAMILIES[i] == family { return .Some(i) } }
+    .None
+}
+
+priv fn panel_reason(tag: str) -> bool {
+    for reason in PANEL_REASONS { if reason == tag { return true } }
+    false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PanelPrint {
+    source: str
+    played: str
+    gain_db: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PanelPair {
+    family: str
+    candidate_a: bool
+    a: PanelPrint
+    b: PanelPrint
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PanelKey {
+    format: str
+    run: str
+    practice: bool
+    pairs: Vec<PanelPair> = []
+}
+
+priv struct PanelSource {
+    pcm: Vec<f32>
+    hash: str
+    meter: EarReport
+}
+
+priv fn panel_hash(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+priv fn panel_digest(text: str) -> str {
+    panel_hash(std.bytes.of_str(text).view_of())
+}
+
+priv fn panel_fingerprint(p: PanelPair) -> str {
+    let first = p.a.source
+    let second = p.b.source
+    panel_digest(if first < second { "$first$second" } else { "$second$first" })
+}
+
+priv fn panel_path(path: str) -> bool {
+    !path.is_empty() && !path.ends_with("/") && !path.contains("\0") && path.len() < 3800
+}
+
+priv fn panel_load(path: str) -> Option<PanelSource> needs { std.sys.Fs } {
+    if !panel_path(path) { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,session.PCM_MAX_BYTES) ?? return .None
+    let src = session.Source.take(std.bytes.Bytes.into_vec(move bytes)) ?? return .None
+    let pcm = lab_input(src) ?? return .None
+    let meter = ear_measure(pcm.view_of()) ?? return .None
+    if meter.lufs <= -70.0 || !meter.lufs.is_finite() || !meter.true_peak.is_finite() { return .None }
+    // Identify the converted samples so two copies with different source
+    // headers cannot represent different pairs in this run.
+    let canonical = resonance.stereo_wave(pcm.view_of(),48000) ?? return .None
+    .Some(PanelSource { pcm:move pcm,hash:panel_hash(canonical.view_of()),meter:move meter })
+}
+
+priv fn panel_render(path: str,src: PanelSource,target: f64) -> Option<PanelPrint> needs { std.sys.Fs } {
+    let gain = target-src.meter.lufs
+    let scaled = src.pcm.clone()
+    for _ in 0..5 {
+        let ratio = audio.db_to_lin(gain.to_f32())
+        for i in 0..scaled.len() { scaled[i] = src.pcm[i]*ratio }
+        let check = ear_measure(scaled.view_of()) ?? return .None
+        if check.lufs <= -70.0 || check.clipped != 0 || check.true_peak > -2.0 { return .None }
+        if (target-check.lufs).abs() <= 0.049 {
+            let wave = resonance.stereo_wave(scaled.view_of(),48000) ?? return .None
+            if !shot_save_file(path,wave.view_of()) { return .None }
+            return .Some(PanelPrint { source:src.hash.clone(),played:panel_hash(wave.view_of()),gain_db:gain })
+        }
+        gain += target-check.lufs
+    }
+    .None
+}
+
+priv fn panel_pair(root: str,index: u64,family: str,baseline: str,candidate: str,swap: bool) -> Option<PanelPair>
+    needs { std.sys.Fs }
+{
+    let _ = panel_index(family) ?? return .None
+    let a = panel_load(if swap { candidate } else { baseline }) ?? return .None
+    let b = panel_load(if swap { baseline } else { candidate }) ?? return .None
+    if a.hash == b.hash { return .None }
+    let crest = std.num.max(a.meter.true_peak-a.meter.lufs,b.meter.true_peak-b.meter.lufs)
+    let target = std.num.min(-23.0,-3.0-crest)
+    let left = panel_render("$root/Listen/$index-A.wav",a,target) ?? return .None
+    let right = panel_render("$root/Listen/$index-B.wav",b,target) ?? return .None
+    if left.played == right.played { return .None }
+    .Some(PanelPair { family:family.clone(),candidate_a:swap,a:move left,b:move right })
+}
+
+// Hold only one stereo pair at a time. Reserve an empty destination
+// before the final directory rename. Never merge with an existing run.
+priv fn panel_pack(root: str,files: [str],practice: bool) -> bool needs { std.sys.Fs,Kit } {
+    if !panel_path(root) || files.len == 0 || files.len%3 != 0 || files.len/3 > PANEL_LIMIT ||
+        (std.sys.Fs.exists(root) ?? return false) { return false }
+    let parent = std.path.parent(root) ?? "."
+    let (pid,tag) = std.sys.Fs.temp_seed(root)
+    let dir = std.path.join(parent,".bloodsynth-lab-$pid-$tag.noindex")
+    if (try std.sys.Fs.create_dir_mode(dir,448u32)).is_err() { return false }
+    let staged = true
+    defer { if staged { let _ = try std.sys.Fs.remove_tree(dir) } }
+    for name in ["Listen","Private.noindex","Ballots"] {
+        if (try std.sys.Fs.create_dir_mode("$dir/$name",448u32)).is_err() { return false }
+    }
+    let id = panel_digest("${Kit.draw_seed()}-${Kit.draw_seed()}-${Kit.draw_seed()}-${Kit.draw_seed()}")
+    let key = PanelKey { format:"Bloodsynth/Lab/1",run:move id,practice }
+    let seen = Set.new<str>()
+    let brief = "Listen at a comfortable level. Play both A and B for each numbered pair. Choose A, B or tie and a reason.\n"
+    for i in 0..files.len/3 {
+        let j = 3*i
+        let swap = Kit.draw_seed() & 1u32 == 1
+        let pair = panel_pair(dir,i+1,files[j],files[j+1],files[j+2],swap) ?? return false
+        if !seen.insert(panel_fingerprint(pair)) { return false }
+        brief.push("\n${i+1}. ${pair.family}    Pick ______    Reason ______")
+        key.pairs.push(move pair)
+    }
+    brief.push("\n\nChoose a reason from weight, brightness, width, punch, tail, realism, clarity, timing, space, texture, character, similar or other.\n")
+    if !dir_write(dir,"Listen/Ballot.txt",brief) || !dir_write(dir,"Private.noindex/Key.json",std.json.encode(key)) { return false }
+    if (try std.sys.Fs.create_dir_mode(root,448u32)).is_err() { return false }
+    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(dir),std.path.OsPath.from_str(root))).is_err() {
+        std.sys.Fs.remove(root) ?? return false
+        return false
+    }
+    staged = false
+    true
+}

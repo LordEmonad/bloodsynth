@@ -1,0 +1,186 @@
+/// The 5 ms analysis on each channel is independent of stereo cancellation.
+/// 100 ms balance and level changes track articulation. A separate slow
+/// envelope distinguishes sustained bright energy from isolated clicks.
+namespace studio
+
+@derive(Copy)
+priv struct CriticalBand {
+    power: f64 = 0.0
+    bass: f64 = 0.0
+    presence: f64 = 0.0
+    foot: f64 = 0.0
+    left: f64 = 0.0
+}
+
+priv fn critic_sample(mut b:EarBand,x:f64) -> f64 {
+    let y = b.b0*x + b.z1
+    b.z1 = b.b1*x - b.a1*y + b.z2
+    b.z2 = b.b0*x - b.a2*y
+    y
+}
+
+priv fn critic_bands(pcm:[f32],steps:bool) -> Vec<CriticalBand> {
+    let n = pcm.len/2
+    let out = Vec.with_capacity<CriticalBand>((n+239)/240)
+    let low = [ear_band(250.0,false),ear_band(250.0,false)]
+    let clean = [ear_band(85.0,true),ear_band(85.0,true)]
+    let strike = [ear_band(1350.0,false),ear_band(1350.0,false)]
+    let edge = [ear_band(2150.0,true),ear_band(2150.0,true)]
+    let roll = [ear_band(6150.0,false),ear_band(6150.0,false)]
+    let start = 0u64
+    while start < n {
+        let stop = std.num.min(start+240,n)
+        let h = CriticalBand {}
+        for i in start..stop {
+            for j in 0..2 {
+                let x = pcm[2*i+j].to_f64()
+                let hi = critic_sample(mut edge[j],x)
+                h.presence += ear_energy(mut roll[j],hi)
+                h.bass += ear_energy(mut low[j],x)
+                if steps {
+                    let mid = critic_sample(mut clean[j],x)
+                    h.foot += ear_energy(mut strike[j],mid)
+                }
+                h.power += x*x
+                if j == 0 { h.left += x*x }
+            }
+        }
+        out.push(h)
+        start = stop
+    }
+    move out
+}
+
+priv fn critic_range(v:Vec<CriticalBand>,a:u64,b:u64) -> CriticalBand {
+    let f = CriticalBand {}
+    let end = std.num.min(b,v.len())
+    if a >= end { return f }
+    for i in a..end {
+        f.power += v[i].power
+        f.bass += v[i].bass
+        f.foot += v[i].foot
+        f.presence += v[i].presence
+        f.left += v[i].left
+    }
+    let n = (end-a).to_f64()
+    CriticalBand { power:f.power/n,bass:f.bass/n,presence:f.presence/n,left:f.left/n,foot:f.foot/n }
+}
+
+priv fn critic_difference(hi:f64,lo:f64,floor:f64) -> f64 {
+    std.num.clamp(10.0*std.f64.log10((hi+floor)/(lo+floor)),-36.0,36.0)
+}
+
+priv fn critic_attention(v:Vec<CriticalBand>,peak:f64,mut r:CriticalReview) {
+    let floor = peak*0.000001
+    let at = r.focus_frame/240
+    // Compare the clearest 20 ms of the first 100 ms with the level
+    // just before contact. The 5 ms containing the marker cannot leak
+    // into the lead measurement. Emphasize attacks audible on small drivers.
+    let lead = critic_range(v,at.saturating_sub(44),at)
+    let body = critic_range(v,at,at+20)
+    let late = critic_range(v,at+26,at+86)
+    let high = 0.0f64
+    let best = at
+    for j in at..std.num.min(at+20,v.len()) {
+        let w = critic_range(v,j,j+4)
+        let level = w.power + 1.6*w.presence
+        if level > high { high = level; best = j }
+    }
+    let prior = lead.power+1.6*lead.presence
+    let following = late.power+1.6*late.presence
+    if at > 0 { r.contrast_db = critic_difference(high,prior,floor) }
+    if v.len() > at+26 { r.relief_db = critic_difference(high,following,floor) }
+    // No fake bonus for a silent target, a deleted foreground or a
+    // short excerpt missing the preparation or release.
+    let hit = ear_unit(std.f64.sqrt(high/peak)*1.6)
+    let arrival = ear_unit(1.0-(best-at).to_f64()/20.0)
+    let lift = if at >= 4 { ear_unit((r.contrast_db+1.0)/14.0) } else { 0.5 }
+    r.precision = hit*arrival*(0.3+0.7*lift)
+    let bass = ear_unit(body.bass/(body.power+floor))
+    let sustain = ear_unit(std.f64.sqrt(late.power/(body.power+floor)))
+    let envelope = ear_unit(std.f64.sqrt(body.power/(high+floor)))
+    r.size = ear_unit(0.5*std.f64.sqrt(bass)+0.32*sustain+0.18*envelope)
+}
+
+// Compare adjacent waveform details around measured rises. A clocked
+// gait with different contacts need not consist of copies. Restrict the
+// work and skip events with too little shared audio to correlate.
+priv fn critic_copies(pcm:[f32],p:ListeningPrint) -> f64 {
+    let n = std.num.min(16u64,p.attacks.len())
+    if n < 3 { return 0.0 }
+    let same = 0.0
+    let count = 0u64
+    for i in 1..n {
+        let a = p.attacks[i-1]
+        let b = p.attacks[i]
+        if b < a+2160 || p.frames-b < 960 { continue }
+        let aa = 0.0f64
+        let ab = 0.0f64
+        let bb = 0.0f64
+        for j in 0..1920 {
+            let x = pcm[2*a+j].to_f64()
+            let y = pcm[2*b+j].to_f64()
+            aa += x*x
+            ab += x*y
+            bb += y*y
+        }
+        if aa <= 0.0 || bb <= 0.0 { continue }
+        count += 1
+        same += ear_unit((ab/std.f64.sqrt(aa*bb)-0.82)/0.18)
+    }
+    if count < 2 { return 0.0 }
+    same/count.to_f64()
+}
+
+priv fn critic_trace(pcm:[f32],p:ListeningPrint,sheet:Option<FoleySheet>,mut r:CriticalReview) {
+    let v = critic_bands(pcm,r.family == "steps")
+    let peak = 0.0f64
+    for b in v { peak = std.num.max(peak,b.power) }
+    if peak <= 0.0 { return }
+    critic_attention(v,peak,mut r)
+    if r.family == "steps" { critic_pulses(v,peak,mut r) }
+    if r.family == "creature" { r.voice_pulse = critic_voicing(pcm,peak) }
+    if r.family == "weather" { r.swell_db = critic_flow(v,p,peak) }
+    if r.anchored && (r.family == "impact" || r.family == "machine") && sheet is .Some(s) {
+        critic_details(v,peak,s,mut r)
+    }
+    let copies = critic_copies(pcm,p)
+    r.repetition = ear_unit(0.52*p.repetition+0.48*copies)
+    let taxed = 0.0
+    let held = 0.0f64
+    let longest = 0.0f64
+    let active = 0u64
+    let floor = peak*0.003162278
+    for b in v {
+        let bright = if b.power > floor {
+            active += 1
+            ear_unit((b.presence/b.power-0.12)/0.42)
+        } else { 0.0 }
+        taxed += bright
+        // 300 ms build, ~140 ms recovery. A short burst should never
+        // rate as continuous exposure simply because it is all edge.
+        held += (bright-held)*(if bright > held { 0.01653 } else { 0.03508 })
+        longest = std.num.max(longest,held)
+    }
+    r.fatigue = ear_unit(0.72*longest+0.28*taxed/std.num.max(200u64,active).to_f64())
+    r.density = active.to_f64()/v.len().to_f64()
+    let prev = CriticalBand {}
+    let weight = 0.0f64
+    let change = 0.0f64
+    let j = 0u64
+    while j+20 <= v.len() {
+        let w = critic_range(v,j,j+20)
+        if w.power > floor && prev.power > floor {
+            let bass = (w.bass/w.power-prev.bass/prev.power).abs()
+            let edge = (w.presence/w.power-prev.presence/prev.power).abs()
+            let pan = (w.left/w.power-prev.left/prev.power).abs()
+            let delta = critic_difference(w.power,prev.power,peak*0.000001).abs()
+            let pair = std.f64.sqrt(std.num.min(prev.power,w.power)/peak)
+            change += pair*ear_unit(1.5*bass+2.0*edge+1.4*pan+delta/15.0)
+            weight += pair
+        }
+        prev = w
+        j += 20
+    }
+    if weight > 0.0 { r.motion = ear_unit(change/weight) }
+}

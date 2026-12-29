@@ -1,0 +1,158 @@
+namespace studio
+
+test "Project Director layer scope rejects implicit edits to another voice, timing changes and cross-tool side effects" {
+    provide { std.sys.Host,Kit } {
+        let raw = pilot_test_snapshot()
+        let .Some(doc) = project_decode(raw.view_of(),"") else { assert false; return }
+        let sheet = pilot_sheet(doc)
+        let r = PilotRequest { focus:"cues", only:.Some(2), brief:"A little brighter" }
+        assert pilot_scope_issue(doc,r,2).is_empty() && !pilot_scope_issue(doc,r,1).is_empty()
+        assert !pilot_scope_issue(doc,r,512).is_empty()
+        let valid = PilotStep { op:"cue.set",name:"color",index:2,value:0.22 }
+        assert pilot_in_scope(sheet,valid,2)
+        assert !pilot_in_scope(sheet,valid,1)
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-layer-refuse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for bad in [
+            PilotStep { op:"cue.set",name:"gain",value:-7.0 },
+            PilotStep { op:"cue.set",name:"gain",text:sheet.cues[0].id.clone(),value:-7.0 },
+            PilotStep { op:"cue.set",name:"at",index:2,value:1.0 },
+            PilotStep { op:"cue.set",name:"seed",index:2,value:31.0 },
+            PilotStep { op:"cue.remove",index:2 },
+            PilotStep { op:"cue.sync",index:2,name:"all" },
+            PilotStep { op:"timeline.solo",index:2,value:1.0 },
+            PilotStep { op:"timeline.seek",value:24.0 },
+            PilotStep { op:"timeline.clear",index:2 },
+            PilotStep { op:"timeline.fx",name:"echo",index:1 },
+            PilotStep { op:"timeline.spectrum",index:1 },
+            PilotStep { op:"director.refine" },
+            PilotStep { op:"finish.set",name:"low",value:0.1 },
+            PilotStep { op:"library.source" }
+        ] {
+            let p = PilotOption { listen:"cues",steps:[valid.clone(),bad.clone()] }
+            let report = PilotReport {}
+            assert pilot_try(raw.view_of(),dir,r,p,mut report).contains("Only layer")
+            assert !std.sys.Fs.exists("$dir/1")? && report.choices.is_empty()
+        }
+        let parsed = PilotRequest { brief:"" }
+        let bounce = false
+        assert pilot_options(["director","project","run","x","y","--only-layer","0","--brief","softer"],mut parsed,mut bounce)
+        assert parsed.only == .Some(0u64) && parsed.focus == "cues"
+        let invalid = PilotRequest { brief:"" }
+        assert !pilot_options(["director","project","run","x","y","--only-layer","512","--brief","softer"],mut invalid,mut bounce)
+    }
+}
+
+test "Project Director limits context to public controls and reports isolated measurements and the actual gain curve" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s:initial(),work:Workspace {} }
+        for step in [
+            PilotStep { op:"cue.new",name:"private-name",input:"Driving rain",value:48000.0,values:[0.0,48000.0] },
+            PilotStep { op:"timeline.automation",name:"gain",values:[0.2,0.8,0.3] },
+            PilotStep { op:"cue.add",name:"hidden-bolt",input:"Lightning",values:[24000.0,22000.0] }
+        ] { assert pilot_scene(mut doc,step) }
+        let r = PilotRequest { focus:"cues",only:.Some(0),brief:"Soften the rain" }
+        let .Some(isolated) = pilot_isolate(doc,r,0) else { assert false; return }
+        let text = pilot_prompt(doc,r,EarReport {},10101,.Some(isolated.clone()))
+        assert text.contains("Only layer index 0") && text.contains("Isolated layer measurements")
+        assert text.contains("[0.2,0.8,0.3]") && text.contains("\"locked\":true")
+        assert !text.contains("private-name") && !text.contains("hidden-bolt")
+        assert isolated.meter.frames == 48000 && isolated.meter.peak > -120.0
+        let .Some(plan) = pilot_plan(pilot_local_layer(doc,r,0),0) else { assert false; return }
+        assert !plan.steps.is_empty()
+        assert pilot_rain_index(doc) == .Some(0u64)
+        assert pilot_scene(mut doc,PilotStep { op:"cue.copy",name:"second-rain" })
+        assert pilot_rain_index(doc).is_none()
+    }
+}
+
+test "Project Director twice revises a late rain bed with an explicitly locked strike, replays, accepts, undoes and reopens" {
+    provide { std.sys.Host,Kit } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-layer-work")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let doc = LoadedStudio { s:initial(),work:Workspace {} }
+        for step in [
+            PilotStep { op:"cue.new",name:"Pier",input:"Driving rain",value:34560000.0,values:[20112000.0,144000.0,-8.0,-0.18,0.44,0.57,0.54,3399.0] },
+            PilotStep { op:"timeline.automation",name:"gain",values:[0.24,0.58,0.21] },
+            PilotStep { op:"cue.add",name:"Bolt",input:"Lightning",values:[20160000.0,134400.0,-15.0,0.1,0.62,0.88,0.86,3402.0] },
+            PilotStep { op:"timeline.seek",value:19872000.0 }
+        ] { assert pilot_scene(mut doc,step) }
+        doc.work.desks.direction = .Some(DirectorRoom { locks:["Bolt"] })
+        let .Some(base) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
+        let bolt = PilotStep { op:"inspect.layer",index:1,values:[20160000.0,134400.0] }
+        let .Some(locked) = pilot_monitor(doc,bolt) else { assert false; return }
+        let request = PilotRequest { brief:"Soften the rain while keeping lightning at 7:00",focus:"cues" }
+        let first = PilotReport {}
+        assert pilot_make(base.view_of(),dir,request,mut first).is_empty()
+        assert first.choices.len() == 1 && first.choices[0].preview_start == 19872000
+        let .Some(parent) = first.choices[0].isolated else { assert false; return }
+        assert parent.index == 0 && parent.start == 20112000
+        let next = "$dir/Next"
+        std.sys.Fs.make_dir_all(next)?
+        let revised = std.sys.Fs.read_regular_bounded_nofollow("$dir/1/Project.bloodstudio",PROJECT_MAX)?
+        let child = PilotReport {}
+        request.only = .Some(0)
+        request.pending = 1
+        request.brief = "A little quieter"
+        assert pilot_make(revised.view_of(),next,request,mut child).is_empty()
+        assert child.choices.len() == 1 && child.before == first.choices[0].after
+        let .Some(layer) = child.choices[0].isolated else { assert false; return }
+        assert (parent.meter.rms-layer.meter.rms-1.0).abs() < 0.01
+        assert pilot_combine(first.choices[0],mut child)
+        let v = PilotReview { report:move child,before:"cues",origin:project_id(base.view_of()),
+            done:.Some(DirectionJob { dir:next.clone(),task:Id {raw:0},start:0.0 }) }
+        let .Some(change) = pilot_delta(v) else { assert false; return }
+        let .Some(a) = pilot_pcm(v,true) else { assert false; return }
+        let .Some(b) = pilot_pcm(v,false) else { assert false; return }
+        assert a != b
+        for i in 0..change.len() { assert change[i] == b[i]-a[i] }
+        v.report.before_start += 1
+        assert pilot_delta(v).is_none()
+        v.report.before_start -= 1
+        let s = initial()
+        let w = Workspace {}
+        let src = Option<session.Source>.None
+        let book = StudioBook { recovery:"$dir/Recovery",pages:[project_page("Scratch",base.clone(),true)] }
+        assert pilot_accept(v,mut book,mut s,mut w,mut src).is_empty() && book.pages[0].at == 1
+        let .Some(c) = w.desks.session_cues else { assert false; return }
+        assert c.sheet.cues[1].at.samples()? == 20160000 && c.sheet.cues[0].seed == 3399
+        assert timeline_get(c,0).gain == [0.24f64,0.58,0.21]
+        assert project_move(mut book,0,0,mut s,mut w,mut src)
+        let .Some(original) = w.desks.session_cues else { assert false; return }
+        assert original.sheet.cues[0].gain_db == -8.0 && original.sheet.cues[0].color == 0.57
+        assert project_move(mut book,0,1,mut s,mut w,mut src)
+        let .Some(snapshot) = project_bytes(s,w,src) else { assert false; return }
+        assert project_durable("$dir/Saved.bloodstudio",snapshot.view_of())
+        let .Some(restored) = project_read("$dir/Saved.bloodstudio","") else { assert false; return }
+        assert pilot_monitor(restored,bolt) == .Some(locked.clone())
+        assert pilot_audio(restored,"cues") == .Some(b.clone())
+        let replay = "$dir/Replay"
+        std.sys.Fs.make_dir_all(replay)?
+        let p = PilotOption { listen:"cues",steps:v.report.choices[0].steps.clone() }
+        let result = pilot_test_run(base.view_of(),replay,std.json.encode(p),[])
+        assert result.issue.is_empty() && job_audio("$replay/1/Preview.wav",PILOT_WINDOW) == .Some(b.clone())
+    }
+}
+
+test "Project Director layer controls and difference monitor fit narrow windows and maintain shared headroom" {
+    for l in [layout(960.0,640.0,false),layout(WIDTH,HEIGHT,false)] {
+        for i in 42..46 {
+            let b = pilot_box(l,i)
+            assert pilot_hit(l,middle(b)) == i
+        }
+    }
+    let v = PilotReview { layers:["Driving rain","Lightning"] }
+    let d = DirectorRoom {}
+    pilot_scope_button(mut v,mut d,pilot_key(124,false))
+    assert v.only == .Some(0u64) && v.focus == 7
+    pilot_scope_button(mut v,mut d,pilot_key(123,false))
+    assert v.only == .Some(1u64) && pilot_edit_label(v.layers,v.only).contains("Lightning")
+    pilot_scope_button(mut v,mut d,pilot_key(37,false))
+    assert v.only.is_none()
+    let a = EarReport { lufs:-17.0,true_peak:3.0 }
+    let b = EarReport { lufs:-18.0,true_peak:-7.0 }
+    assert a.lufs + pilot_trim(a,b,true) == b.lufs + pilot_trim(a,b,false)
+    assert a.true_peak + pilot_trim(a,b,true) <= 0.0
+}

@@ -1,0 +1,86 @@
+/// A single project, family and intention. No personal identifiers or
+/// file paths travel in a request. Case provenance stays at the owner.
+namespace studio
+
+priv const MEMORY_AXIS: [str;10] = ["resonance","size","attack","pace","variety","motion","texture","clarity","restraint","space"]
+
+@derive(std.Json,Eq)
+@std.Json(deny_unknown_fields:true)
+pub struct CreativeMemory {
+    pub family: str
+    pub intent: str
+    pub values: Vec<f64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct MemoryFile {
+    format: str
+    targets: CreativeMemory
+    stamps: Vec<str> = []
+    choices: Vec<u64>
+}
+
+priv fn memory_axis(key:str) -> Option<u64> {
+    for i in 0..10 { if key == MEMORY_AXIS[i] { return .Some(i) } }
+    .None
+}
+
+pub fn memory_valid(m:CreativeMemory,family:str,intent:str) -> bool {
+    if !design_valid(family,intent) || m.family != family || m.intent != intent || m.values.len() != 10 { return false }
+    let any = false
+    for x in m.values {
+        if x == -1.0 { continue }
+        if !x.is_finite() || x < 0.0 || x > 1.0 { return false }
+        any = true
+    }
+    any
+}
+
+priv fn memory_target(family:str,intent:str,values:Vec<f64>) -> Option<CreativeMemory> {
+    let m = CreativeMemory { family:family.clone(),intent:intent.clone(),values:values.clone() }
+    if memory_valid(m,family,intent) { .Some(move m) } else { .None }
+}
+
+priv fn memory_empty(family:str,intent:str) -> MemoryFile {
+    let m = CreativeMemory { family:family.clone(),intent:intent.clone(),values:Vec.filled<f64>(10,-1.0) }
+    MemoryFile { format:"Bloodsynth/CreativeMemory/1",targets:move m,choices:Vec.filled<u64>(10,0) }
+}
+
+priv fn memory_check(m:MemoryFile) -> bool {
+    if m.format != "Bloodsynth/CreativeMemory/1" || m.choices.len() != 10 || m.stamps.len() > 1024 ||
+        !memory_valid(m.targets,m.targets.family,m.targets.intent) { return false }
+    let seen = Set.new<str>()
+    for h in m.stamps { if !panel_hex(h) || !seen.insert(h.clone()) { return false } }
+    let n = 0u64
+    for x in m.choices { if x > 1024 { return false }; n += x }
+    n == m.stamps.len()
+}
+
+priv fn memory_file(path:str) -> Option<MemoryFile> needs { std.sys.Fs } {
+    if !panel_path(path) { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,131072) ?? return .None
+    let m = std.json.decode<MemoryFile>(data.to_str() ?? return .None) ?? return .None
+    if memory_check(m) { .Some(move m) } else { .None }
+}
+
+pub fn creative_memory(path:str) -> Option<CreativeMemory> needs { std.sys.Fs } {
+    let m = memory_file(path) ?? return .None
+    .Some(move m.targets)
+}
+
+priv fn memory_inspect(m:MemoryFile) -> str {
+    let text = "Creative memory · ${m.targets.family} · ${m.targets.intent} · ${m.stamps.len()} choices"
+    for i in 0..10 {
+        let value = if m.targets.values[i] == -1.0 { "unset" } else { pct(m.targets.values[i]) }
+        text.push("\n${MEMORY_AXIS[i]}  $value   (${m.choices[i]} choices)")
+    }
+    move text
+}
+
+priv fn memory_write(path:str,m:MemoryFile) -> Option<str> needs { std.sys.Fs } {
+    if !memory_check(m) || !panel_path(path) { return .None }
+    let data = std.bytes.of_str(std.json.encode_pretty(m))
+    if !shot_save_file(path,data.view_of()) { return .None }
+    .Some(memory_inspect(m))
+}

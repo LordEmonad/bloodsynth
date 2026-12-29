@@ -1,0 +1,195 @@
+namespace studio
+
+test "Taste preferences learn contrast, honor manual pins and leave explicit goals unchanged" {
+    let profile = TasteProfile {}
+    let a = EarReport { frames:48000,lufs:-21.0,weight:0.63,brightness:0.06,width:0.2,punch:0.5,tail:0.3 }
+    let b = EarReport { frames:48000,lufs:-16.0,weight:0.31,brightness:0.07,width:0.74,punch:0.5,tail:0.24 }
+    assert taste_valid(profile) && taste_goal(profile,EarGoal {}) == EarGoal {}
+    assert taste_learn(profile,a,a,true).is_none()
+    assert taste_learn(profile,a,EarReport {},true).is_none()
+    let p = taste_learn(profile,a,b,true) ?? { assert false; return }
+    assert p.votes == 1 && p.weight == b.weight && p.width == b.width && p.tail == b.tail
+    assert p.brightness == -1.0 && p.punch == -1.0
+    let g = EarGoal { width:0.34,tail:0.72,lufs:-19.0,ceiling:-1.4,at_least:4,at_most:16 }
+    let wanted = g
+    wanted.weight = b.weight
+    assert taste_goal(p,g) == wanted
+    assert taste_goal(p,director_reference(a)) == director_reference(a)
+    let manual = taste_adjust(p,"width",0.57) ?? { assert false; return }
+    let next = taste_learn(manual,a,b,false) ?? { assert false; return }
+    assert next.width == 0.57 && next.weight > p.weight && next.weight < a.weight && next.votes == 2
+    assert taste_summary(next).contains("pinned")
+    let cleared = taste_adjust(next,"width",-1.0) ?? { assert false; return }
+    assert cleared.manual == 0 && cleared.width == -1.0
+    assert taste_adjust(profile,"gain",0.5).is_none() && taste_adjust(profile,"weight",1.1).is_none()
+    assert !taste_valid(TasteProfile { manual:1 }) && !taste_valid(TasteProfile { weight:-0.1 })
+    assert taste_goal(TasteProfile { width:1.1 },g) == g
+}
+
+test "Taste preferences stay in a dedicated private file and refuse arbitrary replacements" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in("/private/tmp","taste-synthetic")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/A.json"
+        let other = "${temp.path()}/B.json"
+        let p = TasteProfile { width:0.5,manual:4,votes:4 }
+        assert !taste_reset(path) && taste_load(path).is_none()
+        assert taste_save(path,p) && taste_load(path) == .Some(p)
+        let prior = std.sys.Fs.read(path)?
+        assert !taste_save(path,TasteProfile { manual:32 }) && std.sys.Fs.read(path)? == prior
+        assert taste_save(path,TasteProfile { width:0.25 }) && taste_load(path) != .Some(p)
+        assert taste_reset(path) && taste_load(path) == .Some(TasteProfile {})
+        for data in ["{}", "{", std.json.encode(p), "{\"format\":\"Bloodsynth/Taste/1\",\"profile\":{\"width\":8}}"] {
+            std.sys.write_text(other,data)?
+            let old = std.sys.Fs.read(other)?
+            assert taste_load(other).is_none() && !taste_save(other,p) && !taste_reset(other)
+            assert std.sys.Fs.read(other)? == old
+        }
+    }
+}
+
+test "Taste preferences vote on real comparison prints, reverse once and exclude account and project defaults" {
+    provide { std.sys.Host,Kit } {
+        let a = cinema.synthesize_sine_stereo(48000,1.0,70.0,0.12)
+        let b = cinema.synthesize_sine_stereo(48000,1.0,6000.0,0.12)
+        let d = DirectorRoom {}
+        let c = cue_model()
+        let sheet = c.sheet.clone()
+        let take = Directed { sheet, samples:b.samples.clone(), original:a.samples.clone(),
+            info:DirectionReport { action:"edit",title:"A/B",message:"Fixture",judgment:["Measured take"] } }
+        review_receive(mut d,move take)
+        assert d.critique == ["Measured take"]
+        assert review_request(d,c,"Refine",false).taste.is_none()
+        taste_vote(mut d,true)
+        let p = d.taste.profile
+        assert p.votes == 1 && p.brightness > 0.8 && d.taste.active
+        taste_vote(mut d,true)
+        assert d.taste.profile == p
+        taste_vote(mut d,false)
+        assert d.taste.profile.votes == 1 && d.taste.profile.weight > 0.8 && d.taste.profile.brightness < 0.1
+        let local = review_request(d,c,"Refine",false)
+        assert local.taste == .Some(d.taste.profile) && local.passes == 6
+        assert review_request(d,c,"Refine",true).taste.is_none()
+        d.remote = true
+        d.picker.active = "chatgpt"
+        taste_control(mut d,6)
+        assert review_request(d,c,"Refine",true).taste == .Some(d.taste.profile)
+        taste_update(mut d.taste,2,0.44)
+        assert !d.taste.share && review_request(d,c,"Refine",true).taste.is_none()
+        let heard = listening_print(b.samples.view_of()) ?? { assert false; return }
+        d.reference = .Some(director_reference(ear_measure(b.samples.view_of()) ?? EarReport {}))
+        d.reference_print = .Some(heard.clone())
+        let r = review_request(d,c,"Refine",false)
+        assert r.taste.is_none() && r.reference_print == .Some(heard.clone())
+        room_reference(mut d)
+        assert d.reference.is_none() && d.reference_print.is_none()
+        let data = Vec.new<u8>()
+        let saved = project_director(d,mut data) ?? { assert false; return }
+        assert !std.json.encode(saved).contains("\"taste\"")
+        taste_control(mut d,5)
+        assert d.taste.reset && d.taste.profile.votes == 1
+        taste_control(mut d,5)
+        assert !d.taste.reset && d.taste.profile == TasteProfile {} && !d.taste.active
+    }
+}
+
+test "Taste preferences and search depth remain reachable on compact and full layouts" {
+    for w in [960.0f64,1059.0,1060.0,1120.0,1320.0,1920.0] {
+        let l = layout(w,640.0,false)
+        for id in 1..57 {
+            let b = room_box(l,id)
+            if b.w == 0.0 { continue }
+            assert b.x >= 0.0 && b.x+b.w <= l.w && b.y >= 0.0 && b.y+b.h <= l.h
+            assert room_hit(l,middle(b)) == id
+            for j in id+1..57 {
+                let other = room_box(l,j)
+                if other.w == 0.0 { continue }
+                assert b.x+b.w <= other.x || other.x+other.w <= b.x || b.y+b.h <= other.y || other.y+other.h <= b.y
+            }
+        }
+        for id in 1..25 {
+            let b = taste_box(l,id)
+            if b.w == 0.0 { continue }
+            assert b.x >= 0.0 && b.x+b.w <= l.w && b.y >= 0.0 && b.y+b.h <= l.h
+            assert taste_hit(l,middle(b)) == id
+        }
+    }
+    let n = 0u64
+    for next in [6u64,12,32,64,96,0] { n = taste_depth(n); assert n == next }
+}
+
+test "Taste preferences arm one named Project Director request without history, paths, account or audio access" {
+    provide { Kit,std.sys.Host } {
+        let p = TasteProfile { width:0.37,manual:4,votes:3 }
+        let d = DirectorRoom { remote:true,taste:TastePanel { profile:p,active:true,label:"PRIVATE_NAME.json" } }
+        let doc = LoadedStudio { s:initial(),work:Workspace {} }
+        let r = PilotRequest { brief:"Try my profile",provider:"chatgpt" }
+        d.picker.active = "chatgpt"
+        let expected = EarGoal { width:0.37,lufs:0.0 }
+        assert taste_project(mut d,true).is_none()
+        taste_control(mut d,6)
+        assert d.taste.share
+        doc.work.desks.direction = .Some(DirectorRoom {})
+        taste_sync(mut doc.work,d.taste)
+        if doc.work.desks.direction is .Some(room) {
+            assert room.taste.profile == p && !room.taste.share
+        } else { assert false }
+        r.targets = taste_project(mut d,true)
+        assert !d.taste.share && r.targets == .Some(expected)
+        let text = pilot_prompt(doc,r,EarReport {},752412)
+        assert text.contains("Effective targets") && text.contains("\"width\":0.37")
+        assert !text.contains("PRIVATE_NAME") && !text.contains("\"manual\"") && !text.contains("\"votes\"")
+        r.targets = taste_project(mut d,true)
+        assert r.targets.is_none() && !pilot_prompt(doc,r,EarReport {},752412).contains("Effective targets")
+        d.picker.active = "audio"
+        taste_control(mut d,6)
+        assert !d.taste.share && taste_project(mut d,true).is_none()
+        assert taste_project(mut d,false) == .Some(expected)
+        assert pilot_key(17,false) == 46
+        let l = layout(MIN_W,MIN_H,false)
+        assert pilot_hit(l,middle(pilot_box(l,46))) == 46
+    }
+}
+
+test "Importing a family keeps other families local and never carries an armed send" {
+    provide { std.sys.Host,Kit } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","taste-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/PRIVATE_BANK.json"
+        let bank = bank_new()
+        let impact = TasteProfile { width:0.71,manual:4 }
+        let steps = TasteProfile { punch:0.41,manual:8 }
+        bank.families[0].profile = impact
+        bank.families[1].profile = steps
+        assert bank_publish(path,.None,bank)
+        let old = std.sys.Fs.read(path)?
+        let d = DirectorRoom { remote:true,taste:TastePanel { open:true,dirty:true,share:true,profile:impact,active:true } }
+        d.picker.active = "chatgpt"
+        taste_control(mut d,8)
+        assert d.taste.confirm_bank && !d.taste.share && d.taste.profile == impact
+        taste_control(mut d,7)
+        assert !d.taste.confirm_bank && d.taste.family == 1 && d.taste.profile == impact
+        taste_control(mut d,6)
+        assert d.taste.share
+        taste_import(mut d.taste,path)
+        assert d.taste.profile == steps && d.taste.active && !d.taste.share && !d.taste.dirty
+        assert d.taste.open && !d.taste.label.contains("PRIVATE") && d.taste.epoch == 2
+        assert taste_project(mut d,true).is_none()
+        taste_control(mut d,6)
+        assert taste_project(mut d,true) == .Some(EarGoal { lufs:0.0,punch:0.41 })
+        assert taste_project(mut d,true).is_none()
+        for i in 2..5 {
+            taste_control(mut d,7)
+            assert d.taste.family == i
+            taste_import(mut d.taste,path)
+            assert d.taste.profile == steps && d.taste.epoch == 2 && !d.taste.share
+        }
+        taste_control(mut d,7)
+        assert d.taste.family == 0
+        taste_import(mut d.taste,path)
+        assert d.taste.profile == impact && d.taste.epoch == 3
+        taste_update(mut d.taste,2,0.52)
+        assert d.taste.profile.width == 0.52 && std.sys.Fs.read(path)? == old
+        assert !taste_save(path,d.taste.profile) && std.sys.Fs.read(path)? == old
+    }
+}

@@ -1,0 +1,113 @@
+/// Bounded deterministic search over a cue's editable synthesis controls.
+/// The rendered original remains available for rollback at all times.
+namespace sound
+
+@derive(std.Json)
+pub struct Match8Result {
+    pub cue:Cue
+    pub before:Match8Report
+    pub after:Match8Report
+    pub attempts:u64=0
+    pub accepted:u64=0
+    pub rejected:u64=0
+    pub vetoes:u64=0
+    pub note:str=""
+}
+
+priv fn match8_clamp(x:f64)->f64 {std.num.clamp(x,0.0,1.0)}
+
+priv fn match8_move(c:Cue,r:Match8Report,trial:u64)->Cue {
+    let next=c.clone()
+    let axis=trial%16
+    let step=std.f64.pow(0.55,(trial/16).to_f64())
+    let color=if r.brightness>0.0 {-1.0f64} else {1.0}
+    let force=if r.level_db>0.0 {-1.0f64} else {1.0}
+    let direction=if axis%2==0 {step} else {-step}
+    // A near-transparent transform needs small, symmetric corrections.
+    // Larger edits use wider steps and keep shrinking across rounds.
+    let precision=c.sound.starts_with("field.") && r.spectrum<0.045
+    let size=if precision {
+        std.num.clamp(r.brightness.abs()*4.0,0.0003,0.002)*direction
+    } else {std.num.clamp(r.spectrum*1.6,0.006,0.18)*direction}
+    match axis/2 {
+        0 => {next.color=match8_clamp(c.color+color*size)}
+        1 => {next.force=match8_clamp(c.force+force*size)}
+        2 => {next.wetness=match8_clamp(c.wetness+size*0.65)}
+        3 => {next.roughness=match8_clamp(c.roughness+size)}
+        4 => {next.scale=match8_clamp(c.scale-color*size*0.22)}
+        5 => {next.pitch=match8_clamp(c.pitch+color*size*0.13)}
+        6 => {next.obstruction=match8_clamp(c.obstruction+size*0.45)}
+        _ => {next.room=match8_clamp(c.room+size*0.65)}
+    }
+    next
+}
+
+// Match total energy before judging the new tone. The gain calculation
+// precedes the f32 output multiply, exactly as it does in sound.render.
+// Reject the trial when the cue controls cannot stay within full scale.
+priv fn match8_trial(a:Match8Features,mut c:Cue,mut wave:audio.Buffer)->Option<Match8Report> {
+    let energy=0.0f64
+    let peak=0.0f64
+    for x in wave.samples {
+        let v=x.to_f64()
+        energy+=v*v
+        peak=std.num.max(peak,v.abs())
+    }
+    if energy<=0.0 || peak<=0.0 {return .None}
+    let level=4.342944819*std.f64.ln(a.energy/energy)
+    let ceiling= -8.685889638*std.f64.ln(peak)-0.0001
+    c.gain_db=std.num.clamp(std.num.min(level,ceiling),-96.0,6.0)
+    let gain=audio.db_to_lin(c.gain_db.to_f32())
+    for v in mut wave.samples {v*=gain}
+    let b=match8_features(wave.samples) ?? return .None
+    .Some(match8_score(a,b))
+}
+
+// Small round-off allowances for the veto and the component safeguards
+// are always measured against the baseline as well as the current winner.
+priv fn match8_safe(r:Match8Report,old:Match8Report)->bool {
+    r.validation<=old.validation+1e-7 && r.peak_db<=0.0 &&
+        r.shape<=old.shape+1e-6 &&
+        r.spectrum<=old.spectrum+0.008 && r.envelope<=old.envelope+0.008 &&
+        r.attack<=old.attack+0.02 && r.tail<=old.tail+0.02 &&
+        r.level_db.abs()<=old.level_db.abs()+0.25
+}
+
+/// Zero analyses only. Two tries level and colour, six is a quick
+/// pass, twenty-four explores the whole control set. No recording I/O.
+pub fn match8_refine(target:[f32],c:Cue,budget:u64)->Option<Match8Result> {
+    if budget>96 || !valid(c) || !c.body.is_empty() || !c.edge.is_empty() {return .None}
+    let a=match8_features(target) ?? return .None
+    let dry=layer(c,[]) ?? return .None
+    let initial=dry.samples.clone()
+    let gain=audio.db_to_lin(c.gain_db.to_f32())
+    for x in mut initial {x*=gain}
+    let b=match8_features(initial) ?? return .None
+    let report=match8_score(a,b)
+    let result=Match8Result {cue:c.clone(),before:report.clone(),after:move report}
+    for i in 0..budget {
+        if result.after.error<1e-7 {break}
+        let next=if i==0 {c.clone()}
+            else if i<=2 {match8_move(c,result.before,i-1)}
+            else {match8_move(result.cue,result.after,i-1)}
+        result.attempts+=1
+        let .Some(r)=if i==0 {match8_trial(a,mut next,mut dry)} else {
+            let .Some(wave)=layer(next,[]) else {result.vetoes+=1;continue}
+            match8_trial(a,mut next,mut wave)
+        } else {result.vetoes+=1;continue}
+        if r.error+1e-7>=result.after.error {continue}
+        if !match8_safe(r,result.before) || !match8_safe(r,result.after) {
+            result.vetoes+=1
+            continue
+        }
+        result.cue=move next
+        result.after=move r
+        result.accepted+=1
+    }
+    result.rejected=result.attempts-result.accepted
+    result.note=if budget==0 {"Analysis only"}
+        else if result.accepted==0 {"Kept original"}
+        else if result.before.shape-result.after.shape<1e-6 {"Level adjusted"}
+        else {"Closer measured shape"}
+    .Some(move result)
+}

@@ -1,0 +1,86 @@
+/// A design receipt, frozen when the original score is printed. "mapped"
+/// describes a concrete assignment in that score, never a listening verdict.
+/// Older projects have no receipt and must not display a success message.
+namespace studio
+
+@derive(std.Json)
+pub struct SceneDetail {
+    pub kind:str=""
+    pub text:str=""
+    pub status:str=""
+    pub advice:str=""
+    pub evidence:str=""
+}
+
+pub fn coverage12_summary(scene:Vec<SceneEvent>)->str {
+    let mapped=0u64
+    let estimated=0u64
+    let missing=0u64
+    let empty=0u64
+    for event in scene {
+        if event.coverage.is_empty() {empty+=1}
+        for item in event.coverage {
+            if item.status=="mapped" {mapped+=1}
+            else if item.status=="estimated" {estimated+=1}
+            else {missing+=1}
+        }
+    }
+    if mapped+estimated+missing==0 {return ""}
+    if empty>0 {return "Partial notes · $missing unresolved · $estimated estimated"}
+    if missing>0 {return "$missing unresolved · $estimated estimated · $mapped mapped"}
+    if estimated>0 {return "$estimated estimated · $mapped mapped"}
+    "$mapped mapped · check the sound"
+}
+
+pub fn coverage12_hint(e:SceneEvent)->str {
+    for status in ["unresolved","estimated","mapped"] {
+        for item in e.coverage {
+            if item.status!=status {continue}
+            let label=sounds_short(item.text,24)
+            if status=="unresolved" {return "Unresolved · $label · ${sounds_short(item.advice,31)}"}
+            if status=="estimated" {return "Estimate · $label · ${sounds_short(item.evidence,35)}"}
+            return "Plan · $label · ${sounds_short(item.evidence,38)}"
+        }
+    }
+    ""
+}
+
+@derive(Copy)
+priv enum Coverage12Status { Mapped, Estimated, Unresolved }
+
+priv fn coverage12_add(mut e:SceneEvent,kind:str,text:str,level:Coverage12Status,evidence:str,advice:str="") {
+    let status=match level {
+        .Mapped=>"mapped"
+        .Estimated=>"estimated"
+        .Unresolved=>"unresolved"
+    }
+    e.coverage.push(SceneDetail {kind:kind.clone(),text:sounds_short(text,104),status,
+        evidence:sounds_short(evidence,124),advice:sounds_short(advice,100)})
+}
+
+priv fn coverage12_report(mut info:DirectionReport,sheet:FoleySheet) {
+    let warn=""
+    for i in 0..info.scene.len() {
+        let e=info.scene[i].clone()
+        coverage12_trace(mut e,sheet)
+        if (e.family=="creature" || e.family=="steps") && !e.source.is_empty() {
+            for j in 0..i {
+                let a=info.scene[j]
+                if a.actor==e.actor || e.family!=a.family || a.source.is_empty() {continue}
+                if review10_parent(a.source)!=review10_parent(e.source) {continue}
+                let overlap="Shared lead with ${a.actor}"
+                coverage12_add(mut e,"identity","Similar voices",.Estimated,overlap,"Check whether you can tell the actors apart.")
+                break
+            }
+        }
+        for d in e.coverage {
+            if d.status=="mapped" {continue}
+            if d.status=="unresolved" && warn.is_empty() {warn=coverage12_hint(e)}
+            info.phases.push("${e.id} · ${d.status} · ${d.text} · ${d.evidence} · ${d.advice}")
+        }
+        info.scene[i]=move e
+    }
+    if !warn.is_empty() {info.message="$warn · ${info.message}"}
+    let summary=coverage12_summary(info.scene)
+    if !summary.is_empty() {info.phases.push("Initial interpretation · $summary")}
+}

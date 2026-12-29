@@ -1,0 +1,106 @@
+// Global signal path adapted from plinkfx by Maximilian Feix (MIT, 2026).
+namespace sound
+
+priv fn plink7_reverb(mut samples: Vec<f32>,size:f64,level:f64) {
+    let wet = Vec.filled<f32>(samples.len(),0.0)
+    let feedback = 0.70+0.28*size
+    // Four damped combs feed a pair of allpasses at their original times.
+    for length in [1116.0f64,1188.0,1277.0,1356.0] {
+        let n = (length*48000.0/44100.0).round().to_u64()
+        let delay = Vec.filled<f32>(n,0.0)
+        let damp = 0.0f64
+        for i in 0..samples.len() {
+            let j = i%n
+            let y = delay[j].to_f64()
+            damp += 0.6*(y-damp)
+            delay[j] = (samples[i].to_f64()+damp*feedback).to_f32()
+            wet[i] += (y*0.25).to_f32()
+        }
+    }
+    for length in [556.0f64,441.0] {
+        let n = (length*48000.0/44100.0).round().to_u64()
+        let delay = Vec.filled<f32>(n,0.0)
+        for i in 0..samples.len() {
+            let j = i%n
+            let y = delay[j]
+            let v = wet[i]
+            delay[j] = v+y*0.5
+            wet[i] = y-v
+        }
+    }
+    for i in 0..samples.len() { samples[i] = (samples[i].to_f64()+wet[i].to_f64()*level).to_f32() }
+}
+
+priv fn plink7_limit(mut samples: Vec<f32>) {
+    let g = Vec.filled<f32>(samples.len(),1.0)
+    let next = 1.0f64
+    for j in 0..samples.len() {
+        let i = samples.len()-1-j
+        let goal = 0.84/std.num.max(samples[i].abs().to_f64(),1e-9)
+        let value = std.num.min(1.0,std.num.min(goal,next+1.0/72.0))
+        g[i] = value.to_f32()
+        next = g[i].to_f64()
+    }
+    let prior = 1.0f64
+    for i in 0..samples.len() {
+        let v = std.num.min(g[i].to_f64(),prior+1.0/2400.0)
+        samples[i] = (samples[i].to_f64()*v).to_f32()
+        prior = v.to_f32().to_f64()
+    }
+}
+
+priv fn plink7_process(mut samples: Vec<f32>,p: Plink7Patch,end:f64) -> u64 {
+    if p.rate > 0.0 || p.bits > 0.0 {
+        let hold = if p.rate > 0.0 { 48000.0/p.rate } else { 1.0 }
+        let q = if p.bits > 0.0 { std.f64.pow(2.0,p.bits-1.0) } else { 0.0 }
+        let tick = 0.0f64
+        let held = 0.0f64
+        for i in 0..samples.len() {
+            tick += 1.0
+            if tick >= hold || i == 0 {
+                tick -= if hold > 1.0 { hold } else { tick }
+                held = samples[i].to_f64()
+            }
+            samples[i] = (if q > 0.0 { std.f64.floor(held*q+0.5)/q } else { held }).to_f32()
+        }
+    }
+    if !p.echo.is_empty() {
+        let n = (p.echo[0]*48000.0).round().to_u64()
+        let wet = Vec.filled<f32>(samples.len(),0.0)
+        let low = 0.0f64
+        for i in n..samples.len() {
+            low += 0.5*(samples[i-n].to_f64()+p.echo[1]*wet[i-n].to_f64()-low)
+            wet[i] = low.to_f32()
+        }
+        for i in 0..samples.len() { samples[i] = (samples[i].to_f64()+wet[i].to_f64()*p.echo[2]).to_f32() }
+    }
+    if !p.verb.is_empty() { plink7_reverb(mut samples,p.verb[0],p.verb[1]) }
+    let px = 0.0f64
+    let py = 0.0f64
+    let r = 1.0-TAU*20.0/48000.0
+    let last = 0u64
+    let peak = 0.0f64
+    for i in 0..samples.len() {
+        let x = samples[i].to_f64()
+        py = x-px+r*py
+        px = x
+        samples[i] = (py*p.gain).to_f32()
+        peak = std.num.max(peak,samples[i].abs().to_f64())
+        if samples[i].abs() > 0.0003 { last = i }
+    }
+    // A large pitch shift may move a layer into a filter's high-Q region.
+    if p.limit != 0 || peak > 0.98 { plink7_limit(mut samples) }
+    if p.cycle {
+        let n = (end*48000.0).round().to_u64()-24000
+        for i in 0..12000 {
+            let u = i.to_f64()/12000.0
+            samples[i] = (samples[i].to_f64()*std.f64.pow(u,0.75)+samples[n+i].to_f64()*std.f64.pow(1.0-u,0.75)).to_f32()
+        }
+        return n
+    }
+    let fade = std.num.min(240u64,last+1)
+    for i in 0..fade {
+        samples[last-i] *= i.to_f32()/fade.to_f32()
+    }
+    last+1
+}

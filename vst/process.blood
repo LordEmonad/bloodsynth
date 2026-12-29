@@ -113,15 +113,19 @@ priv fn output(data: u64) -> Option<Planes> needs { std.Unsafe } {
     if count == 0 { return .Some(Planes {}) }
     if count != 1 { return .None }
     let bus = word(data + 32)
-    if bus == 0 || get32(bus) == 0 { return .Some(Planes {}) }
+    if bus == 0 && get32(data + 8) == 0 { return .Some(Planes {}) }
+    if bus == 0 || bus % 8 != 0 { return .None }
+    if get32(bus) == 0 { return .Some(Planes {}) }
     let pair = word(bus + 16)
-    if get32(bus) != 2 || pair == 0 { return .None }
+    if get32(bus) != 2 || pair == 0 || pair % 8 != 0 { return .None }
     let left = word(pair)
     let right = word(pair + 8)
     // A parameter flush may have no audio. For a render, require both
     // planes before consuming any events or changing the voice state.
-    if get32(data + 8) != 0 && (left == 0 || right == 0) { return .None }
-    .Some(Planes { bus, left, right, wide: get32(data + 4) == 1 })
+    let wide = get32(data + 4) == 1
+    let align = if wide { 8u64 } else { 4u64 }
+    if get32(data + 8) != 0 && (left == 0 || right == 0 || left % align != 0 || right % align != 0) { return .None }
+    .Some(Planes { bus, left, right, wide })
 }
 
 priv fn write_sample(out: Planes, i: u64, a: f64, b: f64) needs { std.Unsafe } {

@@ -1,0 +1,140 @@
+namespace studio
+
+test "Creative Director ranks three editable finalists, repeats the search and honors the hit" {
+    provide { std.sys.Host, Kit } {
+        let request = Direction { sheet:spot_example(),brief:"A heavy steel airlock closing in 4 seconds. Hit at 1.25 seconds.",passes:3 }
+        let .Some(takes) = director_explore(request) else { assert false; return }
+        assert takes.len() == 3
+        let .Some(again) = director_explore(request) else { assert false; return }
+        let names = Vec.new<str>()
+        let last = -1.0
+        for i in 0..3 {
+            let take = takes[i]
+            let a = take.info
+            assert a.model.is_empty() && a.family == "machine" && a.intent == "realistic"
+            assert a.rank == i+1 && a.critical.is_some() && a.design_loss >= last
+            last = a.design_loss
+            assert !names.contains(a.title) && a.alternatives.len() == 6
+            names.push(a.title.clone())
+            let count = 0u64
+            for v in a.alternatives { if v.kept { count += 1 } }
+            assert count == 3
+            assert a.after.true_peak <= a.goal.ceiling+0.02 && a.after.clipped == 0
+            assert take.sheet.frames == 192000 && take.sheet.cues[0].at.samples()? == 60000
+            assert take.samples == again[i].samples && take.samples == spot_mix(take.sheet,".")?
+            assert std.json.encode(a) == std.json.encode(again[i].info)
+        }
+    }
+}
+
+test "Creative Director keeps precise contact, direction and continuous beds across all styles" {
+    let prompts = ["A glass pane shattering","Fast boots moving right to left","A steel door closing","Lightning and rain on a tin roof","A creature growling in a cave"]
+    for i in 0..5 {
+        let words = brief_words("${prompts[i]} in 3 seconds. Hit at sample 13579.")
+        let .Some(n) = brief_numbers(words) else { assert false; return }
+        assert design_family(words) == DESIGN_FAMILIES[i]
+        for style in DESIGN_INTENTS {
+            for k in 0..6 {
+                let .Some(s) = design_arrange(DESIGN_FAMILIES[i],style,words,k,n,897) else { assert false; return }
+                assert s.frames == 144000 && s.cues[0].at.samples()? == 13579 && spot_valid(s)
+                if i == 1 { assert s.cues[0].travel < -0.75 && s.cues[0].pan == 0.0 }
+                if i == 3 {
+                    let found = false
+                    for c in s.cues {
+                        if c.sound != "Squall" { continue }
+                        assert c.surface == 4 && c.length == s.frames && c.at.samples()? == 0
+                        found = true
+                    }
+                    assert found
+                }
+                if i == 4 { assert s.cues[0].sound == "Vocal tract" }
+            }
+        }
+    }
+    let plan = director_plan(spot_example(),0,"A creature growling in a cave in 4 seconds",41)
+    assert plan.action == "create" && design_class(plan.sheet) == "creature"
+    let trim = director_plan(plan.sheet,0,"Reduce the tail",42)
+    assert trim.action == "edit" && trim.sheet.cues[0].length == plan.sheet.cues[0].length
+    let shortened = false
+    for i in 1..plan.sheet.cues.len() { if trim.sheet.cues[i].length < plan.sheet.cues[i].length { shortened = true } }
+    assert shortened
+}
+
+test "Creative Director rejects protected, ambiguous and malformed requests before rendering" {
+    provide { std.sys.Host, Kit } {
+        let r = Direction { sheet:spot_example(),brief:"A metal door closing",passes:1 }
+        r.locks = ["landing"]
+        assert director_explore(r).is_none()
+        r.locks = []
+        r.timeline = "{"
+        assert director_explore(r).is_none()
+        r.timeline = ""
+        r.provider = "chatgpt"
+        assert director_explore(r).is_none()
+        r.provider = ""
+        r.intent = "unknown"
+        assert director_explore(r).is_none()
+        r.intent = ""
+        for description in ["What would make the door heavier?","Do not change the storm","Glass shattering in 2 seconds. Hit at 3 seconds."] {
+            r.brief = description.clone()
+            assert director_explore(r).is_none()
+        }
+    }
+}
+
+test "Creative Director panel controls remain inside the compact desktop and do not intersect" {
+    let l = layout(960.0,640.0,false)
+    for i in 1..26 {
+        let a = design_box(l,i)
+        if a.w <= 0.0 { continue }
+        assert a.x >= 0.0 && a.y >= 0.0 && a.x+a.w <= l.w && a.y+a.h <= l.h
+        for j in 1..i {
+            let b = design_box(l,j)
+            if b.w <= 0.0 { continue }
+            assert a.x+a.w <= b.x || a.y+a.h <= b.y || a.x >= b.x+b.w || a.y >= b.y+b.h
+        }
+    }
+}
+
+test "Creative Director replays the dip before a contact as reversible bed regions only" {
+    provide { std.sys.Host, Kit } {
+        let raw = project_bytes(initial(),Workspace {},.None) ?? []
+        let recipe = r#"{"listen":"cues","steps":[{"op":"cue.new","value":192000,"name":"Rain","input":"Squall","values":[0,192000,-9,0.1,0.44,0.45,0.44,4011]},{"op":"cue.set","index":0,"name":"wetness","value":0.82},{"op":"cue.add","name":"Gate","input":"Mechanism","values":[81600,82000,-9,0.0,0.32,0.32,0.4,2213]},{"op":"director.contrast","index":0,"values":[1]}]}"#
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","bs-dip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let report = pilot_test_run(raw.view_of(),tmp.path(),recipe,[])
+        assert report.issue.is_empty() && report.choices.len() == 1
+        let pick = report.choices[0]
+        assert pick.steps.len() == 6 && pick.observations.len() >= 4
+        for i in 3..6 {
+            let s = pick.steps[i]
+            assert s.op == "timeline.spectrum" && s.index == 0 && s.values[1]*192000.0 < 81600.0
+        }
+        let second = std.r#test.TempDir.new_in("/private/tmp","bs-echo")?
+        defer std.r#test.TempDir.close_quiet(move second)
+        let pass = pilot_test_run(raw.view_of(),second.path(),std.json.encode(PilotOption { listen:"cues",steps:pick.steps.clone() }),[])
+        assert pass.issue.is_empty() && pass.choices[0].after == pick.after
+        assert pilot_plan(r#"{"listen":"cues","steps":[{"op":"director.contrast","values":[1]}]}"#,0).is_none()
+        assert !pilot_unfrozen(PilotStep { op:"director.contrast" },["take"])
+    }
+}
+
+test "Creative Director keeps all project picks and refuses protected scenes and repeated exploration" {
+    provide { std.sys.Host, Kit } {
+        let s = PilotStep { op:"director.explore",input:"machine",name:"game",text:"An airlock in 2 seconds. Hit at sample 21000.",value:2.0,index:1 }
+        let steps: Vec<PilotStep> = [s.clone(),s.clone()]
+        let r = PilotRequest { brief:s.text.clone() }
+        assert !pilot_resolve_search(mut steps,r)
+        let raw = pilot_test_snapshot()
+        let .Some(doc) = project_decode(raw.view_of(),"/private/tmp") else { assert false; return }
+        let notes = Vec.new<str>()
+        assert !pilot_explore(mut doc,s,mut notes)
+        doc.work.desks.direction = .None
+        assert pilot_explore(mut doc,s,mut notes)
+        let .Some(d) = doc.work.desks.direction else { assert false; return }
+        assert d.takes.len() == 3 && d.selected == 1 && d.takes[1].print.info.rank == 2
+        let sheet = pilot_sheet(doc)
+        assert sheet.cues[0].at.samples()? == 21000
+        assert d.takes[1].print.samples == spot_mix(sheet,".")?
+    }
+}

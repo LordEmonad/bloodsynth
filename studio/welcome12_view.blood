@@ -1,0 +1,141 @@
+namespace studio
+
+/// Size and hit testing use the same logical points at every scale.
+priv fn welcome12_area(l:Layout)->Rect {
+    let width=std.num.min(1040.0,l.w-96.0)
+    let height=std.num.min(852.0,l.h)
+    row(((l.w-width)*0.5).floor(),((l.h-height)*0.5).floor(),width,height)
+}
+
+priv fn welcome12_box(l:Layout,n:u64,home:bool)->Rect {
+    if !welcome12_available(n,home) {return row(0.0,0.0,0.0,0.0)}
+    let area=welcome12_area(l)
+    let x=area.x
+    let r=x+area.w
+    let space=area.h-640.0
+    let y=area.y
+    let entry=y+431.0+space*0.68
+    if n>=1 && n<=5 {
+        let pitch=(area.w+12.0)/5.0
+        return row(x+(n-1).to_f64()*pitch,y+213.0+space*0.30,pitch-12.0,110.0+space*0.12)
+    }
+    if n>=6 && n<=8 {
+        let pitch=(area.w+12.0)/3.0
+        return row(x+(n-6).to_f64()*pitch,y+70.0+space*0.10,pitch-12.0,72.0+space*0.06)
+    }
+    match n {
+        9=>row(r-168.0,entry+8.0,160.0,48.0)
+        10=>row(r-133.0,y+22.0,133.0,29.0)
+        11=>row(r-109.0,entry-37.0,109.0,28.0)
+        12=>row(l.w-169.0,l.h-59.0,139.0,32.0)
+        13=>row(l.w-286.0,l.h-59.0,107.0,32.0)
+        14=>row(l.w-464.0,l.h-59.0,168.0,32.0)
+        15=>row(x+19.0,entry+19.0,area.w-206.0,26.0)
+        _=>row(0.0,0.0,0.0,0.0)
+    }
+}
+
+priv fn welcome12_hit(l:Layout,p:Pair,home:bool)->u64 {
+    for n in 1..=15 {
+        if inside(welcome12_box(l,n,home),p.x,p.y) {return n}
+    }
+    0
+}
+
+// A different envelope for each material family. These are illustrations,
+// independent of the samples generated later by Director.
+priv fn welcome12_glyph(c:Id,b:Rect,n:u64,ink:u64) needs {Kit} {
+    let mid=b.y+b.h*0.73
+    let width=b.w-69.0
+    let span=0.155*b.h
+    for i in 0..33 {
+        let u=i.to_f64()/32.0
+        let amp=if n==1 {
+            let t=(u-0.22).abs()
+            0.91/(1.0+42.0*t*t)+0.12*std.f64.sin(60.0*u)
+        } else if n==2 {
+            let step=i%10
+            if step<2 {0.05} else {(1.0-u*0.4)/(1.0+0.66*(step-2).to_f64())}
+        } else if n==3 {
+            if i<3 || i>30 {0.08} else if i%6<2 {0.93} else {0.44}
+        } else if n==4 {
+            0.36+0.30*std.f64.sin(7.0*u)+0.17*std.f64.sin(53.0*u)+0.10*std.f64.sin(79.0*u)
+        } else {
+            (0.53+0.47*std.f64.sin(16.0*u).abs())*std.f64.sin(3.1*u)
+        }
+        let h=std.num.max(1.0,span*amp.abs())
+        let x=b.x+17.0+u*width
+        pen(c,ink,1.9,0.58+0.42*std.num.min(1.0,amp.abs()))
+        segment(c,x,mid-h,x,mid+h)
+    }
+}
+
+priv fn welcome12_card(c:Id,b:Rect,n:u64,w:Welcome12) needs {Kit} {
+    let colors=[0xff956fu64,0xf6c06d,0x94c6ff,0x7edbcc,0xc0a6fc]
+    let ink=if n<6 {colors[n-1]} else {MINT}
+    let hot=w.hover==n || w.focus==n
+    let active=w.selected==n
+    tile(c,b,13.0,if active {0x202328} else if hot {0x22232a} else {0x17181d})
+    outline(c,inset(b,0.7),12.5,if w.focus==n || active {ink} else if hot {0x62636b} else {EDGE},if w.focus==n {1.7} else {1.0})
+    let x=b.x+17.0
+    let y=b.y+if n<=5 {b.h*0.37} else {b.h*0.64}
+    if n<6 {welcome12_glyph(c,b,n,ink)}
+    title(welcome12_label(n,w.home),x,y,if n<=5 {15.0} else {16.0},if hot {ink} else {PAPER})
+    type_in(welcome12_subtitle(n),x,y-21.0,12.5,if active {PAPER} else {SUB})
+    let k=row(b.x+b.w-35.0,b.y+b.h-36.0,21.0,21.0)
+    tile(c,k,5.0,if active {ink} else {0x292a31})
+    mono(if active {"✓"} else {"$n"},middle(k).x,middle(k).y,11.0,if active {CANVAS} else {SUB},1)
+    if n>=6 {words("↗",middle(k).x,b.y+20.0,14.0,0.23,if hot {ink} else {DIM},false,1)}
+}
+
+priv fn welcome12_button(c:Id,l:Layout,n:u64,w:Welcome12) needs {Kit} {
+    if !welcome12_available(n,w.home) {return}
+    let b=welcome12_box(l,n,w.home)
+    let hot=w.hover==n || w.focus==n
+    let primary=n==9
+    let bg=if primary {if hot {0xffaa89} else {0xff805e}} else if hot {0x303138} else if n>11 {0x1b1c21} else {CANVAS}
+    let ink=if primary {CANVAS} else if hot || n>11 {PAPER} else {SUB}
+    tile(c,b,if primary {10.0} else {7.0},bg)
+    if w.focus==n {outline(c,inset(b,1.0),7.0,if primary {PAPER} else {WARM},1.7)}
+    words(welcome12_label(n,w.home),middle(b).x,middle(b).y,if primary {15.0} else {12.5},if primary {0.38} else {0.21},ink,false,1)
+}
+
+priv fn welcome12_paint(panel:Id,l:Layout,w:Welcome12) needs {Kit} {
+    let bounds=row(0.0,0.0,l.w,l.h)
+    let image=layer_at(bounds)
+    let c=context()
+    let area=welcome12_area(l)
+    let x=area.x
+    let right=x+area.w
+    let space=area.h-640.0
+    let field=welcome12_box(l,15,w.home)
+    let entry=row(x,field.y-19.0,area.w,64.0)
+    let a=welcome12_box(l,1,w.home)
+    let b=welcome12_box(l,6,w.home)
+    box(c,bounds,CANVAS)
+    room_mark(c,50.0,l.h-43.0)
+    editorial("Bloodsynth",77.0,l.h-43.0,32.0)
+    box(c,row(216.0,l.h-54.0,1.0,22.0),0x36373f)
+    type_in(welcome12_edition(sound.field12_size()),233.0,l.h-44.0,12.5,SUB)
+    box(c,row(32.0,l.h-77.0,l.w-64.0,1.0),EDGE)
+    words("Describe a sound",x,entry.y+100.0+space*0.10,42.0+space*0.056,0.41,PAPER,false,0)
+    dot(c,right-147.0,entry.y+97.0+space*0.10,3.4,MINT)
+    words("Offline on this Mac",right,entry.y+97.0+space*0.10,15.0,0.24,MINT,false,2)
+    tile(c,entry,15.0,0x1b1b21)
+    outline(c,inset(entry,0.8),14.2,if w.focus==15 {WARM} else {0x45464d},if w.focus==15 {1.6} else {1.0})
+    let hint=if !w.notice.is_empty() {w.notice.clone()}
+        else if !w.home {"Create a new take locally, or choose Edit in Director to keep working on your description."}
+        else {"Name a source, a place and what happens. You choose when to play the result."}
+    type_in(hint,x+1.0,entry.y-23.0,13.5,if w.notice.is_empty() {SUB} else {WARM})
+    title("Start with a sound",x,a.y+a.h+28.0+space*0.027,18.0,PAPER)
+    words("Choose one to edit",right,a.y+a.h+28.0+space*0.027,13.0,0.1,SUB,false,2)
+    title("Try an editable scene",x,b.y+b.h+28.0+space*0.025,18.0,PAPER)
+    words("Learn to revise one event",right,b.y+b.h+28.0+space*0.025,13.0,0.1,SUB,false,2)
+    for n in 1..=8 {welcome12_card(c,welcome12_box(l,n,w.home),n,w)}
+    for n in 9..=14 {welcome12_button(c,l,n,w)}
+    type_in("Tab to browse    ·    Return to choose    ·    No account needed",x,area.y+36.5,12.5,SUB)
+    complete(image,panel,bounds)
+    Kit.accessible_label(panel,text_id("Bloodsynth. Describe a sound"))
+    Kit.accessible_help(panel,text_id("Create sound works offline. Opening AI models does not send a description."))
+    Kit.accessible_value(panel,text_id(welcome12_help(w)))
+}

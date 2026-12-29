@@ -1,0 +1,111 @@
+namespace studio
+
+test "Project Director extra graph validates the complete graph, crops once, imports Source and rejects bad ports" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        let log = Vec.new<str>()
+        assert pilot_import(mut doc,recipe_input())
+        let .Some(src) = pilot_audio(doc,"source") else { assert false; return }
+        let graph = r#"{"nodes":[{"op":"Input"},{"op":"Gain","unit":"Linear","value":0.7}],"output":1}"#
+        let valid = PilotStep { op:"source.graph",input:"source",text:graph.clone(),values:[90.0,4096.0] }
+        assert pilot_extra(mut doc,valid,"",mut log)
+        let .Some(out) = pilot_audio(doc,"source") else { assert false; return }
+        assert out.len() == 8192 && log.len() == 1
+        let expected = engine.graph_render(std.json.decode<engine.Graph>(graph)?,src[180..8372])?
+        assert expected == out
+        for bad in [PilotStep { op:"source.graph", input:"source", text:graph.replace("1}","7}") },
+            PilotStep { op:"source.graph", input:"source", name:"file", text:graph.clone() },
+            PilotStep { op:"source.graph", input:"source", text:"../input" },
+            PilotStep { op:"source.graph", input:"source", text:graph.clone(), values:[4000.0,500.0] }] {
+            assert !pilot_extra(mut doc,bad,"",mut log)
+        }
+        assert pilot_audio(doc,"source") == .Some(out.clone()) && log.len() == 1
+    }
+}
+
+test "Project Director extra world matches native presets, all modes and custom protected detail" {
+    provide { std.sys.Host } {
+        let doc = LoadedStudio { s: initial(), work: Workspace {} }
+        let log = Vec.new<str>()
+        assert pilot_import(mut doc,recipe_input())
+        let .Some(src) = pilot_audio(doc,"source") else { assert false; return }
+        for name in ["scrape","roll","stick","tear","break","engine","gear","wind","water","fire","cloud","creature"] {
+            let .Some(a) = pilot_extra_world(doc,PilotStep {op:"source.world",input:"source",name:name.clone(),index:2,text:"bed"}) else { assert false; return }
+            assert a.len() == src.len()
+        }
+        let step = PilotStep { op:"source.world",input:"source",name:"water",index:1,text:"detail",
+            values:[0.3,0.6,0.72,0.38,0.5,0.7,0.31,835.0,1.0] }
+        let q = resonance.Shape {motion:0.3,grain:0.6,color:0.72,pitch:0.38,breath:0.5,voice:0.7,answer:0.31,seed:835,protect:true}
+        let expected = resonance.world_stem(src.view_of(),48000,.Water,q,.Detail)?
+        assert pilot_extra(mut doc,step,"",mut log)
+        assert pilot_audio(doc,"source") == .Some(expected.clone())
+        for bad in [PilotStep { op:"source.world", input:"source", name:"water", text:"../out" },
+            PilotStep { op:"source.world", input:"source", name:"wind", index:3 },
+            PilotStep { op:"source.world", input:"source", name:"fire", values:[1.01] },
+            PilotStep { op:"source.world", input:"source", name:"fire", value:1.0 }] {
+            assert !pilot_extra(mut doc,bad,"",mut log)
+        }
+    }
+}
+
+test "Project Director extra Shape monitors agree with the live patch and export its exact graph" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp","bs-shape-extra")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let slot = "${dir.path()}/1"
+        let log = Vec.new<str>()
+        let doc = LoadedStudio { s:initial(),work:Workspace {} }
+        let names = ["pin","draft","delta","match-a","match-b"]
+        let modes = [Listen.Pin,Listen.Draft,Listen.Difference,Listen.MatchedPin,Listen.MatchedDraft]
+        let p = patch(3)
+        p.draft.fx.drive = 0.7
+        for i in 0..5 {
+            assert pilot_import(mut doc,recipe_input())
+            doc.work.source.patch_json = std.json.encode(p)
+            let .Some(src) = pilot_audio(doc,"source") else { assert false; return }
+            let expected = shape_render(src.view_of(),p,modes[i])
+            assert expected.is_some()
+            if i == 0 {
+                assert pilot_extra(mut doc,PilotStep {op:"deliver.graph",input:"source"},slot,mut log)
+                let data = std.sys.Fs.read("$slot-graph.json")?
+                assert data.to_str()? == std.json.encode(shape_plan(p.draft))
+            }
+            assert pilot_extra(mut doc,PilotStep {op:"source.shape",input:"source",name:names[i].clone()},slot,mut log)
+            assert doc.work.source.patch_json.is_empty() && pilot_audio(doc,"source") == expected
+        }
+        assert !pilot_extra(mut doc,PilotStep {op:"source.shape",input:"source",name:"other"},slot,mut log)
+        assert !pilot_extra(mut doc,PilotStep {op:"deliver.graph",input:"rack"},slot,mut log)
+    }
+}
+
+test "Project Director extra score, aligned track returns and dithered PCM24 use slot-only paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/private/tmp","bs-rack-extra")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let slot = "${dir.path()}/9"
+        let log = Vec.new<str>()
+        let doc = LoadedStudio { s:initial(),work:Workspace {} }
+        assert !pilot_extra(mut doc,PilotStep { op:"deliver.score" },slot,mut log)
+        let r = rackdesk_model()
+        r.loaded = true
+        r.score = rackdesk_sketch(r)
+        r.score.tracks[0].name = "../unnamed"
+        let expected = r.score.render()?
+        doc.work.desks.rack_state = .Some(move r)
+        assert pilot_extra(mut doc,PilotStep { op:"deliver.score",input:"rack" },slot,mut log)
+        assert pilot_extra(mut doc,PilotStep { op:"deliver.stems" },slot,mut log)
+        let text = std.sys.Fs.read("$slot-score.json")?.to_str() ?? { assert false; return }
+        let score = std.json.decode<cinema.ScoreFile>(text)?
+        assert score.tracks[0].name == "../unnamed"
+        let dry = audio.decode_wav(std.sys.Fs.read("$slot-Stems/track-1.wav")?.view_of())?
+        let wet = audio.decode_wav(std.sys.Fs.read("$slot-Stems/hall.wav")?.view_of())?
+        let main = audio.decode_wav(std.sys.Fs.read("$slot-Stems/master.wav")?.view_of())?
+        assert dry.samples == expected.stems[0].samples && wet.samples == expected.room.samples && main.samples == expected.master.samples
+        assert !pilot_extra(mut doc,PilotStep { op:"deliver.stems",text:"/tmp" },slot,mut log)
+        assert pilot_import(mut doc,recipe_input())
+        let op = PilotStep {op:"deliver.pcm24",input:"source",values:[0.0,8000.0]}
+        assert pilot_extra(mut doc,op,slot,mut log) && !pilot_extra(mut doc,op,slot,mut log)
+        let file = std.sys.Fs.read("$slot-pcm24.wav")?
+        assert file[34] == 24 && file.len() == 48044 && audio.decode_wav(file.view_of())?.frames() == 8000
+    }
+}

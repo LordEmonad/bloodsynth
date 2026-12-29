@@ -1,0 +1,40 @@
+/// A sharp opening can be intentional. Only offer automated fades on
+/// sustained ambience that touches a measured hot boundary. Do not move
+/// starts, shorten layers, replace manual fades or change linked recordings.
+namespace studio
+
+priv fn ear_ambience(c: SpotSound) -> bool {
+    if c.length < 12000 || !c.body.is_empty() { return false }
+    match c.sound {
+        "Rainfall" | "Driving rain" | "Gale" | "Gale rise" | "Rumble" | "Room tone" |
+        "Bed" | "Vent" | "Window wind" | "Hearth" | "River" | "Wind" | "Water" | "Fire" => true
+        _ => false
+    }
+}
+
+priv fn ear_boundary(mut c: SpotSound, origin: i64, frames: u64, report: EarReport, gain: f64) {
+    if !ear_ambience(c) { return }
+    let first = (spot_first(c) ?? return) - origin
+    let last = first+c.length.to_i64()-frames.to_i64()
+    let config = cinema.AudioQaConfig {}
+    let window = 48 * config.edge_window_ms.to_i64()
+    let threshold = config.edge_max_peak_dbfs.to_f64()
+    if c.fade_in == 0 && first >= 0 && first < window && report.start_peak+gain > threshold {
+        c.fade_in = std.num.min(5760u64,c.length/2)
+    }
+    if c.fade_out == 0 && last <= 0 && last > -window && report.end_peak+gain > threshold {
+        c.fade_out = std.num.min(5760u64,c.length/2)
+    }
+}
+
+priv fn ear_exposed(r: EarReport) -> bool {
+    let edge = (cinema.AudioQaConfig {}).edge_max_peak_dbfs.to_f64()
+    r.start_peak > edge || r.end_peak > edge
+}
+
+priv fn ear_changed_fade(old: FoleySheet, next: FoleySheet) -> bool {
+    for i in 0..old.cues.len() {
+        if old.cues[i].fade_in != next.cues[i].fade_in || old.cues[i].fade_out != next.cues[i].fade_out { return true }
+    }
+    false
+}

@@ -1,0 +1,92 @@
+namespace studio
+
+test "Project Director compares a layer locally, respects locks and invalid inputs and reopens the edited cue" {
+    provide {std.sys.Host,Kit} {
+        let raw=pilot_test_snapshot()
+        let .Some(doc)=project_decode(raw.view_of(),"") else {assert false;return}
+        let copy=PilotStep {op:"cue.copy",text:"landing",name:"test",values:[0.0,48000.0,-25.0]}
+        assert pilot_step(mut doc,copy,"")
+        let before=pilot_sheet(doc)
+        let match_step=PilotStep {op:"cue.match",text:"test",input:"layer",name:"landing",value:6.0}
+        let layer=before.cues.len()-1
+        assert pilot_allowed(doc,match_step,[],["landing"])
+        assert !pilot_allowed(doc,match_step,["cues"],[])
+        assert !pilot_allowed(doc,match_step,[],["test"])
+        assert pilot_in_scope(before,match_step,layer) && !pilot_in_scope(before,match_step,0)
+        let bad=match_step.clone()
+        bad.text="landing"
+        bad.name="test"
+        assert !pilot_allowed(doc,bad,[],["landing"])
+        assert !pilot_step(mut doc,bad,"")
+        let probe=match_step.clone()
+        probe.value=0.0
+        assert pilot_step(mut doc,probe,"")
+        let signal=PilotStep {op:"cue.match",index:layer,input:"cues",values:[0.0,10000.0]}
+        assert pilot_step(mut doc,signal,"")
+        for invalid in [
+            PilotStep {op:"cue.match",index:layer,input:"/tmp/bad.wav"},
+            PilotStep {op:"cue.match",index:layer,input:"cues",values:[0.0,1440001.0]},
+            PilotStep {op:"cue.match",index:layer,input:"layer",name:"test"},
+            PilotStep {op:"cue.match",index:layer,input:"layer",name:"landing",value:25.0},
+            PilotStep {op:"cue.match",index:layer,input:"cues",value:0.5},
+            PilotStep {op:"cue.match",index:layer,input:"cues",name:"ignored"}
+        ] {assert !pilot_step(mut doc,invalid,"")}
+        assert std.json.encode(pilot_sheet(doc))==std.json.encode(before)
+        let log=Vec.new<str>()
+        assert pilot_execute(mut doc,match_step,"","",1,mut log)
+        assert log.len()==3 && log[1].contains("validation") && !log[1].contains("landing")
+        let after=pilot_sheet(doc)
+        for i in 0..layer {assert std.json.encode(before.cues[i])==std.json.encode(after.cues[i])}
+        assert after.cues[layer].gain_db>before.cues[layer].gain_db+5.0
+        assert after.cues[layer].id=="test" && after.cues[layer].at==before.cues[layer].at
+        let .Some(bytes)=project_bytes(doc.s,doc.work,doc.audio) else {assert false;return}
+        let .Some(back)=project_decode(bytes.view_of(),"") else {assert false;return}
+        assert std.json.encode(pilot_sheet(back))==std.json.encode(after)
+        assert pilot_audio(back,"cues")==pilot_audio(doc,"cues")
+    }
+}
+
+test "Project Director accepts a bounded cue.match transaction and rejects a locked change" {
+    provide {std.sys.Host,Kit} {
+        let raw=pilot_test_snapshot()
+        let plan=PilotOption {listen:"cues",steps:[
+            PilotStep {op:"cue.copy",text:"landing",name:"quiet",values:[0.0,48000.0,-25.0]},
+            PilotStep {op:"cue.match",text:"quiet",input:"layer",name:"landing",value:2.0}
+        ]}
+        let dir=std.r#test.TempDir.new_in("/private/tmp","bs-match")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let report=pilot_test_run(raw.view_of(),dir.path(),std.json.encode(plan),[])
+        assert report.issue.is_empty() && report.choices.len()==1
+        assert report.choices[0].observations[1].contains("validation")
+        let dir2=std.r#test.TempDir.new_in("/private/tmp","bs-match-locked")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+        plan.steps[1].text="landing"
+        plan.steps[1].name="quiet"
+        let blocked=pilot_test_run(raw.view_of(),dir2.path(),std.json.encode(plan),[])
+        assert blocked.choices.is_empty() && blocked.issue.contains("locked")
+    }
+}
+
+test "CLI preserves full precision, exports all refined controls and refuses replacement" {
+    provide {std.sys.SystemFs} {
+        let dir=std.r#test.TempDir.new_in("/private/tmp","bs-match-io")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root=dir.path()
+        let c=sound.Cue {sound:"object.glass",length:23456,wetness:0.25,roughness:0.61,
+            force:0.37,color:0.59,pitch:0.55,room:0.17,obstruction:0.05,scale:0.53}
+        let .Some(wav)=sound.render(c) else {assert false;return}
+        assert match8_write("$root/check.wav",c)
+        assert !match8_write("$root/check.wav",c)
+        let .Some(pcm)=match8_read("$root/check.wav") else {assert false;return}
+        assert wav.samples==pcm
+        assert match8_write("$root/check.json",c) && match8_write("$root/check.blood",c)
+        assert !match8_write("$root/check.json",c) && !match8_write("$root/check.blood",c)
+        let sheet=std.json.decode<FoleySheet>(std.sys.Fs.read_text("$root/check.json")?)?
+        assert std.json.encode(spot_cue(sheet.cues[0]))==std.json.encode(c)
+        let source=std.sys.Fs.read_text("$root/check.blood")?
+        assert source.contains("roughness:0.61") && source.contains("wetness:0.25") && source.contains("scale:0.53")
+        assert match8_start(pcm,"not.a.model",41).is_none()
+        let .Some(fit)=match8_start(pcm,"fit",41) else {assert false;return}
+        assert fit.length==c.length && fit.sound.starts_with("fit.")
+    }
+}

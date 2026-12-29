@@ -25,34 +25,76 @@ priv fn room_lines(s: str, w: f64) -> Vec<str> needs { Kit } {
     lines
 }
 
-priv fn room_details(c: Id, l: Layout, d: DirectorRoom, t: ReviewTake) needs { Kit } {
+priv fn room_pages(c: Id,l: Layout,d: DirectorRoom,page: u64,pages: u64) needs { Kit } {
+    let x = room_side(l)+25.0
+    mono("PAGE   ${page+1} / $pages",x,225.0,10.5,SUB,0)
+    if pages > 1 {
+        room_button(c,l,d,27,"‹",false)
+        room_button(c,l,d,28,"›",false)
+    }
+}
+
+priv fn room_trials(c: Id,l: Layout,d: DirectorRoom,t: ReviewTake) needs { Kit } {
     let a = t.print.info
-    let x = room_side(l) + 25.0
-    let w = l.w - x - 29.0
+    let x = room_side(l)+25.0
+    let w = l.w-x-29.0
+    let top = l.h-151.0
+    if a.trials.is_empty() {
+        title("No trials",x,top,19.0,PAPER)
+        type_in("Choose a depth and press Refine.",x,top-30.0,13.0,SUB)
+        return
+    }
+    mono("${a.accepted} KEPT   /   ${a.attempts} TRIED",x,top,10.5,MINT,0)
+    type_in("Lower scores are closer to the targets.",x,top-23.0,12.0,SUB)
+    let count = std.num.max(1u64,((l.h-441.0)/47.0).to_u64())
+    let pages = (a.trials.len()+count-1)/count
+    let page = d.scroll%pages
+    for i in 0..count {
+        let index = page*count+i
+        if index >= a.trials.len() { break }
+        let trial = a.trials[index]
+        let py = top-53.0-i.to_f64()*47.0
+        let ink = if trial.accepted { MINT } else { SUB }
+        let verdict = if trial.accepted { "KEPT" } else { "SKIP" }
+        box(c,row(x,py+15.0,w,1.0),EDGE)
+        mono("${index+1}",x,py,11.0,DIM,0)
+        let lines = room_lines(trial.action,w-76.0)
+        if !lines.is_empty() { words(if lines.len()>1 { "${lines[0]}…" } else { lines[0].clone() },x+26.0,py,12.0,0.22,PAPER,false,0) }
+        mono(verdict,x+w,py,10.0,ink,2)
+        mono("${short_number(trial.lufs)} LUFS   ${short_number(trial.true_peak)} dBTP   ${short_number(trial.score)} pts",x+26.0,py-18.0,10.0,ink,0)
+    }
+    room_pages(c,l,d,page,pages)
+}
+
+priv fn room_details(c: Id,l: Layout,d: DirectorRoom,t: ReviewTake) needs { Kit } {
+    let a = t.print.info
+    let x = room_side(l)+25.0
+    let w = l.w-x-29.0
     let lines = Vec.new<str>()
-    for s in [t.brief.clone(), a.message.clone(), d.note.clone(), ear_critique(a.after), a.model.clone()] {
-        if s.is_empty() || (s == a.message && s == d.note) { continue }
-        for line in room_lines(s, w) { lines.push(line.clone()) }
+    for judgment in d.critique {
+        for line in room_lines(judgment,w) { lines.push(line.clone()) }
         lines.push("")
     }
-    for trial in a.trials {
-        let verdict = if trial.accepted { "Kept" } else { "Passed over" }
-        lines.push("$verdict   /   ${trial.action}")
-        lines.push("${short_number(trial.lufs)} LUFS    ${short_number(trial.true_peak)} dBTP    Score ${short_number(trial.score)}")
+    for flag in a.flags { for line in room_lines("Check · $flag",w) { lines.push(line.clone()) } }
+    let notes = [d.note.clone(),a.message.clone(),ear_critique(a.after),t.brief.clone(),a.model.clone()]
+    for i in 0..notes.len {
+        let s = notes[i]
+        if s.is_empty() || (i == 1 && s == d.note) || (i == 2 && (s == d.note || s == a.message)) { continue }
+        for line in room_lines(s,w) { lines.push(line.clone()) }
+        lines.push("")
     }
-    let count = ((l.h - 388.0) / 19.0).to_u64()
-    let pages = std.num.max(1u64, (lines.len() + count - 1) / count)
-    let page = d.scroll % pages
+    let count = ((l.h-409.0)/19.0).to_u64()
+    let pages = std.num.max(1u64,(lines.len()+count-1)/count)
+    let page = d.scroll%pages
+    mono(if t.print.original.is_empty() { "CURRENT CUES" } else { "B    /    AFTER" },x,l.h-148.0,10.5,MINT,0)
     for i in 0..count {
-        let index = page * count + i
+        let index = page*count+i
         if index >= lines.len() { break }
         let line = lines[index]
-        let ink = if line.starts_with("Kept") { MINT } else if line.starts_with("Passed") { WARM } else { PAPER }
-        type_in(line, x, l.h - 149.0 - i.to_f64() * 19.0, 13.0, ink)
+        let ink = if line.starts_with("Check") { WARM } else if line.starts_with("Reference distance") { MINT } else { PAPER }
+        type_in(line,x,l.h-175.0-i.to_f64()*19.0,13.0,ink)
     }
-    mono("PAGE   ${page + 1} / $pages", x, 225.0, 10.5, SUB, 0)
-    room_button(c, l, d, 27, "‹", false)
-    room_button(c, l, d, 28, "›", false)
+    room_pages(c,l,d,page,pages)
 }
 
 priv fn room_notes(c: Id, l: Layout, d: DirectorRoom, t: ReviewTake) needs { Kit } {
@@ -60,11 +102,15 @@ priv fn room_notes(c: Id, l: Layout, d: DirectorRoom, t: ReviewTake) needs { Kit
     let w = l.w - x - 29.0
     let a = t.print.info
     let r = if d.comparing { a.original.clone() } else { a.after.clone() }
-    title(if d.review { "Review" } else { "Listening notes" }, x, l.h - 104.0, 21.0, PAPER)
-    room_button(c, l, d, 14, if d.review { "Meters" } else { "Review  ›" }, d.review)
+    room_button(c,l,d,55,"Meters",!d.review && !d.guide)
+    room_button(c,l,d,14,"Critique",d.review && !d.searching)
+    room_button(c,l,d,56,"Trials",d.review && d.searching)
+    room_button(c,l,d,61,"Guide",d.guide && !d.review)
     room_button(c, l, d, 15, "Listen", false)
     room_button(c, l, d, 16, "Refine", false)
+    if d.review && d.searching { room_trials(c,l,d,t); return }
     if d.review { room_details(c, l, d, t); return }
+    if d.guide {welcome12_guide(c,l,d,t);return}
     let prior = if d.comparing { a.after.clone() } else { a.original.clone() }
     let y = l.h - 147.0
     let warning = r.true_peak > a.goal.ceiling || r.clipped > 0
@@ -83,6 +129,7 @@ priv fn room_notes(c: Id, l: Layout, d: DirectorRoom, t: ReviewTake) needs { Kit
     box(c, row(x, y - 55.0, w, 1.0), EDGE)
     let labels = ["Weight", "Brightness", "Width", "Punch", "Tail"]
     let values = [r.weight, r.brightness, r.width, r.punch, r.tail]
+    let targets = [a.goal.weight,a.goal.brightness,a.goal.width,a.goal.punch,a.goal.tail]
     let was = [prior.weight, prior.brightness, prior.width, prior.punch, prior.tail]
     let step = std.num.clamp((l.h - 539.0) / 5.0, 21.0, 41.0)
     let bar = w - 135.0
@@ -94,6 +141,7 @@ priv fn room_notes(c: Id, l: Layout, d: DirectorRoom, t: ReviewTake) needs { Kit
         let fill = values[i] * bar
         if fill > 0.1 { tile(c, row(x + 83.0, py - 2.0, fill, 4.0), std.num.min(fill * 0.5, 2.0), ink) }
         if pair { box(c, row(x + 83.0 + was[i] * bar, py - 4.5, 1.0, 9.0), PAPER) }
+        if targets[i] >= 0.0 && targets[i] <= 1.0 { dot(c,x+83.0+targets[i]*bar,py-6.0,1.9,WARM) }
         mono(pct(values[i]), x + w, py, 11.5, ink, 2)
     }
     let base = y - 105.0 - 4.0 * step
@@ -103,7 +151,25 @@ priv fn room_notes(c: Id, l: Layout, d: DirectorRoom, t: ReviewTake) needs { Kit
     dot(c, x + 4.0, base - 24.0, 3.3, if warning { WARM } else { MINT })
     mono(tag, x + 17.0, base - 24.0, 10.5, if warning { WARM } else { MINT }, 0)
     let parts = ear_critique(r).split("dBTP. ")
-    let note = if !d.comparing && !a.model.is_empty() { d.note.clone() } else { parts[parts.len() - 1].clone() }
+    let note = if !d.comparing && !a.findings.is_empty() {
+        let finding = a.findings[0]
+        "${short_number(finding.at.to_f64()/48000.0)} s   ·   ${finding.issue}   ${finding.advice}"
+    } else if !d.comparing && a.design == "compose" {
+        let toggle=if d.groups {"G shows layers"} else {"G shows the plan"}
+        let noun=if a.scene.len()==1 {"action"} else {"actions"}
+        let line="${a.scene.len()} $noun   ·   ${t.print.sheet.cues.len()} layers   ·   $toggle"
+        if d.groups && d.event<a.scene.len() {
+            let e=a.scene[d.event]
+            let state=if !e.barrier.is_empty() {e.barrier.clone()} else if !e.motion.is_empty() {e.motion.clone()} else {e.state.clone()}
+            if !state.is_empty() {line.push("   ·   $state")}
+            if !e.prior.is_empty() {line.push("   ·   returning")}
+            if !e.notes.is_empty() {line.push("   ·   ${e.notes[0]}")}
+        }
+        move line
+    } else if !d.comparing && a.match_after >= 0.0 && a.match_before >= 0.0 {
+        "Reference distance    ${short_number(100.0*a.match_before)} → ${short_number(100.0*a.match_after)}    ·    Lower is closer."
+    } else if !d.comparing && !d.critique.is_empty() { d.critique[0].clone() }
+    else if !d.comparing && !a.model.is_empty() { d.note.clone() } else { parts[parts.len() - 1].clone() }
     let lines = room_lines(note, w)
     for i in 0..lines.len() {
         let py = base - 48.0 - i.to_f64() * 18.0
@@ -113,6 +179,7 @@ priv fn room_notes(c: Id, l: Layout, d: DirectorRoom, t: ReviewTake) needs { Kit
 }
 
 priv fn room_paint(panel: Id, l: Layout, d: DirectorRoom) needs { Kit } {
+    if d.examples.open {welcome12_paint(panel,l,d.examples);return}
     let area = row(0.0, 0.0, l.w, l.h)
     let image = layer_at(area)
     let c = context()
@@ -124,57 +191,108 @@ priv fn room_paint(panel: Id, l: Layout, d: DirectorRoom) needs { Kit } {
     room_mark(c, 44.0, l.h - 38.0)
     editorial("Director", 72.0, l.h - 38.0, 36.0)
     let named = director_provider(d.picker.active)
-    room_button(c,l,d,48,"Project AI    ⌘0",false)
+    room_button(c,l,d,48,"Project AI  ⌘0",false)
+    room_button(c,l,d,60,"Examples",false)
     let top = ["Back", "Cues", "Mix", "⠿  WAV  ↗", "Use take  ↗"]
-    for i in 0..5 { room_button(c, l, d, i + 1, top[i], false) }
+    for i in 0..5 {
+        if i>=3 && d.takes.is_empty() {continue}
+        room_button(c, l, d, i + 1, top[i], false)
+    }
     if !d.takes.is_empty() {
         let t = d.takes[d.selected]
         room_button(c, l, d, 45, "Save layers", false)
         room_button(c, l, d, 47, "Loop", d.looping)
-        let name = t.print.info.title
+        let name = if d.busy {"Rendering…"} else if d.status.starts_with("No new take") {"No new take"} else {t.print.info.title.clone()}
         let lines = room_lines(name, (edge - 44.0 - 5.0 * room_box(l, 30).w) * 0.53)
         if !lines.is_empty() { title(if lines.len() == 1 { name.clone() } else { "${lines[0]}…" }, 28.0, l.h - 104.0, 23.0, PAPER) }
         for i in 0..d.takes.len() { room_button(c, l, d, i + 30, d.takes[i].name, d.selected == i) }
         room_wave(c, l, d, t)
-        room_layers(c, l, d, t.print.sheet)
+        if d.groups && !t.print.info.scene.is_empty() {room_groups(c,l,d,t.print)}
+        else {room_layers(c,l,d,t.print.sheet)}
         room_notes(c, l, d, t)
-        room_button(c, l, d, 6, if d.playing { "■    Stop" } else { "▶    Play" }, false)
+        welcome12_strip(c,l,d,t.print)
+        room_button(c, l, d, 6, if d.playing { "■    Stop" } else if d.busy && !d.opening.is_empty() {"▶   Draft"} else { "▶    Play" }, false)
         if !t.print.original.is_empty() {
             room_button(c, l, d, 7, "A   Before", d.comparing)
             room_button(c, l, d, 8, "B   After", !d.comparing)
-            if edge >= 650.0 && can_match(t.print) && !d.solo { mono("LUFS matched", 321.0, middle(room_box(l, 6)).y, 10.5, DIM, 0) }
+            let voted = t.vote.epoch == d.taste.epoch
+            room_button(c,l,d,53,"Prefer A",voted && !t.vote.prefer_b)
+            room_button(c,l,d,54,"Prefer B",voted && t.vote.prefer_b)
+            if edge >= 774.0 && can_match(t.print) && !d.solo { mono("LUFS matched",498.0,middle(room_box(l,6)).y,10.5,DIM,0) }
         }
         room_button(c, l, d, 9, "Inspect", false)
     } else {
-        editorial(if d.busy { "Listening…" } else { "Describe a sound below." }, 35.0, l.h * 0.6, 35.0)
+        welcome12_empty(c,l,d)
     }
     tile(c, row(28.0, 69.0, l.w - 56.0, 55.0), 12.0, 0x1d1d22)
     outline(c, row(28.5, 69.5, l.w - 57.0, 54.0), 11.5, if d.remote { WARM } else { 0x414147 }, 1.0)
-    room_button(c, l, d, 18, if d.busy { "Cancel" } else if named { "Send to ${account_label(d.picker.active)}" } else if d.remote { "Send audio" } else { "Direct   ↵" }, false)
-    room_button(c, l, d, 19, if d.remote { "${account_label(d.picker.active)}  ▾" } else { "AI models  ▾" }, d.remote)
-    let chips = ["Frozen giant", "Airlock", "Crystal bell", "Wider", "Variation"]
-    for i in 0..5 { room_button(c, l, d, i + 20, chips[i], false) }
+    room_button(c, l, d, 18, if d.busy { "Cancel" } else if named { "Send to ${account_label(d.picker.active)}" } else if d.remote { "Send audio" } else if d.route==22 {"Continue  ↵"} else if d.route==23 {"Revise  ↵"} else { "Direct   ↵" }, false)
+    room_button(c, l, d, 19, if d.remote { "${account_label(d.picker.active)}  ▾" } else { "Offline  ▾" }, d.remote)
+    let chips = ["Explore  E", "Compose", "Continue", "Revise", "Variation"]
+    for i in 0..5 { room_button(c, l, d, i + 20, chips[i], d.route==i+20) }
     room_button(c, l, d, 25, if d.reference.is_some() { "Clear reference" } else { "Reference WAV" }, d.reference.is_some())
+    room_button(c,l,d,49,if d.taste.share { "Share once" } else if d.taste.active { "Profile •" } else { "Profile" },d.taste.active)
+    room_button(c,l,d,52,if d.passes == 0 { "Depth  Off" } else { "Depth   ${d.passes}  ↻" },d.passes != 6)
     room_button(c, l, d, 26, "Undo", false)
     room_button(c, l, d, 29, "Recall", false)
     let hint = if d.busy { d.waiting.clone() }
+        else if d.status.starts_with("No new take") && !(d.remote && d.hover==18) {d.status.clone()}
+        else if d.hover==60 {"B   Browse eight editable examples. Creating a sound from the examples always runs on this Mac."}
+        else if d.hover==61 || d.hover==62 {"H   Open Guide. Up and down select sounds. Left and right page through the original interpretation. N jumps to an issue."}
+        else if d.hover==63 {"Y   Load an editable revision. Press Return to run it on this Mac."}
+        else if d.hover==64 {"N   Select the next event with estimated or unresolved details."}
+        else if d.hover == 57 { "G   Switch between the plan and layers. Arrows select. S solos. L locks. F jumps to a finding. 3 plays the difference." }
+        else if d.hover==22 {"C   Continue the scene with a new action. Press again for automatic direction."}
+        else if d.hover==23 {"V   Revise the selected event or layer. Tip   Move 500 ms later, or lower by 3 dB."}
+        else if d.hover == 21 { "Build a new scene locally from your brief. Compare the mix, then apply to edit the layers in Cues." }
         else if d.hover == 4 { "Drag the final B take into a DAW or Finder    ·    Click to save its WAV" }
-        else if !d.status.is_empty() { d.status.clone() }
+        else if d.hover == 49 { "T   Edit or save your local taste profile. Orange markers under the meters show take targets." }
+        else if d.hover == 52 && d.status.is_empty() { "D   Cycle the local search budget. Deeper searches take longer. Trials shows accepted and skipped edits." }
+        else if (d.hover == 53 || d.hover == 54) && d.status.is_empty() { "Prefer A or B to learn from the comparison on this Mac. Profile lets you review, edit and save." }
+        else if d.hover == 56 { "Trials for the selected take    ·    ← →   Change page" }
+        else if d.hover == 14 { "R   Critique of the current take    ·    ← →   Change page    ·    ⇧⌘I   Save a private test report" }
+        else if d.hover == 7 || d.hover == 8 { "1 / 2   Compare the before and after prints. Playback matches loudness when both have a measured level." }
+        else if !d.status.is_empty() && !(d.remote && d.hover == 18) { d.status.clone() }
+        else if named && d.taste.share { "Next Send includes effective profile targets with the brief, measurements and controls. No audio." }
+        else if named && d.reference.is_some() { "Send includes reference measurements, your brief and controls. No WAV. Provider usage may be billed." }
         else if named { "${d.picker.model}    ·    Send shares the brief, measurements and controls only. Provider usage may be billed." }
-        else if d.remote { "Send audio shares this brief, controls, measurements and up to 6 s of audio with ${d.provider}" }
+        else if d.remote { "Send audio shares the brief, controls, measurements and up to 6 s of audio with ${d.provider}" }
         else if d.hover == 45 { "⌘ S    Save the editable layers of the final take as Cues JSON, without applying it." }
         else if d.hover == 46 { "S    Hear just the selected layer of the final take. Use Loop to repeat." }
         else if d.hover == 47 { "P    Repeat the preview from the chosen start, or repeat a solo layer." }
-        else if d.hover == 19 { "Choose ChatGPT, Claude, Fortytwo, a configured audio model or local processing." }
+        else if d.hover == 19 { "M   AI models. Choose local processing, ChatGPT, Claude, Fortytwo or a configured audio model." }
         else if d.hover == 29 { "Load the selected take’s brief into the text field" }
-        else if d.hover == 25 { "Use a stereo WAV as a local target for weight, brightness, width, punch, tail and loudness." }
+        else if d.hover == 25 { "Measure a stereo WAV. Reference targets override Profile. A connected model may receive reference measurements on Send." }
         else if d.hover == 2 || d.hover == 3 { "Opens committed Cues. Choose Use take to apply the proposal first." }
-        else { "Space   Play     ·     1 / 2   Compare     ·     ↑ ↓   Select layer     ·     L   Lock     ·     [ ]   Switch take     ·     ⌘ Return   Use take" }
+        else if !d.takes.is_empty() && d.takes[d.selected].print.info.action=="create" {
+            let t=d.takes[d.selected]
+            "${t.name} ready    ·    G   Plan or layers    ·    Tab   New brief    ·    [ ]   Switch takes    ·    ${d.eviction} ${t.brief}"
+        } else { "Tab   Describe a sound     ·     Return   Direct     ·     Space   Play     ·     1 / 2   Compare     ·     [ ]   Switch take     ·     ⌘ Return   Use take" }
     let lines = room_lines(hint, l.w - 56.0)
     if !lines.is_empty() { type_in(lines[0], 29.0, 15.0, 11.5, if d.busy || d.remote || !d.status.is_empty() { WARM } else { DIM }) }
     if d.picker.open { picker_paint(c, l, d) }
+    if d.taste.open { taste_paint(c,l,d) }
+    if d.explore.open { design_paint(c,l,d) }
     complete(image, panel, area)
-    if d.picker.open {
+    if d.explore.open {
+        Kit.accessible_value(panel,text_id(design_status(d)))
+    } else if d.taste.open {
+        Kit.accessible_value(panel,text_id("Taste profile. ${taste_summary(d.taste.profile)}. ${d.taste.notice}. Up and down select a target. Left and right adjust. Delete clears. Escape closes."))
+    } else if d.picker.open {
         Kit.accessible_value(panel, text_id("AI models. ${account_label(picker_id(d.picker.tab))}. ${d.picker.notice}. Arrows move, C connects, R refreshes, Return selects, Escape closes."))
-    } else { Kit.accessible_value(panel, text_id("Director. $hint. ${d.note}")) }
+    } else {
+        let selected=""
+        let guide=""
+        if !d.takes.is_empty() {
+            let t=d.takes[d.selected].print
+            guide=welcome12_guidance(d,d.takes[d.selected])
+            if d.groups && d.event<t.info.scene.len() {
+                let e=t.info.scene[d.event]
+                selected="Plan event ${d.event+1}. ${e.actor}, ${e.words}. ${e.first/48} milliseconds. ${e.cues.len()} layers."
+            } else if d.layer<t.sheet.cues.len() {selected="Layer ${d.layer+1}. ${t.sheet.cues[d.layer].sound}."}
+        }
+        let message = if d.critique.is_empty() { "" } else { d.critique[0].clone() }
+        let mode=if d.remote {"${account_label(d.picker.active)} selected. Click Send to confirm."} else {"Offline."}
+        Kit.accessible_value(panel,text_id("Director. $mode $selected $guide Depth ${d.passes}. $hint. $message. ${d.note}".replace(".. ",". ")))
+    }
 }

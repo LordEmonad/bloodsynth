@@ -1,0 +1,267 @@
+/// The renderer works in absolute sample time. Each oscillator is
+/// re-anchored every 1024 samples, making overlap and seek bit-stable.
+namespace sound
+
+@derive(Copy)
+priv struct ModalStrike {
+    at:u64 = 0
+    level:f64 = 1.0
+    pitch:f64 = 1.0
+    life:f64 = 1.0
+    limit:f64 = 4.0
+    grain:f64 = 1.0
+    seed:u64 = 0
+}
+
+priv fn modal7_adjust(mut b:ModalBody,c:Cue) {
+    let from=modal7_stock(b.surface)
+    if c.surface!=0 {b.surface=c.surface}
+    let to=modal7_stock(b.surface)
+    let ratio=std.f64.sqrt(to.hz/from.hz)*std.f64.pow(2.0,(c.pitch-0.5)*1.8+(0.5-c.scale)*1.75)
+    let hold=std.f64.sqrt(to.ring/from.ring)*(0.56+0.88*c.scale)*(1.0-0.83*c.wetness)
+    let tint=0.62*(to.edge-from.edge)+0.74*(c.color-0.73)-0.35*c.wetness
+    if !b.spectrum.is_empty() {
+        b.shift=ratio
+        for i in 0..b.spectrum.len() {
+            let band=(i%8).to_f64()
+            b.spectrum[i]*=(0.18+1.17*c.force)*std.f64.pow(2.0,(tint+0.35*(c.roughness-0.5))*(band-3.0)*0.57)
+        }
+        if c.interaction>0 {b.action=c.interaction}
+        return
+    }
+    b.noise*=0.54+0.92*c.roughness
+    b.brightness=std.num.clamp(b.brightness+tint,0.01,0.99)
+    b.duration=std.num.clamp(b.duration*(1.0-0.72*tint),0.001,0.040)
+    let energy=2.0*b.noise*b.noise
+    for m in mut b.modes {
+        m.hz=std.num.max(31.0,m.hz*ratio)
+        m.seconds=std.num.clamp(m.seconds*hold,0.0015,4.0)
+        m.level*=std.f64.pow(2.0,2.0*tint*std.f64.sqrt(m.hz/5000.0))
+        if m.hz>=20800.0 {m.level=0.0}
+        energy+=m.level*m.level
+    }
+    let fit_gain=if b.confidence>0 {1.39f64} else {1.0}
+    let factor=fit_gain*(0.083+0.34*c.force)/std.f64.sqrt(std.num.max(energy,0.001))
+    b.noise*=factor
+    for m in mut b.modes {m.level*=factor}
+    if c.interaction>0 {b.action=c.interaction}
+}
+
+priv fn modal7_partial(mut pcm:Vec<f32>,first:u64,last:u64,offset:u64,p:ModalPeak) {
+    let angular=TAU*p.hz/48000.0
+    let fall=1.0/(p.seconds*48000.0)
+    let r=(-fall).exp()
+    let a=2.0*r*angular.cos()
+    let rr=r*r
+    let anchor=(first/1024)*1024
+    while anchor<last {
+        let t=anchor.to_f64()
+        let gain=p.level*(-t*fall).exp()
+        let angle=angular*t+p.phase
+        let older=gain*(angle-angular).sin()/r
+        let x=gain*angle.sin()
+        let stop=std.num.min(anchor+1024,last)
+        for j in anchor..stop {
+            if j>=first {
+                let i=j-first+offset
+                pcm[i]+=x.to_f32()
+            }
+            let next=a*x-rr*older
+            older=x
+            x=next
+        }
+        anchor=stop
+    }
+}
+
+// Random-access white noise with a continuously variable two-tap tilt.
+priv fn modal7_random(seed:u64,index:u64) -> f64 {
+    (std.rand.splitmix_word(seed,index)>>16).to_f64()/140737488355328.0-1.0
+}
+
+priv fn modal7_hit(mut pcm:Vec<f32>,b:ModalBody,page:u64,h:ModalStrike) {
+    if h.at>=page+pcm.len() {return}
+    let offset=if h.at>=page {h.at-page} else {0u64}
+    let first=if page>=h.at {page-h.at} else {0u64}
+    let end=first+pcm.len()-offset
+    if first>=(h.limit*48000.0*10.0).to_u64() {return}
+    if !b.spectrum.is_empty() {
+        modal7_play_texture(mut pcm,b,h,offset,first,end)
+        return
+    }
+    let j=0u64
+    for q in b.modes {
+        let p=q
+        p.hz*=h.pitch
+        if p.hz>20800.0 || p.level==0.0 {continue}
+        p.seconds=std.num.min(h.limit,p.seconds*h.life)
+        p.level*=h.level*(1.0+0.078*modal7_random(h.seed,j+19))
+        j+=1
+        let stop=std.num.min(end,(p.seconds*48000.0*10.0).to_u64())
+        if first<stop {modal7_partial(mut pcm,first,stop,offset,p)}
+    }
+    let tilt=1.84*(b.brightness-0.5)
+    let strength=h.level*h.grain*b.noise*std.f64.sqrt(3.0/(1.0+tilt*tilt))
+    let duration=48000.0*std.num.min(b.duration,h.limit)
+    let last=std.num.min(end,(duration*10.0).to_u64())
+    let prior=modal7_random(h.seed,first)
+    for t in first..last {
+        let next=modal7_random(h.seed,t+1)
+        let impact=(next-tilt*prior)*strength*(-t.to_f64()/duration).exp()
+        pcm[t-first+offset]+=impact.to_f32()
+        prior=next
+    }
+}
+
+priv fn modal7_stream(mut data:Vec<f32>,b:ModalBody,c:Cue,page:u64,total:u64) {
+    let rolling=b.action==3
+    let rattle=b.action==9
+    let stream=b.action==10
+    let speed=0.6+0.75*c.force+0.22*c.pitch
+    let period=if rolling {310.0} else if rattle {2180.0}
+        else if stream {460.0} else {271.0f64}
+    let interval=std.num.max(96u64,(period/speed).to_u64())
+    let first=if page>96000 {(page-96000)/interval} else {0u64}
+    let last=(page+data.len()+interval-1)/interval
+    for n in first..last {
+        let seed=std.rand.splitmix_word(c.seed,n)
+        let chance=modal7_random(seed,2)
+        let jitter=(0.5+0.5*chance)*0.93
+        let at=n*interval+if n==0 {0u64} else {(interval.to_f64()*jitter).to_u64()}
+        if at>=total {continue}
+        let pos=at.to_f64()/total.to_f64()
+        let wave=0.56+0.27*(TAU*at.to_f64()/31907.0).cos()+0.17*(TAU*at.to_f64()/19012.0).cos()
+        let tap=ModalStrike {at,seed,limit:if rattle {0.14} else {0.014}}
+        if rolling {
+            let cycle=at.to_f64()*TAU*(1.0-0.39*pos)/(2110.0+1120.0*c.scale)
+            let flat=std.f64.pow(0.5+0.5*cycle.cos(),6.0)
+            tap.level=(0.06+0.19*flat)*(1.0-0.68*pos)*(0.92+0.66*chance)
+            if modal7_random(seed,15)<0.0 {tap.level= -tap.level}
+            tap.pitch=0.52+0.21*chance
+            tap.life=0.27
+            tap.grain=0.92+1.45*c.roughness
+        } else if rattle {
+            tap.pitch=0.7+0.41*(chance+1.0)
+            tap.level=wave*(0.39+0.15*modal7_random(seed,9))
+            tap.life=0.55
+        } else {
+            // Rough friction repeatedly arrests and releases a contact.
+            let slip=0.5+0.5*modal7_random(seed,1)
+            tap.level=(0.10+0.12*slip)*(0.4+0.6*wave)
+            if chance<0.0 {tap.level= -tap.level}
+            tap.pitch=(if stream {0.49} else {1.0f64})*(1.0+0.06*slip+0.21*c.roughness*chance)
+            tap.grain=(1.3+2.2*c.roughness)*(if stream {1.23} else {1.0f64})
+            tap.life=0.23
+        }
+        modal7_hit(mut data,b,page,tap)
+    }
+}
+
+priv fn modal7_contacts(mut data:Vec<f32>,b:ModalBody,c:Cue,page:u64,total:u64) {
+    if b.action==3 || b.action==4 || b.action==9 || b.action==10 {
+        modal7_stream(mut data,b,c,page,total)
+        return
+    }
+    let hit=ModalStrike {seed:c.seed}
+    let split=b.action==5 || b.action==12
+    if split {hit.life=0.14;hit.level=0.32}
+    modal7_hit(mut data,b,page,hit)
+    if b.action==2 {
+        let rebound=modal7_stock(b.surface).bounce*(1.0-0.44*c.wetness)
+        let interval=16400.0*(0.45+1.25*c.force)
+        for i in 0..14 {
+            hit.seed=std.rand.splitmix_word(c.seed,i+73)
+            hit.at+=interval.to_u64()
+            if hit.at>=total {break}
+            hit.level*=rebound
+            hit.life*=0.89
+            interval*=rebound
+            if hit.level<0.002 || interval<197.0 {break}
+            modal7_hit(mut data,b,page,hit)
+        }
+    }
+    if b.action==8 || b.action==11 {
+        hit.at=if b.action==11 {7420} else {11520u64}
+        hit.level=if b.action==11 {0.87} else {0.68f64}
+        hit.seed=std.rand.splitmix_word(c.seed,82)
+        modal7_hit(mut data,b,page,hit)
+        if b.action==11 {
+            hit.at+=9451
+            hit.level=0.63
+            hit.seed=std.rand.splitmix_word(c.seed,83)
+            modal7_hit(mut data,b,page,hit)
+        }
+    }
+    if split {
+        let fragments=if b.action==12 {46u64} else {27u64}
+        let scatter=if b.action==12 {1.0} else {0.46f64}
+        for i in 0..fragments {
+            let seed=std.rand.splitmix_word(c.seed,i+500)
+            let size=0.54+0.46*modal7_random(seed,19)
+            let u=(i.to_f64()+0.45+0.4*modal7_random(seed,3))/fragments.to_f64()
+            let delay=(scatter*(0.045*u+0.90*u*u)*48000.0).to_u64()
+            let part=ModalStrike {seed,at:delay,level:(0.042+0.16*size)*(1.0-0.81*u),grain:2.4,
+                pitch:1.0+4.1*(1.0-size),life:0.018+0.092*size,limit:0.044}
+            modal7_hit(mut data,b,page,part)
+        }
+    }
+}
+
+pub fn modal7_render(key:str,c:Cue,start:u64,span:u64) -> Option<audio.Buffer> {
+    if start>1000000000000 || c.length<128 || c.length>MAX_LENGTH || c.surface>15 || c.interaction>6 ||
+        !c.pan.is_finite() || c.pan.abs()>1.0 {return .None}
+    for x in [c.pitch,c.force,c.scale,c.color,c.wetness,c.roughness] {
+        if !x.is_finite() || x<0.0 || x>1.0 {return .None}
+    }
+    let total=if span==0 {start+c.length} else {span}
+    if total<start+c.length {return .None}
+    let .Some(b)=modal7_body(key) else {return .None}
+    modal7_adjust(mut b,c)
+    let mono=Vec.filled<f32>(c.length,0.0)
+    let stereo=Vec.filled<f32>(2*c.length,0.0)
+    let strike=c.clone()
+    if c.surface==0 {
+        strike.surface=if b.surface<=15 {b.surface}
+            else {[1u64,1,1,4,4,8,1,4,4,8,2,13,2,4,5][b.surface-16]}
+    }
+    let ratio=1.0f64
+    if b.action==6 {
+        strike.sound="Walk"
+        tread_field(mut stereo,strike,start,total)
+        ratio=0.13
+    } else if b.action==5 {
+        split_field(mut stereo,strike,start,true)
+        ratio=0.58
+    } else if b.action==12 {
+        split_field(mut stereo,strike,start,false)
+        ratio=0.68
+    } else if (b.action==1 || b.action==11) && b.confidence==0 && b.surface!=3 {
+        // The striker and resonant body have different responses. A
+        // wood or hollow panel takes energy in a short dull thump.
+        let mat=physical_surface(strike,1)
+        let wood=strike.surface==15 || strike.surface==1
+        let sustain=if wood {0.294f64} else {0.124}
+        let bolt=if wood {0.39f64} else {0.14}
+        ratio=if wood {0.51} else {0.92}
+        for i in 0..(if b.action==11 {3u64} else {1u64}) {
+            let at=[0u64,7420,16871][i]
+            let seed=std.rand.splitmix_word(c.seed,i+17)
+            let hz=std.num.clamp(b.modes[0].hz,93.0,530.0)*(0.91+0.058*modal7_random(seed,0))
+            let drive=bolt*(0.44+0.8*c.force)*(1.0-0.15*i.to_f64())
+            impact_exciter(mut stereo,start,at,strike,mat,seed,hz,sustain,drive,0.0,0.73)
+        }
+    }
+    modal7_contacts(mut mono,b,c,start,total)
+    let fade=std.num.min(1440.0,0.24*total.to_f64())
+    for i in 0..c.length {
+        let j=i+start
+        let damp=if b.action==7 && j>4800 {(-((j-4800).to_f64())/816.0).exp()} else {1.0}
+        let edge=world_curve(j.to_f64()/9.0)*world_curve((total-j-1).to_f64()/fade)
+        for k in 0..2 {
+            let x=(stereo[2*i+k].to_f64()+ratio*mono[i].to_f64())*damp*edge
+            stereo[2*i+k]=(x/std.f64.sqrt(1.0+x*x)).to_f32()
+        }
+    }
+    cinema.position(mut stereo[0..2*c.length],c.pan,1.0)
+    .Some(audio.Buffer {sample_rate:48000,samples:move stereo})
+}

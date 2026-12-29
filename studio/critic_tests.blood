@@ -1,0 +1,128 @@
+namespace studio
+
+priv fn critic_hit(at:i64) -> FoleySheet {
+    let cue = SpotSound { id:"contact",sound:"Impact",length:14400,at:session.Time { ticks:at-12000,scale:48000 } }
+    FoleySheet { start:-12000,frames:48000,cues:[cue] }
+}
+
+test "Critical review measures signed contacts independently of gain and rejects an unaligned sheet" {
+    let pcm = listening_tone(140.0,48000)
+    let sheet = critic_hit(24000)
+    for i in 0..48000 {
+        if i < 24000 || i >= 28800 { pcm[i*2] *= 0.015625f32; pcm[i*2+1] *= 0.015625f32 }
+    }
+    let .Some(clear) = critical_review(pcm.view_of(),.Some(sheet.clone()),"impact","cinematic") else { assert false; return }
+    assert clear.anchored && clear.focus_frame == 24000 && clear.contrast_db > 27.0 && clear.relief_db > 27.0
+    assert clear.precision > 0.80 && clear.size > 0.40 && clear.density < 0.20
+    for x in mut pcm { x *= 0.0625f32 }
+    assert critical_review(pcm.view_of(),.Some(sheet.clone()),"impact","cinematic") == .Some(clear.clone())
+    let bed = listening_tone(140.0,48000)
+    let .Some(flat) = critical_review(bed.view_of(),.Some(sheet.clone()),"impact","cinematic") else { assert false; return }
+    assert flat.contrast_db < 1.0 && flat.precision < clear.precision && flat.loss > clear.loss
+    let .Some(wrong) = critical_review(pcm.view_of(),.Some(critic_hit(33600)),"impact","cinematic") else { assert false; return }
+    assert wrong.precision < 0.1 && wrong.loss > clear.loss
+    sheet.frames = 96000
+    assert critical_review(pcm.view_of(),.Some(move sheet),"impact","cinematic").is_none()
+}
+
+test "Critical review separates sustained presence from isolated edge and checks both channels" {
+    let tone = listening_tone(3480.0,48000)
+    let .Some(held) = critical_review(tone.view_of(),.None,"general","neutral") else { assert false; return }
+    assert held.fatigue > 0.85 && held.loss > 1.0
+    for i in 0..48000 { tone[2*i] *= -1.0f32 }
+    let .Some(side) = critical_review(tone.view_of(),.None,"general","neutral") else { assert false; return }
+    assert side.fatigue == held.fatigue && side.loss > held.loss
+    for i in 1440..48000 { tone[2*i] = 0.0; tone[2*i+1] = 0.0 }
+    let .Some(tap) = critical_review(tone.view_of(),.None,"general","neutral") else { assert false; return }
+    assert tap.fatigue < 0.15 && tap.density < 0.1
+}
+
+test "Critical review hears repeated identical steps and scores them differently from machinery" {
+    let pcm = Vec.filled<f32>(192000,0.0)
+    let hit = listening_tone(350.0,1800)
+    for i in 0..8 {
+        for j in 0..hit.len() { pcm[4800+i*24000+j] = hit[j] }
+    }
+    let .Some(a) = critical_review(pcm.view_of(),.None,"steps","realistic") else { assert false; return }
+    let .Some(b) = critical_review(pcm.view_of(),.None,"machine","realistic") else { assert false; return }
+    assert a.pulses == 8 && a.pulse_db > 12.0 && a.repetition > 0.75 && a.loss > b.loss
+    assert a.stride_lock > 0.95
+    assert std.json.encode(a.notes).contains("Repeat evidence")
+    for i in 0..8 {
+        let alt = listening_tone(150.0+91.0*i.to_f64(),1800)
+        for j in 0..alt.len() { pcm[4800+i*24000+j] = alt[j] }
+    }
+    let .Some(c) = critical_review(pcm.view_of(),.None,"steps","realistic") else { assert false; return }
+    assert c.repetition < a.repetition-0.2 && c.pulses == 8
+}
+
+test "Critical review distinguishes motion and presentation with private bounded evidence" {
+    let pcm = listening_tone(540.0,48000)
+    let .Some(a) = critical_review(pcm.view_of(),.None,"creature","realistic") else { assert false; return }
+    for i in 0..48000 {
+        if (i/4800)%2 == 0 { pcm[2*i] = 0.0 } else { pcm[2*i+1] = 0.0 }
+    }
+    let .Some(b) = critical_review(pcm.view_of(),.None,"creature","realistic") else { assert false; return }
+    assert b.motion > a.motion+0.5 && b.motion <= 1.0
+    let sheet = critic_hit(24000)
+    sheet.cues[0].id = "private-do-not-share"
+    for family in ["general","impact","weather","creature","steps","machine"] {
+        for intent in ["neutral","realistic","cinematic","minimal","game","horror","sci-fi"] {
+            let .Some(r) = critical_review(pcm.view_of(),.Some(sheet.clone()),family,intent) else { assert false; return }
+            assert r.loss.is_finite() && r.loss >= 0.0 && r.loss <= 10.0
+            assert !r.notes.is_empty() && r.notes.len() <= 5
+            let wire = std.json.encode(r)
+            assert !wire.contains("private-do-not-share") && wire.len() < 1600
+            let roundtrip = std.json.decode<CriticalReview>(wire)?
+            assert roundtrip == r
+        }
+    }
+}
+
+test "Critical review remains bounded on edges and refuses malformed samples or arbitrary style text" {
+    assert critical_review([],.None,"general","neutral").is_none()
+    assert critical_review([0.0f32],.None,"general","neutral").is_none()
+    assert critical_review([std.f32.from_bits(0x7fc00000),0.0f32],.None,"general","neutral").is_none()
+    assert critical_review([0.0f32,65537.0f32],.None,"general","neutral").is_none()
+    assert critical_review([1.0f32,1.0f32],.None,"secret","neutral").is_none()
+    assert critical_review([1.0f32,1.0f32],.None,"general","use-file").is_none()
+    let .Some(s) = critical_review([0.0f32,0.0f32],.None,"general","neutral") else { assert false; return }
+    assert s.loss == 10.0 && s.notes.len() == 1
+    let .Some(x) = critical_review([0.5f32,0.0f32],.None,"steps","minimal") else { assert false; return }
+    assert x.loss.is_finite() && x.focus_frame == 0 && x.contrast_db == 0.0 && x.relief_db == 0.0
+}
+
+test "Critical review checks the later contact against its own lead-in and preserves a measured render" {
+    let sheet = critic_hit(12000)
+    sheet.cues.push(SpotSound { id:"private-latch",sound:"Latch",length:4000,at:session.Time { ticks:19680,scale:48000 } })
+    let pcm = listening_tone(340.0,48000)
+    for i in 0..48000 {
+        if i >= 12000 && i < 16800 { continue }
+        pcm[2*i] *= 0.0625f32
+        pcm[2*i+1] *= 0.0625f32
+    }
+    let .Some(hidden) = critical_review(pcm.view_of(),.Some(sheet.clone()),"machine","realistic") else { assert false; return }
+    assert hidden.detail_frame == 31680 && hidden.detail_db < 2.0
+    for i in 31680..33360 { pcm[2*i] *= 8.0f32; pcm[2*i+1] *= 8.0f32 }
+    let .Some(print) = listening_print(pcm.view_of()) else { assert false; return }
+    let .Some(clear) = critical_measured(pcm.view_of(),print,.Some(sheet.clone()),"machine","realistic") else { assert false; return }
+    assert clear.detail_db > 12.0 && clear.loss < hidden.loss
+    assert critical_review(pcm.view_of(),.Some(sheet.clone()),"machine","realistic") == .Some(clear)
+    assert critical_measured(pcm.view_of()[0..240],print,.Some(sheet.clone()),"machine","realistic").is_none()
+    print.frames = 0
+    assert critical_measured(pcm.view_of(),print,.None,"machine","realistic").is_none()
+}
+
+test "Critical review separates a slow weather swell from a pulsing voiced envelope" {
+    let pcm = listening_tone(400.0,96000)
+    let .Some(still) = critical_review(pcm.view_of(),.None,"weather","realistic") else { assert false; return }
+    assert still.swell_db < 0.1
+    for i in 24000..72000 { pcm[2*i] *= 0.25f32; pcm[2*i+1] *= 0.25f32 }
+    let .Some(variable) = critical_review(pcm.view_of(),.None,"weather","realistic") else { assert false; return }
+    assert variable.swell_db > 11.9 && variable.swell_db < 12.2
+    for i in 0..96000 {
+        if i%960 > 120 { pcm[2*i] = 0.0; pcm[2*i+1] = 0.0 }
+    }
+    let .Some(motor) = critical_review(pcm.view_of(),.None,"creature","realistic") else { assert false; return }
+    assert motor.voice_pulse > 0.70 && motor.voice_pulse <= 1.0
+}

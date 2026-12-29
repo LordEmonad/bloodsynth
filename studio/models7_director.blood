@@ -1,0 +1,239 @@
+namespace studio
+
+priv fn model7_inspect(s:PilotStep,slot:str,mut log:Vec<str>)->bool needs {std.sys.Fs} {
+    if !timbre_args(s,"nik") {return false}
+    let entries=model7_list()
+    let found=model7_find(entries,s.name,s.input)
+    if s.index>found.len() {return false}
+    let page=Vec.new<LibraryModel>()
+    let lines="Models · ${found.len()} matches"
+    for i in s.index..std.num.min(s.index+12,found.len()) {
+        let row=entries[found[i]]
+        lines.push("  ${row.key}")
+        if row.takes>1 {lines.push(" ×${row.takes}")}
+        page.push(row.clone())
+    }
+    log.push(move lines)
+    for row in page {
+        if row.key.starts_with("field.") || row.key.starts_with("cut.") {
+            log.push("${row.key} · ${report10_field(row.key)}")
+        }
+    }
+    shot_save_file("$slot-models.json",std.bytes.of_str(std.json.encode_pretty(page)))
+}
+
+priv fn model7_fit_step(mut doc:LoadedStudio,s:PilotStep)->bool needs {std.sys.Fs} {
+    let log=Vec.new<str>()
+    model7_fit_logged(mut doc,s,mut log)
+}
+
+priv fn model7_fit_logged(mut doc:LoadedStudio,s:PilotStep,mut log:Vec<str>)->bool needs {std.sys.Fs} {
+    if !timbre_args(s,"inavt") || !pilot_scene_integer(s.value,0.0,SPOT_FRAMES.to_f64()) ||
+        (!s.text.is_empty() && s.text!="auto") ||
+        !valid_title(s.name) || s.input.is_empty() {return false}
+    let samples=if s.input=="layer" {
+        let .Some(d)=doc.work.desks.session_cues else {return false}
+        let v=d.sheet.cues[d.selected]
+        let first=std.num.max(0i64,(spot_first(v) ?? return false)-d.sheet.start).to_u64()
+        let frames=std.num.min(d.sheet.frames.saturating_sub(first),std.num.min(2880000u64,v.length))
+        let pages=TimelinePages {}
+        if frames==0 || !s.values.is_empty() {return false}
+        timeline_segment(d,first,frames,.Some(d.selected),mut pages) ?? return false
+    } else {pilot_scene_clip(doc,s,60*48000) ?? return false}
+    if s.text=="auto" {
+        let hit=sound.nearest8_find(samples.view_of()) ?? return false
+        let empty=doc.work.desks.session_cues.is_none()
+        let length=hit.cue.length.to_f64()
+        let duration=if empty {s.value+length} else {0.0}
+        if duration>SPOT_FRAMES.to_f64() || !pilot_scene_cues(mut doc,PilotStep {
+            op:if empty {"cue.new"} else {"cue.add"},name:s.name.clone(),
+            input:hit.cue.sound.clone(),values:[s.value,length,hit.cue.gain_db],value:duration}) {return false}
+        log.push("Closest field sound · ${hit.cue.sound} · ${hit.searched} searched · ${hit.rendered} rendered")
+        log.push("Starting shape error ${match8_value(hit.report.shape)} · ${hit.report.note}")
+        return true
+    }
+    let voice=sound.modal7_fit(samples.view_of()) ?? return false
+    let length=std.num.clamp(samples.len()/2,12000u64,1440000u64)
+    let empty=doc.work.desks.session_cues.is_none()
+    let duration=if empty {s.value+length.to_f64()} else {0.0}
+    if duration>SPOT_FRAMES.to_f64() {return false}
+    pilot_scene_cues(mut doc,PilotStep {op:if empty {"cue.new"} else {"cue.add"},name:s.name.clone(),
+        input:move voice,values:[s.value,length.to_f64(),-6.0],value:duration})
+}
+
+priv fn model7_normal(brief:str)->Option<str> {
+    if !brief.contains(".") {return .None}
+    for token in brief.replace(","," ").replace("\n"," ").replace("!"," ").split(" ") {
+        let word=if token.ends_with(".") && token.len()>1 {token[0..token.len()-1].clone()} else {token.clone()}
+        if word.len()<=100 && word.contains(".") && !word.starts_with("fit.") && sound.model_valid(word) {
+            return .Some(word.clone())
+        }
+    }
+    .None
+}
+
+// Whole words in either order. Keep the noun attached to the action so
+// "a kettle boiling" cannot select any other boiling object by accident.
+priv fn model7_reference(s:str)->Option<str> {
+    let best=""
+    let words=s.split(" ")
+    for key in sound.reference_keys() {
+        let label=key[4..key.len()].clone().replace("."," ").replace("_"," ")
+        if key.len()<=best.len() || !label.contains(" ") {continue}
+        let matches=for part in label.split(" ") {
+            let hit=for word in words {
+                if word==part {break true}
+                if part.len()<3 || word.len()<=part.len() {continue}
+                if word.starts_with(part) {
+                    let tail=word[part.len()..word.len()]
+                    if tail=="s" || tail=="es" || tail=="ing" || tail=="ed" {break true}
+                }
+                if part.ends_with("e") && word.ends_with("ing") && word[0..word.len()-3]==part[0..part.len()-1] {break true}
+            } else {false}
+            if !hit {break false}
+        } else {true}
+        if matches {best=key.clone()}
+    }
+    if !best.is_empty() {.Some(move best)} else {.None}
+}
+
+priv fn model7_request(s:str)->Option<str> {
+    // A motor winding up and stopping can be a single recorded action.
+    // Keep a second named action on the ordinary sequence path.
+    let stopping=s.ends_with(" then stopping ") || s.ends_with(" then stops ")
+    if stopping && !brief_has(s,"followed by") && s.split(" then ").len()==2 {
+        let hits=field_rank(s,true)
+        if !hits.is_empty() {return .Some(hits[0].clone())}
+    }
+    let key=model7_fallback(s) ?? return .None
+    if key.starts_with("ref.") && !brief_has(s,"earshot|profile|then|followed by") {
+        let candidates=field_rank(s,true)
+        if !candidates.is_empty() {return .Some(candidates[0].clone())}
+    }
+    .Some(move key)
+}
+
+priv fn model7_fallback(s:str)->Option<str> {
+    let explicit = brief_has(s,"library|model|measured|reference|recorded")
+    let priority = explicit || brief_has(s,"realistic")
+    if brief_has(s,"field|recorded|real|recording|realistic") && !brief_has(s,"then|followed by") {
+        let matches=field_rank(s,true)
+        if !matches.is_empty() {return .Some(matches[0].clone())}
+    }
+    if !explicit && brief_has(s,"thunderstorm|storm|collapse|collapsing|pair|hitting|against|followed by|then|underwater|layered") {return .None}
+    if brief_has(s,"dog barking|dog bark|barking dog|dog barks") {return .Some("ref.dog.bark")}
+    if brief_has(s,"cat meow|cat meows|meowing cat|cat meowing") {return .Some("ref.cat.meow")}
+    if brief_has(s,"wooden door closing|door closing|door closes|close a door|closing a door|door shutting|door shuts") {return .Some("ref.door.shut")}
+    if brief_has(s,"creaking door|door creak|creaky door|door creaks") {return .Some("ref.door.creak")}
+    if brief_has(s,"door slamming|door slams|slam a door|slamming door") {return .Some("ref.door.slam")}
+    if brief_has(s,"crystal wine glass|crystal glass|wineglass") {return .Some("object.glass")}
+    if brief_has(s,"cloth rustle|rustling fabric|fabric rustle|cloth rustling") {return .Some("ref.cloth.rustle")}
+    if brief_has(s,"pebble footsteps|footsteps on pebbles") {return .Some("ref.step.pebbles")}
+    if priority && brief_has(s,"gravel") && brief_has(s,"walk|walking|footsteps|step|footstep") {return .Some("ref.step.pebbles")}
+    if priority && brief_has(s,"breaking glass|glass shatter|glass breaking|shattering glass") {return .Some("ref.glass.break")}
+    if priority && brief_has(s,"door slam") {return .Some("ref.door.slam")}
+    if priority && brief_has(s,"door latch") {return .Some("foley.door_latch")}
+    if priority && brief_has(s,"door knock|knock on a door|knocking on a door") {return .Some("ref.door.knock")}
+    if explicit && brief_has(s,"thunder") {return .Some("ref.thunder.roll")}
+    if explicit && brief_has(s,"rain") {return .Some("foley.rain")}
+    if !explicit && brief_has(s,"rain|rainfall|wind|creature|steel|layer|layers|thunderstorm|distant thunder|door opening|tower bell|steel plate|ice crack|weather|lightning|followed by|then") {return .None}
+    if brief_has(s,"car door slamming|car door slam|slamming a car door") {return .Some("ref.car_door.slam")}
+    if brief_has(s,"glass clinking|clinking glasses|toast glasses") {return .Some("ref.glass.cheers")}
+    if brief_has(s,"opening a can|can opening") {return .Some("ref.can.open")}
+    if brief_has(s,"closing a book|book closing|book slams shut") {return .Some("ref.book.shut")}
+    if brief_has(s,"typing|typing on a keyboard|keyboard typing") {return .Some("ref.keyboard.mechanical")}
+    if brief_has(s,"keys jingling|jingling keys|bunch of keys") {return .Some("ref.keys.bunch")}
+    if brief_has(s,"car starting|starting a car|engine starting") {return .Some("ref.car_engine.start")}
+    if brief_has(s,"footsteps|footstep|walk|walking") {
+        for surface in ["pebbles","twigs","puddle","leaves","heels","mud","powder","lawn","tile","floorboard"] {
+            if brief_has(s,surface) {return .Some("ref.step.$surface")}
+        }
+    }
+    let measured=model7_reference(s)
+    if measured.is_some() {return measured}
+    if explicit || brief_has(s,"zipper|coin|coins|jingle|jingling|chain|sink|velcro|hairdryer|paper|screws|kitchen|bathtub|shower|flush|footsteps|walking|motorcycle|keys|drill|saw|motor|grinder|blender|vacuum|barks|meows") {
+        let matches=field_rank(s,true)
+        if !matches.is_empty() {return .Some(matches[0].clone())}
+    }
+    if !explicit {return .None}
+    // Prefer multi-word whole matches. Keep the old creative scenes available
+    // when a single broad word like "fire" or "glass" is all we know.
+    let best=""
+    let score=0u64
+    for key in sound.model_keys() {
+        if key.starts_with("object.impact-") || key.starts_with("field.") || key.starts_with("cut.") {continue}
+        let label=model7_label(key).ascii_lower_str()
+        if !s.contains(" $label ") {continue}
+        let points=label.len()*2+(if key.starts_with("ref.") {3u64} else if key.starts_with("plink.") {0u64} else {1u64})
+        if points>score {score=points; best=key.clone()}
+    }
+    if score>0 {.Some(move best)} else {.None}
+}
+
+priv fn model7_scene(key:str,seed:u64)->BriefScene {
+    let ms=std.num.max(250u64,(sound.model_frames(key,seed)+47)/48)
+    let d=BriefScene {title:model7_label(key),span:ms}
+    brief_put(mut d,"contact",key,0,ms,0.5,0.68,0.80,0.0,-4.0)
+    if key.starts_with("field.") {
+        d.cues[0].length=sound.model_frames(key,seed)
+        d.cues[0].gain_db=0.0
+        field_calibrate(mut d.cues[0])
+    }
+    d
+}
+
+// A run of independent recording profiles keeps native lengths. A 120 ms
+// rest makes the end of one contact audible before the next contact starts.
+priv fn model7_sequence(brief:str,seed:u64)->Option<BriefScene> {
+    let phrases=brief.replace(" followed by "," then ").split(" then ")
+    if phrases.len()<2 || phrases.len()>5 {return .None}
+    let d=BriefScene {title:"Model sequence",span:0}
+    for i in 0..phrases.len() {
+        let key=if model7_normal(phrases[i]) is .Some(k) {k.clone()} else {model7_request(brief_words(phrases[i])) ?? return .None}
+        let ms=(sound.model_frames(key,seed+i)+47)/48
+        if ms<3 || d.span+ms>20000 {return .None}
+        let name=if i==0 {"contact"} else {"model-${i+1}"}
+        brief_put(mut d,name,key,d.span,ms,0.5,0.68,0.8,0.0,-5.0)
+        if key.starts_with("field.") {
+            d.cues[i].length=sound.model_frames(key,seed+i)
+            field_calibrate(mut d.cues[i])
+        }
+        d.span+=ms+120
+    }
+    d.span-=120
+    .Some(move d)
+}
+
+priv fn model7_family(key:str)->str {
+    let s=brief_words(key)
+    if brief_has(s,"dog|cat|horse|owl|bird|wolf|lion|frog|cow|kitten|duck|rooster|crow|goat|sheep|snake|bee|chirp|monkey|pig|elephant|fly|cricket|parrot|mosquito") {return "creature"}
+    if brief_has(s,"step|footstep|footsteps|walk|run|gallop|heels") {return "steps"}
+    if brief_has(s,"water|river|stream|sea|surf|ocean|wind|rain|drizzle|downpour|thunder|fire|hail|waves|ambience") {return "weather"}
+    if brief_has(s,"engine|motor|car|truck|door|latch|hinge|machine|clock|fan|bicycle|helicopter|train|drill|keyboard") {return "machine"}
+    "impact"
+}
+
+priv fn model7_design_title(key:str,k:u64)->str {
+    let role=["Close","Weight","Room"][k%3]
+    "${model7_label(key)} · $role"
+}
+
+priv fn model7_sketch(voice:str,k:u64,n:BriefNumbers,words:str,seed:u64)->Option<FoleySheet> {
+    let variant=seed+k
+    let a=model7_scene(voice,variant)
+    let role=k%3
+    let c=a.cues[0].clone()
+    if role==1 {
+        c.force=0.87
+        c.color=0.57
+        c.pitch=0.39
+        c.scale=0.62
+    } else if role==2 {
+        c.pitch=0.55
+        c.force=0.60
+        c.distance_m=3.0
+        c.room=0.36
+    }
+    a.cues[0]=move c
+    brief_sheet(a,n,brief_style(words,n),variant,false)
+}

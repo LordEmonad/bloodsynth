@@ -23,14 +23,15 @@ priv fn brief_words(input: str) -> str {
     if last != 0 { v.push_byte(32) }
     let normalized = v.to_str() ?? " "
     let number = 0u64
-    for word in ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"] {
+    for word in ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"] {
         number += 1
         for unit in ["second", "seconds", "sample", "samples", "db", "semitones"] {
             let phrase = " $word $unit "
             if normalized.contains(phrase) { normalized = normalized.replace(phrase, " $number $unit ") }
         }
     }
-    normalized
+    normalized.replace(" at exactly ", " at ").replace(" exactly at ", " at ").replace(" at precisely ", " at ")
 }
 
 priv fn brief_has(s: str, aliases: str) -> bool {
@@ -49,6 +50,12 @@ priv struct BriefNumbers {
     ceiling: Option<f64> = .None
     layer: Option<u64> = .None
     semitones: Option<f64> = .None
+    distance: Option<f64> = .None
+    obstruction: Option<f64> = .None
+    room: Option<f64> = .None
+    blend: Option<f64> = .None
+    world_key: str = ""
+    world_value: f64 = 0.0
 }
 
 priv fn brief_time_factor(unit: str) -> f64 {
@@ -87,6 +94,26 @@ priv fn brief_numbers(s: str) -> Option<BriefNumbers> {
         } else if unit == "semitone" || unit == "semitones" {
             if value.abs() > 24.0 || n.semitones.is_some() { return .None }
             n.semitones = .Some(value)
+        } else if unit == "meter" || unit == "meters" || unit == "metre" || unit == "metres" || unit == "m" {
+            if n.distance.is_some() || value < 1.0 || value > 200.0 { return .None }
+            n.distance = .Some(value)
+        } else if i >= 2 && (prev == "to" || prev == "at") && brief_world_key(words[i-2]) {
+            if !n.world_key.is_empty() { return .None }
+            n.world_key = words[i-2].clone()
+            n.world_value = value
+        } else if i >= 2 && (prev == "to" || prev == "at") &&
+            (words[i-2] == "obstruction" || words[i-2] == "room" || words[i-2] == "blend") {
+            if value < 0.0 || value > 1.0 { return .None }
+            if words[i-2] == "obstruction" {
+                if n.obstruction.is_some() { return .None }
+                n.obstruction = .Some(value)
+            } else if words[i-2] == "room" {
+                if n.room.is_some() { return .None }
+                n.room = .Some(value)
+            } else {
+                if n.blend.is_some() { return .None }
+                n.blend = .Some(value)
+            }
         } else if prev == "sample" && i >= 2 && (words[i-2] == "at" || words[i-2] == "to") {
             if n.contact.is_some() || value != std.f64.round(value) { return .None }
             n.contact = .Some(value.to_i64())
@@ -126,8 +153,16 @@ priv fn brief_help(s: str) -> bool {
     s == " " || brief_has(s, "help|tutorial|examples|commands|what can you do|what can i say|how do i")
 }
 
+priv fn brief_rain(s: str) -> bool {
+    brief_has(s, "rain|raindrops|rainfall|rainstorm|downpour|droplets|drizzle")
+}
+
 // Prefer a named sound over a modifier. A glass tap is a glass event.
 priv fn brief_sound(s: str) -> Option<str> {
+    if model7_request(s) is .Some(key) {return .Some(move key)}
+    if brief_world_voice(s) is .Some(voice) { return .Some(move voice) }
+    if brief_rain(s) { return .Some("Rainfall") }
+    if brief_has(s, "thunder") { return .Some("Rumble") }
     if brief_has(s, "rubble|brickwork|stones|bricks") { return .Some("Masonry") }
     if brief_has(s, "air pocket|bubbles|bubbling") { return .Some("Bubble plume") }
     if brief_has(s, "strain|torsion|creaking") { return .Some("Stress") }
@@ -153,6 +188,7 @@ priv fn brief_sound(s: str) -> Option<str> {
 }
 
 priv fn brief_material(s: str) -> str {
+    if brief_has(s, "concrete|cement|pavement") { return "Concrete strike" }
     if brief_has(s, "glass|crystal|ice|frozen|shards|bottle|mirror|window|porcelain") { return "Glass" }
     if brief_has(s, "metal|steel|iron|chain|tin|metallic|aluminum|sword|blade|anvil|mechanical|robotic|armor") { return "Metal" }
     if brief_has(s, "wood|wooden|timber|oak|bamboo|branch|forest|log|twig") { return "Wood" }

@@ -37,7 +37,7 @@ priv fn finish_source(s: Studio,w: Workspace,src: Option<session.Source>,i: u64)
     if i == 3 && w.dna.patch.is_some() { return .Some(w.dna.pcm.clone()) }
     if i == 4 {
         let .Some(c) = w.desks.session_cues else { return .None }
-        let samples = spot_mix(c.sheet,c.root) ?? return .None
+        let samples = timeline_mix(c) ?? return .None
         return .Some(move samples)
     }
     if i == 5 {
@@ -63,42 +63,64 @@ priv fn finish_render(raw: [f32],f: Finish) -> Option<Vec<f32>> {
     .Some(move mastered.samples)
 }
 
+priv struct FinishMemory {
+    tape: Vec<f64> = Vec.filled(512,0.0f64)
+    echoes: Vec<f64> = Vec.filled(24000,0.0f64)
+    low: [f64;2] = [0.0;2]
+    high: [f64;2] = [0.0;2]
+    env: [f64;3] = [0.0;3]
+    fast: f64 = 0.0
+    slow: f64 = 0.0
+}
+
+priv fn finish_dry(f: Finish) -> bool { f.knobs[9] == 0.0 || f.knobs == (Finish {}).knobs }
+
+priv fn finish_total(frames: u64, f: Finish) -> u64 {
+    if !finish_valid(f) || frames > SPOT_FRAMES { return 0 }
+    if f.knobs[7] > 0.0 && !finish_dry(f) { frames+96000 } else { frames }
+}
+
 priv fn finish_chain(raw: [f32],f: Finish) -> Option<Vec<f32>> {
     if !finish_valid(f) || raw.len == 0 || raw.len % 2 != 0 || raw.len > 5760000 { return .None }
+    let memory = FinishMemory {}
+    finish_block(raw,f,0,raw.len/2,0,finish_total(raw.len/2,f),mut memory)
+}
+
+// All time-dependent indexing is absolute. Origin is the first source
+// frame of the buffer, including the halo for the reverse grains. Only
+// the requested frames advance the filter, tape and feedback histories.
+priv fn finish_block(raw: [f32], f: Finish, origin: u64, frames: u64, first: u64, count: u64,
+    mut memory: FinishMemory) -> Option<Vec<f32>>
+{
+    let end = finish_total(frames,f)
+    if first >= end || count == 0 || count > end-first || origin > first || raw.len % 2 != 0 { return .None }
+    let pad = if f.knobs[6] > 0.0 && first < frames && !finish_dry(f) { 4800u64 } else { 0u64 }
+    if origin > first-std.num.min(first,pad) || origin+raw.len/2 < std.num.min(frames,first+count+pad) { return .None }
     for x in raw { if !x.is_finite() || x.abs() > 16.0 { return .None } }
+    if finish_dry(f) { return .Some([x for x in raw[2*(first-origin)..2*(first+count-origin)]]) }
     let k = f.knobs
-    if k[9] == 0.0 || k == (Finish {}).knobs { return .Some([v for v in raw]) }
-    let frames = raw.len / 2
-    let end = frames + (if k[7] > 0.0 { 96000u64 } else { 0u64 })
-    let out = Vec.with_capacity<f32>(end*2)
-    let tape = Vec.filled(512,0.0f64)
-    let echoes = Vec.filled(24000,0.0f64)
-    let low = [0.0f64,0.0]
-    let high = [0.0f64,0.0]
-    let env = [0.0f64,0.0,0.0]
+    let out = Vec.with_capacity<f32>(count*2)
     let bands = Vec.filled(6,0.0f64)
-    let fast = 0.0
-    let slow = 0.0
     let y = [0.0f64,0.0]
-    for i in 0..end {
+    for i in first..(first+count) {
         let peak = 0.0
         for ch in 0..2 {
-            let x = if i < frames { raw[2*i+ch].to_f64() } else { 0.0 }
+            let x = if i < frames { raw[2*(i-origin)+ch].to_f64() } else { 0.0 }
             peak = std.num.max(peak,x.abs())
-            low[ch] += 0.020726 * (x-low[ch])
-            high[ch] += 0.324768 * (x-high[ch])
-            bands[ch] = low[ch]
-            bands[ch+2] = high[ch]-low[ch]
-            bands[ch+4] = x-high[ch]
+            memory.low[ch] += 0.020726 * (x-memory.low[ch])
+            memory.high[ch] += 0.324768 * (x-memory.high[ch])
+            bands[ch] = memory.low[ch]
+            bands[ch+2] = memory.high[ch]-memory.low[ch]
+            bands[ch+4] = x-memory.high[ch]
             y[ch] = 0.0
         }
-        fast += 0.022*(peak-fast)
-        slow += 0.0009*(peak-slow)
-        let attack = 1.0 + k[3]*std.num.clamp((fast-slow)/(0.04+slow),-0.4,2.0)
+        memory.fast += 0.022*(peak-memory.fast)
+        memory.slow += 0.0009*(peak-memory.slow)
+        let attack = 1.0 + k[3]*std.num.clamp((memory.fast-memory.slow)/(0.04+memory.slow),-0.4,2.0)
         for b in 0..3 {
             let a = std.num.max(bands[2*b].abs(),bands[2*b+1].abs())
-            env[b] += (if a > env[b] { 0.007 } else { 0.00023 })*(a-env[b])
-            let g = (1.0+0.4*k[b])/(1.0+4.0*k[b]*std.num.max(0.0,env[b]-0.08))
+            memory.env[b] += (if a > memory.env[b] { 0.007 } else { 0.00023 })*(a-memory.env[b])
+            let g = (1.0+0.4*k[b])/(1.0+4.0*k[b]*std.num.max(0.0,memory.env[b]-0.08))
             for ch in 0..2 { y[ch] += g * bands[2*b+ch] }
         }
         let t = i.to_f64()
@@ -108,8 +130,8 @@ priv fn finish_chain(raw: [f32],f: Finish) -> Option<Vec<f32>> {
         for ch in 0..2 {
             let x = y[ch]*attack
             let v = x*(1.0+4.0*k[4])/(1.0+6.0*k[4]*x.abs())
-            tape[(i%256)*2+ch] = v
-            let delayed = tape[index*2+ch]*(1.0-alpha)+tape[((index+255)%256)*2+ch]*alpha
+            memory.tape[(i%256)*2+ch] = v
+            let delayed = memory.tape[index*2+ch]*(1.0-alpha)+memory.tape[((index+255)%256)*2+ch]*alpha
             y[ch] = v + k[5]*(delayed-v)
             if k[6] > 0.0 && i < frames {
                 // Two interleaved 100 ms reverse grains with complementary triangular windows.
@@ -118,22 +140,22 @@ priv fn finish_chain(raw: [f32],f: Finish) -> Option<Vec<f32>> {
                     let phase = (i+n*2400)%4800
                     let weight = 1.0-(phase.to_f64()/2400.0-1.0).abs()
                     let j = i+4799
-                    if j >= 2*phase && j-2*phase < frames { reversed += weight*raw[(j-2*phase)*2+ch].to_f64() }
+                    if j >= 2*phase && j-2*phase < frames { reversed += weight*raw[(j-2*phase-origin)*2+ch].to_f64() }
                 }
                 y[ch] += k[6]*(reversed-y[ch])
             }
         }
         let j = i%12000 * 2
-        let left = echoes[j]
-        let right = echoes[j+1]
-        echoes[j] = y[0]+right*0.48
-        echoes[j+1] = y[1]+left*0.48
+        let left = memory.echoes[j]
+        let right = memory.echoes[j+1]
+        memory.echoes[j] = y[0]+right*0.48
+        memory.echoes[j+1] = y[1]+left*0.48
         y[0] += right*k[7]
         y[1] += left*k[7]
         let side = (y[0]-y[1])*(k[8]-0.5)
         for ch in 0..2 {
             let wet = y[ch]+(if ch == 0 { side } else { -side })
-            let dry = if i < frames { raw[2*i+ch].to_f64() } else { 0.0 }
+            let dry = if i < frames { raw[2*(i-origin)+ch].to_f64() } else { 0.0 }
             let tail = if i >= frames { std.num.min(1.0,(end-i-1).to_f64()/2400.0) } else { 1.0 }
             let value = (dry+k[9]*(wet-dry))*tail
             let over = std.num.max(0.0,value.abs()-0.84)

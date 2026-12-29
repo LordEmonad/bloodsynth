@@ -1,0 +1,36 @@
+namespace sound
+
+test "Foley bank has 209 actual voices with exact non-overlapping names, finite output and bounded pages" {
+    let all = foley7_names()
+    assert all.len() == 209
+    let names = Set.new<str>()
+    for key in all {
+        assert names.insert(key.clone())
+        assert foley7_valid(key)
+        let c = Cue { sound:key.clone(),length:13411,seed:11 }
+        let .Some(a) = foley7_render(key,c,0,0) else { assert false; return }
+        assert a.frames() == 13411 && a.sample_rate == 48000 && a.all_finite()
+        let peak = 0.0f32
+        for v in a.samples { peak = std.num.max(peak,v.abs()) }
+        assert peak > 0.001f32 && peak <= 1.001f32
+        assert a.samples[0] == 0.0f32 && a.samples[26821] == 0.0f32
+        c.length = 997
+        let .Some(b) = foley7_render(key,c,6719,13411) else { assert false; return }
+        for i in 0..1994 { assert b.samples[i].to_bits() == a.samples[13438+i].to_bits() }
+    }
+    for k in ["","foley.","foley.door","foley.door_sl","foley.fire ","foley.fire cloth","foley.雨","door_slam"] {
+        assert !foley7_valid(k)
+    }
+}
+
+test "Foley seek into a segment boundary crossfade reproduces the original render" {
+    let c = Cue { sound:"foley.cloth", length:397000,seed:std.u64.MAX,pan:-0.26 }
+    let .Some(a) = foley7_render(c.sound,c,0,0) else { assert false; return }
+    c.length = 5200
+    let .Some(b) = foley7_render(c.sound,c,383001,397000) else { assert false; return }
+    for i in 0..10400 { assert b.samples[i].to_bits() == a.samples[766002+i].to_bits() }
+    assert foley7_render(c.sound,c,383001,387000).is_none()
+    assert foley7_render(c.sound,c,std.u64.MAX,0).is_none()
+    c.force = 1.01
+    assert foley7_render(c.sound,c,0,0).is_none()
+}

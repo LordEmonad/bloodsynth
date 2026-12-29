@@ -1,0 +1,76 @@
+namespace studio
+
+// Replay is self-contained. Neither profiles nor recordings are opened by
+// a provider. The user may attach a validated set of numbers to a request.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct CreativeSetup {
+    depth:str = ""
+    space:Option<AcousticScene> = .None
+    fingerprint:Option<AcousticFingerprint> = .None
+    memory:Option<CreativeMemory> = .None
+    match_signal:str = ""
+}
+
+priv fn performance_guide() -> str {
+    "Creative actions for director.explore text: crack, shatter, walk, run, open, close, drizzle, downpour, gust, lightning, growl, roar, howl. Separate up to five phases with then. Hit anchors the first. Optional setup object ONLY on director.explore. setup.depth quick (6 sketches), studio (24), deep (108, slow). setup.match_signal is an existing project signal to estimate its resonances, attack, decay and motion locally before replacement. No paths. Or setup.fingerprint from inspector. setup.space accepts width depth height (metres), source_x source_y listener_x listener_y absorb_low absorb_high obstruction portal (0..1), adjacent (metres), travel (-1..1). Unset fields get defaults. e.g. {\"op\":\"director.explore\",\"input\":\"creature\",\"name\":\"horror\",\"text\":\"A wounded beast growls then roars in 5 seconds\",\"setup\":{\"depth\":\"quick\",\"space\":{\"width\":8,\"depth\":16}}}. Optional setup.memory holds family, intent, values ordered resonance size attack pace variety motion texture clarity restraint space. Each value is -1 for unset or 0..1. Only set on explicit direction. Owner attached memory takes priority. Do not infer votes or save preference history. Respect dissent. inspect.council input=signal text=family name=style gives seven critiques. inspect.resonance input=signal estimates material features. Both support optional values=[start,length] in frames. Never change a frozen desk.\n"
+}
+
+priv fn setup_valid(q:CreativeSetup) -> bool {
+    if !q.depth.is_empty() && explore_budget(q.depth) == 0 { return false }
+    if q.space is .Some(s) && !environment_valid(s) { return false }
+    if q.fingerprint is .Some(p) && !capture_valid(p) { return false }
+    if q.memory is .Some(m) && !memory_valid(m,m.family,m.intent) { return false }
+    q.match_signal.is_empty() || (pilot_track(q.match_signal) && q.fingerprint.is_none())
+}
+
+priv fn setup_bind(mut s:PilotStep,r:PilotRequest) -> bool {
+    let a = s.setup.clone() ?? CreativeSetup {}
+    if r.setup is .Some(given) {
+        if !given.depth.is_empty() { a.depth = given.depth.clone() }
+        if given.space.is_some() { a.space = given.space.clone() }
+        if given.memory.is_some() { a.memory = given.memory.clone() }
+        if given.fingerprint.is_some() { a.fingerprint = given.fingerprint.clone(); a.match_signal = "" }
+    }
+    if !setup_valid(a) { return false }
+    if r.setup.is_some() || s.setup.is_some() { s.setup = .Some(move a) }
+    true
+}
+
+priv fn resolve_capture(doc:LoadedStudio,mut step:PilotStep) -> bool needs { std.sys.Fs } {
+    let .Some(q) = step.setup else { return true }
+    if q.match_signal.is_empty() { return true }
+    if step.op != "director.explore" || !setup_valid(q) { return false }
+    let pcm = pilot_audio(doc,q.match_signal) ?? return false
+    let known = q.clone()
+    known.match_signal = ""
+    known.fingerprint = .Some(capture_room(pcm.view_of()) ?? return false)
+    step.setup = .Some(move known)
+    true
+}
+
+priv fn pilot_listeners(doc:LoadedStudio,s:PilotStep,slot:str,mut log:Vec<str>) -> bool needs { std.sys.Fs } {
+    let inspect = s.op == "inspect.council"
+    if !timbre_args(s,if inspect { "inta" } else { "ia" }) { return false }
+    let pcm = pilot_monitor(doc,s) ?? return false
+    if !inspect {
+        let p = capture_room(pcm.view_of()) ?? return false
+        for note in capture_notes(p) { log.push(note.clone()) }
+        return shot_save_file("$slot-resonance.json",std.bytes.of_str(std.json.encode(p)))
+    }
+    let v = pilot_critic(doc,s.input,pcm.view_of(),s.text,s.name) ?? return false
+    let sheet = Option<FoleySheet>.None
+    let action = ""
+    if s.input == "cues" && v.anchored && doc.work.desks.session_cues is .Some(c) && c.sheet.frames*2 == pcm.len() {
+        sheet = .Some(c.sheet.clone())
+        action = act_source(c.sheet)
+    }
+    let prefs = Option<CreativeMemory>.None
+    if doc.work.desks.direction is .Some(d) {
+        if d.preference is .Some(m) && memory_valid(m,v.family,v.intent) { prefs = .Some(m.clone()) }
+    }
+    let q = council_review(pcm.view_of(),sheet,v.family,v.intent,action,prefs) ?? return false
+    log.push("Council · penalty ${short_number(q.loss)} · revise ${q.rejected}")
+    for note in q.notes { log.push(note.clone()) }
+    shot_save_file("$slot-council.json",std.bytes.of_str(std.json.encode(q)))
+}

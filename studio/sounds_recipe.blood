@@ -1,0 +1,143 @@
+/// An immutable variation has a printable WAV and a recipe. Keep the
+/// numbered journal compatible with older readers. A recipe is specific
+/// to an entry and its digest, never to a mutable title or a file path.
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SoundStep {
+    seed: u64
+    amount: f64
+    finish: Option<Finish> = .None
+    digest: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SoundRecipe {
+    schema: u64 = 1
+    origin: u64
+    digest: str
+    steps: Vec<SoundStep> = []
+}
+
+priv struct SoundTake {
+    patch: Option<ForgePatch> = .None
+    pcm: Vec<f32>
+}
+
+priv fn sounds_recipe_path(db: SoundIndex, i: u64, digest: str) -> str {
+    "${db.root}/Recipe-${i+1}-$digest.json"
+}
+
+priv fn sounds_recipe(db: SoundIndex,i: u64) -> Option<SoundRecipe> needs { std.sys.Fs } {
+    if i >= db.entries.len() { return .None }
+    let e = db.entries[i]
+    let path = sounds_recipe_path(db,i,e.digest)
+    if !(std.sys.Fs.exists(path) ?? return .None) {
+        return .Some(SoundRecipe { origin:i+1,digest:e.digest.clone() })
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,32768) ?? return .None
+    let r = std.json.decode<SoundRecipe>(bytes.to_str() ?? return .None) ?? return .None
+    if r.schema != 1 || r.origin == 0 || r.origin > i || r.steps.is_empty() || r.steps.len() > 16 ||
+        r.digest != db.entries[r.origin-1].digest || r.steps[r.steps.len()-1].digest != e.digest { return .None }
+    for step in r.steps {
+        if step.seed == 0 || !step.amount.is_finite() || step.amount <= 0.0 || step.amount > 1.0 ||
+            step.digest.len() != 64 || e.patch.is_some() == step.finish.is_some() { return .None }
+        if step.finish is .Some(f) { if !finish_valid(f) { return .None } }
+    }
+    .Some(move r)
+}
+
+priv fn sounds_original(db: SoundIndex,i: u64) -> Option<SoundTake> needs { std.sys.Fs } {
+    let e = db.entries[i]
+    let bytes = sounds_read(db,i) ?? return .None
+    if e.patch is .Some(p) {
+        let pcm = forge_render(p) ?? return .None
+        let wav = resonance.stereo_wave(pcm.view_of(),48000) ?? return .None
+        if !std.bytes.eq(wav.view_of(),bytes.view_of()) { return .None }
+        return .Some(SoundTake { patch:e.patch.clone(),pcm:move pcm })
+    }
+    let audio_in = audio.decode_wav(bytes.view_of()) ?? return .None
+    .Some(SoundTake { pcm:move audio_in.samples })
+}
+
+priv fn sounds_step(mut take: SoundTake, step: SoundStep) -> Option<str> {
+    if take.patch is .Some(p) {
+        if step.finish.is_some() { return .None }
+        let next = p.clone()
+        for k in 0..8 {
+            next.macros[k] = forge_unit(next.macros[k]*(1.0-step.amount)+sounds_variant(step.seed,k)*step.amount)
+        }
+        take.pcm = forge_render(next) ?? return .None
+        take.patch = .Some(move next)
+    } else {
+        let .Some(f) = step.finish else { return .None }
+        take.pcm = finish_render(take.pcm.view_of(),f) ?? return .None
+    }
+    let wav = resonance.stereo_wave(take.pcm.view_of(),48000) ?? return .None
+    .Some(std.enc.hex_32(std.hash.blake3(wav.view_of())))
+}
+
+priv fn sounds_replay(db: SoundIndex,i: u64) -> Option<SoundTake> needs { std.sys.Fs } {
+    let r = sounds_recipe(db,i) ?? return .None
+    if r.steps.is_empty() && db.entries[i].patch.is_none() { return .None }
+    let take = sounds_original(db,r.origin-1) ?? return .None
+    for step in r.steps {
+        if (sounds_step(mut take,step) ?? return .None) != step.digest { return .None }
+    }
+    if std.json.encode(take.patch) != std.json.encode(db.entries[i].patch) { return .None }
+    .Some(move take)
+}
+
+priv fn sounds_finish(seed: u64,amount: f64) -> Finish {
+    let f = finish_preset(1 + (seed-1)%3)
+    for k in 0..9 { f.knobs[k] = f.knobs[k]*(1.0-amount) + sounds_variant(seed,k)*amount }
+    if seed%3 != 0 { f.knobs[7] = 0.0 }
+    f.level = 1
+    f
+}
+
+// A new version is published last. Failed writes may leave an unreferenced
+// sidecar. It can only be reused with the same entry, recipe and PCM.
+priv fn sounds_branch(mut db: SoundIndex,i: u64,seed: u64,amount: f64,from: Option<u64> = .None) -> bool needs { std.sys.Fs } {
+    if i >= db.entries.len() || seed == 0 || !amount.is_finite() || amount <= 0.0 || amount > 1.0 { return false }
+    let recipe = sounds_recipe(db,i) ?? return false
+    let take = if recipe.steps.is_empty() { sounds_original(db,i) ?? return false } else { sounds_replay(db,i) ?? return false }
+    let extra = Vec.new<SoundStep>()
+    if from is .Some(other) {
+        let prior = sounds_recipe(db,other) ?? return false
+        if prior.steps.is_empty() || db.entries[other].patch.is_some() != take.patch.is_some() { return false }
+        // Check the entire source chain before trusting a recipe on another sound.
+        if sounds_replay(db,other).is_none() { return false }
+        extra = move prior.steps
+    } else {
+        let step = SoundStep { seed,amount,digest:"" }
+        if take.patch.is_none() { step.finish = .Some(sounds_finish(seed,amount)) }
+        extra.push(move step)
+    }
+    if recipe.steps.len()+extra.len() > 16 { return false }
+    let digest = db.entries[i].digest.clone()
+    for step in mut extra {
+        let rendered = sounds_step(mut take,step) ?? return false
+        if rendered == digest { return false }
+        digest = move rendered
+        step.digest = digest.clone()
+        recipe.steps.push(step.clone())
+    }
+    let m = ear_measure(take.pcm.view_of()) ?? return false
+    if m.peak <= -119.0 || m.clipped != 0 { return false }
+    let title = db.entries[i].title.clone()
+    for e in db.entries { if e.title == title && e.digest == digest { return false } }
+    let path = sounds_recipe_path(db,db.entries.len(),digest)
+    let text = std.bytes.of_str(std.json.encode(recipe))
+    if text.len() > 32768 || (!same_print(path,text.view_of()) && !shot_save_file(path,text.view_of())) { return false }
+    sounds_add(mut db,title,take.pcm.view_of(),take.patch)
+}
+
+priv fn sounds_origin(db: SoundIndex,i: u64) -> str needs { std.sys.Fs } {
+    let r = sounds_recipe(db,i) ?? return "Recipe unavailable"
+    let mode = if db.entries[i].patch.is_some() { "Forge" } else { "WAV" }
+    if r.steps.is_empty() { return if mode=="WAV" { "WAV original" } else { "Forge original" } }
+    "$mode v${db.entries[r.origin-1].revision}   →   ${r.steps.len()} edits"
+}

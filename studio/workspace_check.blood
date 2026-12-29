@@ -1,0 +1,127 @@
+/// Explicit native QA only. Two real render workers receive synthetic
+/// projects. A permanently muted loop runs through every desk transition.
+namespace studio
+
+priv fn workspace_boundary(deck: device.Transport,prior: u64) -> Option<device.Progress> needs { device.Output } {
+    for _ in 0..1000 {
+        if !deck.pending() {
+            let t = deck.progress()
+            if t.error != 0 || !t.muted || t.late != 0 || !deck.looping() { return .None }
+            // Read the counters between renders. PLAYHEAD and DELIVERED
+            // are individually atomic and published separately.
+            if t.callbacks > prior && t.delivered == t.wraps*t.length+t.position && t.energized {
+                return .Some(t)
+            }
+        }
+        device.midi_pause()
+    }
+    .None
+}
+
+priv fn workspace_check() -> u8 needs { Kit,device.Output,std.sys.Stdio,std.sys.Fs,WindowProof } fails { std.sys.IoError } {
+    let pool = Kit.pool()
+    defer Kit.drain(pool)
+    let app = Kit.app(Kit.app_class())
+    let _ = Kit.policy(app,1)
+    Kit.launch(app)
+    let .Some(win) = Kit.window(Kit.alloc(Kit.window_class()),row(0.0,0.0,MIN_W,MIN_H),32783,2,false) else { return 1 }
+    Kit.release_on_close(win,false)
+    defer Kit.release(win)
+    defer Kit.close(win)
+    let panel = export_plane(Kit.content(win),"Workspace check")
+    let transport = plane(Kit.content(win),"Preview transport")
+    let clock = Kit.process(Kit.process_class())
+    let l = layout(MIN_W,MIN_H,false)
+    let nav = DeskNav { current:2 }
+    defer desk_end(mut nav,win)
+    let (pid,token) = std.sys.Fs.temp_seed("workspace")
+    let dir = "/private/tmp/bloodsynth-workspace-$pid-$token"
+    std.sys.Fs.create_dir_mode(dir,448u32)?
+    defer {
+        // Never remove a running worker's input on an early return.
+        if nav.bounces.task.is_none() { let _ = try std.sys.Fs.remove_tree(dir) }
+        queue_close(mut nav.bounces)
+    }
+    let rack = rackdesk_model()
+    rack.looped = true
+    let before = rack.wav.clone()
+    let bytes = rackdesk_checkpoint(rack) ?? return 2
+    for i in 0..2 {
+        let folder = "$dir/$i"
+        std.sys.Fs.create_dir_mode(folder,448u32)?
+        if !shot_save_file("$folder/Project.bloodstudio",bytes.view_of()) { return 3 }
+        nav.bounces.pending.push(move folder)
+    }
+    let deck = device.Transport.new()
+    defer deck.close()
+    let first = rackdesk_monitor(rack) ?? return 4
+    if !deck.muted_loop(first.view_of()) { return 5 }
+    let p = workspace_boundary(deck,0) ?? return 6
+    let measured = 0u64
+    rack.playing = true
+    for i in 0..23 {
+        let frame = Kit.pool()
+        defer Kit.drain(frame)
+        desk_tick(mut nav,win,true,Kit.uptime(clock))
+        if nav.bounces.task.is_some() { measured += 1 }
+        rack.cursor = p.position
+        rackdesk_arrow(mut rack,83)
+        if rack.frames != p.length || rack.cursor != p.position || !rackdesk_submit(rack,mut deck) { return 7 }
+        rack.replace_pending = false
+        p = workspace_boundary(deck,p.callbacks) ?? return 8
+        rackdesk_paint(panel,l,rack)
+        nav.next = desk_jump(nav,20,0x100000)
+        desk_park(mut nav,mut deck,2,monitor_name(rack))
+        desk_advance(mut nav)
+        if nav.current != 3 || desk_back(nav) != "Rack" || nav.owner != 2 { return 9 }
+        let d = MixDesk { source:2,looped:true }
+        let raw = audio.decode_wav(rack.wav.view_of()) ?? return 10
+        mixdesk_set(mut d,0,move raw.samples)
+        if !mixdesk_render(mut d) { return 11 }
+        desk_tick(mut nav,win,true,Kit.uptime(clock))
+        mixdesk_paint(panel,l,d,desk_back(nav),nav.monitor.label)
+        monitor_paint(transport,l,nav,false,false)
+        let ax = WindowProof.value(panel) ?? return 12
+        if !native_text(ax).contains("Playing Rack") || !native_text(ax).contains("Back to Rack") { return 13 }
+        if i%2 == 0 {
+            if !monitor_handoff(mut nav,mut deck,2,true,d.print.len()/2) || !deck.active() { return 14 }
+            if !mixdesk_submit(mut d,mut deck) { return 15 }
+            p = workspace_boundary(deck,p.callbacks) ?? return 16
+            desk_park(mut nav,mut deck,3,"Mix")
+        }
+        desk_advance(mut nav)
+        if nav.current != 2 || !nav.history.is_empty() { return 17 }
+        if i%2 == 0 {
+            if !monitor_handoff(mut nav,mut deck,3,true,rack.frames) || !rackdesk_submit(rack,mut deck) { return 18 }
+        } else if !desk_resume(mut nav,mut deck,2) { return 19 }
+        p = workspace_boundary(deck,p.callbacks) ?? return 20
+        Kit.hidden(transport,true)
+    }
+    // Race a submitted change and a newer unsent one against the first
+    // Play Mix action. Keep our muted unit and count every frame.
+    let mix = MixDesk { source:2,looped:true }
+    let raw = audio.decode_wav(rack.wav.view_of()) ?? return 25
+    mixdesk_set(mut mix,0,move raw.samples)
+    if !mixdesk_render(mut mix) { return 26 }
+    let newer = rackdesk_monitor(rack) ?? return 27
+    if !rackdesk_submit(rack,mut deck) { return 28 }
+    desk_park(mut nav,mut deck,2,monitor_name(rack),p.position)
+    nav.queued = .Some(DeskPrint { pcm:move newer,restart:false })
+    if !monitor_handoff(mut nav,mut deck,2,true,mix.print.len()/2) || !deck.active() || nav.queued.is_some() { return 29 }
+    if deck.pending() { p = workspace_boundary(deck,p.callbacks) ?? return 30 }
+    if !mixdesk_submit(mut mix,mut deck) { return 31 }
+    p = workspace_boundary(deck,p.callbacks) ?? return 32
+    let until = Kit.uptime(clock)+15.0
+    while (nav.bounces.task.is_some() || !nav.bounces.pending.is_empty() || p.wraps == 0) && Kit.uptime(clock) < until {
+        desk_tick(mut nav,win,true,Kit.uptime(clock))
+        p = workspace_boundary(deck,p.callbacks) ?? return 21
+    }
+    if measured == 0 || !nav.bounce_note.starts_with("Render ready") || rack.wav != before || p.wraps == 0 { return 22 }
+    for i in 0..2 {
+        if std.sys.Fs.read("$dir/$i/Prints/Rack.wav")? != before { return 23 }
+    }
+    deck.close()
+    if deck.progress().error != 0 { return 24 }
+    std.sys.Stdio.write_out("23 Rack edits, 23 trips through Mix, 12 master comparisons and a queued handoff. $measured rounds saw a render worker. Two outputs matched.\n${std.json.encode(p)}\n")?
+    0
+}

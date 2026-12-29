@@ -1,0 +1,160 @@
+/// Energy is pooled per channel. Equal anti-phase material must not
+/// disappear during analysis. Windows are chosen by cumulative energy
+/// rather than frame number, including when the source has a long leader.
+namespace studio
+
+priv const CAPTURE_HOP: u64 = 240
+priv const CAPTURE_FFT: u64 = 4096
+
+priv fn capture_events(mut p: AcousticFingerprint,frames: Vec<f64>,peak: f64) {
+    let first = 0u64
+    while first+1 < frames.len() && frames[first] < 0.0001*peak { first += 1 }
+    p.onset_ms = 5.0*first.to_f64()
+    let prior = first
+    let gaps = Vec.new<u64>()
+    let head = first
+    let second = frames.len()
+    let crest = frames[first]
+    // Ignore micro-rises during an attack. Require a valley and a
+    // sustained increase above the preceding 15 ms to count a new event.
+    let valley = crest
+    for i in (first+1)..frames.len() {
+        let x = frames[i]
+        if i >= prior+10 && x > peak*0.003 && valley < crest*0.24 &&
+            x > 2.5*(frames[i-1]+frames[i-2]+frames[i-3])/3.0 {
+            gaps.push(i-prior)
+            if second == frames.len() { second = i }
+            prior = i
+            crest = x
+            valley = x
+        }
+        if x > crest { crest = x; valley = x }
+        else { valley = std.num.min(valley,x) }
+        if second == frames.len() && x > frames[head] { head = i }
+    }
+    p.attack_ms = (head-first).to_f64()*5.0
+    p.events = 1.0+gaps.len().to_f64()
+    if !gaps.is_empty() { gaps.sort(); p.gap_ms = gaps[gaps.len()/2].to_f64()*5.0 }
+    // Decay is the first local -20 dB fall sustained for 15 ms. Stop at
+    // another attack, or at the measurement boundary if there is no fall.
+    let stop = second
+    let quiet = 0u64
+    for i in (head+1)..second {
+        if frames[i] <= frames[head]*0.01 { quiet += 1 } else { quiet = 0 }
+        if quiet == 3 { stop = i-2; break }
+    }
+    p.decay_ms = 5.0*(stop-head).to_f64()
+    let clean = if stop < second { 0.27f64 } else { 0.0 }
+    p.confidence = clean + (if gaps.is_empty() { 0.21f64 } else { 0.09 })
+}
+
+priv fn capture_peak(power: Vec<f64>,exclude: u64,total: f64) -> (u64,f64,f64) {
+    let pick = 0u64
+    let high = 0.0f64
+    for k in 4..1050 {
+        if exclude > 0 && k+4 >= exclude && k <= exclude+4 { continue }
+        if power[k] <= high || power[k] < power[k-1] || power[k] <= power[k+1] { continue }
+        if power[k] < 3.0*std.num.max(power[k-3],power[k+3]) { continue }
+        pick = k
+        high = power[k]
+    }
+    if pick == 0 || high < 0.008*total { return (0,0.0,0.0) }
+    let a = (power[pick-1]+1e-28).ln()
+    let b = (power[pick]+1e-28).ln()
+    let c = (power[pick+1]+1e-28).ln()
+    let curve = a+c-2.0*b
+    let shift = if curve < -1e-9 { std.num.clamp(0.5*(a-c)/curve,-0.5,0.5) } else { 0.0 }
+    let hz = 48000.0*(pick.to_f64()+shift)/CAPTURE_FFT.to_f64()
+    let share = ear_unit((power[pick-1]+high+power[pick+1])/total)
+    (pick,hz,share)
+}
+
+priv fn capture_spectrum(mut p: AcousticFingerprint,pcm: [f32],frames: Vec<f64>,energy: f64) -> bool {
+    let n = CAPTURE_FFT
+    let win = audio.hann_window(n)
+    let re = Vec.filled<f32>(n,0.0)
+    let im = Vec.filled<f32>(n,0.0)
+    let power = Vec.filled<f64>(n/2+1,0.0)
+    let cursor = 0u64
+    let seen = 0.0
+    let picked = 0u64
+    let count = std.num.min(12u64,frames.len())
+    let norm = 1.0/std.f64.sqrt(energy)
+    for j in 0..frames.len() {
+        seen += frames[j]
+        let old = cursor
+        while cursor < count && seen*count.to_f64() >= energy*(cursor.to_f64()+0.5) { cursor += 1 }
+        if cursor == old { continue }
+        picked += 1
+        let mid = j*CAPTURE_HOP+CAPTURE_HOP/2
+        for k in 0..n {
+            if k+mid < n/2 || k+mid >= pcm.len/2+n/2 { re[k] = 0.0; im[k] = 0.0 }
+            else {
+                let t = 2*(k+mid-n/2)
+                let weight = win[k].to_f64()*norm
+                re[k] = (pcm[t].to_f64()*weight).to_f32()
+                im[k] = (pcm[t+1].to_f64()*weight).to_f32()
+            }
+        }
+        audio.fft_radix2_inplace(mut re,mut im,n)
+        for k in 2..(n/2) {
+            let z = n-k
+            power[k] += (re[k]*re[k]+im[k]*im[k]+re[z]*re[z]+im[z]*im[z]).to_f64()*(cursor-old).to_f64()
+        }
+    }
+    let total = 0.0
+    let weighted = 0.0
+    for k in 2..(n/2) { total += power[k]; weighted += k.to_f64()*power[k] }
+    if total <= 1e-16 { return false }
+    p.centroid_hz = (48000.0/n.to_f64())*weighted/total
+    let (one,hz,s) = capture_peak(power,0,total)
+    p.mode_hz = hz
+    p.strength = s
+    if one != 0 {
+        let (_,hz2,_) = capture_peak(power,one,total)
+        p.second_hz = hz2
+    }
+    // Flatness per octave reduces the effect of an overall tilt. This
+    // describes broadband texture, not the physical origin of the noise.
+    let lo = 2u64
+    let noise = 0.0
+    while lo < n/2 {
+        let sum = 0.0
+        let logs = 0.0
+        for k in lo..(lo*2) { sum += power[k]; logs += (power[k]+1e-25).ln() }
+        if sum > total*1e-10 { noise += std.f64.exp(logs/lo.to_f64())*lo.to_f64()/total }
+        lo *= 2
+    }
+    p.noise = ear_unit(noise)
+    p.confidence = ear_unit(p.confidence+0.35*std.f64.sqrt(s)+0.15*std.num.min(1.0,picked.to_f64()/6.0))
+    true
+}
+
+pub fn capture_room(pcm: [f32]) -> Option<AcousticFingerprint> {
+    if pcm.len < 2*480 || pcm.len > 2*120*48000 || pcm.len%2 != 0 { return .None }
+    let frames = Vec.filled<f64>((pcm.len/2+CAPTURE_HOP-1)/CAPTURE_HOP,0.0)
+    let energy = 0.0f64
+    let peak = 0.0f64
+    let side = 0.0f64
+    let sum_l = 0.0f64
+    let sum_r = 0.0f64
+    for i in 0..(pcm.len/2) {
+        let l = pcm[2*i].to_f64()
+        let r = pcm[2*i+1].to_f64()
+        if !l.is_finite() || !r.is_finite() { return .None }
+        let x = l*l+r*r
+        side += (l-r)*(l-r)*0.5
+        sum_l += l
+        sum_r += r
+        energy += x
+        let j = i/CAPTURE_HOP
+        frames[j] += x
+        peak = std.num.max(peak,frames[j])
+    }
+    let dc = (sum_l*sum_l+sum_r*sum_r)/(pcm.len/2).to_f64()
+    if energy < 1e-12 || dc >= energy*0.95 { return .None }
+    let p = AcousticFingerprint { width:ear_unit(std.f64.sqrt(side/energy)) }
+    capture_events(mut p,frames,peak)
+    if !capture_spectrum(mut p,pcm,frames,energy) || !capture_valid(p) { return .None }
+    .Some(move p)
+}

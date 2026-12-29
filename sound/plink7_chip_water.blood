@@ -1,0 +1,171 @@
+// Droplets, splashes and flow from cportka/8bit-sfx water.js, MIT, Chris Portka.
+namespace sound
+
+priv fn chip7_drop(mut y:Vec<f64>,at:u64,d:f64,f0:f64,f1:f64,amp:f64,wob:f64) {
+    let n = chip7_len(d)
+    let ph = 0.0f64
+    chip7_pad(mut y,at+n)
+    for i in 0..n {
+        let u = i.to_f64()/n.to_f64()
+        let f = f0*std.f64.pow(f1/f0,u)*(1.0+wob*std.f64.sin(TAU*27.0*i.to_f64()/22050.0))
+        ph += f/22050.0
+        let env = std.num.min(1.0,i.to_f64()/88.2)*std.f64.pow(1.0-u,1.7)
+        y[at+i] += chip7_triangle(ph)*env*amp
+    }
+}
+
+priv fn chip7_wash(mut y:Vec<f64>,at:u64,d:f64,period:u64,lp:f64,rate:f64,amp:f64,gurgle:f64,mut r:u32) {
+    let n = chip7_len(d)
+    let nz = chip7_noise(mut r,period)
+    let step = chip7_span(mut r,0.02,0.05)
+    let low = 0.0f64
+    let gain = 1.0f64
+    let target = 1.0f64
+    chip7_pad(mut y,at+n)
+    for i in 0..n {
+        let t = i.to_f64()/22050.0
+        low += lp*(chip7_next(mut nz)-low)
+        if gurgle > 0.0 {
+            if i%step == 0 { target = 1.0-gurgle*chip7_uniform(mut r,0.0,1.0) }
+            gain += 0.002*(target-gain)
+        }
+        let env = std.num.min(1.0,t/0.003)*std.f64.exp(-rate*t)
+        y[at+i] += low*env*amp*gain
+    }
+}
+
+priv fn chip7_flow(mut y:Vec<f64>,mut r:u32,pour:bool) {
+    let d = chip7_uniform(mut r,if pour { 1.1 } else { 1.2 },1.9)
+    let period = if pour { [1u64,1,2][chip7_index(mut r,3)] } else { 2+chip7_index(mut r,3) }
+    let nz = chip7_noise(mut r,period)
+    let lp = if pour { chip7_uniform(mut r,0.12,0.25) } else { chip7_uniform(mut r,0.08,0.16) }
+    let atk = if pour { chip7_uniform(mut r,0.06,0.15) } else { 0.2 }
+    let rel = if pour { chip7_uniform(mut r,0.12,0.3) } else { 0.25 }
+    let wob = if pour { chip7_uniform(mut r,4.0,8.0) } else { chip7_uniform(mut r,0.7,1.8) }
+    let step = if pour { chip7_span(mut r,0.025,0.06) } else { 1u64 }
+    let low = 0.0f64
+    let gain = if pour { 1.0 } else { 0.5 }
+    let target = gain
+    y.reserve(chip7_len(d))
+    for i in 0..chip7_len(d) {
+        let t = i.to_f64()/22050.0
+        low += lp*(chip7_next(mut nz)-low)
+        if pour && i%step == 0 { target = chip7_uniform(mut r,0.55,1.0) }
+        gain += 0.0015*(target-gain)
+        let env = std.num.min(1.0,t/atk)*std.num.min(1.0,(d-t)/rel)
+        env *= 0.8+0.2*std.f64.sin(TAU*wob*t+if pour { 0.0 } else { 1.0 })
+        y.push(low*env*gain)
+    }
+    if pour {
+        let t = chip7_uniform(mut r,0.1,0.3)
+        while t < d-0.15 {
+            let fb = chip7_uniform(mut r,350.0,900.0)
+            chip7_drop(mut y,chip7_len(t),chip7_uniform(mut r,0.03,0.07),fb,fb*chip7_uniform(mut r,1.5,2.4),chip7_uniform(mut r,0.2,0.5),0.0)
+            t += chip7_uniform(mut r,0.06,0.2)
+        }
+    } else {
+        let count = 7+chip7_index(mut r,8)
+        for _ in 0..count {
+            let off = chip7_span(mut r,0.05,d-0.15)
+            let f = chip7_uniform(mut r,220.0,850.0)
+            let ratio = if chip7_uniform(mut r,0.0,1.0) < 0.75 { chip7_uniform(mut r,1.4,2.6) } else { chip7_uniform(mut r,0.45,0.7) }
+            chip7_drop(mut y,off,chip7_uniform(mut r,0.04,0.1),f,f*ratio,chip7_uniform(mut r,0.3,0.7),chip7_uniform(mut r,0.0,0.05))
+        }
+    }
+}
+
+priv fn chip7_water(mut r:u32) -> Vec<f64> {
+    let style = chip7_index(mut r,7)
+    let y = Vec.new<f64>()
+    match style {
+        0 => {
+            let f0 = chip7_uniform(mut r,300.0,700.0)
+            let f1 = f0*chip7_uniform(mut r,1.9,3.4)
+            let d = chip7_uniform(mut r,0.06,0.11)
+            chip7_wash(mut y,0,chip7_uniform(mut r,0.008,0.02),1,0.6,90.0,0.5,0.0,mut r)
+            chip7_drop(mut y,88,d,f0,f1,1.0,0.0)
+            if chip7_uniform(mut r,0.0,1.0) < 0.55 {
+                let gap = chip7_uniform(mut r,0.07,0.16)
+                let dur = d*chip7_uniform(mut r,0.6,0.9)
+                chip7_drop(mut y,chip7_len(0.004+d+gap),dur,f0*chip7_uniform(mut r,1.05,1.3),f1*chip7_uniform(mut r,1.05,1.3),chip7_uniform(mut r,0.3,0.55),0.0)
+            }
+            chip7_pad(mut y,chip7_span(mut r,0.18,0.4))
+        }
+        1 => {
+            let d = chip7_uniform(mut r,0.18,0.32)
+            let p = [1u64,1,2][chip7_index(mut r,3)]
+            chip7_wash(mut y,0,d,p,chip7_uniform(mut r,0.25,0.45),chip7_uniform(mut r,14.0,22.0),1.0,0.0,mut r)
+            chip7_drop(mut y,0,chip7_uniform(mut r,0.05,0.09),chip7_uniform(mut r,180.0,320.0),chip7_uniform(mut r,90.0,150.0),0.7,0.0)
+            let count = 1+chip7_index(mut r,3)
+            for _ in 0..count {
+                let off = chip7_len(chip7_uniform(mut r,0.35,0.9)*d)
+                let f = chip7_uniform(mut r,500.0,1100.0)
+                chip7_drop(mut y,off,chip7_uniform(mut r,0.03,0.06),f,f*chip7_uniform(mut r,1.6,2.6),chip7_uniform(mut r,0.2,0.45),0.0)
+            }
+            chip7_pad(mut y,chip7_len(d+0.05))
+        }
+        2 => {
+            let d = chip7_uniform(mut r,0.55,1.0)
+            chip7_drop(mut y,0,chip7_uniform(mut r,0.08,0.14),chip7_uniform(mut r,110.0,200.0),chip7_uniform(mut r,45.0,75.0),0.9,0.0)
+            chip7_wash(mut y,0,d,1+chip7_index(mut r,3),chip7_uniform(mut r,0.12,0.3),chip7_uniform(mut r,4.5,8.0),1.0,0.5,mut r)
+            if chip7_uniform(mut r,0.0,1.0) < 0.7 {
+                let off = chip7_len(chip7_uniform(mut r,0.3,0.5)*d)
+                chip7_wash(mut y,off,d*0.5,1+chip7_index(mut r,2),chip7_uniform(mut r,0.2,0.4),chip7_uniform(mut r,8.0,14.0),0.5,0.0,mut r)
+            }
+            let count = 2+chip7_index(mut r,4)
+            for _ in 0..count {
+                let off = chip7_len(chip7_uniform(mut r,0.25,0.85)*d)
+                let f = chip7_uniform(mut r,400.0,1000.0)
+                chip7_drop(mut y,off,chip7_uniform(mut r,0.04,0.08),f,f*chip7_uniform(mut r,1.7,2.8),chip7_uniform(mut r,0.15,0.4),0.0)
+            }
+            chip7_pad(mut y,chip7_len(d+0.08))
+        }
+        3 | 4 => { chip7_flow(mut y,mut r,style == 3) }
+        5 => {
+            let n = chip7_span(mut r,0.2,0.45)
+            let f0 = chip7_uniform(mut r,900.0,1600.0)
+            let f1 = chip7_uniform(mut r,150.0,300.0)
+            let duty = [0.5f64,0.5,0.25][chip7_index(mut r,3)]
+            let ph = 0.0f64
+            for i in 0..n {
+                let u = i.to_f64()/n.to_f64()
+                ph += f0*std.f64.pow(f1/f0,u)/22050.0
+                let env = std.num.min(1.0,i.to_f64()/220.5)*(1.0-0.35*u)*std.num.min(1.0,(n-1-i).to_f64()/441.0)
+                y.push(chip7_pulse(ph,duty)*env*0.5)
+            }
+            let at = n-441
+            let d = chip7_uniform(mut r,0.35,0.6)
+            chip7_wash(mut y,at,d,1+chip7_index(mut r,2),chip7_uniform(mut r,0.15,0.35),chip7_uniform(mut r,6.0,11.0),1.0,0.4,mut r)
+            chip7_drop(mut y,at,chip7_uniform(mut r,0.06,0.1),chip7_uniform(mut r,130.0,220.0),chip7_uniform(mut r,50.0,80.0),0.8,0.0)
+            let count = 1+chip7_index(mut r,3)
+            for _ in 0..count {
+                let off = at+chip7_len(chip7_uniform(mut r,0.2,0.7)*d)
+                let f = chip7_uniform(mut r,450.0,1000.0)
+                chip7_drop(mut y,off,chip7_uniform(mut r,0.04,0.07),f,f*chip7_uniform(mut r,1.6,2.5),chip7_uniform(mut r,0.2,0.4),0.0)
+            }
+            for _ in 0..882 { y.push(0.0) }
+        }
+        _ => {
+            let n = 3+chip7_index(mut r,4)
+            let base = chip7_uniform(mut r,70.0,130.0)
+            let t = 0.02f64
+            for _ in 0..n {
+                let f = base*chip7_uniform(mut r,0.85,1.2)
+                let d = chip7_uniform(mut r,0.07,0.13)
+                chip7_drop(mut y,chip7_len(t),d,f,f*chip7_uniform(mut r,1.6,2.3),chip7_uniform(mut r,0.6,1.0),chip7_uniform(mut r,0.04,0.12))
+                t += d+chip7_uniform(mut r,0.06,0.18)
+            }
+            if chip7_uniform(mut r,0.0,1.0) < 0.6 {
+                let dur = t+0.03
+                chip7_wash(mut y,0,dur,6+chip7_index(mut r,5),0.25,1.5/dur,0.18,0.6,mut r)
+            }
+            chip7_pad(mut y,chip7_len(t+0.05))
+        }
+    }
+    chip7_block(mut y,0.9985)
+    let n = y.len()
+    for i in 0..44 { y[i] *= i.to_f64()/44.0 }
+    for i in 0..264 { y[n-1-i] *= i.to_f64()/264.0 }
+    chip7_scale(mut y,chip7_uniform(mut r,0.70,0.95))
+    move y
+}

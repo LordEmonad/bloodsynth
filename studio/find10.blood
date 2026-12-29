@@ -1,0 +1,92 @@
+/// Last resort for an object outside the acoustic planners' vocabulary.
+/// The request must name the subject. A room, adjective or later bed
+/// cannot stand in for an unsupported object. Only inspect metadata.
+namespace studio
+
+priv fn find10_subject(words:str)->Vec<str> {
+    let wanted=Vec.new<str>()
+    let head=words.replace(" can you "," ").replace(" could you "," ").replace(" would you "," ")
+        .replace(" public domain "," ").replace(" no attribution "," ").replace(" without attribution "," ")
+        .replace(" cc 0 "," ").replace(" cc0 "," ").replace(" from the library "," ")
+    for stop in [" in "," on "," under "," near "," behind "," over "," against "," inside "," outside ",
+        " onto "," beside "," through "," across "," with "," while "," beneath "," followed by "," then "," plus "] {
+        if head.contains(stop) {head=head.split(stop)[0].clone()}
+    }
+    for w in subject10_terms(" $head ") {
+        let term=match w {
+            "you"|"need"|"would"|"could"|"get"|"can"|"direct"|"design"|"build"|"find"|"choose"|"pick"|"render"|"produce"|"synthesize"|"recreate"|"let"|"lets"|"listen"|"looking"|"local"|"make"|"only"|"use"|"based"|"which"|"something"|"anything"|"more"|"just"=>""
+            "sounds"|"audio"|"effects"|"sfx"|"sample"|"samples"|"recordings"|"take"|"clip"|"source"|"noise"|"noises"|"ambience"|"ambient"|"action"|"motion"|"sequence"|"impact"|"material"|"object"|"thing"|"texture"|"foleyset"|"field"|"cc0"|"by3"|"sec"|"secs"|"milliseconds"=>""
+            "beautiful"|"clear"|"nice"|"strong"|"powerful"|"clean"|"natural"|"gentle"|"isolated"|"crisp"|"sharp"|"soft"|"quiet"|"high"|"low"|"quick"|"smooth"|"tiny"|"large"|"hard"|"huge"|"dark"|"bright"|"warm"|"rich"|"cold"|"thin"|"thick"|"realism"|"cinematic"|"detailed"|"professional"|"stereo"|"mono"|"quality"|"lifelike"|"soundscape"|"echoing"|"reverb"|"reverberant"|"space"|"outdoors"=>""
+            "sprint"|"sprints"|"sprinting"|"hitting"|"hit"|"plays"|"being"|"making"|"going"|"turning"|"turned"|"moving"|"powered"|"activated"|"off"|"single"|"burst"|"repeated"|"repeating"|"looping"|"steady"|"rapid"|"rhythmic"|"sustained"|"continuous"|"mechanical"|"electric"|"electrical"|"kitchen"|"bathroom"|"garage"|"night"|"day"|"nature"|"outdoor"|"indoor"|"weather"=>""
+            "interaction"|"movement"|"contact"|"pattern"|"wet"|"industrial"|"power"|"floor"|"surface"|"house"|"ground"|"room"|"place"|"sources"|"request"|"recorded"|"recording"|"oneshot"=>""
+            "flushing"|"flushes"=>"flush"
+            "snipping"|"snip"|"cutting"|"cuts"=>"cut"
+            "zipping"|"unzipping"=>"zipper"
+            "beeping"|"beeps"=>"beep"
+            "ringing"|"rings"=>"ring"
+            "whistling"|"whistles"=>"whistle"
+            _=>w.clone()
+        }
+        if term.is_empty() || wanted.contains(term) {continue}
+        wanted.push(move term)
+    }
+    wanted
+}
+
+priv fn find10_hit(text:str,term:str)->bool {
+    if field_hit(text,term) {return true}
+    if term.len()>3 && term.ends_with("s") && !term.ends_with("ss") && field_hit(text,term[0..term.len()-1]) {return true}
+    match term {
+        "cut"=>text.contains(" cutting ")
+        "ring"=>text.contains(" ringing ")
+        "beep"=>text.contains(" beeping ")
+        "whistle"=>text.contains(" whistling ")
+        "flush"=>text.contains(" flushing ")
+        _=>false
+    }
+}
+
+priv fn find10_cc0(words:str)->bool {
+    brief_has(words,"cc 0|cc0|public domain|no attribution|without attribution")
+}
+
+priv fn find10_key(words:str)->str {
+    if words.len()>512 || brief_has(words,"undo|redo|delete|remove|rename|save|load|import|export|project|settings|track|timeline|plugin|file|folder|record|select|move|mute|solo|trim|edit|replace|cancel|change|adjust|volume|pitch|gain|pan left|pan right|fade|show|list|explain|describe|what|why|how|dont|avoid|except|never|not|pause|restart|disable|enable|without music") {return ""}
+    if words.starts_with(" stop ") || words.starts_with(" please stop ") {return ""}
+    let cc0=find10_cc0(words)
+    let nouns=find10_subject(words)
+    if nouns.is_empty() {return ""}
+    let hints=field_terms(words)
+    let choice=""
+    let best=0u64
+    for key in sound.field8_names() {
+        let m=sound.field8_meta(key)
+        if m.frames==0 || !bank11_eligible(key,m.tags) || cc0 && (m.tags.contains(" by3") || key.starts_with("field.x.") && !m.tags.contains(" cc0")) {continue}
+        let tags=" ${m.tags} "
+        if tags.contains(" voice ") {continue}
+        let missing=for w in nouns {
+            if !find10_hit(tags,w) {break true}
+        } else {false}
+        if missing {continue}
+        let title=" ${key[8..key.len()].clone().replace("-"," ")} "
+        // Every object matched. Prefer primary subjects over incidental
+        // labels. Additional words only distinguish eligible takes.
+        let score=400u64
+        for w in nouns {
+            if find10_hit(title,w) {score+=180}
+            if tags.starts_with(" $w ") {score+=60}
+        }
+        for w in hints {
+            if !nouns.contains(w) && field_hit(tags,w) {score+=22}
+        }
+        if tags.contains(" isolated ") || tags.contains(" complete ") {score+=18}
+        if tags.contains(" noise ") || tags.contains(" background ") {score-=80}
+        score+=std.num.min(m.frames/6000,24u64)
+        score=score.saturating_sub(std.num.min(tags.len(),150u64))
+        if score>best {choice=key.clone();best=score}
+    }
+    if choice.is_empty() {return ""}
+    let credit=sound.field10_attribution(choice)
+    if credit.is_empty() || cc0 && !credit.contains("CC0") {return ""}
+    choice
+}

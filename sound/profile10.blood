@@ -1,0 +1,81 @@
+/// Measured on original PCM at ingest and on the editable render during
+/// review. Five millisecond energy frames, stereo-safe, level independent.
+namespace sound
+
+@derive(Copy)
+pub struct Profile10 {
+    pub start:u64=0
+    pub width:u64=0
+    pub rise:u64=0
+    pub pulses:u64=0
+    pub density:f64=0.0
+    pub bass:f64=0.0
+    pub air:f64=0.0
+    pub center:f64=0.0
+}
+
+pub fn profile10_measure(pcm:[f32])->Profile10 {
+    let n=(pcm.len/2+239)/240
+    if n==0 || n>2400 || pcm.len%2!=0 {return Profile10 {}}
+    let env=Vec.filled<f64>(n,0.0)
+    let smooth=[0.0f64;2]
+    let low=[0.0f64;2]
+    let weight=0.0
+    let bass=0.0
+    let high=0.0
+    let center=0.0
+    let peak=0u64
+    for i in 0..n {
+        for j in i*480..std.num.min((i+1)*480,pcm.len) {
+            let x=pcm[j].to_f64()
+            let k=j%2
+            low[k]+=0.032*(x-low[k])
+            smooth[k]+=0.36*(x-smooth[k])
+            bass+=low[k]*low[k]
+            let air=x-smooth[k]
+            high+=air*air
+            env[i]+=x*x
+        }
+        if env[i]>env[peak] {peak=i}
+        weight+=env[i]
+        center+=i.to_f64()*env[i]
+    }
+    if !weight.is_finite() || weight<1e-13 {return Profile10 {}}
+    let top=env[peak]
+    let first=0u64
+    let last=n
+    while first<peak && env[first]<top*0.025 {first+=1}
+    while last>peak+1 && env[last-1]<top*0.0025 {last-=1}
+    let pulses=0u64
+    let active=0u64
+    let armed=true
+    let next=0u64
+    let quiet=0u64
+    for j in first..last {
+        if env[j]>top*0.014 {active+=1}
+        if env[j]<top*0.011 {quiet+=1} else {quiet=0}
+        if quiet>=3 {armed=true}
+        if armed && j>=next && env[j]>top*0.078 {
+            pulses+=1
+            next=j+15
+            armed=false
+        }
+    }
+    let span=(last-first).to_f64()
+    Profile10 {start:first*240,width:(last-first)*240,rise:(peak-first)*240,pulses,
+        density:active.to_f64()/span,bass:std.f64.sqrt(bass/weight),air:std.f64.sqrt(high/weight),
+        center:std.num.clamp((center/weight-first.to_f64())/span,0.0,1.0)}
+}
+
+pub fn profile10_string(p:Profile10)->str {
+    "${p.start},${p.width},${p.rise},${p.pulses},${(p.density*1000.0).to_u64()},${(p.bass*1000.0).to_u64()},${(p.air*1000.0).to_u64()},${(p.center*1000.0).to_u64()}"
+}
+
+pub fn profile10_read(row:str)->Profile10 {
+    let entries=row.split(",")
+    if entries.len()!=8 {return Profile10 {}}
+    let a=[0u64;8]
+    for i in 0..8 {a[i]=std.num.parse_u64(entries[i]) ?? return Profile10 {}}
+    Profile10 {start:a[0],width:a[1],rise:a[2],pulses:a[3],density:a[4].to_f64()*0.001,
+        bass:a[5].to_f64()*0.001,air:a[6].to_f64()*0.001,center:a[7].to_f64()*0.001}
+}

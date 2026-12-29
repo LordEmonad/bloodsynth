@@ -1,0 +1,129 @@
+/// Standalone tool.main. Run from archive10/seal with the packer's
+/// bank.tsv as the only argument. Inputs are immutable. Write the release
+/// credit table only after checking the mapping and each delivered WAV.
+namespace tool
+
+priv fn source(url:str)->Option<str> {
+    let num=std.num.parse_u64(url.replace("https://freesound.org/s/","").replace("/","")) ?? return .None
+    if num==0 || url!="https://freesound.org/s/$num/" {return .None}
+    .Some("$num")
+}
+
+priv fn joins(id:str,bank:[str],entry:[str],credit:[str],license:[str],pcm:[str])->bool {
+    if bank.len!=10 || entry.len!=4 || credit.len!=7 || license.len!=4 || pcm.len!=8 {return false}
+    if bank[0]!="field.x.${entry[0]}" || bank[1]!="archive10/wav/$id.wav" || bank[2]!="https://freesound.org/s/$id/" ||
+       entry[2]!="$id.wav" || entry[3]!=bank[2] || credit[3]!=bank[2] || bank[3]!=entry[1] || bank[4]!=pcm[3] {return false}
+    if credit[0]!=id || license[0]!=id || pcm[0]!=id || credit[1]!=license[2] || credit[2]!=license[3] || pcm[1].len()!=64 || bank[5].len()!=64 {return false}
+    if license[1]=="by3" {return credit[6]=="http://creativecommons.org/licenses/by/3.0/"}
+    license[1]=="cc0" && credit[6]=="http://creativecommons.org/publicdomain/zero/1.0/"
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=1 {return 1}
+        let bank=std.sys.Fs.read_text(args[0]) ?? return 1
+        let front=std.sys.Fs.read_text("../header.md") ?? return 2
+        let audit=std.sys.Fs.read_text("../flags.tsv") ?? return 2
+        let overlaps=std.sys.Fs.read_text("../overlap/overlap.tsv") ?? return 2
+        if !audit.is_empty() || !overlaps.is_empty() {return 2}
+        let entries=Map.new<str,str>()
+        let credits=Map.new<str,str>()
+        let licenses=Map.new<str,str>()
+        let traces=Map.new<str,str>()
+        let input=std.sys.Fs.read_text("../manifest.tsv") ?? return 3
+        for row in input.lines() {
+            let e=row.split("\t")
+            if e.len()!=4 {return 3}
+            entries.insert(source(e[3]) ?? return 3,row.clone())
+        }
+        for row in (std.sys.Fs.read_text("../credits.tsv") ?? return 3).lines() {credits.insert(row.split("\t")[0].clone(),row.clone())}
+        for row in (std.sys.Fs.read_text("../licenses.tsv") ?? return 3).lines() {licenses.insert(row.split("\t")[0].clone(),row.clone())}
+        for row in (std.sys.Fs.read_text("../report.tsv") ?? return 3).lines() {traces.insert(row.split("\t")[0].clone(),row.clone())}
+        let table=""
+        let keep=""
+        let rest=""
+        let seen=Set.new<str>()
+        let people=Set.new<str>()
+        let n=0u64
+        let by=0u64
+        let foley=0u64
+        let frames=0u64
+        let long=0u64
+        let short=0u64
+        let longest=0u64
+        let shortest=283200u64
+        for row in bank.lines() {
+            let b=row.split("\t")
+            if b.len()!=10 {return 4}
+            let id=source(b[2]) ?? return 4
+            if !seen.insert(id.clone()) {return 4}
+            let desc=entries.get(id) ?? return 5
+            let original=credits.get(id) ?? return 5
+            let rights=licenses.get(id) ?? return 5
+            let trace=traces.get(id) ?? return 5
+            let e=desc.split("\t")
+            let c=original.split("\t")
+            let l=rights.split("\t")
+            let p=trace.split("\t")
+            if !joins(id,b.view_of(),e.view_of(),c.view_of(),l.view_of(),p.view_of()) {return 6}
+            let trim=std.sys.Fs.read_text("../trim/$id") ?? return 7
+            let hash=std.sys.Fs.read_text("../source/$id") ?? return 7
+            if trim!="${c[4]}\t${c[5]}\t${b[5]}" || hash!="${p[1]}\t${c[4]}\t${c[5]}" {return 7}
+            let wav=std.sys.Fs.read_regular_bounded_nofollow("../wav/$id.wav",1140000)?
+            if std.enc.hex_32(std.hash.blake3(wav.view_of()))!=b[5] {return 8}
+            let count=std.num.parse_u64(b[4]) ?? return 8
+            if count<7200 || count>283200 || wav.len()!=78+4*count {return 8}
+            if count<48000 {short+=1}
+            if count>192000 {long+=1}
+            longest=std.num.max(longest,count)
+            shortest=std.num.min(shortest,count)
+            frames+=count
+            if l[1]=="by3" {by+=1}
+            if c[2].starts_with("FoleySet ") {foley+=1}
+            people.insert(c[1].clone())
+            table.push("$original\t${p[1]}\n")
+            keep.push("$id\n")
+            n+=1
+        }
+        if n==0 {return 9}
+        for line in input.lines() {
+            let id=source(line.split("\t")[3]) ?? return 10
+            if !seen.contains(id) {rest.push("$id\n")}
+        }
+        let header="ID\tUploader\tTitle\tSource URL\tStart frame\tEnd frame (exclusive)\tLicense URL\tFull source PCM BLAKE3"
+        std.sys.write_text("Extended.md","${front}$n recordings\n\n```tsv\n$header\n$table```\n")?
+        std.sys.write_text("accepted.ids",keep)?
+        std.sys.write_text("unused.ids",rest)?
+        let stats="$n total, ${n-foley} FSD50K, $foley FoleySet, ${n-by} CC0, $by BY3, ${people.len()} uploaders, $frames frames, $short subsecond, $long over 4 s, $shortest to $longest frames"
+        std.sys.write_text("totals.txt","$stats\n")?
+        std.sys.Stdio.eprintln(stats)
+        return 0
+    }
+}
+
+test "Release credits require the ID's canonical decimal Freesound URL" {
+    assert (source("https://freesound.org/s/1234/") ?? "")=="1234"
+    for value in ["https://freesound.org/s/0/","https://freesound.org/s/01234/","https://freesound.org/s/123/4/","1234",""] {
+        assert source(value) is .None
+    }
+}
+
+test "A changed uploader, switched license or key fails the release check" {
+    let digest="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let url="https://freesound.org/s/9/"
+    let b=["field.x.door-9","archive10/wav/9.wav",url.clone(),"door","9600",digest.clone(),"digest","2048","24","0.9"]
+    let e=["door-9","door","9.wav",url.clone()]
+    let c=["9","Artist","Title",url.clone(),"0","8820","http://creativecommons.org/licenses/by/3.0/"]
+    let l=["9","by3","Artist","Title"]
+    let p=["9",digest.clone(),"0","9600","0","5","-6","0"]
+    assert joins("9",b[0..],e[0..],c[0..],l[0..],p[0..])
+    l[1]="cc0"
+    assert !joins("9",b[0..],e[0..],c[0..],l[0..],p[0..])
+    l[1]="by3"
+    l[2]="Another"
+    assert !joins("9",b[0..],e[0..],c[0..],l[0..],p[0..])
+    l[2]="Artist"
+    e[0]="different-9"
+    assert !joins("9",b[0..],e[0..],c[0..],l[0..],p[0..])
+}

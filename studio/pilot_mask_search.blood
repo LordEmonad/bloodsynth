@@ -1,0 +1,163 @@
+/// Search over existing editable Timeline regions, never replace a strip.
+/// Save the exact chosen regions so replay needs no search or provider.
+namespace studio
+
+priv fn pilot_mask_regions(span: PilotMaskSpan,length: u64,map: PilotMaskMap,
+    low: f64,high: f64,depth: f64,slots: u64) -> Vec<PilotStep>
+{
+    let steps = Vec.new<PilotStep>()
+    let active = 0.0
+    for v in map.activity { active = std.num.max(v,active) }
+    // Join nearby strikes to avoid making the ambience chatter. If the
+    // strip is crowded, retain one region per group before adding shoulders.
+    let intervals = Vec.new<u64>()
+    let first = map.first
+    let last = first+1
+    for i in first..map.last {
+        if map.activity[i] < active*0.055 { continue }
+        if i > last+70 {
+            intervals.push(first)
+            intervals.push(last)
+            first = i
+        }
+        last = i+1
+    }
+    intervals.push(first)
+    intervals.push(map.last)
+    let groups = intervals.len()/2
+    if groups > slots || groups > 5 { return [] }
+    let layers = std.num.min(5u64,slots/groups)
+    for k in 0..groups {
+        let begin = intervals[2*k]*MASK_HOP
+        let end = std.num.min(span.frames,intervals[2*k+1]*MASK_HOP)
+        let shoulder = std.num.min((end-begin)/4,14400u64)
+        let a0 = begin.saturating_sub(shoulder)
+        let b0 = std.num.min(span.frames,end+shoulder)
+        for n in 0..layers {
+            // A hard on/off rectangle at either cue boundary makes the
+            // noise floor jump. Stagger several shallow regions inward.
+            let a = a0+n*shoulder/layers
+            let b = b0-n*shoulder/layers
+            let start = (span.origin+a).to_f64()/length.to_f64()
+            let stop = (span.origin+b).to_f64()/length.to_f64()
+            if start >= stop { return [] }
+            steps.push(PilotStep { op:"timeline.spectrum",index:span.bed,value:-depth/layers.to_f64(),values:[start,stop,low,high] })
+        }
+    }
+    move steps
+}
+
+// Leave air and low end intact between sparse contacts. A steady cut
+// across those empty gaps can make the whole environment disappear.
+priv fn pilot_mask_accents(span: PilotMaskSpan,length: u64,map: PilotMaskMap,
+    low: f64,high: f64,slots: u64) -> Vec<PilotStep>
+{
+    let steps = Vec.new<PilotStep>()
+    let active = 0.0
+    for v in map.activity { active = std.num.max(v,active) }
+    let last = 0u64
+    let first = 0u64
+    let occupied = 0u64
+    for i in 0..=map.activity.len() {
+        let trigger = i < map.activity.len() && map.activity[i] >= active*0.19
+        if last != 0 && (i >= last+12 || i == map.activity.len()) {
+            let a = (first*MASK_HOP).saturating_sub(2048)
+            let b = std.num.min(span.frames,last*MASK_HOP+3072)
+            if steps.len() >= slots { return [] }
+            steps.push(PilotStep { op:"timeline.spectrum",index:span.bed,value:-4.0,
+                values:[(span.origin+a).to_f64()/length.to_f64(),(span.origin+b).to_f64()/length.to_f64(),low,high] })
+            occupied += b-a
+            last = 0
+        }
+        if trigger {
+            if last == 0 { first = i }
+            last = i+1
+        }
+    }
+    if steps.len() < 2 || occupied*2 > span.frames { return [] }
+    move steps
+}
+
+priv fn pilot_mask_risk(a: EarReport,b: EarReport) -> str {
+    if b.clipped > a.clipped || b.true_peak > std.num.max(-1.0,a.true_peak+0.1) { return "peak risk" }
+    if b.clicks > a.clicks { return "extra abrupt edges" }
+    if b.correlation < std.num.min(-0.1,a.correlation)-0.01 { return "mono compatibility" }
+    if b.dc > std.num.max(0.005,a.dc)+0.00001 { return "DC offset" }
+    if b.rms < a.rms-4.0 { return "too much background lost" }
+    ""
+}
+
+priv fn pilot_mask_run(mut doc: LoadedStudio,step: PilotStep,listen: str,mut notes: Vec<str>,mut resolved: Vec<PilotStep>)
+    -> str needs { std.sys.Fs }
+{
+    let .Some(span) = pilot_mask_span(doc,step,listen) else {
+        return "Choose Cues or its Finish. Supply different audible bed and foreground indices overlapping in the preview. Move the playhead if needed."
+    }
+    let .Some(d) = doc.work.desks.session_cues else { return "Cues unavailable." }
+    let base = timeline_get(d,span.bed)
+    if base.masks.len() >= 16 { return "All 16 spectral regions are in use. Existing edits are preserved." }
+    let f = if listen == "finish" { doc.work.finish.clone() } else { Option<Finish>.None }
+    let pages = TimelinePages {}
+    let original = pilot_mask_pair(d,f,span,mut pages) ?? return "Cannot monitor the original mix."
+    let bed = timeline_segment(d,span.at,span.frames,.Some(span.bed),mut pages) ?? return "Cannot measure the selected bed."
+    let map = pilot_mask_map(original,pilot_mask_bands(bed.view_of())) ?? return "No clear competition from this bed in the overlap. Try a different layer or move the playhead."
+    let prior = pilot_mask_score(original,map)
+    let best = 0.0
+    let winner = Vec.new<PilotStep>()
+    let which = 0u64
+    let score = prior
+    let trials = Vec.new<str>()
+    let portions = [0.52f64,0.78,0.9]
+    let depths = [5.0f64,7.0,7.5]
+    for i in 0..3 {
+        let (a,b) = pilot_mask_range(map,portions[i])
+        let low = MASK_BINS[a].to_f64()*48000.0/TL_FFT.to_f64()
+        let high = (MASK_BINS[b+1]-1).to_f64()*48000.0/TL_FFT.to_f64()
+        let length = d.sheet.cues[span.bed].length
+        let slots = 16-base.masks.len()
+        let accent = Vec.new<PilotStep>()
+        let extra = ""
+        if i == 2 && slots >= 8 {
+            let (x,y) = pilot_mask_range(map,0.62)
+            let left = MASK_BINS[x].to_f64()*48000.0/TL_FFT.to_f64()
+            let right = (MASK_BINS[y+1]-1).to_f64()*48000.0/TL_FFT.to_f64()
+            accent = pilot_mask_accents(span,length,map,left,right,slots-5)
+            if !accent.is_empty() {
+                extra = " Also −4 dB at ${short_number(left)}–${short_number(right)} Hz for ${accent.len()} contacts."
+            }
+        }
+        let depth = if accent.is_empty() { std.num.min(depths[i],slots.to_f64()*2.5) } else { 4.0 }
+        let steps = pilot_mask_regions(span,length,map,low,high,depth,slots-accent.len())
+        if steps.is_empty() { return "Too many separate events for the remaining spectral regions. Narrow the monitored section." }
+        for focus in accent { steps.push(focus.clone()) }
+        let candidate = CueDesk { root:d.root.clone(),sheet:d.sheet.clone(),timeline:d.timeline.clone(),selected:span.bed }
+        for s in steps { if !pilot_timeline(mut candidate,s) { return "Cannot stage these spectral regions." } }
+        let pair = pilot_mask_pair(candidate,f,span,mut pages) ?? return "Cannot compare the edited mix."
+        let after = pilot_mask_score(pair,map)
+        let gain = after-prior
+        let level = pair.meter.rms-original.meter.rms
+        let risk = pilot_mask_risk(original.meter,pair.meter)
+        let detail = "Trial ${i+1} · ${short_number(low)}–${short_number(high)} Hz at −${short_number(depth)} dB.$extra Contrast gain ${short_number(gain)} dB, mix ${short_number(level)} dB RMS."
+        if !risk.is_empty() { detail.push(" Rejected for $risk.") }
+        else if gain < 0.35 { detail.push(" Too little improvement.") }
+        else {
+            // Prefer a useful increase over a large hole in the ambience.
+            // Beyond 4 dB of relief, additional attenuation earns no credit.
+            let shift = (pair.meter.brightness-original.meter.brightness).abs()
+            let utility = std.num.min(gain,4.0)-0.38*level.abs()-0.035*depth-2.5*shift
+            if utility > best { best = utility; winner = steps.clone(); score = after; which = i+1 }
+        }
+        trials.push(move detail)
+    }
+    if winner.is_empty() { return "No safe gain in foreground contrast. ${std.text.join(trials," ")}" }
+    let result = "Layer ${span.target} against the rest · ${short_number(prior)} → ${short_number(score)} dB weighted contrast. Kept trial $which for separation with limited mix change."
+    if score < 0.0 { result.push(" Still below the competing mix in weighted bands. Check by ear.") }
+    notes.push(move result)
+    notes.push("Compared three $listen renders with and without layer ${span.target}, frames ${span.at} to ${span.at+span.frames} before output leveling. ${winner.len()} reversible spectral regions on layer ${span.bed}.")
+    for trial in trials { notes.push(trial.clone()) }
+    for s in winner {
+        if !pilot_scene(mut doc,s) { return "Could not replay the chosen regions." }
+        resolved.push(s.clone())
+    }
+    ""
+}

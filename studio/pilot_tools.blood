@@ -1,0 +1,214 @@
+/// Worker-owned outputs only. Model labels never become path components.
+/// The library path comes exclusively from a user-selected request option.
+namespace studio
+
+priv fn pilot_tool(op: str) -> bool {
+    op.starts_with("deliver.") || op.starts_with("inspect.") || op.starts_with("library.")
+}
+
+priv fn pilot_material(op: str) -> bool {
+    !pilot_tool(op) || op == "library.source" || op == "library.similar" || op == "library.forge"
+}
+
+priv fn pilot_edits(steps: Vec<PilotStep>) -> bool {
+    for step in steps { if pilot_material(step.op) { return true } }
+    false
+}
+
+priv fn pilot_library(mut doc: LoadedStudio,s: PilotStep,lib: str,root: str,slot: str,mut log: Vec<str>) -> bool needs { std.sys.Fs } {
+    if pilot_material(s.op) {
+        if lib.is_empty() || !timbre_args(s,"nkvti") || !play_toggle(s.value) { return false }
+        let db = sounds_open(lib) ?? return false
+        let near = Option<u64>.None
+        if s.op == "library.similar" {
+            let src = pilot_audio(doc,s.input) ?? return false
+            let m = ear_measure(src.view_of()) ?? return false
+            near = .Some(db.entries.len())
+            db.entries.push(SoundEntry { title: "Reference",meter: m })
+        } else if !s.input.is_empty() { return false }
+        let hits = sounds_find(db,s.name,s.value == 1.0,near,false)
+        if s.index >= hits.len() { return false }
+        let i = hits[s.index]
+        let entry = db.entries[i]
+        if !s.text.is_empty() && entry.digest != s.text { return false }
+        let bytes = sounds_read(db,i) ?? return false
+        if s.op == "library.forge" {
+            let patch = entry.patch ?? return false
+            let f = doc.work.desks.forge.clone() ?? forge_model()
+            forge_load(mut f,patch.clone())
+            if !timbre_forge_commit(mut doc,move f) { return false }
+        } else if !pilot_import(mut doc,move bytes) { return false }
+        log.push("Library match ${s.index+1} · ${entry.meter.frames} frames · ${short_number(entry.meter.lufs)} LUFS")
+        return true
+    }
+    let db = sounds_open("$root/Library") ?? return false
+    if s.op == "library.capture" {
+        if !timbre_args(s,"ina") || !valid_title(s.name) { return false }
+        let pcm = pilot_scene_clip(doc,s,SPOT_BUFFER) ?? return false
+        let patch = Option<ForgePatch>.None
+        if s.input == "forge" && s.values.is_empty() && doc.work.desks.forge is .Some(f) { patch = .Some(f.book.patch.clone()) }
+        return sounds_add(mut db,s.name,pcm.view_of(),patch)
+    }
+    let i = sounds_last(db,s.name) ?? return false
+    if s.op == "library.label" {
+        if !timbre_args(s,"nitv") || !play_toggle(s.value) { return false }
+        return sounds_log(mut db,SoundEntry { title:s.name.clone(),collection:s.input.clone(),tags:s.text.clone(),favorite:s.value == 1.0 })
+    }
+    if s.op == "library.batch" && timbre_args(s,"nv") && pilot_scene_integer(s.value,1.0,8.0) {
+        return sounds_batch(db,i,"$slot-Variations",s.value.to_u64())
+    }
+    false
+}
+
+priv fn pilot_inspect(doc: LoadedStudio,s: PilotStep,slot: str,mut log: Vec<str>) -> bool needs { std.sys.Fs } {
+    if s.op=="inspect.scene" || s.op=="inspect.event" || s.op=="inspect.passage" {return pilot_read_event(doc,s,slot,mut log)}
+    if s.op=="inspect.models" {return model7_inspect(s,slot,mut log)}
+    if s.op == "inspect.council" || s.op == "inspect.resonance" { return pilot_listeners(doc,s,slot,mut log) }
+    if s.op == "inspect.critic" {
+        if !timbre_args(s,"inta") { return false }
+        let wave = pilot_monitor(doc,s) ?? return false
+        let review = pilot_critic(doc,s.input,wave.view_of(),s.text,s.name) ?? return false
+        pilot_critic_notes(review,mut log)
+        return shot_save_file("$slot-critique.json",std.bytes.of_str(std.json.encode(review)))
+    }
+    if s.op != "inspect.layer" && !timbre_args(s,if s.op == "inspect.compare" { "ina" } else { "ia" }) { return false }
+    let b = pilot_monitor(doc,s) ?? return false
+    let m = ear_measure(b.view_of()) ?? return false
+    let label = if s.op == "inspect.layer" { "Layer ${pilot_scene_index(pilot_sheet(doc),s) ?? return false}" } else { s.input.clone() }
+    let pos = if !s.values.is_empty() { s.values[0].to_u64() } else { pilot_offset(doc,if s.op == "inspect.layer" { "cues" } else { s.input }) }
+    let line = "$label · frame $pos + ${m.frames} · ${short_number(m.lufs)} LUFS · ${short_number(m.true_peak)} dBTP · ${m.clipped} clipped"
+    if (s.op=="inspect.hearing" || s.op=="inspect.layer") && m.frames<=576000 {
+        log.push("Rendered · ${report10_shape(sound.profile10_measure(b.view_of()))}")
+    }
+    if s.op == "inspect.hearing" {
+        let h = listening_print(b.view_of()) ?? return false
+        if !shot_save_file("$slot-hearing.json",std.bytes.of_str(std.json.encode(h))) { return false }
+        for note in pilot_hearing(doc,s.input,h) { log.push(note.clone()) }
+    }
+    if s.op == "inspect.compare" {
+        let other = pilot_audio(doc,s.name) ?? return false
+        let ref = ear_measure(other.view_of()) ?? return false
+        let a = listening_print(b.view_of()) ?? return false
+        let target = listening_print(other.view_of()) ?? return false
+        line.push(" · perceptual distance ${short_number(listening_distance(a,target)*100.0)} / 100 (lower is closer)")
+        line.push(" · vs ${s.name} · ${short_number(m.lufs-ref.lufs)} LU · width Δ ${short_number(m.width-ref.width)} · brightness Δ ${short_number(m.brightness-ref.brightness)}")
+        if !shot_save_file("$slot-reference.json",std.bytes.of_str(std.json.encode(ref))) { return false }
+    }
+    if s.op == "inspect.spectrum" {
+        let scope = scope_build(move b,label) ?? return false
+        let png = scope_png(scope)
+        if png.is_empty() || !shot_save_file("$slot-spectrum.png",png.view_of()) ||
+            !shot_save_file("$slot-analysis.json",std.bytes.of_str(scope_report(scope))) { return false }
+        line.push(" · ${short_number(scope.f0)} Hz · ${scope.peaks.len()} peaks")
+    }
+    if !shot_save_file("$slot-meter.json",std.bytes.of_str(std.json.encode(m))) { return false }
+    log.push(move line)
+    true
+}
+
+priv fn pilot_deliver(doc: LoadedStudio,s: PilotStep,slot: str,mut log: Vec<str>) -> bool needs { std.sys.Fs } {
+    if s.op == "deliver.midi" {
+        if !timbre_args(s,"i") { return false }
+        let midi = if s.input == "rack" {
+            let .Some(r) = doc.work.desks.rack_state else { return false }
+            rack_midi(r) ?? return false
+        } else if s.input == "midi" { perform_midi(doc.work.desks.performance) ?? return false }
+        else { return false }
+        return shot_save_file("$slot.mid",midi.view_of())
+    }
+    if s.op == "deliver.wav" || s.op == "deliver.layer" {
+        if s.op == "deliver.wav" && !timbre_args(s,"ia") { return false }
+        if s.values.is_empty() && (s.input == "cues" || s.op == "deliver.layer") {
+            let .Some(d) = doc.work.desks.session_cues else { return false }
+            let route = TimelinePrint { frames:d.sheet.frames }
+            if s.op == "deliver.layer" {
+                if !timbre_args(s,"kt") { return false }
+                route.only = .Some(pilot_scene_index(d.sheet,s) ?? return false)
+            }
+            return timeline_write(d,route,"$slot.wav").is_some()
+        }
+        if s.values.is_empty() && pilot_excerpt(doc,s.input) {
+            let .Some(d) = doc.work.desks.session_cues else { return false }
+            let .Some(f) = doc.work.finish else { return false }
+            let proof = finish_timeline(d,f,"$slot.wav") ?? return false
+            log.push("Full Finish · ${proof.frames} frames · ${short_number(proof.lufs)} LUFS · ${short_number(proof.dbtp)} dBTP · ${proof.clipped} clipped")
+            if proof.peak_limited { log.push("Full Finish level limited by the true-peak ceiling.") }
+            return shot_save_file("$slot-levels.json",std.bytes.of_str(std.json.encode(proof)))
+        }
+        let pcm = pilot_monitor(doc,s) ?? return false
+        let bytes = resonance.stereo_wave(pcm.view_of(),48000) ?? return false
+        return shot_save_file("$slot.wav",bytes.view_of())
+    }
+    let .Some(d) = doc.work.desks.session_cues else { return false }
+    if s.op == "deliver.master" {
+        if !timbre_args(s,"a") || s.values.len() != 2 { return false }
+        let proof = timeline_master(d,"$slot.wav",s.values[0],s.values[1]) ?? return false
+        if proof.peak_limited { log.push("Target limited by headroom. Use Finish for dynamic control or rebalance peaks before mastering.") }
+        log.push("Master · ${proof.frames} frames · ${short_number(proof.lufs)} LUFS · ${short_number(proof.dbtp)} dBTP · ${proof.clipped} clipped")
+        return shot_save_file("$slot-levels.json",std.bytes.of_str(std.json.encode(proof)))
+    }
+    if !timbre_args(s,"") { return false }
+    if s.op == "deliver.layout" {
+        let layout = game_layout(d.sheet,d.layout) ?? return false
+        return shot_save_file("$slot-layout.json",std.bytes.of_str(std.json.encode_pretty(layout)))
+    }
+    if s.op == "deliver.bloodshot" { return export_tracks(d.sheet,d.root,"$slot-Bloodshot",d.timeline) }
+    if s.op == "deliver.game" { return (try game_tracks(d.sheet,d.root,"$slot-Game",d.layout,d.timeline)).is_ok() }
+    false
+}
+
+priv fn pilot_execute(mut doc: LoadedStudio,s: PilotStep,lib: str,folder: str,index: u64,mut log: Vec<str>) -> bool
+    needs { std.sys.Fs,std.sys.Process,std.sys.Env,Kit }
+{
+    if s.op == "source.graph" || s.op == "source.world" || s.op == "source.shape" { return pilot_extra(mut doc,s,"",mut log) }
+    if pilot_event_op(s.op) {return pilot_event_change(mut doc,s,mut log)}
+    if s.op == "director.compose" { return pilot_compose9(mut doc,s,mut log) }
+    if s.op == "director.explore" { return pilot_explore(mut doc,s,mut log) }
+    if s.op == "cue.match" { return match8_step(mut doc,s,mut log) }
+    if s.op == "cue.fit" && s.text=="auto" {return model7_fit_logged(mut doc,s,mut log)}
+    if s.op == "director.search" || s.op == "director.match" || s.op == "director.refine" {
+        if !pilot_step(mut doc,s,folder) { return false }
+        let .Some(d) = doc.work.desks.direction else { return false }
+        if d.selected >= d.takes.len() { return false }
+        let info = d.takes[d.selected].print.info
+        log.push(info.feedback.clone())
+        for line in info.judgment { log.push(line.clone()) }
+        return true
+    }
+    if !pilot_tool(s.op) { return pilot_step(mut doc,s,folder) }
+    let root = "$folder/Tools"
+    let slot = "$root/$index"
+    if !pilot_material(s.op) && (try std.sys.Fs.make_dir_all(root)).is_err() { return false }
+    if s.op.starts_with("inspect.") { return pilot_inspect(doc,s,slot,mut log) }
+    if s.op.starts_with("library.") {
+        if !pilot_library(mut doc,s,lib,root,slot,mut log) { return false }
+    } else if s.op == "deliver.graph" || s.op == "deliver.score" || s.op == "deliver.stems" || s.op == "deliver.pcm24" {
+        if !pilot_extra(mut doc,s,slot,mut log) { return false }
+    } else if !pilot_deliver(doc,s,slot,mut log) { return false }
+    if !pilot_material(s.op) { log.push("Step $index · ${s.op} staged in Tools") }
+    true
+}
+
+priv fn pilot_outputs(steps: Vec<PilotStep>) -> bool {
+    for s in steps { if !pilot_material(s.op) { return true } }
+    false
+}
+
+// Only a user action moves a completed set of artifacts out of scratch.
+// Reserve the destination first. A failed rename leaves the proposal intact.
+priv fn pilot_keep_tools(v: PilotReview) -> str needs { Kit,std.sys.Fs } {
+    let .Some(j) = v.done else { return "No proposal." }
+    let src = "${j.dir}/${v.selected+1}/Tools"
+    if !(std.sys.Fs.exists(src) ?? return "Cannot check tool files.") { return "No pending files. Check Music → Bloodsynth → Bounces." }
+    let q = BounceQueue {}
+    if !queue_root(mut q) { return "Cannot open Bounces." }
+    let (pid,key) = std.sys.Fs.temp_seed("tools")
+    let dest = "${q.root}/Director $pid-$key"
+    std.sys.Fs.create_dir_mode(dest,448u32) ?? return "Cannot create the output folder."
+    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(src),std.path.OsPath.from_str(dest))).is_err() {
+        std.sys.Fs.remove(dest) ?? return "Could not move files or clean up the empty folder. Proposal retained."
+        return "Could not move the tool files. This proposal is still available."
+    }
+    let _ = Kit.show_bounces(Kit.workspace(Kit.workspace_class()),Kit.location_url(Kit.url_class(),text_id(dest)))
+    "Saved to Music → Bloodsynth → Bounces."
+}

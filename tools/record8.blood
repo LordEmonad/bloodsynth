@@ -1,0 +1,219 @@
+/// Select sound effects from FoleySet metadata. Only the fixed front
+/// columns are used as fields. Free text after the uploader can contain
+/// embedded commas, so it is considered only as a bag of context words.
+namespace tool
+
+priv fn words(name:str) -> str {
+    let b=std.bytes.Bytes.new()
+    for k in 0..name.len() {
+        let c=name.byte(k)
+        if std.text.is_ascii_upper(c) && k!=0 { b.push_byte(' ') }
+        b.push_byte(std.text.ascii_lower(c))
+    }
+    (b.to_str() ?? "").replace("metal scape","metal scrape")
+}
+
+// Require physical performance or recording evidence in addition to the
+// FoleySet category. Ambiguous rights and signs of composites, synthesis,
+// music, conversation or other unsuitable material veto the entire row.
+priv fn capture(s:str) -> bool {
+    let denied=[
+        "synth", "simulat", "pitched", "pitch-shift", "pitch shift", "pitchshift", "generat",
+        "digitally", "artificial", "text-to", "sample pack", "soundfont", "oscillator",
+        "virtual", "download", "music", "guitar", "piano", "song", "soundtrack", "chord",
+        "melody", "drum", "video game", "instrument", "youtube", "speech", "voice", "speak",
+        "talk", "dialog", "chat", "radio", "crowd", "people", "language", "vocal", "commercial",
+        "copyright", "attribution", "license", "licence", "cartoon", "plugin", "sci-fi", "scifi",
+        "remix", "remaster", "sped up", "slowed", "processed with", "layered", "layering",
+        "sampled from", "midi", "television", "soundbank", "sample library", "ableton",
+        "gameplay", "minecraft", "vst", "computer-generated", "stock sound", "background conversation",
+        "sound effect composed", "fabricated", "noncommer", "conversat", "sung", "garageband",
+        "composed of", "edited version of", "monetary", "redistribut", "permission", "all rights",
+        "resale", "do not sell", "must be used", "non-profit", "cannot use", "don't sell",
+        "not for sale", "prohibited", "credit required", "must credit", "creative commons by",
+        "cc-by", "royalty", "third party", "sound library", "not intended", "audio book",
+        "royalties", "text to", "sound design class", "post-process", "combination of", "public domain song"
+    ]
+    for term in denied {if s.contains(term) {return false}}
+    let clues=[
+        "record", "zoom ", "tascam", " mic ", " mic,", "microphone", "sony ", "rode ", "shure ",
+        "sennheiser", "sm57", "sm58", "h4n", "h2n", "grabado", "grabación", "enregistr", "aufnahme",
+        "captured", "sound of ", "sounds of ", "made by ", "made using ", "i used ", "using a ",
+        "i was ", " my ", " i ", "fieldrec", "take ", "walking on ", "walking in ", "running on ",
+        "stepping on ", "stepping in ", "footsteps on ", "opening a ", "closing a ", "pouring ",
+        "dropping ", "shaking ", "hitting ", "breaking a ", "playing with ", "falling on ",
+        "turning on ", "ripping ", "tearing ", "typing on ", "a pair of ", "walking up ",
+        "walking down ", "walking through ", "walking across ", "clicking a ", "being ", "knocking on ",
+        "slam a ", "crushing ", "faucet in ", "rubbing ", "writing with ", "walking barefoot",
+        "walking around ", "filling a ", "turning off ", "i'm ", "steps in ", "steps on ", "windshield",
+        "binaural", "mixpre", "contact mic", "mkh416", "olympus", "neumann", "grabada", "enregistré",
+        "iphone mic", "handheld", "stereo pair", "taped ", "real-world",
+        "stomping ", "footsteps in ", "footsteps through ", "walking over ", "opening and closing ",
+        "sinking ", "slamming ", "cutting ", "striking ", "shuffling ", "tapping on ", "rattling ",
+        "opened and closed", "in my ", "poured into ", "spinning on ", "dripping ", "flushing ",
+        "paper being ", "glass breaking", "shattering ", "filling up ", "emptying ", "walking with ",
+        "hiking ", "crunching ", "sliding ", "rustling ", "dragging ", "fallen on ", "stirring ",
+        "crinkling ", "several takes", "foley session", "audio technica", "ntg-", "akg ", "sound devices"
+    ]
+    for clue in clues {if s.contains(clue) {return true}}
+    false
+}
+
+priv fn descriptor(tag:str,s:str) -> str {
+    // Ignore broad tag inventories that describe whole packs and would
+    // attach contradictory materials or shoe types to individual clips.
+    let parts=s.split("\",")
+    let context=s.clone()
+    if s.starts_with("\"") && parts.len()>1 && parts[0].split(",").len()>12 {
+        context=parts[1].clone()
+    }
+    let data=" $context ".replace(","," ").replace("\""," ").replace("."," ").replace("-"," ")
+    let key=if tag=="bone break" {"bone break prop"} else {tag.clone()}
+    let n=0u64
+    let terms=[
+        "celery","pasta","carrot","branches","screws","brass","casing","padlock","suitcase",
+        "slam","scrape","spinning","gravel","concrete","asphalt","leaves","sand","snow","dirt",
+        "mud","grass","stone","stairs","tile","carpet","marble","hardwood","wood","forest","leather",
+        "boots","barefoot","heels","sneakers","shoes","plastic","glass","bottle","sink","kitchen",
+        "paper","water","metal","bag","door","cabinet","jacket","jeans","purse","toilet","chair",
+        "window","light","lamp","book","wet","dry","fabric","denim","cotton","fleece","shirt",
+        "bucket","faucet","ceramic","shards","cardboard","outdoor","slow","fast"
+    ]
+    for word in terms {
+        if data.contains(" $word ") && !key.contains(word) {
+            key.push(" $word")
+            n+=1
+            if n==2 {break}
+        }
+    }
+    key
+}
+// Only accept the curator's pinned uncompressed mono WAV layout. Find
+// active bounds with guard time so short tails and quiet starts survive.
+priv fn inspect(b:[u8]) -> Option<(u64,u64,str)> {
+    if b.len<1000 || std.bytes.load_u32_le(b,0)!=0x46464952 ||
+        std.bytes.load_u32_le(b,4).to_u64()+8!=b.len || std.bytes.load_u32_le(b,8)!=0x45564157 ||
+        std.bytes.load_u32_le(b,12)!=0x20746d66 || std.bytes.load_u32_le(b,16)!=16 ||
+        std.bytes.load_u32_le(b,20)!=65537 || std.bytes.load_u32_le(b,24)!=44100 ||
+        std.bytes.load_u16_le(b,34)!=16 {return .None}
+    let start=36u64
+    while start+8<=b.len && std.bytes.load_u32_le(b,start)!=0x61746164 {
+        let bytes=std.bytes.load_u32_le(b,start+4).to_u64()
+        start+=8+bytes+bytes%2
+    }
+    if start+8>b.len || start+8+std.bytes.load_u32_le(b,start+4).to_u64()!=b.len {return .None}
+    start+=8
+    let frames=(b.len-start)/2
+    if frames<6615 || frames>220500 {return .None}
+    let peak=0.0
+    let clipped=0u64
+    let first=frames
+    let last=0u64
+    let loud=0u64
+    for i in 0..frames {
+        let sample=std.bytes.load_i16_le(b,start+i*2).to_f64()
+        let absolute=if sample<0.0 {-sample} else {sample}
+        peak=std.num.max(peak,absolute)
+        if absolute>=32766.0 {clipped+=1}
+        if absolute>=96.0 {loud+=1}
+        if absolute>=24.0 {
+            first=std.num.min(i,first)
+            last=i
+        }
+    }
+    if peak<800.0 || loud<96 || clipped>frames/2000 || last<=first {return .None}
+    let lo=if first>2205 {first-2205} else {0u64}
+    let hi=std.num.min(frames,last+1+4410)
+    if hi-lo<6615 {return .None}
+    .Some((lo,hi,std.enc.hex_32(std.hash.blake3(b[start..]))))
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let input=std.sys.Fs.read_text("source.csv") ?? return 2
+        let files=std.sys.Fs.read_text("extracted.txt") ?? return 2
+        let denied=std.sys.Fs.read_text("excluded.ids") ?? return 2
+        let meta=std.bytes.of_str(input)
+        let blocked=std.bytes.of_str(denied)
+        let source_hash=std.enc.hex_32(std.hash.blake3(meta.view_of()))
+        let excluded_hash=std.enc.hex_32(std.hash.blake3(blocked.view_of()))
+        if source_hash!="ab095b11fdea11231760870d93079f94d2196f12202600ce5c608e984f3dbf9c" ||
+            excluded_hash!="d2f409d8efec9243bb5f26d50733afb5fea6de88799c238ff1bc26ea3eae4472" {return 6}
+        let known=Set.new<str>()
+        for id in denied.lines() {let _added=known.insert(id.clone())}
+        let data=Set.new<str>()
+        for name in files.lines() {let _added=data.insert(name.clone())}
+        let audio=Set.new<str>()
+        let table=""
+        let ledger=""
+        let convert=""
+        let audit=""
+        let kept=0u64
+        let discord=0u64
+        let invalid=0u64
+        for raw in input.lines() {
+            let fields=raw.split(",")
+            if fields.len()<10 {return 3}
+            let file=fields[0]
+            let id=fields[5]
+            // Auditioned drips with intrusive steady hum or hiss.
+            if id=="489747" || id=="265360" {continue}
+            if fields[2]=="Human" || !data.contains(file) || known.contains(id) {continue}
+            if (std.num.parse_u64(id) ?? 0)==0 || file.len()!=9 || !file.ends_with(".wav") {return 4}
+            let fc=file[0..5].clone()
+            if (std.num.parse_u64(fc) ?? 0)==0 {return 4}
+            let author=fields[7]
+            if author.contains("@") || author.contains("|") || author.contains("<") || author.contains(">") || author.is_empty() {continue}
+            let url="https://freesound.org/s/$id/"
+            if fields[6]!=url && fields[6]!="https://freesound.org/people/$author/sounds/$id/" {discord+=1; continue}
+            let offset=0u64
+            for k in 0..8 {offset+=fields[k].len()+1}
+            let s=raw[offset..].clone().ascii_lower_str()
+            if !capture(s) {continue}
+            let bytes=std.sys.Fs.read_regular_bounded_nofollow("FoleySet/audio/$file",8388608)?
+            let .Some((lo,hi,hash))=inspect(bytes.view_of()) else {invalid+=1; continue}
+            if !audio.insert(hash.clone()) {continue}
+            let tag=words(fields[3])
+            let event=if fields[4]=="One-shot" {"single"} else {"sequence"}
+            let category=fields[2].ascii_lower_str().replace("/"," ").replace("-"," ")
+            let key=descriptor(tag,s)
+            let slug=if fields[2]=="Footstep" {"footstep $key $id"} else {"$key $id"}
+            slug=slug.replace(" ","-")
+            let terms=if tag=="single step" {"footstep $key foley"} else if key.starts_with(category) {"$key $event foley"} else {"$category $key $event foley"}
+            if slug.len()>67 || terms.len()>96 {return 5}
+            table.push("$slug\t$terms\t$file\t$url\n")
+            ledger.push("| `$slug` | `$file` | `$author` | [$id]($url) | $lo–$hi |\n")
+            convert.push("-i FoleySet/audio/$file -af atrim=start_sample=$lo:end_sample=$hi,pan=stereo|c0=c0|c1=c0 -ar 48000 -c:a pcm_s16le render/$file\n")
+            audit.push("$file\t$id\t$hash\t$lo\t$hi\t$slug\n")
+            let _added=known.insert(id.clone())
+            kept+=1
+        }
+        std.sys.write_text("selected.tsv",table)?
+        std.sys.write_text("credits.txt",ledger)?
+        std.sys.write_text("convert.txt",convert)?
+        std.sys.write_text("hashes.tsv",audit)?
+        std.sys.Stdio.write_out("Kept $kept files, rejected $discord conflicting IDs and $invalid audio checks.\n")?
+        return 0
+    }
+}
+
+test "Recording clues cannot override contradictory recording or rights evidence" {
+    assert capture("field recording of walking on a wooden floor")
+    assert !capture("door, slam")
+    for reason in ["synthesized", "not for sale", "copyright", "speech", "music", "redistribution", "voice"] {
+        assert !capture("zoom h4n recording of walking on gravel $reason")
+    }
+}
+
+test "Foley labels retain context without claiming props are actual injuries" {
+    assert descriptor(words("BoneBreak"),"recorded with celery")=="bone break prop celery"
+    assert descriptor(words("Knife"),"scrape of a kitchen knife")=="knife scrape kitchen"
+    assert descriptor(words("SingleStep"),"\"gravel, dirt, fast, slow, boots, feet, leaf, park, mud, shoes, tile, wood, concrete\",recorded on mic")=="single step"
+}
+
+test "Reject an incomplete or untyped waveform" {
+    let raw=Vec.filled<u8>(999,0)
+    assert inspect(raw.view_of()).is_none()
+    raw.push(0)
+    assert inspect(raw.view_of()).is_none()
+}

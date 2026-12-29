@@ -1,0 +1,107 @@
+/// The distributed pressure field and resolved impacts share a weather
+/// front. Moisture available to runoff samples that front over its recent
+/// history, so a seek does not restart saturation.
+namespace sound
+
+priv fn rain_flow(seed: u64,at: u64,rate: f64,wet: f64) -> f64 {
+    let x = world_front(seed,at)
+    let prev = world_front(seed,at.saturating_sub(23831))
+    let older = world_front(seed,at.saturating_sub(71879))
+    let history = std.num.clamp(0.62+0.25*x+0.53*prev+0.22*older,0.09,1.0)
+    let build = world_curve(at.to_f64()*rate/82946.0)
+    return std.num.clamp(0.68*wet+rate*(0.24+0.76*build)*history,0.0,1.0)
+}
+
+priv fn rain_field(mut data: Vec<f32>,c: Cue,phase: u64,heavy: bool) {
+    let stop = phase+c.length
+    let field = c.clone()
+    field.force = if heavy { 0.43+0.47*c.force } else { 0.12+0.29*c.force }
+    field.wetness = if heavy { 0.63+0.21*c.wetness } else { 0.17+0.06*c.wetness }
+    // Independent air turbulence remains perceptible between sparse drops.
+    squall_field(mut data,field,phase)
+    if !heavy {
+        for sample in mut data { sample *= 0.72f32 }
+    }
+    let body = physical_surface(c,2)
+    let outside = c.surface == 0 || c.surface == 9 || c.surface == 10 || c.surface == 11
+    let hardness = body.hardness
+    let rate = if heavy { 0.63+0.82*c.force } else { 0.13+0.23*c.force }
+    let spacing = (if heavy { 101.0f64 } else { 192.0 })/(0.44+c.force)
+    let interval = spacing.to_u64()
+    let start = phase.saturating_sub(9600)
+    let mass = 0.52+c.scale
+    let roof = std.num.clamp(body.hz/mass,110.0,1200.0)
+    for n in start/interval..=stop/interval {
+        let rng = std.rand.seeded(std.rand.splitmix_word(c.seed^5742,n))
+        let hit = n*interval+rng.next()%interval
+        if hit >= stop { continue }
+        let gust = std.num.clamp(0.71+0.62*world_front(c.seed,hit),0.21,1.0)
+        if rng.range_f64(0.0,1.0) > gust { continue }
+        let film = rain_flow(c.seed,hit,rate,c.wetness)
+        let radius = rng.range_f64(0.23,1.0)*(if heavy { 1.0 } else { 0.52+0.16*gust })
+        let acceleration = 0.41+0.59*radius
+        let volume = radius*radius*radius
+        let power = std.f64.sqrt(volume)*acceleration*(0.54+0.46*c.force)
+        let side = rng.range_f64(-0.96,0.96)
+        let lens = rng.range_f64(0.57,1.25)
+        let gain = power*lens*(if heavy { 0.18f64 } else { 0.39 })
+        let left = gain*std.f64.sqrt(1.0-side)
+        let right = gain*std.f64.sqrt(1.0+side)
+        let tap = PhysicalMode {}
+        let aura = PhysicalMode {}
+        let tone = (0.42+0.89*c.pitch)*rng.range_f64(0.91,1.13)
+        let ring = (0.008+0.029*hardness*hardness)*(1.0-0.41*film)
+        let panel = if outside { 0.046f64 } else { 0.108 }
+        physical_tune(mut tap,roof*tone*(1.5+rng.range_f64(0.0,3.6)),ring,panel*hardness)
+        physical_tune(mut aura,2450.0*tone/(radius+0.18),0.006+0.009*radius,0.076*(1.0-film*0.45))
+        let duration = (48000.0*(ring+0.025)).to_u64()
+        let sprinkle = rng.range_f64(0.28,0.94)
+        let spread = (36.0+91.0*radius).to_u64()
+        let x = 0.0f64
+        let low = 0.0f64
+        let wash = 0.0f64
+        let foam = 1.0f64
+        let release = std.f64.exp(-1.0/(77.0+163.0*film+53.0*radius))
+        for j in 0..std.num.min(stop-hit,duration) {
+            let dry = rng.range_f64(-1.0,1.0)
+            x += (0.41+0.46*c.color)*(dry-x)
+            low += 0.14*(x-low)
+            let force = if j == 0 { 1.0f64 } else if j == spread { 0.26*sprinkle*film } else { 0.0 }
+            let resonance = physical_tick(mut tap,force)+physical_tick(mut aura,force)
+            wash += 0.026*(low-wash)
+            let spray = (x-low)*(0.91+0.41*c.roughness)+0.42*(low-wash)*film
+            let detail = (resonance+spray*foam)*world_curve(j.to_f64()/5.0)*world_curve((duration-j).to_f64()/72.0)
+            if j+hit >= phase { physical_stereo(mut data,j+hit-phase,detail,left,right) }
+            foam *= release
+        }
+    }
+    // Overlapping drainage patches. Saturation directs energy from sharp
+    // impacts into a low, broken stream along one side of the structure.
+    let stride = 8029u64
+    for n in phase/stride..=stop/stride+1 {
+        let origin = n*stride
+        let rng = std.rand.seeded(std.rand.splitmix_word(c.seed^192543,n))
+        let sat = rain_flow(c.seed,origin,rate,c.wetness)
+        let amount = sat*sat*rate*(0.19+0.28*rng.range_f64(0.0,1.0))
+        let side = world_waypoint(c.seed^863,origin,82961)*0.48
+        let ripple = 0.0f64
+        let foam = 0.0f64
+        let low = 0.0f64
+        let deep = 0.0f64
+        for j in 0..2*stride {
+            let i = origin+j
+            if i >= stop+stride { break }
+            let v = rng.range_f64(-1.0,1.0)
+            ripple += 0.32*(v-ripple)
+            foam += 0.073*(ripple-foam)
+            low += 0.021*(foam-low)
+            deep += 0.004*(low-deep)
+            if i < phase+stride { continue }
+            let w = world_curve(1.0-(1.0-j.to_f64()/stride.to_f64()).abs())
+            let stream = 0.11*(ripple-foam)+0.39*(foam-low)+0.73*(low-deep)
+            physical_stereo(mut data,i-phase-stride,amount*stream*std.f64.sqrt(w),1.0-side,1.0+side)
+        }
+    }
+    let gain = if heavy { 1.41f64 } else { 3.63 }
+    for sample in mut data { sample = (gain*sample.to_f64()).to_f32() }
+}

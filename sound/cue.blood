@@ -1,0 +1,115 @@
+/// Deterministic offline sound design for a signed 48 kHz sample clock.
+/// No file loading, transport, master gain or limiting.
+namespace sound
+
+priv const TAU: f64 = 6.283185307179586
+pub const COUNT: u64 = 84
+pub const MAX_LENGTH: u64 = 30 * 48000
+pub const MAX_FRAMES: u64 = 120 * 48000
+pub const MAX_CUES: u64 = 512
+/// Zero is Auto (surface) or None (environment). Positive IDs are stable.
+pub const LAST_SURFACE: u64 = 15
+pub const LAST_ENVIRONMENT: u64 = 9
+priv const MAX_TIME: i64 = 1000000000000
+
+/// Start of a voice, except for Riser whose release lands at 'at'.
+/// body and edge are keys in the caller's recording bank.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Cue {
+    pub at: i64 = 0
+    pub sound: str
+    pub length: u64 = 48000
+    pub color: f64 = 0.73
+    pub force: f64 = 0.7
+    pub pitch: f64 = 0.5
+    pub pan: f64 = 0.0
+    pub gain_db: f64 = -6.0
+    pub seed: u64 = 41
+    pub body: str = ""
+    pub edge: str = ""
+    pub distance_m: f64 = 1.0
+    pub obstruction: f64 = 0.0
+    pub room: f64 = 0.0
+    pub blend: f64 = 0.5
+    pub surface: u64 = 0
+    pub interaction: u64 = 0
+    pub scale: f64 = 0.5
+    pub roughness: f64 = 0.5
+    pub wetness: f64 = 0.0
+    pub environment: u64 = 0
+    pub travel: f64 = 0.0
+    @std.Json(omit_empty: true) pub motion: Option<Motion> = .None
+    // Legacy Field layers played mono even with a stored pan. Opt in for
+    // new recordings and explicit pan edits to preserve existing projects.
+    @std.Json(omit_empty: true) pub field_pan: Option<bool> = .None
+    @std.Json(omit_empty: true) pub dc_filter: Option<bool> = .None
+    // Canonical recording keys carried by a rendered WAV, never credit text.
+    @std.Json(omit_empty: true) pub printed_from: Option<Vec<str>> = .None
+    pub evolution: f64 = 0.0
+    pub fade_in: u64 = 0
+    pub fade_out: u64 = 0
+}
+
+/// Interleaved stereo 48 kHz. The caller owns these samples.
+pub struct Recording {
+    pub name: str
+    pub audio: audio.Buffer
+}
+
+pub fn generated(id: u64) -> bool { id == MODEL_ID || (id < COUNT && id != 41 && id != 42) }
+
+pub fn name(id: u64) -> str {
+    if id < 26 { return cinema.effect_name(id) }
+    let extra = ["Tap", "Chime", "Brush", "Key tick", "Click", "Thunk", "Zip", "Pop", "Tab",
+        "Coin", "Swipe", "Room tone", "Bed", "Cascade", "Confirm", "Sample", "Kit impact",
+        "Ice crack", "Rumble", "Rainfall", "Growl", "Vent",
+        "Masonry", "Bubble plume", "Stress", "Turbine", "Gale", "Bellow", "Vault echo",
+        "Driving rain", "Window wind", "Hearth", "River", "Demolition", "Wood knock",
+        "Concrete strike", "Glass ring", "Steel plate", "Fabric drag", "Tower bell", "Lightning", "Gale rise",
+        "Fracture", "Footfall", "Mechanism", "Squall", "Vocal tract",
+        "Stress crack", "Shatter", "Walk", "Run", "Gate open", "Gate close",
+        "Drizzle", "Downpour", "Throat growl", "Roar", "Howl"]
+    if id < COUNT { extra[id - 26].clone() } else { "" }
+}
+
+pub fn kind(voice: str) -> Option<u64> {
+    if model_valid(voice) {return .Some(MODEL_ID)}
+    for id in 0..COUNT { if name(id) == voice { return .Some(id) } }
+    .None
+}
+
+/// Controls shared by standalone layers and pages of longer studio cues.
+pub fn controls(c: Cue) -> bool {
+    let k = kind(c.sound) ?? return false
+    if k == MODEL_ID && (!c.body.is_empty() || !c.edge.is_empty()) {return false}
+    if k < 55 && ((k == 41 || k == 42) != !c.body.is_empty()) { return false }
+    if (k == 42) != !c.edge.is_empty() { return false }
+    if c.fade_in > c.length || c.fade_out > c.length { return false }
+    if c.motion is .Some(m) {if !motion_valid(m) {return false}}
+    if c.surface > LAST_SURFACE || c.interaction > 6 || c.environment > LAST_ENVIRONMENT || !c.travel.is_finite() || c.travel.abs() > 1.0 { return false }
+    if !c.distance_m.is_finite() || c.distance_m < 1.0 || c.distance_m > 200.0 { return false }
+    if !c.pan.is_finite() || c.pan.abs() > 1.0 || !c.gain_db.is_finite() || c.gain_db < -96.0 || c.gain_db > 6.0 { return false }
+    for v in [c.color,c.pitch,c.force,c.obstruction,c.room,c.blend,c.scale,c.roughness,c.wetness,c.evolution] {
+        if !v.is_finite() || v < 0.0 || v > 1.0 { return false }
+    }
+    true
+}
+
+pub fn valid(c: Cue) -> bool {
+    c.at >= -MAX_TIME && c.at <= MAX_TIME && c.length >= 128 && c.length <= MAX_LENGTH && controls(c)
+}
+
+priv fn recording(bank: [Recording], key: str) -> Option<u64> {
+    let found = bank.len
+    for i in 0..bank.len {
+        if bank[i].name != key { continue }
+        if found < bank.len { return .None }
+        found = i
+    }
+    if found == bank.len { return .None }
+    let b = bank[found].audio
+    if b.sample_rate != 48000 || b.samples.len()%2 != 0 || b.frames() < 2 ||
+        b.frames() > 60*48000 || !b.all_finite() { return .None }
+    .Some(found)
+}

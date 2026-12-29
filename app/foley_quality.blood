@@ -1,0 +1,171 @@
+/// Headless regression sweep. Measure unmastered 48 kHz float samples from
+/// the same path the cue editor prints. Never write audio or open a device.
+namespace bloodsynth
+
+@derive(std.Json)
+priv struct FoleyCase {
+    name: str
+    brief: str = ""
+    layers: u64
+    frames: u64
+    anchor: i64 = -1
+    wav_blake3: str = ""
+    repeat_exact: bool = false
+    peak_dbfs: f64 = -120.0
+    true_peak_dbtp: f64 = -120.0
+    rms_dbfs: f64 = -120.0
+    lufs: f64 = -120.0
+    dc: f64 = 0.0
+    clipped_samples: u64 = 0
+    abrupt_steps: u64 = 0
+    silent: bool = false
+    failure: str = ""
+    review: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct FoleyQuality {
+    schema: u64 = 1
+    seed: u64
+    rate: u64 = 48000
+    generated: u64 = 0
+    scenes: u64 = 0
+    failed: u64 = 0
+    silences: u64 = 0
+    repeat_exact: u64 = 0
+    above_unity: u64 = 0
+    abrupt_steps: u64 = 0
+    review: Vec<str> = []
+    cases: Vec<FoleyCase> = []
+}
+
+priv fn foley_measure(mut row: FoleyCase, d: studio.FoleySheet) -> str needs { std.sys.Fs } {
+    if !studio.spot_valid(d) { return "Invalid cue sheet." }
+    for cue in d.cues {
+        if cue.id == "contact" { row.anchor = cue.at.samples() ?? -1 }
+    }
+    let x = studio.spot_mix(d, ".") ?? return "Render failed."
+    let y = studio.spot_mix(d, ".") ?? return "Repeat render failed."
+    if x.len() != 2*d.frames || x.len() != y.len() { return "Unexpected frame count." }
+    row.repeat_exact = for i in 0..x.len() {
+        if x[i].to_bits() != y[i].to_bits() { break false }
+    } else { true }
+    let .Some(m) = studio.ear_measure(x.view_of()) else { return "Invalid PCM or metering failure." }
+    row.peak_dbfs = m.peak
+    row.true_peak_dbtp = m.true_peak
+    row.rms_dbfs = m.rms
+    row.lufs = m.lufs
+    row.dc = m.dc
+    row.clipped_samples = m.clipped
+    row.abrupt_steps = m.clicks
+    row.silent = m.peak <= -105.0
+    if m.true_peak > 0.0 || m.clipped > 0 { row.review.push("Reduce gain before delivery.") }
+    if m.clicks > 0 { row.review.push("Compare abrupt steps with intended transients.") }
+    if m.dc > 0.005 { row.review.push("Check channel means for DC offset.") }
+    let wav = resonance.stereo_wave(x.view_of(), 48000) ?? return "WAV encode failed."
+    row.wav_blake3 = std.enc.hex_32(std.hash.blake3(wav.view_of()))
+    if !row.repeat_exact { return "Repeated render changed sample bits." }
+    if row.silent { return "Peak at or below -105 dBFS." }
+    if row.brief == "Cathedral thunderstorm" && (row.frames != 864000 || row.anchor != 576000) {
+        return "Cathedral clock changed."
+    }
+    ""
+}
+
+priv fn foley_observe(mut report: FoleyQuality, name: str, brief: str, d: studio.FoleySheet) needs { std.sys.Fs } {
+    let row = FoleyCase { name: name.clone(), brief: brief.clone(), frames: d.frames, layers: d.cues.len() }
+    if brief.is_empty() { report.generated += 1 } else { report.scenes += 1 }
+    let issue = foley_measure(mut row, d)
+    row.failure = issue
+    if !row.failure.is_empty() { report.failed += 1 }
+    if row.silent { report.silences += 1 }
+    if row.repeat_exact { report.repeat_exact += 1 }
+    if row.true_peak_dbtp > 0.0 || row.clipped_samples > 0 { report.above_unity += 1 }
+    if !row.review.is_empty() { report.review.push(row.name.clone()) }
+    report.abrupt_steps += row.abrupt_steps
+    report.cases.push(move row)
+}
+
+priv fn foley_quality(seed: u64) -> FoleyQuality needs { std.sys.Fs } {
+    let report = FoleyQuality { seed }
+    for i in 0..studio.SPOT_COUNT {
+        let name = studio.spot_name(i)
+        if name == "Sample" || name == "Kit impact" { continue }
+        let time = session.Time { ticks: 0, scale: 48000 }
+        let cue = studio.SpotSound { id: "contact", at: if name == "Riser" { session.Time { ticks: 48000, scale: 48000 } } else { time },
+            sound: name.clone(), seed }
+        foley_observe(mut report, name, "", studio.FoleySheet { frames: 48000, cues: [move cue] })
+    }
+    for brief in ["Cathedral thunderstorm", "A cathedral collapsing underwater", "Hard rain in a thunderstorm",
+        "A steel bridge collapsing in a thunderstorm", "A colossal mechanical creature waking under a frozen lake",
+        "A turbine failing in a factory", "A wooden pier falling apart", "A glass bottle shattering"] {
+        let plan = studio.director_plan(studio.spot_example(), 0, brief, seed)
+        if plan.action != "create" {
+            report.failed += 1
+            report.scenes += 1
+            report.cases.push(FoleyCase { name: brief.clone(), brief: brief.clone(), layers: 0, frames: 0,
+                failure: "Local planner failed to create this scene." })
+        } else {
+            foley_observe(mut report, plan.title, brief, plan.sheet)
+        }
+    }
+    move report
+}
+
+test "Foley CLI emits editable World cues and rejects empty, unsupported or escaped sample links" {
+    provide { std.sys.Host } {
+        for i in 55..studio.SPOT_COUNT {
+            let name = studio.spot_name(i)
+            let raw = foley_command(["foley", "world", name.clone(), "30"])?
+            let d = std.json.decode<studio.FoleySheet>(raw)?
+            assert d.cues.len() == 1 && d.cues[0].sound == name && d.frames == 1440000
+            assert d.cues[0].length == d.frames && studio.spot_valid(d)
+            let h = foley_command(["foley", "hybrid", name.clone(), "source.wav"])?
+            let hybrid = std.json.decode<studio.FoleySheet>(h)?
+            assert hybrid.cues[0].body == "source.wav" && hybrid.cues[0].blend == 0.5 && studio.spot_valid(hybrid)
+        }
+        for seconds in [31u64,120,121,7200] {
+            let raw = foley_command(["foley","world","River","$seconds"])?
+            let d = std.json.decode<studio.FoleySheet>(raw)?
+            assert d.frames == seconds*48000 && d.cues[0].length == d.frames && studio.spot_valid(d)
+        }
+        let cases: Vec<Vec<str>> = [["foley", "world", "River", "7201"], ["foley", "world", "River", "0"],
+            ["foley", "hybrid", "Hearth", ""], ["foley", "hybrid", "Impact", "wave.wav"],
+            ["foley", "hybrid", "Hearth", "../audio.wav"], ["foley", "cathedral", "-1"]]
+        for bad in cases {
+            let answer: Option<str> = try foley_command(bad)
+            assert answer.is_none()
+        }
+        assert foley_command(["foley", "cathedral", "811"])? == std.json.encode_pretty(studio.world_cathedral(811))
+    }
+}
+
+test "Foley quality report records failed renders and silence, preserves warnings and hashes reproducible float WAVs" {
+    provide { std.sys.Host } {
+        let report = FoleyQuality { seed: 43 }
+        let c = studio.SpotSound { id: "contact", sound: "River", at: session.Time { ticks: 0, scale: 1 }, seed: 43 }
+        let sheet = studio.FoleySheet { frames: 48000, cues: [move c] }
+        foley_observe(mut report, "River", "", sheet)
+        assert report.failed == 0 && report.generated == 1 && report.repeat_exact == 1
+        let expected = studio.spot_mix(sheet, ".")?
+        let wav = resonance.stereo_wave(expected.view_of(), 48000)?
+        assert report.cases[0].wav_blake3 == std.enc.hex_32(std.hash.blake3(wav.view_of()))
+        sheet.cues[0].sound = "Driving rain"
+        sheet.cues[0].gain_db = -96.0
+        sheet.cues[0].distance_m = 200.0
+        sheet.cues[0].obstruction = 1.0
+        foley_observe(mut report, "Too quiet", "", sheet)
+        assert report.failed == 1 && report.silences == 1 && report.cases[1].silent
+        sheet.cues[0].distance_m = 1.0
+        sheet.cues[0].obstruction = 0.0
+        sheet.cues[0].sound = "Lightning"
+        sheet.cues[0].gain_db = 6.0
+        sheet.cues[0].color = 1.0
+        sheet.cues[0].force = 1.0
+        foley_observe(mut report, "Too hot", "", sheet)
+        assert report.above_unity == 1 && report.cases[2].clipped_samples > 0 && report.review.contains("Too hot")
+        sheet.cues[0].sound = "Unsupported"
+        foley_observe(mut report, "Invalid", "", sheet)
+        assert report.cases.len() == 4 && report.failed == 2 && !report.cases[3].failure.is_empty()
+    }
+}

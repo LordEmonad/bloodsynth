@@ -137,7 +137,7 @@ priv fn dna_release(mut d: DnaDesk) {
     d.held = 0
 }
 
-priv fn dna_window(app: Id, win: Id, mut d: DnaDesk) -> bool needs { Kit, std.sys.Fs, device.Output } {
+priv fn dna_window(app: Id, win: Id, mut d: DnaDesk,mut nav: DeskNav) -> bool needs { Kit, std.sys.Fs, device.Output } {
     if d.patch.is_none() {
         let .Some(p) = dna_example() else { return true }
         if !dna_install(mut d, move p, true) { return true }
@@ -150,8 +150,9 @@ priv fn dna_window(app: Id, win: Id, mut d: DnaDesk) -> bool needs { Kit, std.sy
     let mode = text_id("kCFRunLoopDefaultMode")
     let watch = DeckWatch {}
     let deck = device.Transport.new()
+    d.playing = desk_resume(mut nav,mut deck,10)
     defer {
-        deck.close()
+        desk_park(mut nav,mut deck,10)
         d.playing = false
         dna_release(mut d)
         d.pending = false
@@ -161,11 +162,21 @@ priv fn dna_window(app: Id, win: Id, mut d: DnaDesk) -> bool needs { Kit, std.sy
     let width = -1.0
     let height = -1.0
     let dirty = true
+    let recovery = desk_draft("DNA","json",dna_snapshot(d))
+    let sample_due = 0.0
     while Kit.visible(win) || Kit.minimized(win) {
+        if (d.held == 0) && Kit.uptime(clock) >= sample_due {
+            sample_due = Kit.uptime(clock)+0.25
+            if !desk_json(mut recovery,dna_snapshot(d),Kit.uptime(clock)) {
+                d.message = "Recovery unavailable. Save this edit manually."
+                dirty = true
+            }
+        }
         let pool = Kit.pool()
         defer Kit.drain(pool)
         let l = geometry(win, false)
         let active = Kit.key_window(win)
+        desk_tick(mut nav,win,active,Kit.uptime(clock))
         if !active || width != l.w || height != l.h {
             if width != l.w || height != l.h || d.held != 0 { dirty = true }
             dna_release(mut d)
@@ -200,11 +211,12 @@ priv fn dna_window(app: Id, win: Id, mut d: DnaDesk) -> bool needs { Kit, std.sy
         let typ = Kit.event_type(e)
         if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
         if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if desk_event(mut nav,win,e,d.held) { if nav.next != 0 { return true }; continue }
         let id = 0u64
         let fine = false
         if typ == 10 {
             id = dna_key(Kit.key(e))
-            if d.held != 0 || (Kit.repeat_key(e) && id < 51) || !active { continue }
+            if (d.held != 0 && id != 1) || (Kit.repeat_key(e) && id < 51) || !active { continue }
             fine = (Kit.modifiers(e) & 0x20000) != 0
         } else if typ == 1 || typ == 2 || typ == 5 || typ == 6 {
             let pos = Kit.location(e)
@@ -256,6 +268,7 @@ priv fn dna_window(app: Id, win: Id, mut d: DnaDesk) -> bool needs { Kit, std.sy
             else {
                 watch = DeckWatch {}
                 d.cursor = 0
+                desk_stop(mut nav)
                 d.playing = dna_submit(d, mut deck)
                 if !d.playing { d.message = "Unable to start preview." }
             }

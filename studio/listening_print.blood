@@ -1,0 +1,122 @@
+/// Compact offline descriptors of one stereo render at 48 kHz. Power
+/// distributions, times and transfer losses are independent of gain.
+namespace studio
+
+@derive(std.Json,Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct ListeningPrint {
+    pub schema: u64 = 1
+    pub frames: u64 = 0
+    pub silent: bool = false
+    pub onset_frame: u64 = 0
+    pub peak_frame: u64 = 0
+    pub end_frame: u64 = 0
+    pub transients: u64 = 0
+    pub attacks: Vec<u64> = []
+    pub period_frames: u64 = 0
+    pub bands: Vec<f64> = []
+    pub envelope: Vec<f64> = []
+    pub attack_ms: f64 = 0.0
+    pub decay_ms: f64 = 0.0
+    pub centroid_hz: f64 = 0.0
+    pub rolloff_hz: f64 = 0.0
+    pub mono_loss_db: f64 = 0.0
+    pub small_loss_db: f64 = 0.0
+    pub roughness: f64 = 0.0
+    pub harshness: f64 = 0.0
+    pub ring: f64 = 0.0
+    pub ring_hz: f64 = 0.0
+    pub repetition: f64 = 0.0
+    pub width: f64 = 0.0
+    pub balance: f64 = 0.0
+    pub movement: f64 = 0.0
+    pub tail: f64 = 0.0
+    pub punch: f64 = 0.0
+}
+
+priv const LISTENING_FRAMES: u64 = STORY10_LIMIT
+priv const LISTENING_HOP: u64 = 240
+
+priv fn listening_distribution(values: Vec<f64>,size: u64,silent: bool) -> bool {
+    if values.len() != size { return false }
+    let total = 0.0
+    for v in values {
+        if !v.is_finite() || v < 0.0 || v > 1.0 { return false }
+        total += v
+    }
+    if silent { total == 0.0 } else { (total-1.0).abs() < 0.000001 }
+}
+
+/// Untrusted JSON must be checked before indexing or doing arithmetic.
+/// A valid silent print is a useful diagnosis but has no reference sound.
+pub fn listening_valid(p: ListeningPrint) -> bool {
+    if p.schema != 1 || p.frames == 0 || p.frames > LISTENING_FRAMES || p.end_frame > p.frames ||
+        p.onset_frame > p.peak_frame || p.transients > (p.frames+LISTENING_HOP-1)/LISTENING_HOP ||
+        p.attacks.len() != std.num.min(64u64,p.transients) { return false }
+    if !listening_distribution(p.bands,8,p.silent) || !listening_distribution(p.envelope,16,p.silent) { return false }
+    if p.silent {
+        return p == ListeningPrint { frames:p.frames,silent:true,bands:Vec.filled<f64>(8,0.0),envelope:Vec.filled<f64>(16,0.0) }
+    }
+    if p.peak_frame >= p.end_frame || p.period_frames > p.frames/3 ||
+        (p.period_frames != 0 && (p.period_frames < 4800 || p.period_frames > 96000 || p.period_frames%480 != 0)) ||
+        (p.period_frames == 0) != (p.repetition == 0.0) ||
+        (p.period_frames > 0 && (p.transients < 3 || p.repetition <= 0.15)) { return false }
+    for i in 0..p.attacks.len() {
+        if p.attacks[i] < p.onset_frame || p.attacks[i] >= p.end_frame ||
+            (i > 0 && p.attacks[i-1] >= p.attacks[i]) { return false }
+    }
+    if !p.balance.is_finite() || p.balance.abs() > 1.0 { return false }
+    if !p.ring_hz.is_finite() || (p.ring_hz == 0.0) != (p.ring == 0.0) ||
+        (p.ring > 0.0 && (p.ring_hz < 115.0 || p.ring_hz >= 4000.0)) { return false }
+    for v in [p.roughness,p.harshness,p.ring,p.repetition,p.width,p.movement,p.tail,p.punch] {
+        if !v.is_finite() || v < 0.0 || v > 1.0 { return false }
+    }
+    for v in [p.mono_loss_db,p.small_loss_db] {
+        if !v.is_finite() || v < 0.0 || v > 120.0 { return false }
+    }
+    for v in [p.centroid_hz,p.rolloff_hz] {
+        if !v.is_finite() || v < 0.0 || v > 24000.0 { return false }
+    }
+    for v in [p.attack_ms,p.decay_ms] {
+        if !v.is_finite() || v < 0.0 || v > p.frames.to_f64()/48.0 { return false }
+    }
+    (p.attack_ms-(p.peak_frame-p.onset_frame).to_f64()/48.0).abs() < 0.000001 &&
+        p.decay_ms <= (p.end_frame-p.peak_frame).to_f64()/48.0
+}
+
+priv fn listening_gap(a: Vec<f64>,b: Vec<f64>) -> f64 {
+    let total = 0.0
+    for i in 0..a.len() {
+        let d = std.f64.sqrt(a[i])-std.f64.sqrt(b[i])
+        total += d*d
+    }
+    std.f64.sqrt(0.5*total)
+}
+
+priv fn listening_ratio(a: f64,b: f64,pad: f64) -> f64 {
+    (a-b).abs()/(pad+std.num.max(a,b))
+}
+
+/// A gain-independent ranking. Zero means matching descriptors, not
+/// sample identity. Reject invalid prints and avoid matching silence.
+pub fn listening_distance(a: ListeningPrint,b: ListeningPrint) -> f64 {
+    if !listening_valid(a) || !listening_valid(b) || a.silent != b.silent { return 1.0 }
+    if a.silent { return 0.0 }
+    // Pitch differences matter only to the extent both takes have a
+    // narrow resonance. Two broadband fields can have arbitrary maxima.
+    let focus = (a.ring-b.ring).abs()+std.num.min(a.ring,b.ring)*listening_ratio(a.ring_hz,b.ring_hz,100.0)
+    let timbre = 0.65*listening_gap(a.bands,b.bands)+
+        0.20*listening_ratio(a.centroid_hz,b.centroid_hz,110.0)+
+        0.11*listening_ratio(a.rolloff_hz,b.rolloff_hz,200.0)+0.04*focus
+    let duration = listening_ratio((a.end_frame-a.onset_frame).to_f64(),(b.end_frame-b.onset_frame).to_f64(),2400.0)
+    let time = 0.43*listening_gap(a.envelope,b.envelope)+0.12*duration+
+        0.15*listening_ratio(a.attack_ms,b.attack_ms,25.0)+0.13*listening_ratio(a.decay_ms,b.decay_ms,90.0)+
+        0.09*(a.tail-b.tail).abs()+0.08*(a.punch-b.punch).abs()
+    let space = 0.25*(a.width-b.width).abs()+0.15*(a.balance-b.balance).abs()+
+        0.20*(a.movement-b.movement).abs()+0.12*ear_unit((a.mono_loss_db-b.mono_loss_db).abs()/12.0)+
+        0.13*ear_unit((a.small_loss_db-b.small_loss_db).abs()/18.0)
+    let texture = 0.25*(a.roughness-b.roughness).abs()+0.22*(a.harshness-b.harshness).abs()+
+        0.22*(a.repetition-b.repetition).abs()+0.13*listening_ratio(a.period_frames.to_f64(),b.period_frames.to_f64(),4800.0)+
+        0.18*listening_ratio(a.transients.to_f64(),b.transients.to_f64(),1.0)
+    ear_unit(0.43*timbre+0.31*time+0.14*space+0.12*texture)
+}

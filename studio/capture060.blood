@@ -1,0 +1,51 @@
+/// A numeric, gain-independent description of a recording. No audio, path
+/// or user-supplied metadata survives numerical capture.
+namespace studio
+
+@derive(std.Json,Eq)
+@std.Json(deny_unknown_fields:true)
+pub struct AcousticFingerprint {
+    pub mode_hz: f64 = 0.0
+    pub second_hz: f64 = 0.0
+    pub strength: f64 = 0.0
+    pub attack_ms: f64 = 0.0
+    pub decay_ms: f64 = 0.0
+    pub onset_ms: f64 = 0.0
+    pub gap_ms: f64 = 0.0
+    pub events: f64 = 0.0
+    pub centroid_hz: f64 = 0.0
+    pub noise: f64 = 0.0
+    pub width: f64 = 0.0
+    pub confidence: f64 = 0.0
+}
+
+priv fn capture_values(p: AcousticFingerprint) -> Vec<f64> {
+    [p.mode_hz,p.second_hz,p.strength,p.attack_ms,p.decay_ms,p.onset_ms,p.gap_ms,p.events,p.centroid_hz,p.noise,p.width,p.confidence]
+}
+
+pub fn capture_valid(p: AcousticFingerprint) -> bool {
+    for v in [p.mode_hz,p.second_hz,p.centroid_hz] { if !v.is_finite() || v < 0.0 || v > 24000.0 { return false } }
+    for v in [p.attack_ms,p.decay_ms,p.onset_ms,p.gap_ms] { if !v.is_finite() || v < 0.0 || v > 120000.0 { return false } }
+    for v in [p.strength,p.noise,p.width,p.confidence] { if !v.is_finite() || v < 0.0 || v > 1.0 { return false } }
+    p.events.is_finite() && p.events >= 1.0 && p.events <= 3000.0 && p.events == p.events.floor() &&
+        p.centroid_hz > 0.0 && (p.mode_hz > 0.0 || (p.second_hz == 0.0 && p.strength == 0.0))
+}
+
+priv fn capture_from(v: Vec<f64>) -> Option<AcousticFingerprint> {
+    if v.len() != 12 { return .None }
+    let p = AcousticFingerprint { mode_hz:v[0],second_hz:v[1],strength:v[2],attack_ms:v[3],decay_ms:v[4],onset_ms:v[5],
+        gap_ms:v[6],events:v[7],centroid_hz:v[8],noise:v[9],width:v[10],confidence:v[11] }
+    if capture_valid(p) { .Some(move p) } else { .None }
+}
+
+pub fn capture_notes(p: AcousticFingerprint) -> Vec<str> {
+    if !capture_valid(p) { return ["Invalid reference measurements."] }
+    let mode = if p.mode_hz > 0.0 { "Strongest ridge ${short_number(p.mode_hz)} Hz." } else { "No reliable single resonance." }
+    let next = if p.second_hz > 0.0 { " Next ${short_number(p.second_hz)} Hz." } else { "" }
+    let gap = if p.gap_ms > 0.0 { " Typical gap ${short_number(p.gap_ms)} ms." } else { "" }
+    let hint = if p.confidence < 0.4 { "Low confidence. Use a shorter, isolated event for a closer fit." }
+        else { "Source and reflections can share the same resonance. Compare the fit by ear." }
+    ["$mode$next Estimated noise ${short_number(100.0*p.noise)}%.",
+        "${p.events.to_u64()} rises. First at ${short_number(p.onset_ms)} ms.$gap Attack ${short_number(p.attack_ms)} ms, decay span ${short_number(p.decay_ms)} ms.",
+        move hint]
+}

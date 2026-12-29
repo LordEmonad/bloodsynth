@@ -1,4 +1,4 @@
-/// Same-process AUv2 Cocoa editor. One autoreleased child view per request.
+/// AUv2 Cocoa editor. One autoreleased child view per request.
 /// The view retains its action target. That target owns a main-loop timer
 /// and invalidates it on deallocation. No editor state enters the render path.
 namespace au
@@ -93,6 +93,7 @@ priv extern service Ui {
     @objc("interfaceVersion") priv fn version(o: Obj) -> u32
     @objc("uiViewForAudioUnit:withSize:") priv fn create(o: Obj, unit: u64, move size: Preferred) -> Option<Obj>
     priv fn attach(v: Obj, key: Obj, value: Option<Obj>, policy: u64) = "objc_setAssociatedObject"
+    priv fn method(k: Obj, sel: Obj) -> u64 = "class_getInstanceMethod"
     priv fn existing(name: std.ffi.CStr) -> Option<Obj> = "objc_lookUpClass"
     priv fn protocol(name: std.ffi.CStr) -> Option<Obj> = "objc_getProtocol"
     priv fn adopt(k: Obj, proto: Obj) -> bool = "class_addProtocol"
@@ -141,10 +142,10 @@ priv fn label(view: Obj, s: str, move rect: Rect) -> Obj needs { Ui } {
 }
 
 
-// Register each process-wide class once. A host can request the property
-// from several instances before a single editor is made.
+// These are private controls, created only when the main thread asks for
+// a real view. Merely fetching the UI property must not touch AppKit.
 priv fn register_editor(bundle: u64) -> bool needs { Ui, Presets } {
-    let key = Ui.object()
+    let key = Ui.existing(c"BloodsynthAUViewFactory11") ?? return false
     if Ui.lock(key) != 0 { return false }
     defer { let _ = Ui.unlock(key) }
     if Ui.existing(c"BloodsynthAUSlider11").is_none() {
@@ -167,27 +168,41 @@ priv fn register_editor(bundle: u64) -> bool needs { Ui, Presets } {
         }
         Ui.register(ctor)
     }
-    if Ui.existing(c"BloodsynthAUViewFactory11").is_some() { return true }
-    let k = Ui.new_class(Ui.object(), c"BloodsynthAUViewFactory11", 0) ?? return false
-    if !Ui.install(k, Ui.selector(c"interfaceVersion"), Ui.version_ptr().raw(), c"I@:") ||
-        !Ui.install(k, Ui.selector(c"description"), Ui.name_ptr().raw(), c"@@:") ||
-        !Ui.install(k, Ui.selector(c"uiViewForAudioUnit:withSize:"), Ui.view_ptr().raw(), c"@@:^v{CGSize=dd}") {
-        Ui.dispose(k)
-        return false
-    }
-    if Ui.protocol(c"AUCocoaUIBase") is .Some(base) {
-        if !Ui.adopt(k, base) { Ui.dispose(k); return false }
-    }
-    Ui.register(k)
     true
 }
 
-priv fn publish_view(out: u64) -> bool needs { Ui, CF, Presets, std.Unsafe } {
+// Some hosts load a UI bundle in a different process from the AU. Only
+// install method pointers here. Defer controls and AppKit until requested.
+@c_fn("bsau_class_load")
+pub fn class_load() {
+    provide { Ui } { let _ = install_factory() }
+}
+
+priv fn install_factory() -> bool needs { Ui } {
+    let k = Ui.existing(c"BloodsynthAUViewFactory11") ?? return false
+    if Ui.method(k, Ui.selector(c"uiViewForAudioUnit:withSize:")) != 0 { return true }
+    if !Ui.install(k, Ui.selector(c"interfaceVersion"), Ui.version_ptr().raw(), c"I@:") ||
+        !Ui.install(k, Ui.selector(c"description"), Ui.name_ptr().raw(), c"@@:") ||
+        !Ui.install(k, Ui.selector(c"uiViewForAudioUnit:withSize:"), Ui.view_ptr().raw(), c"@@:^v{CGSize=dd}") {
+        return false
+    }
+    if Ui.protocol(c"AUCocoaUIBase") is .Some(base) {
+        if !Ui.adopt(k, base) { return false }
+    }
+    true
+}
+
+priv fn editor_bundle() -> u64 needs { Ui, CF } {
     let identifier = CF.key(0, c"local.bloodsynth.instrument.au", 0x08000100)
-    if identifier == 0 { return false }
+    if identifier == 0 { return 0 }
     defer CF.release(identifier)
-    let bundle = Ui.from_id(identifier)
-    if bundle == 0 || !register_editor(bundle) { return false }
+    Ui.from_id(identifier)
+}
+
+priv fn publish_view(out: u64) -> bool needs { Ui, CF, std.Unsafe } {
+    let bundle = editor_bundle()
+    let k = Ui.existing(c"BloodsynthAUViewFactory11") ?? return false
+    if bundle == 0 || Ui.method(k, Ui.selector(c"uiViewForAudioUnit:withSize:")) == 0 { return false }
     let location = Ui.location(bundle)
     if location == 0 { return false }
     let name = CF.key(0, c"BloodsynthAUViewFactory11", 0x08000100)
@@ -300,26 +315,32 @@ pub fn adjust(receiver: Obj, _cmd: Obj, sender: Obj) {
 // point registers. This fixed-size view accepts but ignores the preference.
 @c_fn("bsau_create_view")
 pub fn make_editor(_receiver: Obj, _sel: Obj, unit: u64, _w: f64, _h: f64) -> u64 {
-    provide { Ui, Native, Probe } {
+    provide { Ui, Native, Probe, CF, Presets } {
         if unit == 0 || !Ui.main_thread(Ui.thread()) { return 0 }
-        let k = Ui.existing(c"BloodsynthAUController11") ?? return 0
-        let target = Ui.make(k, 232) ?? return 0
-        defer Ui.release(target)
-        let p = Ui.extra(target)
-        let view = Ui.frame(Ui.alloc(Ui.view()), box(0.0, 0.0, WIDTH.to_f64(), HEIGHT.to_f64()))
-        put(p, unit)
-        put(p + 8, view.raw)
-        let selector = Ui.selector(c"adjustBloodsynth:")
-        Ui.attach(view, selector, .Some(target), 1)
-        draw_editor(view, target, p, selector)
-        refresh_editor(p)
-        let timer = Ui.timer(0, Ui.now() + 0.06, 0.06, 0, 0, Ui.tick_ptr().raw(), [0u64, p, 0u64, 0u64, 0u64])
-        if timer != 0 {
-            put(p + 16, timer)
-            Ui.add_timer(Ui.current(), timer, title("kCFRunLoopDefaultMode"))
-        }
-        Ui.autorelease(view).raw
+        let bundle = editor_bundle()
+        if bundle == 0 || !register_editor(bundle) { return 0 }
+        editor_view(unit)
     }
+}
+
+priv fn editor_view(unit: u64) -> u64 needs { Ui, Native, Probe } {
+    let k = Ui.existing(c"BloodsynthAUController11") ?? return 0
+    let target = Ui.make(k, 232) ?? return 0
+    defer Ui.release(target)
+    let p = Ui.extra(target)
+    let view = Ui.frame(Ui.alloc(Ui.view()), box(0.0, 0.0, WIDTH.to_f64(), HEIGHT.to_f64()))
+    put(p, unit)
+    put(p + 8, view.raw)
+    let selector = Ui.selector(c"adjustBloodsynth:")
+    Ui.attach(view, selector, .Some(target), 1)
+    draw_editor(view, target, p, selector)
+    refresh_editor(p)
+    let timer = Ui.timer(0, Ui.now() + 0.06, 0.06, 0, 0, Ui.tick_ptr().raw(), [0u64, p, 0u64, 0u64, 0u64])
+    if timer != 0 {
+        put(p + 16, timer)
+        Ui.add_timer(Ui.current(), timer, title("kCFRunLoopDefaultMode"))
+    }
+    Ui.autorelease(view).raw
 }
 
 priv fn draw_editor(view: Obj, target: Obj, p: u64, selector: Obj) needs { Ui, Native } {

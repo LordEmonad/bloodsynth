@@ -1,0 +1,101 @@
+/// Synthetic 48 kHz probes. No filesystem, credentials or audio device.
+namespace sound
+
+priv fn match8_probe(freq:f64,life:f64,start:u64,amplitude:f64)->Vec<f32> {
+    let data=Vec.filled<f32>(48000,0.0)
+    for j in 0..18000 {
+        let t=j.to_f64()/48000.0
+        let x=(amplitude*(-t/life).exp()*(TAU*freq*t).sin()).to_f32()
+        data[2*(j+start)]=x
+        data[2*(j+start)+1]= -x
+    }
+    data
+}
+
+test "Reference matcher rejects malformed audio, silence, DC and outliers" {
+    let x=match8_probe(630.0,0.05,0,0.22)
+    assert match8_compare([],x).is_none()
+    assert match8_compare(x,x[0..254]).is_none()
+    assert match8_compare(x,x[0..301]).is_none()
+    let bad=Vec.filled<f32>(4096,0.0)
+    assert match8_compare(x,bad).is_none()
+    for sample in mut bad {sample=0.125}
+    assert match8_compare(bad,x).is_none()
+    for v in [67.0f32,std.f32.from_bits(0x7fc00000),std.f32.from_bits(0x7f800000)] {
+        bad[3501]=v
+        assert match8_compare(x,bad).is_none()
+    }
+}
+
+test "Reference matcher separates gain, pitch and decay from waveform sign" {
+    let a=match8_probe(913.2,0.065,0,0.35)
+    let b=match8_probe(913.2,0.065,0,-0.35)
+    let .Some(same)=match8_compare(a,b) else {assert false;return}
+    assert same.error<1e-8 && same.validation<1e-8
+    let quiet=match8_probe(913.2,0.065,0,0.175)
+    let .Some(level)=match8_compare(a,quiet) else {assert false;return}
+    assert level.error>0.02 && level.shape<1e-6 && level.validation>0.0
+    assert (level.level_db+6.0206).abs()<0.001 && level.note=="Too quiet"
+    let high=match8_probe(3162.1,0.065,0,0.35)
+    let .Some(tone)=match8_compare(a,high) else {assert false;return}
+    assert tone.error>0.32 && tone.spectrum>0.8 && tone.brightness>0.15 && tone.validation>0.08
+    let long=match8_probe(913.2,0.32,0,0.35)
+    let .Some(decay)=match8_compare(a,long) else {assert false;return}
+    assert decay.tail>0.4 && decay.envelope>0.3
+}
+
+test "Reference guard detects collapse of an opposite-polarity recording independently of the spectral objective" {
+    let a=match8_probe(465.0,0.12,40,0.55)
+    let b=a.clone()
+    for i in 0..b.len()/2 {b[2*i+1]=b[2*i]}
+    let .Some(equal)=match8_compare(a,a) else {assert false;return}
+    let .Some(flat)=match8_compare(a,b) else {assert false;return}
+    assert flat.shape<1e-5 && flat.validation>0.09
+    assert !match8_safe(flat,equal)
+}
+
+test "Reference matcher allows a small offset but charges for large delays and truncated tails" {
+    let a=match8_probe(970.0,0.09,0,0.3)
+    let b=match8_probe(970.0,0.09,512,0.3)
+    let c=match8_probe(970.0,0.09,5300,0.3)
+    let .Some(near)=match8_compare(a,b) else {assert false;return}
+    let .Some(late)=match8_compare(a,c) else {assert false;return}
+    let .Some(cut)=match8_compare(a,a[0..4096]) else {assert false;return}
+    assert (near.offset_ms-10.66667).abs()<0.001 && near.error<0.01
+    assert late.offset_ms<=21.34 && late.envelope>0.5 && late.attack>0.5
+    assert cut.duration>0.9 && cut.tail>0.3 && cut.error>near.error+0.2
+}
+
+test "Director refinement measures the actual returned cue and never rewrites its clock or source" {
+    let voice=Cue {sound:"object.glass",at:310,length:17408,seed:1943,pan:0.26}
+    let .Some(goal)=render(voice) else {assert false;return}
+    let start=voice.clone()
+    start.gain_db= -21.0
+    start.color=0.43
+    let .Some(base)=match8_refine(goal.samples,start,0) else {assert false;return}
+    assert base.attempts==0 && std.json.encode(base.cue)==std.json.encode(start)
+    let .Some(bulk)=match8_refine(goal.samples,start,2) else {assert false;return}
+    assert bulk.attempts==2 && bulk.accepted>0 && bulk.after.error<bulk.before.error
+    let .Some(r)=match8_refine(goal.samples,start,24) else {assert false;return}
+    assert r.attempts==r.accepted+r.rejected && r.vetoes<=r.rejected
+    assert r.after.error<r.before.error && r.after.shape<r.before.shape
+    assert r.after.validation<=r.before.validation+1e-7 && r.after.peak_db<=0.0
+    assert r.cue.at==start.at && r.cue.length==start.length && r.cue.sound==start.sound
+    assert r.cue.seed==start.seed && r.cue.pan==start.pan
+    let .Some(audio_after)=render(r.cue) else {assert false;return}
+    let .Some(actual)=match8_compare(goal.samples,audio_after.samples) else {assert false;return}
+    assert std.json.encode(actual)==std.json.encode(r.after)
+    let .Some(repeat)=match8_refine(goal.samples,start,24) else {assert false;return}
+    assert std.json.encode(r)==std.json.encode(repeat)
+}
+
+test "Director keeps exact matches and refuses impossible budgets or unavailable recordings" {
+    let c=Cue {sound:"object.tin",length:12288}
+    let .Some(goal)=render(c) else {assert false;return}
+    let .Some(r)=match8_refine(goal.samples,c,96) else {assert false;return}
+    assert r.after.error==0.0 && r.accepted==0 && r.attempts==0 && r.note=="Kept original"
+    assert std.json.encode(c)==std.json.encode(r.cue)
+    assert match8_refine(goal.samples,c,97).is_none()
+    assert match8_refine([],c,1).is_none()
+    assert match8_refine(goal.samples,Cue {sound:"Sample",body:"missing"},2).is_none()
+}

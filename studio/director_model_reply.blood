@@ -18,6 +18,18 @@ priv struct ModelEdit {
     force: Option<f64> = .None
     pan: Option<f64> = .None
     gain_db: Option<f64> = .None
+    distance_m: Option<f64> = .None
+    obstruction: Option<f64> = .None
+    room: Option<f64> = .None
+    blend: Option<f64> = .None
+    surface: Option<u64> = .None
+    interaction: Option<u64> = .None
+    environment: Option<u64> = .None
+    scale: Option<f64> = .None
+    roughness: Option<f64> = .None
+    wetness: Option<f64> = .None
+    evolution: Option<f64> = .None
+    travel: Option<f64> = .None
 }
 
 @derive(std.Json)
@@ -31,6 +43,17 @@ priv struct ModelLayer {
     force: f64 = 0.65
     pan: f64 = 0.0
     gain_db: f64 = -14.0
+    distance_m: f64 = 1.0
+    obstruction: f64 = 0.0
+    room: f64 = 0.0
+    surface: u64 = 0
+    interaction: u64 = 0
+    environment: u64 = 0
+    scale: f64 = 0.5
+    roughness: f64 = 0.5
+    wetness: f64 = 0.0
+    evolution: f64 = 0.0
+    travel: f64 = 0.0
 }
 
 @derive(std.Json)
@@ -43,32 +66,76 @@ priv struct ModelAnswer {
     layers: Vec<ModelLayer> = []
 }
 
-priv fn model_build(sheet: FoleySheet, reply: ModelAnswer) -> Option<FoleySheet> {
-    if reply.frames < 12000 || reply.frames > 576000 || reply.layers.is_empty() ||
-        reply.layers.len() > 16 || !reply.edits.is_empty() { return .None }
+// Only new, fully valid synthetic proposals can be fitted. Preserve the
+// layer reaching furthest into the scene and every short transient. Find
+// the largest common length cap on the others within the render budget.
+priv fn model_fit(mut draft: FoleySheet, limits: CueLimits) -> bool {
+    let last = 0i64
+    let anchor = 0u64
+    for i in 0..draft.cues.len() {
+        let cue = draft.cues[i]
+        let first = spot_first(cue) ?? return false
+        let end = std.num.min(draft.frames.to_i64(),first - draft.start + cue.length.to_i64())
+        if end > last { last = end; anchor = i }
+    }
+    let low = limits.min_layer_frames
+    let high = limits.max_layer_frames
+    while low < high {
+        let mid = (low + high + 1) / 2
+        let needed = draft.cues[anchor].length
+        for i in 0..draft.cues.len() {
+            if i != anchor { needed += std.num.min(mid,draft.cues[i].length) }
+        }
+        if needed <= limits.combined_layer_frames { low = mid } else { high = mid - 1 }
+    }
+    let total = 0u64
+    for i in 0..draft.cues.len() {
+        if i != anchor && draft.cues[i].length > low { draft.cues[i].length = low }
+        total += draft.cues[i].length
+    }
+    total <= limits.combined_layer_frames && spot_valid(draft)
+}
+
+priv fn model_build(sheet: FoleySheet, reply: ModelAnswer, message: str) -> ModelReply {
+    let limits = CueLimits {}
+    if reply.frames < limits.min_frames || reply.frames > limits.max_frames || reply.layers.is_empty() ||
+        reply.layers.len() > limits.max_layers || !reply.edits.is_empty() {
+        return model_reject("Ask for a new sound lasting 0.25 to 12 seconds with 1 to 16 layers and no edits.")
+    }
     let layers = Vec.new<SpotSound>()
     let sum = 0u64
     for i in 0..reply.layers.len() {
         let c = reply.layers[i]
-        let .Some(id) = spot_type(c.sound) else { return .None }
-        if !spot_generated(id) || c.offset >= reply.frames || c.length < 128 || c.length > 288000 ||
-            c.gain_db > 0.0 || c.gain_db < -60.0 { return .None }
+        let layer = i + 1
+        let .Some(id) = spot_type(c.sound) else { return model_reject("Layer $layer uses an unknown sound. Try a built-in Foley sound.") }
+        if !spot_generated(id) { return model_reject("Layer $layer requires a recording. Ask for synthetic layers only.") }
+        if c.offset >= reply.frames || c.length < limits.min_layer_frames || c.length > limits.max_layer_frames {
+            return model_reject("Layer $layer has invalid timing. Start inside the scene and use 128 to 288000 frames per layer.")
+        }
+        if c.gain_db > 0.0 || c.gain_db < -60.0 { return model_reject("Layer $layer needs a gain between -60 and 0 dB.") }
         sum += c.length
-        if sum > 2304000 { return .None }
         layers.push(SpotSound { id: "model-${i + 1}", sound: c.sound.clone(),
             at: session.Time { ticks: sheet.start + c.offset.to_i64(), scale: 48000 },
             length: c.length, pitch: c.pitch, color: c.color, force: c.force, pan: c.pan,
-            gain_db: c.gain_db, seed: std.rand.splitmix_word(9137, i + 1) })
+            gain_db: c.gain_db, distance_m: c.distance_m, obstruction: c.obstruction, room: c.room,
+            surface: c.surface, interaction: c.interaction, environment: c.environment, scale: c.scale,
+            roughness: c.roughness, wetness: c.wetness, evolution: c.evolution, travel: c.travel,
+            seed: std.rand.splitmix_word(9137, i + 1) })
     }
     let draft = FoleySheet { start: sheet.start, frames: reply.frames, cues: move layers }
-    if !spot_valid(draft) { return .None }
-    .Some(move draft)
+    if !spot_valid(draft) { return model_reject("Check layer controls and timing. Each layer must overlap the scene.") }
+    if sum > limits.combined_layer_frames {
+        if !model_fit(mut draft,limits) { return model_reject("Try fewer layers or shorter accents. Your sheet is intact.") }
+        return ModelReply { ok: true, message: "Shortened long layers to fit the 48-second combined limit. Scene duration and contact times kept. $message", proposal: .Some(move draft) }
+    }
+    ModelReply { ok: true, message: message.clone(), proposal: .Some(move draft) }
 }
 
 // Operate on a private copy by index. A rejected field invalidates the
 // whole batch. File links and contact positions cannot be assigned here.
 priv fn model_change(sheet: FoleySheet, edits: Vec<ModelEdit>, locked: Vec<str>) -> Option<FoleySheet> {
-    if edits.is_empty() || edits.len() > 8 || !spot_valid(sheet) { return .None }
+    let limits = CueLimits {}
+    if edits.is_empty() || edits.len() > limits.max_edits || !spot_valid(sheet) { return .None }
     let draft = sheet.clone()
     for i in 0..edits.len() {
         let e = edits[i]
@@ -79,9 +146,24 @@ priv fn model_change(sheet: FoleySheet, edits: Vec<ModelEdit>, locked: Vec<str>)
         if e.pitch is .Some(v) { draft.cues[n].pitch = v }
         if e.color is .Some(v) { draft.cues[n].color = v }
         if e.force is .Some(v) { draft.cues[n].force = v }
-        if e.pan is .Some(v) { draft.cues[n].pan = v }
+        if e.pan is .Some(v) { spot_pan(mut draft.cues[n],v) }
+        if e.distance_m is .Some(v) { draft.cues[n].distance_m = v }
+        if e.obstruction is .Some(v) { draft.cues[n].obstruction = v }
+        if e.room is .Some(v) { draft.cues[n].room = v }
+        if e.surface is .Some(v) { draft.cues[n].surface = v }
+        if e.interaction is .Some(v) { draft.cues[n].interaction = v }
+        if e.environment is .Some(v) { draft.cues[n].environment = v }
+        if e.scale is .Some(v) { draft.cues[n].scale = v }
+        if e.roughness is .Some(v) { draft.cues[n].roughness = v }
+        if e.wetness is .Some(v) { draft.cues[n].wetness = v }
+        if e.evolution is .Some(v) { draft.cues[n].evolution = v }
+        if e.travel is .Some(v) { draft.cues[n].travel = v }
+        if e.blend is .Some(v) {
+            if !world_voice(draft.cues[n].sound) || draft.cues[n].body.is_empty() { return .None }
+            draft.cues[n].blend = v
+        }
         if e.gain_db is .Some(v) {
-            if v > 0.0 || v > draft.cues[n].gain_db + 6.0 { return .None }
+            if v > 0.0 || v > draft.cues[n].gain_db + limits.max_gain_boost_db { return .None }
             draft.cues[n].gain_db = v
         }
         if std.json.encode(draft.cues[n]) == std.json.encode(sheet.cues[n]) { return .None }
@@ -114,8 +196,8 @@ priv fn model_validate(text: str, sheet: FoleySheet, locked: Vec<str>, make: boo
     if critique || (!make && response.edits.is_empty() && response.frames == 0 && response.layers.is_empty()) {
         return ModelReply { ok: true, message }
     }
-    let proposal: Option<FoleySheet> = if make && locked.is_empty() { model_build(sheet, response) }
-        else if !make && response.frames == 0 && response.layers.is_empty() { model_change(sheet, response.edits, locked) }
+    if make && locked.is_empty() { return model_build(sheet, response, message) }
+    let proposal: Option<FoleySheet> = if !make && response.frames == 0 && response.layers.is_empty() { model_change(sheet, response.edits, locked) }
         else { .None }
     if proposal.is_none() { return model_reject("Invalid or protected change. Your current sheet is intact.") }
     ModelReply { ok: true, message, proposal: move proposal }

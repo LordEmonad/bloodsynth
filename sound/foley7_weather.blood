@@ -1,0 +1,233 @@
+/// FoleyKit nature_kit.py and nature_rain.py. Scatter each kernel directly
+/// into this page. Exponential waits give the same Poisson process without
+/// requiring a block-sized convolution or a recording of the material.
+namespace sound
+
+@derive(Copy)
+priv enum F7Particle { Tick, Ping, Roof, Pane, Thud, Bubble, Tent, Tin, Pop, Hail }
+
+@derive(Copy)
+priv enum F7Shape { Flat, Breeze, Gale, Surge, Gust, Hail, Ignite, Douse, Logs, Front, Tail,
+    Spray, Rising, Paddle, Wave, Surf, Lake, Boat, Shore, Storm, Foam, Stones, Break, Fall, Drips, Wash }
+
+priv fn f7_hump(x:f64,center:f64,width:f64) -> f64 {
+    std.f64.exp(-0.5*f7_sq((x-center)/width))
+}
+
+priv fn f7_shape(p:F7,i:u64,shape:F7Shape) -> f64 {
+    let u = i.to_f64()/p.total.to_f64()
+    let t = i.to_f64()/48000.0
+    match shape {
+        .Breeze => 0.075+0.925*f7_sq(0.5+0.5*world_waypoint(p.seed,i,81400))
+        .Gale => 0.67+0.33*world_waypoint(p.seed,i,53170)
+        .Surge => 0.2+0.8*std.f64.pow(0.5+0.5*world_waypoint(p.seed^7,i,30529),3.0)
+        .Gust => f7_hump(u,0.4,0.15)*world_curve(u/0.15)*world_curve((1.0-u)/0.2)
+        .Hail => world_curve(u/0.06)*(1.0-0.3*world_curve(u/0.45)-0.7*world_curve((u-0.45)/0.4))
+        .Ignite => world_curve(u/0.0625)*(1.0-0.45*world_curve((u-0.0625)/0.088)-0.55*world_curve((u-0.15)/0.75))
+        .Douse => world_curve(u/0.03)*(1.0-0.4*world_curve((u-0.03)/0.17)-0.6*world_curve((u-0.2)/0.675))
+        .Logs => world_curve(t/0.01)*std.f64.exp(-t/0.35)
+        .Front => world_curve(u/0.0125)*(1.0-world_curve(u/0.24))
+        .Tail => world_curve((t-0.3)/0.49)*std.f64.exp(-t/1.2)
+        .Spray => world_curve(t/0.01)*std.f64.exp(-t/(0.04+0.09*p.mass))
+        .Rising => world_curve(u/0.07)*(1.0-world_curve((u-0.16)/0.76))
+        .Paddle => f7_hump(u,0.25,0.09)
+        .Wave => world_curve(u/0.20)*std.f64.exp(-5.0*std.num.max(0.0,u-0.20))
+        .Break => f7_hump(u,0.207,0.034)
+        .Wash => world_curve((u-0.27)/0.064)*std.f64.exp(-5.7*std.num.max(0.0,u-0.27))
+        .Surf => f7_tide(p.seed,i,7.45,2.6,3.0,false)
+        .Foam => f7_tide(p.seed,i,7.45,2.6,3.0,true)
+        .Shore => f7_tide(p.seed,i,5.75,1.6,2.0,false)
+        .Stones => f7_tide(p.seed,i,5.75,1.6,2.0,true)
+        .Storm => f7_tide(p.seed,i,4.5,1.5,2.2,false)
+        .Lake => f7_tide(p.seed,i,1.8,0.5,0.6,false)
+        .Boat => f7_tide(p.seed,i,1.10*(1.4-0.6*p.force),0.10,0.26,false)
+        .Fall => world_curve((t-0.16)/0.1)*std.f64.exp(-std.num.max(0.0,t-0.16)/(0.16+0.45*p.mass))
+        .Drips => world_curve((u-0.38)/0.025)*std.f64.exp(-6.6*std.num.max(0.0,u-0.38))
+        .Flat => 1.0
+    }
+}
+
+priv fn f7_spray(mut p:F7,b:F7Block,kind:F7Particle,rate:f64,lo:f64,hi:f64,
+    min_ms:f64,max_ms:f64,level:f64,shape:F7Shape=.Flat,quiet:f64=0.08,rise:f64=0.56) {
+    let seed = std.rand.splitmix_word(b.seed,f7_sec(rate+lo+min_ms))
+    let variants = if rate < 12.0 { 4u64 } else if rate < 90.0 { 7 } else { 11 }
+    let grain = Vec.filled<f64>(f7_sec(max_ms*0.001)+1,0.0)
+    let tonal = !(kind is .Tick || kind is .Hail)
+    let bright = 0.70+0.60*p.bright
+    let freq = std.num.clamp(p.pitch,0.63,1.46)
+    for j in 0..variants {
+        let rng = std.rand.seeded(std.rand.splitmix_word(seed,j))
+        let hz = std.num.min(14400.0,lo*std.f64.pow(hi/lo,(j.to_f64()+rng.range_f64(0.0,1.0))/variants.to_f64())*freq)
+        let n = std.num.max(8u64,f7_sec(0.001*rng.range_f64(min_ms,max_ms)))
+        let band = F7Band {}
+        let noisy = if kind is .Tent { rng.range_f64(500.0,1800.0) } else if kind is .Pop { rng.range_f64(1000.0,3500.0) }
+            else if kind is .Tin { rng.range_f64(1500.0,6000.0) } else { hz }
+        f7_tune(mut band,noisy*bright,0.88)
+        let peak = 0.000001f64
+        let pair:f64 = if kind is .Roof { 2.10 } else if kind is .Pane { 1.73 } else if kind is .Tin { 2.32 } else if kind is .Ping { 2.76 } else { 1.70 }
+        let third:f64 = if kind is .Roof { 3.70 } else if kind is .Pane { 2.9 } else if kind is .Tin { 4.25 } else if kind is .Ping { 5.40 } else { 0.0 }
+        for i in 0..n {
+            let t = i.to_f64()/48000.0
+            let u = i.to_f64()/n.to_f64()
+            let noise = f7_band(mut band,rng.range_f64(-1.0,1.0))
+            let raw = 0.0f64
+            if !tonal {
+                raw = noise*std.f64.exp(-3.33*u)
+            } else if kind is .Bubble {
+                raw = std.f64.sin(TAU*t*hz*(1.0+0.5*rise*u))*std.f64.exp(-3.33*u)
+            } else {
+                let angle = t*TAU*hz
+                let a = std.f64.exp(-3.5*u)
+                let tone = std.f64.sin(angle)
+                if hz*pair < 19700.0 { tone += 0.47*a*std.f64.sin(angle*pair) }
+                if third > 0.0 && hz*third < 19700.0 { tone += 0.33*a*a*std.f64.sin(angle*third) }
+                let tick:f64 = if kind is .Tin || kind is .Pop { 5.0 } else if kind is .Tent { 1.1 } else { 0.38 }
+                raw = a*a*tone+tick*noise*std.f64.exp(-t/0.00145)
+            }
+            grain[i] = raw*world_curve(std.num.max(t/0.0006,u/0.25))*world_curve((1.0-u)/0.32)
+            peak = std.num.max(peak,grain[i].abs())
+        }
+        let mean = variants.to_f64()*48000.0/(rate*(0.82+0.18*p.speed))
+        let clock = 0.0f64
+        while true {
+            clock -= std.f64.ln(rng.range_f64(0.000001,1.0))*mean
+            let at = b.at+clock.to_u64()
+            if at >= b.end { break }
+            if !(shape is .Flat) && rng.range_f64(0.0,1.0) > f7_shape(p,at,shape) { continue }
+            let g = level*std.f64.pow(quiet,rng.range_f64(0.0,1.0))/peak
+            let pan = rng.range_f64(-0.82,0.82)
+            let count = if kind is .Hail { 1+rng.range_f64(0.0,3.0).to_u64() } else { 1u64 }
+            let start = at
+            for _ in 0..count {
+                let first = std.num.max(p.first,start)-start
+                let last = std.num.min(n,std.num.max(start,b.end)-start)
+                if first < last {
+                    for k in first..last { f7_write(mut p,b,start+k,g*grain[k],pan) }
+                }
+                if count > 1 {
+                    start += f7_sec(rng.range_f64(0.02,0.05))
+                    g *= rng.range_f64(0.25,0.50)
+                }
+            }
+        }
+    }
+}
+
+/// Two spatially separated, independent broadband sources. Moving filters
+/// are retuned at 1 kHz on the absolute timeline so seeking is reproducible.
+priv fn f7_air(mut p:F7,b:F7Block,low:f64,high:f64,gain:f64,shape:F7Shape=.Flat,
+    hz_sweep:f64=0.0,flutter:f64=0.15,q:f64=0.0) {
+    if gain == 0.0 { return }
+    let center = std.f64.sqrt(low*high)
+    let width = if q > 0.0 { q } else { std.num.clamp(center/(high-low),0.28,1.65) }
+    for side in 0..2 {
+        let rng = std.rand.seeded(std.rand.splitmix_word(b.seed,side+f7_sec(low+high)))
+        let filter = F7Band {}
+        let control = 0.0f64
+        let fast = 0.0f64
+        let upper = 0.0f64
+        let cover = 0.0f64
+        let lower = 0.0f64
+        let pan = if side == 0 { -0.58f64 } else { 0.58f64 }
+        let coef = f7_pole(high*(0.7+0.6*p.bright))
+        let bass = f7_pole(low)
+        let response = std.num.clamp(std.f64.sqrt(1000.0/center),0.43,3.6)
+        for i in b.at..b.end {
+            if i%48 == 0 {
+                let a = f7_shape(p,i,shape)
+                let swell = 0.5+0.5*world_waypoint(p.seed^b.seed,i,65900)
+                let speed = if flutter > 2.9 { 2760u64 } else if flutter > 0.8 { 8853 } else { 46571 }
+                let perturbed = world_waypoint(b.seed^(side+181),i,speed)
+                let hz = center+hz_sweep*(if q > 2.0 { swell } else { a })
+                f7_tune(mut filter,hz*(0.79+0.21*p.pitch),width)
+                control = a*(1.0+std.num.min(0.60,0.08+flutter*0.15)*perturbed)
+            }
+            let noise = rng.range_f64(-1.0,1.0)
+            upper += coef*(noise-upper)
+            cover += coef*(upper-cover)
+            let band = if high < 2300.0 { cover } else { upper }
+            lower += bass*(band-lower)
+            fast += 0.18*(noise-fast)
+            let x = if hz_sweep > 0.0 || q > 0.0 { f7_band(mut filter,if q > 2.0 { noise } else { fast }) } else { band-lower }
+            f7_write(mut p,b,i,x*gain*response*control,pan)
+        }
+    }
+}
+
+priv fn f7_rain(mut p:F7,b:F7Block,id:str) {
+    let f = p.force
+    match id {
+        "drizzle" => {
+            f7_air(mut p,b,700.0,9000.0,0.12)
+            f7_spray(mut p,b,.Tick,150.0*(0.5+f),700.0,4500.0,2.0,6.0,0.25)
+            f7_spray(mut p,b,.Tick,500.0*(0.5+f),2000.0,8000.0,0.6,2.0,0.14)
+            f7_spray(mut p,b,.Tick,2.0*(0.5+f),300.0,900.0,6.0,15.0,0.28,.Flat,0.3)
+        }
+        "rain_on_window" => {
+            f7_air(mut p,b,300.0,2550.0,0.13)
+            f7_spray(mut p,b,.Pane,60.0+140.0*f,2600.0,5200.0,10.0,11.0,0.19)
+            f7_spray(mut p,b,.Tick,5.0+9.0*f,480.0,1500.0,5.0,14.0,0.31,.Gale,0.31)
+            f7_spray(mut p,b,.Tick,150.0+250.0*f,1200.0,5000.0,1.0,3.0,0.28)
+        }
+        "rain_on_tin_roof" => {
+            f7_air(mut p,b,600.0,8000.0,0.19)
+            f7_air(mut p,b,139.0,141.0,0.26,.Flat,0.0,0.15,6.0)
+            f7_air(mut p,b,232.0,234.0,0.16,.Flat,0.0,0.15,8.0)
+            f7_air(mut p,b,409.0,411.0,0.07,.Flat,0.0,0.15,10.0)
+            f7_spray(mut p,b,.Tin,300.0+600.0*f,1100.0,3400.0,54.0,58.0,0.23)
+        }
+        "rain_on_tent" => {
+            f7_air(mut p,b,200.0,2200.0,0.14)
+            f7_spray(mut p,b,.Tent,200.0+400.0*f,190.0,240.0,40.0,46.0,0.22)
+        }
+        "rain_on_umbrella" => {
+            f7_air(mut p,b,1200.0,9000.0,0.14)
+            f7_spray(mut p,b,.Tick,150.0+300.0*f,600.0,2600.0,2.0,5.0,0.3)
+            f7_spray(mut p,b,.Thud,60.0+120.0*f,380.0,720.0,39.0,44.0,0.17)
+            f7_spray(mut p,b,.Tick,300.0+500.0*f,2500.0,8000.0,0.6,2.0,0.09)
+        }
+        "downpour" => {
+            f7_air(mut p,b,250.0,10000.0,0.23+0.13*f)
+            f7_air(mut p,b,39.0,260.0,0.15)
+            f7_spray(mut p,b,.Tick,1500.0+1500.0*f,1500.0,7000.0,1.0,4.0,0.2)
+            f7_spray(mut p,b,.Tick,60.0+80.0*f,300.0,1200.0,4.0,12.0,0.24)
+        }
+        "rain_on_leaves" => {
+            f7_air(mut p,b,500.0,6000.0,0.12)
+            f7_spray(mut p,b,.Tick,300.0+500.0*f,700.0,4500.0,2.0,6.0,0.21)
+            f7_spray(mut p,b,.Tick,3.0+4.0*f,300.0,900.0,6.0,15.0,0.45,.Flat,0.3)
+        }
+        "rain_on_puddles" => {
+            f7_air(mut p,b,600.0,8000.0,0.08)
+            f7_spray(mut p,b,.Bubble,40.0+100.0*f,600.0,2200.0,10.0,30.0,0.24,.Flat,0.05,0.4)
+            f7_spray(mut p,b,.Tick,400.0+600.0*f,2000.0,8000.0,0.6,2.0,0.14)
+        }
+        "rain_on_car" => {
+            f7_air(mut p,b,150.0,900.0,0.20)
+            f7_air(mut p,b,84.0,86.0,0.25,.Flat,0.0,0.15,5.0)
+            f7_air(mut p,b,159.0,161.0,0.13,.Flat,0.0,0.15,6.0)
+            f7_spray(mut p,b,.Roof,180.0+350.0*f,350.0,1100.0,41.0,43.0,0.17)
+            f7_spray(mut p,b,.Thud,80.0+120.0*f,90.0,220.0,68.0,72.0,0.15)
+        }
+        "gutter_drip" => {
+            f7_air(mut p,b,1500.0,8000.0,0.075)
+            f7_spray(mut p,b,.Bubble,60.0+120.0*f,900.0,2600.0,8.0,20.0,0.12)
+            f7_spray(mut p,b,.Bubble,2.5+4.0*f,550.0,1000.0,20.0,30.0,0.56,.Flat,0.4,0.45)
+            f7_spray(mut p,b,.Tick,2.5+4.0*f,800.0,3000.0,2.0,6.0,0.2,.Flat,0.2)
+        }
+        "rain_indoors" => {
+            f7_air(mut p,b,150.0,1780.0,0.158)
+            f7_air(mut p,b,60.0,300.0,0.05)
+            f7_spray(mut p,b,.Tick,2500.0*(0.5+f),500.0,2400.0,2.0,6.0,0.11,.Flat,0.03)
+            f7_spray(mut p,b,.Tick,6.0+10.0*f,2000.0,5000.0,1.0,3.0,0.16)
+            f7_spray(mut p,b,.Bubble,2.3,700.0,1300.0,20.0,35.0,0.16,.Flat,0.5,0.5)
+        }
+        _ => {
+            let burst = id == "hail_burst"
+            let shape:F7Shape = if burst { F7Shape.Hail } else { F7Shape.Flat }
+            f7_air(mut p,b,600.0,8000.0,0.14,shape)
+            f7_spray(mut p,b,.Hail,if burst { 300.0*(0.4+f) } else { 150.0+300.0*f },1500.0,5000.0,1.5,4.0,0.42,shape,0.10)
+            f7_spray(mut p,b,.Ping,if burst { 80.0 } else { 40.0+60.0*f },900.0,2400.0,102.0,108.0,0.14,shape,0.10)
+        }
+    }
+}

@@ -1,0 +1,68 @@
+/// Apply the requested intensity curve after scheduling and joining.
+/// Long layers ramp. Short layers follow the same phase clock at their
+/// midpoint. This keeps a late join from reopening a dying background.
+namespace studio
+
+priv fn arc10_shape(s:str)->i64 {
+    if brief_has(s,"fades|subsides|calms|dies down|dies away|dwindles|burns down|dying|stops|stopping|eases|easing|tapers|lets up|grows quiet|grows quieter|down to|slows to|fading") {return -1}
+    if brief_has(s,"builds|rises|swells|grows|strengthens|gathers|picks up|intensifies|spreads|turns to|turns into|opens into|erupts|flash flood|gets louder|heavier|increasing|growing") {return 1}
+    0
+}
+
+priv fn arc10_apply(mut a:Score9,phase:Phrase10) {
+    if phase.family!="weather" {return}
+    let direction=arc10_shape(phase.words)
+    if direction==0 {return}
+    let span=phase.end-phase.first
+    if span==0 {return}
+    for i in 0..a.roles.len() {
+        let r=a.roles[i]
+        if r.lo<phase.first || r.lo>=phase.end {continue}
+        let c=a.sheet.cues[i].clone()
+        let p=c.at.ticks.to_u64().saturating_sub(phase.first)
+        let elapsed=if direction>0 {p} else {span.saturating_sub(p+c.length)}
+        let centre=(elapsed+c.length/2).to_f64()/span.to_f64()
+        if c.length>span/3 && elapsed<span/4 {
+            let ramp=std.num.min(c.length,(span*4/5).saturating_sub(elapsed))
+            if direction>0 {c.fade_in=std.num.max(c.fade_in,ramp)}
+            else {c.fade_out=std.num.max(c.fade_out,ramp)}
+            a.roles[i].pinned=true
+        } else {
+            c.gain_db=std.num.max(-59.0,c.gain_db-16.0*std.num.clamp(1.0-centre,0.0,1.0))
+        }
+        a.sheet.cues[i]=move c
+    }
+    a.notes.push(if direction>0 {"Increasing energy across the weather layers"} else {"Diminishing energy across the weather layers"})
+}
+
+priv fn arc10_pendulum(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
+    let ease=brief_has(s,"slows|slowing|dies|settles|stops|braking|stopping")
+    let length=std.num.clamp(kinetic10_unit(s,"m"),0.0,6.0)
+    let arm=if length>0.08 {length} else {1.38}
+    let dt=(1000.0*3.14159265*std.f64.sqrt(arm/9.81)).to_u64()
+    let n=std.num.min(7u64,1+span.saturating_sub(380)/dt)
+    for i in 0..n {
+        let u=i.to_f64()/std.num.max(1u64,n-1).to_f64()
+        let side:f64=if i%2==0 {-1.0} else {1.0}
+        let t=90+i*dt
+        let loss=if ease {14.0*u} else {3.0*u}
+        voice9(mut a,b,"stroke","squeak|creak hinge metal !brake !tyre !bird !voice !rat","gesture",t,dt*3/5,-8.0-loss,
+            0.51+side*0.031-0.06*u,side*(0.31-0.18*u),"Friction")
+        voice9(mut a,b,"detail","chain metal rattle !door","hit",t+39,235,-17.0-loss,0.50,side*0.25,"Chain")
+    }
+    a.notes.push("Pendulum · $dt ms per half cycle · $n passes")
+}
+
+test "Arc10 interprets named magnitudes and phase-level intensity" {
+    let a=brief_words("A rubber ball dropped from one metre bounces on stone")
+    let b=brief_words("A rubber ball dropped from three meters bounces on stone")
+    assert kinetic10_pair(a).height==1.0 && kinetic10_pair(b).height==3.0
+    assert compose9_count(a)==0 && compose9_count(b)==0
+    assert range10(brief_words("A cat five feet away"))==1.524
+    assert arc10_shape(brief_words("A fire dwindles to embers"))== -1
+    assert arc10_shape(brief_words("Drizzle turns to torrential rain"))==1
+    assert arc10_shape(brief_words("A constant wind"))==0
+    assert compose9_family(brief_words("A creek trickles down a wall"))=="weather"
+    assert compose9_family(brief_words("A deer bounds through wet bracken"))=="steps"
+    assert compose9_family(brief_words("The swing creaks as it slows"))=="machine"
+}

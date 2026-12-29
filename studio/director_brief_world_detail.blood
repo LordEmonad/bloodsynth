@@ -1,0 +1,116 @@
+namespace studio
+
+priv fn brief_world_key(key: str) -> bool {
+    match key {
+        "surface" | "interaction" | "environment" | "scale" | "roughness" | "wetness" | "travel" | "evolution" => true
+        _ => false
+    }
+}
+
+priv fn brief_panel(s: str) -> Option<u64> {
+    if brief_has(s,"sheet metal|corrugated metal|metal roof|steel roof|tin awning") { return .Some(13) }
+    if brief_has(s,"window pane|glass pane|window panes|glass panes") { return .Some(14) }
+    if brief_has(s,"boards|floorboards|floorboard|timber deck|wooden deck") { return .Some(15) }
+    .None
+}
+
+priv fn brief_surface(s: str) -> Option<u64> {
+    let list = ["auto","wood|wooden|oak|timber|planks","stone|cement|concrete|pavement|slate","glass|glasshouse|windowpane",
+        "steel|tin|metal|iron|metallic","cloth|fabric|canvas","ceramic|porcelain|pottery|china|tiles","ice|icy",
+        "leather|hide","earth|dirt|soil|mud|sand","gravel|pebbles|shingle","snow|snowy|powder","water|puddle|puddles"]
+    // A named landing surface takes precedence over the object in motion.
+    for prep in [" onto ", " against ", " across ", " on ", " over ", " surface to "] {
+        let parts = s.split(prep)
+        if parts.len() < 2 { continue }
+        let target = " ${parts[parts.len()-1]} "
+        if brief_panel(target) is .Some(i) { return .Some(i) }
+        for i in 0..list.len() { if brief_has(target,list[i]) { return .Some(i) } }
+    }
+    if brief_panel(s) is .Some(i) { return .Some(i) }
+    for i in 0..list.len() { if brief_has(s,list[i]) { return .Some(i) } }
+    .None
+}
+
+priv fn brief_interaction(s: str) -> Option<u64> {
+    let list = ["native","strike|striking|hit|hits|knock|tap","bounce|bounces|bouncing|rebound",
+        "roll|rolling|rolls","scrape|scraping|drag|dragging|slide|sliding","break|breaking|shatter|shattering|smash|smashing",
+        "footsteps|footfalls|walking|boots|steps|walk"]
+    for i in 0..list.len() { if brief_has(s,list[i]) { return .Some(i) } }
+    .None
+}
+
+priv fn brief_environment(s: str) -> Option<u64> {
+    let list = ["environment to none","forest|woods|woodland","alley|alleyway","tunnel|underpass","cavern|cave","hall|auditorium","workshop|garage","cabin","atrium","booth"]
+    for i in 0..list.len() { if brief_has(s,list[i]) { return .Some(i) } }
+    .None
+}
+
+priv fn brief_front_detail(mut scene: BriefScene, s: str) {
+    for i in 0..scene.cues.len() {
+        let voice = scene.cues[i].sound
+        if voice == "Lightning" {
+            scene.cues[i].evolution = 0.94
+            scene.cues[i].gain_db -= 3.0
+        } else if voice == "Tower bell" {
+            scene.cues[i].evolution = 1.0
+            scene.cues[i].environment = 5
+            scene.cues[i].gain_db += 2.0
+        } else if voice == "Rainfall" || voice == "Driving rain" {
+            scene.cues[i].evolution = if voice == "Rainfall" { 0.63 } else { 0.88 }
+            scene.cues[i].surface = brief_surface(s) ?? (if voice == "Driving rain" && brief_world_storm(s) { 3u64 } else { 2u64 })
+            scene.cues[i].wetness = if scene.cues[i].surface == 12 { 0.78 } else { 0.19 }
+        } else if voice == "Sub drop" { scene.cues[i].gain_db -= 6.0 }
+        else if voice == "Window wind" || voice == "Gale rise" { scene.cues[i].evolution = 0.7 }
+        if brief_environment(s) is .Some(env) { scene.cues[i].environment = env }
+    }
+}
+
+priv fn brief_world_detail(s: str) -> Option<BriefScene> {
+    let environment = brief_environment(s) ?? 0u64
+    let evolving = brief_has(s,"evolving|evolve|nonrepeating|non repeating|continuous|changing|realistic|detailed")
+    let wet = brief_has(s,"wet|soggy|damp|soaked|rain soaked|muddy")
+    let material = brief_surface(s) ?? 0u64
+    let action = brief_interaction(s) ?? 0u64
+    let rain = brief_rain(s)
+    let storm = brief_has(s,"storm|thunderstorm|rainstorm|thunder|lightning")
+    if storm && (evolving || environment > 0 || rain && material > 0) {
+        let d = brief_front(s,true)
+        brief_front_detail(mut d,s)
+        return .Some(move d)
+    }
+    let weather = rain || brief_has(s,"wind|windy|breeze|gale|river|stream|brook|campfire|hearth|fireplace|fire")
+    let force_surface = material == 6 || material >= 8
+    if weather && (evolving || environment > 0 || rain && material != 0) && !storm {
+        let voice = if rain { "Driving rain" } else if brief_has(s,"river|stream|brook") { "River" }
+            else if brief_has(s,"fire|campfire|hearth|fireplace") { "Hearth" } else { "Window wind" }
+        let d = brief_world_solo(voice)
+        d.cues[0].environment = environment
+        d.cues[0].evolution = if evolving { 0.9 } else { 0.63 }
+        d.cues[0].surface = material
+        if rain || wet { d.cues[0].wetness = if material == 12 { 0.74 } else { 0.18 } }
+        return .Some(move d)
+    }
+    if !storm && (force_surface || environment > 0 || wet || action >= 2 && action <= 4) &&
+        (action > 0 || force_surface && material != 12) && !brief_has(s,"creature|monster|door|hatch|collapse|explosion|beast|robot") {
+        let voice = if material == 3 || material == 6 || material == 7 || material == 14 { "Glass ring" }
+            else if material == 4 || material == 13 { "Steel plate" } else if material == 5 || material == 8 { "Fabric drag" }
+            else if material == 1 || material == 15 { "Wood knock" } else { "Concrete strike" }
+        let d = brief_world_solo(voice)
+        if action == 3 || action == 4 || action == 6 {
+            d.span = 5800
+            d.cues[0].length = d.span*48
+        }
+        d.cues[0].environment = environment
+        d.cues[0].surface = material
+        d.cues[0].interaction = if action == 0 { 1 } else { action }
+        d.cues[0].wetness = if wet { 0.72 } else { 0.0 }
+        if evolving { d.cues[0].evolution = 0.63 }
+        if brief_has(s,"rough|coarse|gritty|crunchy") { d.cues[0].roughness = 0.89 }
+        if brief_has(s,"large|big|huge|massive") { d.cues[0].scale = 0.83 }
+        if brief_has(s,"tiny|small|little") { d.cues[0].scale = 0.21 }
+        if brief_has(s,"left to right|right to left") { d.cues[0].travel = if brief_has(s,"right to left") { -0.88 } else { 0.88 } }
+        d.title = "${world_item(12,material)} · ${world_item(13,d.cues[0].interaction)}"
+        return .Some(move d)
+    }
+    .None
+}

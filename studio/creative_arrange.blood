@@ -1,0 +1,104 @@
+namespace studio
+
+/// Apply the brief like a performance direction. The hit clock stays fixed.
+/// Additional layers are real cues that can be deleted or changed later.
+priv fn design_arrange(family: str,intent: str,s: str,k: u64,n: BriefNumbers,seed: u64) -> Option<FoleySheet> {
+    let scene = match family {
+        "impact" => design_impact(s,k)
+        "steps" => design_steps(s,k)
+        "machine" => design_machine(s,k)
+        "weather" => design_weather(s,k)
+        "creature" => design_creature(s,k)
+        _ => return .None
+    }
+    let root = scene.cues[0]
+    let time = (root.at.samples() ?? return .None).to_u64()/48
+    let light = brief_has(s,"light|lightweight|tiny|small|thin|soft|gentle|quiet|distant")
+    let heavy = brief_has(s,"heavy|solid|massive|huge|large|thick|powerful|giant|big|colossal")
+    let scale = if light { 0.22f64 } else if heavy { 0.82 } else if k > 2 { 0.64 } else { 0.47 }
+    let smooth = brief_has(s,"smooth|polished|soft|clean|newly")
+    let worn = brief_has(s,"broken|old|rusty|rusted|rough|worn|weathered|gritty|ragged")
+    let grit = if smooth { 0.12f64 } else if worn { 0.91 } else if k > 2 { 0.69 } else { 0.32 }
+    let room = brief_environment(s) ?? if brief_has(s,"church|cathedral|chapel|hangar") { 5u64 }
+        else if intent == "horror" { 4u64 } else if family == "machine" { 6u64 } else { 0u64 }
+    let extra = if intent == "cinematic" || intent == "horror" { 0.24f64 } else { 0.0 }
+    let short = intent == "game" || intent == "minimal"
+    let ambience = if room > 0 { 0.31f64 } else { 0.08f64 }
+    if intent == "cinematic" && family != "weather" && family != "steps" {
+        brief_put(mut scene,"weight","Sub drop",time+15,1170,0.18,0.15,0.72,0.0,-12.0)
+        if time > 400 { brief_put(mut scene,"inrush","Whoosh",time-395,312,0.29,0.36,0.49,-0.45,-20.0) }
+    } else if intent == "sci-fi" {
+        let t = if time > 270 { time-259 } else { time+42 }
+        brief_put(mut scene,"field","Glide",t,455,0.33,0.34,0.62,-0.28,-16.0)
+        brief_put(mut scene,"residue","Harmonic",time+119,1180,0.39,0.59,0.56,0.42,-19.0)
+    } else if intent == "horror" {
+        let tension = if family == "machine" { "Friction" } else if family == "creature" { "Vent" }
+            else if family == "weather" { "Window wind" } else { "Stress" }
+        if time > 320 { brief_put(mut scene,"tension",tension,0,time-238,0.04,0.13,0.39,-0.49,-19.0) }
+        brief_put(mut scene,"unease","Bow",time+114,scene.span-time-114,0.07,0.17,0.42,0.53,-23.0)
+    } else if intent == "game" && family != "weather" && family != "steps" {
+        brief_put(mut scene,"edge-game","Tick",time+3,93,0.53,0.42,0.47,0.0,-22.0)
+    }
+    // Silence before the main contact, then a short, separated return.
+    // Keep atmosphere continuous and avoid truncating the walking cadence.
+    let nudge = if intent == "horror" { 186u64 } else if intent == "cinematic" { 89u64 } else { 0u64 }
+    for i in 0..scene.cues.len() {
+        let c = scene.cues[i].clone()
+        let at = (c.at.samples() ?? return .None).to_u64()/48
+        if nudge > 0 && at+nudge+40 < time && at+c.length/48 < time+100 && family != "steps" && family != "weather" {
+            scene.cues[i].length = std.num.min(c.length,(time-at-nudge)*48)
+        }
+        if i != 0 && intent == "minimal" { scene.cues[i].gain_db -= 7.0 }
+        if intent == "game" {
+            if i != 0 { scene.cues[i].gain_db -= 3.0 }
+            if c.sound == "Footfall" {
+                scene.cues[i].force = brief_clip(c.force+0.09)
+                scene.cues[i].color = brief_clip(c.color+0.12)
+            }
+            if c.sound == "Squall" { scene.cues[i].travel *= 0.56 }
+        }
+        if short && family != "weather" && family != "steps" {
+            scene.cues[i].length = std.num.max(192u64,scene.cues[i].length*2/3)
+        }
+        scene.cues[i].scale = if i == 0 { scale } else { brief_clip(scale*0.81) }
+        scene.cues[i].roughness = grit
+        scene.cues[i].evolution = if k > 2 { 0.86 } else { 0.42 }
+        scene.cues[i].environment = room
+        scene.cues[i].room = n.room ?? if short { 0.08 } else { ambience+extra+if k > 2 { 0.13 } else { 0.0 } }
+        scene.cues[i].obstruction = n.obstruction ?? if brief_has(s,"muffled|behind glass|behind a wall") { 0.56 } else { 0.0 }
+        if brief_has(s,"wet|muddy|puddles|soaked|slick") { scene.cues[i].wetness = 0.81 }
+        if family == "weather" && k%3 == 1 && c.sound == "Squall" { scene.cues[i].obstruction = n.obstruction ?? 0.42 }
+        if heavy { scene.cues[i].pitch = brief_clip(c.pitch-0.066) }
+        if intent == "horror" { scene.cues[i].pitch = brief_clip(scene.cues[i].pitch-0.095) }
+        if k >= 3 && i == 0 && family != "steps" { scene.cues[i].color = brief_clip(c.color-0.17) }
+    }
+    if intent == "minimal" {
+        if family == "weather" && scene.cues[0].sound == "Lightning" {
+            let _ = scene.cues.remove(1) ?? return .None
+            if k%3 == 2 { scene.cues[1].travel = -0.93; scene.cues[1].pan = 0.27; scene.cues[1].evolution = 0.95 }
+        }
+        while scene.cues.len() > 2 { let _ = scene.cues.remove(2) ?? return .None }
+    }
+    let style = brief_style(s,n)
+    // The model's material stays the one requested. Organic and mechanical
+    // direction change roughness and motion instead of replacing a voice.
+    style.organic = false
+    style.mechanical = false
+    let draft = brief_sheet(scene,n,style,std.rand.splitmix_word(seed,k),brief_has(s,"right to left"),true) ?? return .None
+    for c in mut draft.cues {
+        if c.id == "contact" && style.pan.is_none() && family != "steps" && family != "weather" { c.pan = 0.0 }
+        let bed = c.sound == "Squall" || c.sound == "Driving rain" || c.sound == "Window wind" || c.sound == "Rainfall"
+        if c.id == "gust" || c.id == "gap" { c.length = draft.frames-(c.at.samples() ?? return .None).to_u64() }
+        c.fade_out = std.num.min(c.length/4,if bed { 14400u64 } else { 2400u64 })
+        c.fade_in = std.num.min(c.length/5,if bed { 7200u64 } else { 8u64 })
+        if c.id == "tension" { c.fade_in = std.num.min(c.length/2,7200u64) }
+        if c.sound == "Footfall" && brief_has(s,"right to left|left to right") {
+            c.pan = 0.0
+            c.travel = if brief_has(s,"right to left") { -0.88 } else { 0.88 }
+        }
+        if c.sound == "Squall" && brief_surface(s) is .Some(mat) { c.surface = mat }
+        if family == "steps" && c.sound == "Squall" { c.wetness = 0.74 }
+    }
+    if !spot_valid(draft) { return .None }
+    .Some(move draft)
+}

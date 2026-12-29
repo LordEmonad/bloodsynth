@@ -1,0 +1,215 @@
+/// Compile alongside archive10.blood in tool/. Verify a completed manifest
+/// against the PCM, license map, source intervals and old bank fingerprints.
+namespace tool
+
+priv fn fingerprint(bytes:[u8])->Option<str> {
+    if bytes.len<44 || std.bytes.load_u32_le(bytes,0)!=0x46464952 ||
+       std.bytes.load_u32_le(bytes,8)!=0x45564157 || std.bytes.load_u32_le(bytes,20)!=65537 ||
+       std.bytes.load_u32_le(bytes,24)!=44100 || std.bytes.load_u16_le(bytes,34)!=16 {return .None}
+    let p=36u64
+    while p+8<=bytes.len {
+        let n=std.bytes.load_u32_le(bytes,p+4).to_u64()
+        if p+8+n>bytes.len {return .None}
+        if std.bytes.load_u32_le(bytes,p)==0x61746164 {
+            if n<13230 || n>2646000 || n%2!=0 {return .None}
+            return .Some(std.enc.hex_32(std.hash.blake3(bytes[p+8..p+8+n])))
+        }
+        p+=8+n+n%2
+    }
+    .None
+}
+
+priv fn prior(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let old=std.sys.Fs.read_text("prior.ids") ?? return 1
+    let source=std.sys.Fs.read_text("fx/hashes.tsv") ?? return 1
+    let result=""
+    let count=0u64
+    for line in source.lines() {
+        let f=line.split("\t")
+        if f.len()!=6 {return 1}
+        result.push("${f[2]}\t${f[1]}\n")
+        count+=1
+    }
+    for id in old.lines() {
+        if (std.num.parse_u64(id) ?? 0)==0 {return 1}
+        let wav=std.sys.Fs.read_regular_bounded_nofollow("$path/$id.wav",706000)?
+        let digest=fingerprint(wav.view_of()) ?? return 1
+        result.push("$digest\t$id\n")
+        count+=1
+    }
+    std.sys.write_text("prior.tsv",result)?
+    std.sys.Stdio.eprintln("Previous source rows: $count")
+    return 0
+}
+
+priv fn originals(item:Entry)->Option<str> needs {std.sys.Fs,std.sys.Process} {
+    let id=item.id
+    let foley=item.url.is_empty()
+    let path=if foley {item.path.clone()} else {"raw/$id.wav"}
+    if !foley && !unpack(item) {return .None}
+    defer {if !foley {let _=try std.sys.Fs.remove(path)}}
+    let wav=std.sys.Fs.read_regular_bounded_nofollow(path,2646200) ?? return .None
+    let hash=fingerprint(wav.view_of()) ?? return .None
+    let (l,r)=bounds(wav.view_of()) ?? return .None
+    .Some("$hash\t$l\t$r")
+}
+
+priv fn measure(v:[u8])->Option<(str,bool)> {
+    if v.len<78 || std.bytes.load_u32_le(v,70)!=0x61746164 {return .None}
+    let n=std.bytes.load_u32_le(v,74).to_u64()/4
+    if n<7200 || n>283200 || v.len!=78+4*n {return .None}
+    let clips=0u64
+    let silent=0u64
+    let gap=0u64
+    let sum=0.0
+    let squares=0.0
+    let peak=0.0
+    for j in 0..n {
+        let f=std.bytes.load_i16_le(v,78+4*j).to_f64()/32768.0
+        if f.abs()>0.9999 {clips+=1}
+        if f.abs()<0.0001 {gap+=1;silent=std.num.max(gap,silent)} else {gap=0}
+        sum+=f
+        squares+=f*f
+        peak=std.num.max(peak,f.abs())
+    }
+    if peak<=0.0001 {return .None}
+    let ratio=clips*1000000/n
+    let bias=(sum/n.to_f64()).abs()
+    let rms=std.f64.sqrt(squares/n.to_f64())
+    let crest=peak/rms
+    let peakdb=8.685889638*std.f64.ln(peak)
+    let bad=ratio>1000 || bias>0.015 || silent>72000 || crest>100.0
+    .Some(("$ratio\t$n\t$bias\t$crest\t$peakdb\t${silent/48}",bad))
+}
+
+priv fn audit(rows:Vec<Entry>,force:bool)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError} {
+    let old=std.sys.Fs.read_text("prior.tsv") ?? return 1
+    let credits=std.sys.Fs.read_text("credits.tsv") ?? return 1
+    let published=std.sys.Fs.read_text("Extended.md") ?? return 1
+    let proof=""
+    let manifest=std.sys.Fs.read_text("manifest.tsv") ?? return 1
+    let licenses=std.sys.Fs.read_text("licenses.tsv") ?? return 1
+    let names=Map.new<str,Entry>()
+    for item in rows {names.insert("${item.id}",item.clone())}
+    let seen=Set.new<str>()
+    let users=Set.new<str>()
+    let used=Set.new<str>()
+    let clashes=Set.new<str>()
+    let exact=Set.new<str>()
+    let denied=Set.new<str>()
+    for line in old.lines() {
+        let f=line.split("\t")
+        if f.len()!=2 {return 1}
+        used.insert(f[0].clone())
+        denied.insert(f[1].clone())
+    }
+    let report=""
+    let flags=""
+    let m=""
+    let key=""
+    let n=0u64
+    let frames=0u64
+    let by=0u64
+    let foley=0u64
+    let tagged=0u64
+    for line in credits.lines() {
+        let c=line.split("\t")
+        if c.len()!=7 {return 2}
+        let id=c[0]
+        let item=names.get(id) ?? return 3
+        if !seen.insert(id.clone()) || denied.contains(id) {return 4}
+        if c[1]!=item.author || c[2]!=item.name || c[3]!="https://freesound.org/s/$id/" || c[6]!=item.rights {return 5}
+        let source=if force {originals(item) ?? return 6} else {std.sys.Fs.read_text("source/$id") ?? (originals(item) ?? return 6)}
+        let f=source.split("\t")
+        if f.len()!=3 || f[1]!=c[4] || f[2]!=c[5] {return 7}
+        proof.push("$line\t${f[0]}\n")
+        if !used.insert(f[0].clone()) {clashes.insert(f[0].clone())}
+        if force || !std.sys.Fs.exists("source/$id")? {std.sys.write_text("source/$id",source)?}
+        let audio=std.sys.Fs.read_regular_bounded_nofollow("wav/$id.wav",1140000)?
+        let digest=inspect(audio.view_of(),"${c[4]}\t${c[5]}") ?? return 8
+        let cached=std.sys.Fs.read_text("trim/$id") ?? return 8
+        if cached!="${c[4]}\t${c[5]}\t$digest" || !exact.insert(digest.clone()) {return 9}
+        let (stats,warn)=measure(audio.view_of()) ?? return 10
+        report.push("$id\t${f[0]}\t$stats\n")
+        if warn {flags.push("$id\tquality\t$stats\n")}
+        let licence=if item.rights=="http://creativecommons.org/licenses/by/3.0/" {"by3"} else {"cc0"}
+        key.push("$id\t$licence\t${item.author}\t${item.name}\n")
+        m.push("${item.slug}-$id\t${item.terms}\t$id.wav\t${c[3]}\n")
+        if licence=="by3" {by+=1}
+        if item.url.is_empty() {foley+=1}
+        users.insert(item.author.clone())
+        frames+=(std.num.parse_u64(c[5]) ?? return 10)-(std.num.parse_u64(c[4]) ?? return 10)
+        n+=1
+    }
+    for line in report.lines() {
+        let v=line.split("\t")
+        if clashes.contains(v[1]) {flags.push("${v[0]}\tduplicate\t${v[1]}\n");tagged+=1}
+    }
+    std.sys.write_text("report.tsv",report)?
+    std.sys.write_text("flags.tsv",flags)?
+    if key!=licenses || m!=manifest || !published.ends_with("\n$proof```\n") {return 11}
+    std.sys.Stdio.eprintln("$n clips, ${n-foley} archive, $foley FoleySet, ${n-by} CC0, $by BY3, ${users.len()} uploaders, ${frames.to_f64()/44100.0} s, $tagged duplicate sources")
+    if !flags.is_empty() {return 12}
+    return 0
+}
+
+test "Source matching refuses forged or partial WAV members" {
+    let tiny=Vec.filled<u8>(78,0)
+    assert fingerprint(tiny.view_of()) is .None
+    assert measure(tiny.view_of()) is .None
+}
+
+// Keep all prepared waveforms, credits, original retrieval coordinates,
+// source fingerprints and signed-off edit intervals. Release only our
+// own large temporary compressed members after independent verification.
+priv fn retire(rows:Vec<Entry>,threshold:u64)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError} {
+    if threshold<500000 {return 1}
+    let verified=std.sys.Fs.read_text("report.tsv") ?? return 1
+    let flags=std.sys.Fs.read_text("flags.tsv") ?? return 1
+    if !flags.is_empty() {return 1}
+    let accepted=Map.new<str,str>()
+    for line in verified.lines() {
+        let record=line.split("\t")
+        if record.len()!=8 {return 1}
+        accepted.insert(record[0].clone(),record[1].clone())
+    }
+    let n=0u64
+    let bytes=0u64
+    for item in rows {
+        let id=item.id
+        let size=item.last-item.first+1
+        if item.url.is_empty() || size<threshold || !std.sys.Fs.exists("zip/$id.zip")? {continue}
+        let hash=accepted.get("$id") ?? continue
+        let source=std.sys.Fs.read_text("source/$id") ?? return 2
+        let fresh=originals(item) ?? return 3
+        if source!=fresh || !fresh.starts_with("$hash\t") {return 4}
+        let s=source.split("\t")
+        if s.len()!=3 {return 5}
+        let interval="${s[1]}\t${s[2]}"
+        let audio=std.sys.Fs.read_regular_bounded_nofollow("wav/$id.wav",1140000)?
+        let prepared=inspect(audio.view_of(),interval) ?? return 6
+        let cached=std.sys.Fs.read_text("trim/$id") ?? return 7
+        if cached!="$interval\t$prepared" {return 8}
+        let member=std.sys.Fs.read_regular_bounded_nofollow("zip/$id.zip",2650000)?
+        if member.len()!=size {return 9}
+        let packed=std.enc.hex_32(std.hash.blake3(member.view_of()))
+        let proof="$id\t$source\t$prepared\t$packed\t${item.path}\t${item.url}\t${item.first}\t${item.last}\t${item.rights}"
+        std.sys.write_text("retired/$id",proof)?
+        if (std.sys.Fs.read_text("retired/$id") ?? return 10)!=proof {return 10}
+        std.sys.Fs.remove("zip/$id.zip")?
+        n+=1
+        bytes+=size
+    }
+    std.sys.Stdio.eprintln("Reverified and retired $n temporary ZIP members, $bytes bytes")
+    return 0
+}
+
+priv fn retired_ok(item:Entry)->bool needs {std.sys.Fs} {
+    let id=item.id
+    let record=std.sys.Fs.read_text("retired/$id") ?? return false
+    let source=std.sys.Fs.read_text("source/$id") ?? return false
+    let cached=std.sys.Fs.read_text("trim/$id") ?? return false
+    let c=record.split("\t")
+    if c.len()!=11 || c[5].len()!=64 || source!="${c[1]}\t${c[2]}\t${c[3]}" || cached!="${c[2]}\t${c[3]}\t${c[4]}" {return false}
+    record=="$id\t$source\t${c[4]}\t${c[5]}\t${item.path}\t${item.url}\t${item.first}\t${item.last}\t${item.rights}"
+}

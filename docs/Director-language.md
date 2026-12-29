@@ -24,7 +24,13 @@ Local mode matches English words and phrases to hand-authored sequences of Foley
 | A glass bottle shattering | A hit followed by fragments bouncing further apart |
 | A bright laser | Sweep, flash and falling pitch |
 | A spaceship flyby from right to left | Approach, engine and trailing air |
-| A thunderstorm | Bass, reflections and scattered taps |
+| A thunderstorm | A rising rain bed under the impact, bass and reflections |
+| A realistic hard rain in a thunderstorm | Driving rain close to the listener over a diffuse rain bed |
+| A cathedral thunderstorm with a lightning strike at exactly 12 seconds | The approaching storm, wind through broken windows, a lightning strike and a tower bell on the same contact |
+| A steel plate hitting a concrete floor | Two separate surface responses and a rebound |
+| Fabric rubbing against wood | Friction over a damped wood contact |
+| A river | Turbulent flow punctuated by liquid resonances |
+| Distant thunder | A dry thunderclap and low rolls |
 | Barely hear the rain | A quieter bed with individual drops |
 | A fireplace | Crackle across a wider noise bed |
 | A cathedral collapsing underwater | Foundation under stress, a moving bell, glass, masonry and trapped air escaping |
@@ -34,7 +40,7 @@ Local mode matches English words and phrases to hand-authored sequences of Foley
 | A blizzard | Crosswinds, a whistling gust and blowing snow |
 | A leviathan bellowing under the sea | A changing throat resonance and a distant answer |
 
-Use `target/bloodsynth foley list` for individual sounds. Local directions can name the 53 synthetic gestures. Start from a [Foley sheet](Cinema.md) to use linked recordings with `Sample` or `Kit impact`. Director copies linked WAVs into a successful CLI take so the sheet can be replayed independently.
+Use `target/bloodsynth foley list` for individual sounds. Local directions can name 66 synthetic voices. The 13 [World voices](World.md) can also blend in one linked recording. Use a [Foley sheet](Cinema.md) for a recorded `Sample` or a two-recording `Kit impact`. Director copies linked WAVs into a successful CLI take so the sheet can be replayed independently.
 
 ## Time a collapse to picture
 
@@ -50,6 +56,8 @@ The unscaled cathedral lasts 7.6 seconds. The tower rings before the roof gives 
 
 ## Revise a sound
 
+After creating “Hard rain in a thunderstorm,” try “Make the rain 3 dB quieter.” This targets both Rainfall and Driving rain when present. Name either voice explicitly for a narrower change. A request for rain on a dry sheet leaves the sheet alone. “Turn the thunder down” targets the Rumble layers. Use a numbered layer for an individual roll or impact.
+
 Use **layer 1** for the first row of the sheet. The selected layer can also be specified with `--layer 1`. Use `--lock contact` or another exact cue ID to protect a layer for that turn. Repeat the flag for additional layers. New local scenes name their primary sync point `contact`.
 
 | Say | Change |
@@ -58,6 +66,12 @@ Use **layer 1** for the first row of the sheet. The selected layer can also be s
 | Keep the initial impact but make the decay more organic | Protect the lead-in and main hit while changing the subsequent layers |
 | Make the selected layer 3 dB quieter | Subtract 3 dB from one layer |
 | Set layer 2 to -11 dB | Set absolute gain |
+| Set layer 2 distance to 18 meters | Soften and darken a distant source while retaining its contact |
+| Put layer 2 behind a wall | Set obstruction to 0.82 |
+| Set layer 2 obstruction to 0.3 | Partially block direct sound |
+| Set layer 4 room to 0.8 | Add reflections within the layer |
+| Blend the selected layer with Steel plate | Reuse a single linked recording and mix it with a generated strike |
+| Set layer 1 blend to 0.35 | Adjust a linked World voice to 35% recording |
 | Move layer 2 1 sample earlier | Shift one contact by one sample |
 | Pan layer 4 left | Move one layer left in the stereo field |
 | Lower layer 3 by 6 semitones | Lower the normalized pitch control, with audible results depending on the voice |
@@ -68,7 +82,7 @@ Use **layer 1** for the first row of the sheet. The selected layer can also be s
 | Listen and refine to -18 LUFS, ceiling -1.7 dBTP | Ask for measured revisions against a loudness and true-peak goal |
 | What could be improved? | Request listening notes without a new take |
 
-Exact edits such as gain, timing and replacement lock the revised sheet during automatic refinement. On a creative edit the ear can adjust the affected layers. A goal such as “darker” sets an upper bound on brightness so the goal itself adds no penalty for an already dark print. A target is an objective. Read the measured result to see how close the take came. Use `--passes 0` for the raw plan and up to 12 passes for measured refinement.
+Exact edits such as gain, timing and replacement lock the revised sheet during automatic refinement. On a creative edit the ear can adjust the affected layers. A goal such as “darker” sets an upper bound on brightness so the goal itself adds no penalty for an already dark print. A target is an objective. Read the measured result to see how close the take came. Use `--passes 0` for the raw plan and up to 96 trials for measured refinement.
 
 ## Timing and limits
 

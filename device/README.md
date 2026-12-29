@@ -29,6 +29,8 @@ For the [100-cycle capture](../fixtures/device.csv), run the ten-cycle command a
 
 ## Silent probe limits
 
+DefaultOutput can report a slice size in device frames even when the client runs faster. A 24 kHz output delivering 480 frames every 20 ms requests 882 client frames at 44.1 kHz or 960 at 48 kHz. During setup Bloodsynth reads the output bus rate and rounds the equivalent client count up. The callback limit uses the larger of that count and the advertised slice size, capped at 8,192 frames. An unavailable output rate leaves the advertised limit in force. This calculation changes no hardware settings.
+
 The callback accepts host-provided, aligned mono or stereo float32 spans up to 8,192 frames. It validates sizes before clearing all samples and setting the silence flag. Unsupported layouts return a parameter error. The operating system must supply valid storage. A serial render thread owns counters until successful teardown. On teardown failure the CLI exits without accessing or freeing potentially live callback memory.
 
 This demonstrates rendered zeros and callback delivery. It measures neither analog silence nor round-trip latency, dropouts or 128-frame reliability. The original G0 release IR contained Blood export-frame and thread-local runtime accesses. See the separate [live entry trace](../docs/device.md) for cold-start allocation evidence. The standalone silent diagnostic has no production DSP or route recovery.

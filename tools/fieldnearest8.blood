@@ -1,0 +1,56 @@
+/// Build the retrieval index exclusively from synthesized seed 41 sound.
+/// No filenames, uploader strings or original WAV data enter the signature.
+namespace tool
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        let text=std.sys.Fs.read_text("bank.tsv") ?? return 1
+        let count=0u64
+        if args.len()==2 {
+            let start=std.num.parse_u64(args[0]) ?? return 2
+            let stride=std.num.parse_u64(args[1]) ?? return 2
+            if stride==0 || start>=stride {return 2}
+            for line in text.lines() {
+                if line.is_empty() {continue}
+                count+=1
+                if (count-1)%stride!=start {continue}
+                let cols=line.split("\t")
+                let k=cols[0]
+                let m=sound.field8_meta(k)
+                if m.id!=count {return 1}
+                let wave=sound.render(sound.Cue {sound:k.clone(),gain_db:0.0,length:m.frames}) ?? return 1
+                let sig=sound.nearest8_signature(wave.samples.view_of()) ?? return 1
+                std.sys.Stdio.write_out("$count\t$k\t${m.frames}\t$sig\n")?
+            }
+            return 0
+        }
+        if args.len()!=0 {return 2}
+        let src="/// Generated from Blood renders by tools/fieldnearest8.blood.\nnamespace sound\n\npriv fn nearest8_group(i:u64)->str {\n    match i {\n"
+        let list=std.sys.Fs.read_text("signatures.tsv") ?? return 1
+        for line in list.lines() {
+            if line.is_empty() {continue}
+            let cols=line.split("\t")
+            if cols.len()!=4 {return 1}
+            let k=cols[1]
+            let m=sound.field8_meta(k)
+            if m.id!=count+1 || (std.num.parse_u64(cols[0]) ?? 0)!=m.id || (std.num.parse_u64(cols[2]) ?? 0)!=m.frames {return 1}
+            let sig=cols[3]
+            if sig.len()!=80 {return 1}
+            for j in 0..sig.len() {
+                let v=sig.byte(j)
+                if !(v>=97 && v<=122 || v>=65 && v<=90 || v>=48 && v<=57 || v==45 || v==95) {return 1}
+            }
+            if count%32==0 {src.push("        ${count/32} => \"")}
+            src.push("$k,${m.frames},$sig|")
+            count+=1
+            if count%32==0 {src.push("\"\n")}
+        }
+        if count%32!=0 {src.push("\"\n")}
+        if count!=sound.field8_names().len() {return 1}
+        src.push("        _=>\"\"\n    }\n}\n")
+        std.sys.write_text("nearest8_index.blood",src)?
+        std.sys.Stdio.write_out("$count signatures from compiled definitions\n")?
+        0u8
+    }
+}

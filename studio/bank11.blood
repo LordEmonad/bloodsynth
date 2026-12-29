@@ -1,0 +1,111 @@
+/// A whole recording and one excerpt can have very different counts and
+/// attacks. Measure a small shortlist only for isolated gestures, after
+/// rights and subject filtering. No decoding on the audio callback.
+namespace studio
+
+// Source review discovered a spoken slate preceding the electric-window
+// movement. Exclude this parent and all its slices from automatic search.
+// It stays addressable by key for archived projects and manual audition.
+priv fn bank11_eligible(key:str,tags:str)->bool {
+    // Independent auditions found chatter, laughter or foreground calls.
+    // Keep uncertain underlays out of automatic scene generation as well.
+    match key {
+        "field.a.auto-engine-electric-car-329610" | "field.a.steps-sand-beach-74924" |
+        "field.a.footsteps-slow-429322" | "field.a.high-shoes-walking-153282" |
+        "field.a.goat-bleat-385913" | "field.a.river-water-379082" |
+        "field.x.fire-light-whoosh-gas-181578" | "field.x.running-gravel-174936" |
+        "field.a.wind-nature-forest-208849" | "field.a.wind-nature-208862" |
+        "field.a.metal-clink-119844" | "field.a.running-dirt-210866" |
+        "field.x.fire-burn-tree-crackle-bonfire-265034" | "field.a.raindrop-drip-rain-drop-162208" |
+        "field.a.diesel-engine-start-241756" | "field.a.door-creak-close-open-233292" |
+        "field.x.door-creak-close-open-233291" | "field.a.house-creak-door-squeak-119534" |
+        "field.a.fire-flare-burning-burn-348767" => {return false}
+        _ => {}
+    }
+    !brief_has(" $tags ","voice|speech|music|conversation|narration|talking|vocals")
+}
+
+priv fn bank11_audition(key:str,span:u64)->sound.Profile10 {
+    let frames=std.num.min(48000u64,std.num.min(span,sound.model_frames(key,41)))
+    if frames<128 {return sound.Profile10 {}}
+    let cue=sound.Cue {sound:key.clone(),length:frames}
+    let dry=sound.texture(cue,[]) ?? return sound.Profile10 {}
+    sound.profile10_measure(dry.samples.view_of())
+}
+
+priv fn bank11_single(p:sound.Profile10,expected:u64,step:bool)->f64 {
+    if p.width==0 || p.pulses==0 {return -80.0}
+    let extra=p.pulses.saturating_sub(1).to_f64()
+    let penalty=if step && p.pulses==2 && p.width<9800 {1.8} else {9.5*extra}
+    let onset=std.num.min(12.0,p.start.to_f64()/430.0)
+    let tail=if p.width<expected/5 {3.0} else {0.0}
+    let late=std.num.min(7.0,p.rise.saturating_sub(4500).to_f64()/1100.0)
+    7.0-penalty-onset-tail-late
+}
+
+priv fn bank11_rerank(mut pick:Pick9,cuts:Vec<str>,rank:Peers10,span:u64,step:bool)->f64 {
+    let best= -100.0
+    for j in 0..3 {
+        if rank.score[j]<rank.score[0]-16.0 || rank.index[j]>=cuts.len() || rank.score[j]< -60.0 {break}
+        let key=cuts[rank.index[j]]
+        let p=bank11_audition(key,span)
+        let score=rank.score[j]+bank11_single(p,span,step)
+        if score>best {
+            let c=sound.cut9_info(key)
+            pick.key=key.clone()
+            pick.size=c.frames
+            pick.peak=c.peak
+            best=score
+        }
+    }
+    best
+}
+
+// Stronger cues are accepted only within the same short-list of sounds.
+// Avoid recordings of an incidental action when an isolated one exists.
+priv fn bank11_bias(v:Stock9,head:str,query:str,contact:bool)->f64 {
+    let caption=v.caption
+    let amount=0.0
+    if caption.contains(" background ") || caption.contains(" traffic ") && !query.contains("traffic") {amount-=9.0}
+    if head=="dog" || head=="bark" {
+        // Some long choruses have no silence between adjacent barks.
+        // Audition showed that even their short cuts contain a second call.
+        if contact && query.contains("bark") && !query.contains("!bark") {
+            if v.key=="field.x.big-dog-barking-428860" || v.key=="field.x.big-dog-closed-180052" {amount-=125.0}
+            if caption.contains(" double ") && query.contains("double") {amount+=32.0}
+            // A whole chorus can include unrelated squeaks between attacks.
+            if !query.contains("!single") && caption.contains(" single ") {amount+=12.0}
+            if query.contains("!single") && caption.contains(" double ") {amount+=21.0}
+        }
+        if brief_has(caption,"bird|birds|chirp|tweet|cat|meow|car|footsteps|river|crickets|splash|echo|traffic|voice") {amount-=57.0}
+        if query.contains(" big ") && caption.contains(" big ") {amount+=39.0}
+        if query.contains(" small ") && caption.contains(" small ") {amount+=39.0}
+        if query.contains("!single") && brief_has(caption,"double|triple|quadruple") {amount+=22.0}
+        if query.contains("bark") && !query.contains("!bark") && brief_has(caption,"growling|growl|whine|howl|pant|panting|yelp") {amount-=28.0}
+        if contact && query.contains("bark") && !query.contains("!bark") && !field_hit(caption,"bark") {amount-=80.0}
+    } else if head=="footstep" {
+        if brief_has(caption,"motor|car|door|aircraft|helicopter|cat|dog|bark|bird|chirping|voices|keys|squeak") {amount-=54.0}
+        if query.contains("heels") && !caption.contains(" heels ") {amount-=72.0}
+        if query.contains("heels") && caption.contains(" heels ") {
+            if query.contains("tile") && brief_has(caption,"tile|marble") {amount+=26.0}
+            if caption.contains(" wood ") && !query.contains("wood") {amount-=40.0}
+            if v.profile.bass>0.38 {amount-=14.0}
+        }
+        if query.contains("barefoot") && (caption.contains(" boots ") || caption.contains(" heels ")) {amount-=58.0}
+    } else if head=="helicopter" {
+        if brief_has(caption,"bird|footsteps|cricket|crickets|airport|auto|traffic") {amount-=110.0}
+    } else if head=="engine" || head=="motorcycle|motorbike" {
+        if brief_has(caption,"door|slam|gate|hammer|lawn|mower|toilet|radio|music|footsteps") {amount-=58.0}
+        if !query.contains("boat") && brief_has(caption,"ship|boat|ferry|waves") {amount-=49.0}
+        if !query.contains("electric") && brief_has(caption,"electric|power|window|lever") {amount-=74.0}
+        if !query.contains("racing") && brief_has(caption,"sports|racing|race|rally") {amount-=61.0}
+    } else if head=="rain" || head=="wind" {
+        if !query.contains("thunder ") && brief_has(caption,"thunder|thunderstorm|lightning") {amount-=68.0}
+        if head=="rain" && !query.contains(" cloth ") && !query.contains(" hail ") {
+            if brief_has(caption,"cloth|dripping|raindrop|waterdrop|bucket|drips|knocking|tap|faucet") {amount-=85.0}
+            if sustain10_allowed("rain",caption) && v.profile.density>=0.45 && v.profile.width>72000 {amount+=14.0}
+        }
+        if brief_has(caption,"vehicle|traffic|scream|voice|voices|bark|door|walk|rattle|motor|knock|slam|bang") {amount-=55.0}
+    }
+    amount
+}

@@ -5,7 +5,7 @@ namespace studio
 priv fn pilot_scene_fx(doc: LoadedStudio, which: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
     if which == 1 {
         let .Some(c) = doc.work.desks.session_cues else { return .None }
-        return (try spot_mix(c.sheet,c.root)).ok()
+        return timeline_mix(c)
     }
     if which == 2 {
         let .Some(r) = doc.work.desks.rack_state else { return .None }
@@ -24,7 +24,8 @@ priv fn pilot_scene_fx(doc: LoadedStudio, which: u64) -> Option<Vec<f32>> needs 
 
 priv fn pilot_mix_render(doc: LoadedStudio) -> Option<Vec<f32>> needs { std.sys.Fs } {
     let .Some(saved) = doc.work.desks.session_mix else { return .None }
-    let fx = pilot_scene_fx(doc,saved.source) ?? return .None
+    let fx = if !saved.frozen_fx.is_empty() { saved.frozen_fx.clone() }
+        else { pilot_scene_fx(doc,saved.source) ?? return .None }
     let d = saved.clone()
     mixdesk_set(mut d,0,move fx)
     if !mixdesk_render(mut d) { return .None }
@@ -42,6 +43,7 @@ priv fn pilot_scene_mix(mut doc: LoadedStudio, p: PilotStep) -> bool needs { std
             if !p.values.is_empty() { return false }
             d.source = match p.input { "shape" => 0, "cues" => 1, "rack" => 2, _ => { return false } }
             let pcm = pilot_scene_fx(doc,d.source) ?? return false
+            d.frozen_fx = []
             mixdesk_set(mut d,0,move pcm)
         } else if p.input == "clear" && p.values.is_empty() {
             mixdesk_set(mut d,i,[])

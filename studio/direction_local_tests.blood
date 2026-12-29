@@ -1,0 +1,130 @@
+namespace studio
+
+test "Scene integrity isolates all strips, automation, effects and paths even with identical cue names" {
+    provide {std.sys.Host,Kit} {
+        let c=cue_model()
+        let s=timeline_get(c,0)
+        s.solo=true
+        s.mute=true
+        s.gain=[0.18,0.32,0.74]
+        s.pan=[0.31,0.8]
+        s.fx[0]=TimelineFx {kind:1,amount:0.72}
+        s.masks=[TimelineMask {start:0.2,end:0.4,low:120.0,high:740.0,db: -11.0}]
+        timeline_put(mut c,move s)
+        c.layout.paths.push(GamePath {id:"lead",start:GamePoint {azimuth:58.0},end:GamePoint {azimuth:22.0}})
+        let old=director_source(c)
+        let d=DirectorRoom {source:old.clone(),root:c.root.clone(),request:"A small dog barks twice behind a closed door in 4 seconds"}
+        let req=review_request(d,c,d.request,false)
+        let take=direct(req)
+        assert take.info.action=="create" && take.sheet.cues[0].id=="lead"
+        let heard=take.samples.clone()
+        review_receive(mut d,move take)
+        assert review_request(d,c,"Listen",false).timeline.is_empty()
+        assert old==director_source(c) && d.takes.len()==1
+        c.layout.paths[0].end.azimuth=59.0
+        assert !review_commit(mut d,mut c)
+        c.layout.paths[0].end.azimuth=22.0
+        assert review_commit(mut d,mut c)
+        assert c.timeline.strips.is_empty() && c.layout.paths.is_empty() && !c.scene_key.is_empty()
+        assert timeline_mix(c)==.Some(heard.clone())
+        let key=c.scene_key.clone()
+        assert review_commit(mut d,mut c) && c.undo.len()==1
+        for i in 0..3 {
+            cue_undo(mut c)
+            assert old==director_source(c) && c.timeline.strips[0].masks.len()==1
+            cue_history(mut c,true)
+            assert c.scene_key==key && timeline_mix(c)==.Some(heard.clone())
+        }
+        let w=Workspace {}
+        w.desks.session_cues=.Some(c.clone())
+        w.desks.direction=.Some(d.clone())
+        let raw=project_bytes(initial(),w,.None) ?? {assert false;return}
+        let doc=project_decode(raw.view_of(),"") ?? {assert false;return}
+        let restored=doc.work.desks.session_cues ?? {assert false;return}
+        assert restored.scene_key==key && restored.scene.len()==1 && timeline_mix(restored)==.Some(heard.clone())
+        assert restored.undo.len()==1
+        cue_undo(mut restored)
+        assert director_source(restored)==old
+    }
+}
+
+test "Scene integrity moves only one named contact with exact gain and clock after reloading" {
+    provide {std.sys.Host,Kit} {
+        let c=cue_model()
+        let d=DirectorRoom {source:director_source(c),root:c.root.clone(),request:"Steady rain on a tin roof while a dog barks twice behind a closed door in 8 seconds"}
+        let req=review_request(d,c,d.request,false)
+        let a=direct(req)
+        let explicit=req.clone()
+        explicit.compose=true
+        let b=direct(explicit)
+        assert a.info.action=="create" && a.info.scene.len()==2 && a.samples==b.samples
+        assert std.json.encode(a.sheet)==std.json.encode(b.sheet)
+        review_receive(mut d,move a)
+        assert review_commit(mut d,mut c)
+        let r=review_request(d,c,"Move the second bark half a second later. Keep the first one and the rain exactly as they are.",false)
+        let edit=direct(r)
+        assert edit.info.action=="edit" && edit.info.design=="revision"
+        assert edit.original==b.samples && edit.samples==spot_mix(edit.sheet,c.root)?
+        assert edit.info.scene_key==c.scene_key && edit.samples!=edit.original
+        let changed=0u64
+        let key=""
+        for i in 0..edit.sheet.cues.len() {
+            let prev=r.sheet.cues[i].clone()
+            let cue=edit.sheet.cues[i]
+            if std.json.encode(prev)==std.json.encode(cue) {continue}
+            changed+=1
+            assert prev.id.starts_with("strike-")
+            key=prev.id.clone()
+            prev.at.ticks+=24000
+            assert std.json.encode(prev)==std.json.encode(cue)
+        }
+        assert changed==1
+        r.locks=[key.clone()]
+        assert direct(r).info.action=="error"
+        r.locks=[]
+        r.brief="Move the third bark 0.4 seconds later"
+        assert direct(r).info.action=="error"
+        r.brief="Move the second bark to 20 seconds"
+        assert direct(r).info.action=="error"
+        review_receive(mut d,move edit)
+        assert review_commit(mut d,mut c)
+        let again=direct(review_request(d,c,"Make the second bark 3 dB quieter",false))
+        assert again.info.action=="edit" && again.original==spot_mix(c.sheet,c.root)?
+        for i in 0..c.sheet.cues.len() {
+            let prev=c.sheet.cues[i].clone()
+            if prev.id==key {prev.gain_db-=3.0}
+            assert std.json.encode(prev)==std.json.encode(again.sheet.cues[i])
+        }
+    }
+}
+
+test "Scene integrity paged clips preserve ordered samples at joins and alternative monitoring offsets" {
+    provide {std.sys.Host} {
+        let sheet=spot_example()
+        sheet.frames=5*TIMELINE_PAGE+310
+        sheet.cues[0].at=session.Time {ticks:TIMELINE_PAGE.to_i64()+1200,scale:48000}
+        let d=CueDesk {sheet:sheet.clone()}
+        let single=spot_mix(sheet,".")?
+        let all=director_region(d,0,sheet.frames) ?? {assert false;return}
+        assert all==single
+        let section=director_region(d,TIMELINE_PAGE-987,4900) ?? {assert false;return}
+        assert section==single.slice(2*(TIMELINE_PAGE-987),2*(TIMELINE_PAGE-987+4900))
+    }
+}
+
+test "Scene integrity accepts 512 independently placeable layers and refuses overflow" {
+    provide {std.sys.Host} {
+        let sheet=FoleySheet {frames:768000,cues:[]}
+        for i in 0..512 {
+            sheet.cues.push(SpotSound {id:"hit-$i",at:session.Time {ticks:(i*1500).to_i64(),scale:48000},sound:"Wood",length:1440,gain_db: -16.0})
+        }
+        assert spot_valid(sheet)
+        let c=CueDesk {sheet:sheet.clone()}
+        let pcm=director_region(c,0,sheet.frames) ?? {assert false;return}
+        let late=director_region(c,760000,8000) ?? {assert false;return}
+        assert pcm.slice(1520000,1536000)==late
+        sheet.cues.push(SpotSound {id:"extra",at:session.Time {ticks:1,scale:48000},sound:"Wood",length:1440})
+        assert !spot_valid(sheet)
+        assert spot_valid(c.sheet) && !late.is_empty()
+    }
+}

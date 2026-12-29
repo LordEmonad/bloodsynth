@@ -1,0 +1,49 @@
+namespace studio
+
+test "Shared sound events retain every cue field, recording key, contact and layer through JSON" {
+    let events = [
+        sound.Cue { sound:"Driving rain", at:-123, length:24123, color:0.24, force:0.65,
+            pitch:0.68, pan:-0.85, gain_db:-3.5, seed:9321, body:"room.wav", distance_m:21.5,
+            obstruction:0.6, room:0.14, blend:0.17, surface:4, interaction:2, scale:0.81,
+            roughness:0.64, wetness:0.37, environment:3, travel:0.46, evolution:0.73,
+            fade_in:17, fade_out:923 },
+        sound.Cue { sound:"Kit impact", at:-123, body:"cup.wav", edge:"tap.wav" },
+        sound.Cue { sound:"Sample", at:0, body:"tap.wav" },
+        sound.Cue { sound:"Riser", at:12000 }
+    ]
+    let .Some(d) = sound_sheet(events,24000,-600) else { assert false; return }
+    assert d.start == -600 && d.frames == 24000 && d.cues.len() == 4
+    assert d.cues[0].id == "hit-1" && d.cues[1].id == "hit-2" && d.cues[3].id == "hit-4"
+    assert d.cues[0].at.ticks == -123 && d.cues[0].at.scale == 48000
+    let saved = std.json.decode<FoleySheet>(std.json.encode(d))?
+    let .Some(back) = sound_events(saved) else { assert false; return }
+    for i in 0..events.len() { assert std.json.encode(events[i]) == std.json.encode(back[i]) }
+    assert sound_sheet([],48000).is_none()
+    assert sound_sheet([sound.Cue { sound:"Sample", body:"../tap.wav" }],48000).is_none()
+    assert sound_sheet([sound.Cue { sound:"Impact", at:48000 }],48000).is_none()
+    assert sound_sheet([sound.Cue { sound:"Riser", at:0 }],48000).is_none()
+    d.cues[0].at.scale = 0
+    assert sound_events(d).is_none()
+}
+
+test "Shared sound layering matches Studio sample bits at a signed cut through a riser and simultaneous hits" {
+    provide { std.sys.Host } {
+        let events = [
+            sound.Cue { sound:"Riser", at:-240, length:18000, gain_db:-12.0 },
+            sound.Cue { sound:"Driving rain", at:-7000, length:38371, evolution:0.78,
+                pan:0.32, surface:3, travel:0.8, wetness:0.26, environment:2, seed:89651 },
+            sound.Cue { sound:"Wood knock", at:-240, length:17821, gain_db:-3.0, fade_in:43, fade_out:541 },
+            sound.Cue { sound:"Glass ring", at:-240, length:14204, interaction:2, scale:0.21, room:0.34 }
+        ]
+        let .Some(d) = sound_sheet(events,24000,-6000) else { assert false; return }
+        let .Some(b) = sound.mix(events,d.frames,d.start) else { assert false; return }
+        let pcm = spot_mix(d,".")?
+        assert pcm.len() == b.samples.len()
+        for i in 0..pcm.len() { assert pcm[i].to_bits() == b.samples[i].to_bits() }
+        d.cues[2].at = session.Time { ticks:1, scale:24 }
+        let .Some(changed) = sound_events(d) else { assert false; return }
+        assert changed[2].at == 2000 && changed[3].at == -240
+        let .Some(edited) = sound.mix(changed.view_of(),d.frames,d.start) else { assert false; return }
+        assert edited.samples != pcm && edited.samples == spot_mix(d,".")?
+    }
+}

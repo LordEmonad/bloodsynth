@@ -1,0 +1,114 @@
+/// Runtime contracts for local plans, connected providers and the CLI.
+/// Enumerate only reversible editor operations. Sources, account data,
+/// paths and recordings never belong in a capabilities response.
+namespace studio
+
+priv const PROJECT_STEP_MAX: u64 = 96
+priv const PROJECT_RENDER_MAX: u64 = 16
+priv const PROJECT_VALUES_MAX: u64 = 512
+priv const PROJECT_NOTE_MAX: u64 = 1024
+priv const PROJECT_VARIANTS_MAX: u64 = 2
+
+priv const PROJECT_OPERATIONS: [str; 141] = [
+    "inspect.scene","inspect.event","inspect.passage","director.move","director.place","director.opening","director.pin","director.repair","director.level",
+    "inspect.models","cue.fit","cue.match",
+    "inspect.council","inspect.resonance",
+    "director.compose","director.explore","inspect.critic","director.contrast",
+    "inspect.hearing","director.search","director.unmask",
+    "source.graph","source.world","source.shape","deliver.graph","deliver.score","deliver.stems","deliver.pcm24","deliver.layout",
+    "cue.select","timeline.seek","timeline.loop","timeline.swap","timeline.bypass",
+    "timeline.unmask","take.select","take.apply","director.match","forge.favorite",
+    "source.load","source.sampler","inspect.measure","inspect.spectrum","inspect.compare",
+    "inspect.layer","library.source","library.forge","library.similar","library.capture",
+    "library.label","library.batch","deliver.wav","deliver.midi","deliver.layer",
+    "deliver.bloodshot","deliver.game","deliver.master",
+    "arrange.load","arrange.motion","arrange.range","arrange.set",
+    "cue.add","cue.copy","cue.link","cue.new","cue.print","cue.range","cue.remove","cue.set","cue.start_print","cue.sync",
+    "director.refine","director.scene","dna.analyze","dna.demo","dna.set","dna.swap","dna.to_forge",
+    "finish.input","finish.preset","finish.set","forge.cycle","forge.draw","forge.pin","forge.preset",
+    "forge.recall","forge.set","forge.transform","gesture.controls","gesture.loop","gesture.path","gesture.surface",
+    "midi.bend","midi.cc","midi.clear","midi.notes","midi.poly","midi.pressure",
+    "mix.impulse","mix.lane","mix.master","mix.route","rack.control","rack.set","rack.step","rack.steps",
+    "rack.use","rack.voice","rig.set","score.automation","score.clear","score.grid","score.mix","score.notes",
+    "score.remove","score.settings","score.tone","shape.bypass","shape.draw","shape.macro","shape.model","shape.pin",
+    "shape.preset","shape.punch","shape.set","shape.vary","source.bypass","source.effect","source.pan",
+    "source.reverse","source.trim","source.undo","space.lfe","space.path","space.reset",
+    "timeline.automation","timeline.clear","timeline.fx","timeline.mute","timeline.solo","timeline.spectrum"
+]
+
+@derive(std.Json)
+priv struct CueLimits {
+    min_frames: u64 = 12000
+    max_frames: u64 = 576000
+    max_layers: u64 = 16
+    min_layer_frames: u64 = 128
+    max_layer_frames: u64 = 288000
+    combined_layer_frames: u64 = 2304000
+    max_edits: u64 = 8
+    max_existing_layers: u64 = 64
+    max_gain_boost_db: f64 = 6.0
+}
+
+@derive(std.Json)
+priv struct ProjectCapabilities {
+    max_compose_actions:u64=48
+    max_compose_frames:u64=STORY10_LIMIT
+    max_compose_layers:u64=sound.MAX_CUES
+    max_search_trials: u64 = EAR_SEARCH_MAX
+    max_steps: u64 = PROJECT_STEP_MAX
+    max_renders: u64 = PROJECT_RENDER_MAX
+    max_values_per_step: u64 = PROJECT_VALUES_MAX
+    max_note_bytes: u64 = PROJECT_NOTE_MAX
+    max_alternatives: u64 = PROJECT_VARIANTS_MAX
+    signals: Vec<str> = []
+    operations: Vec<str> = []
+    render_operations: Vec<str> = []
+}
+
+priv fn director_sounds() -> Vec<str> {
+    let sounds = Vec.new<str>()
+    for i in 0..SPOT_COUNT { if spot_generated(i) { sounds.push(spot_name(i)) } }
+    for key in sound.model_keys() {sounds.push(key.clone())}
+    move sounds
+}
+
+// Keep the full inventory in capabilities and paged search. A numerical
+// namespace needs one line of grammar, not thousands of repeated keys.
+priv fn model7_guide()->str {
+    let labels=Vec.new<str>()
+    for k in director_sounds() {
+        if !k.starts_with("cut.") && !k.starts_with("field.") && !k.starts_with("object.impact-") {labels.push(k.clone())}
+    }
+    let list=std.text.join(labels,"|")
+    "$list. Additional simulated impact resonances: object.impact-N (plastic, integer N=1..1100), or object.impact-N-MATERIAL (N=1..100, MATERIAL=ceramic|glass|wood|iron|polycarbonate|steel|tin). Use available IDs only. Prefer supplied field.* matches for real recorded gestures. Use seed 41 for original pitch, ref.* for measured timing, foley.* for controllable actions. Seed 41 selects the first reference take."
+}
+
+priv fn project_capabilities(frozen: Vec<str>) -> ProjectCapabilities {
+    let caps = ProjectCapabilities {}
+    for track in PILOT_TRACKS { caps.signals.push(track.clone()) }
+    for name in PROJECT_OPERATIONS {
+        if !pilot_unfrozen(PilotStep { op: name.clone() },frozen) { continue }
+        caps.operations.push(name.clone())
+        if pilot_heavy(name) { caps.render_operations.push(name.clone()) }
+    }
+    move caps
+}
+
+priv fn director_operation(op: str) -> bool {
+    for name in PROJECT_OPERATIONS { if name == op { return true } }
+    false
+}
+
+@derive(std.Json)
+priv struct DirectorCapabilities {
+    schema: u64 = 1
+    sample_rate: u64 = 48000
+    max_response_bytes: u64 = MODEL_REPLY_LIMIT
+    cue_editor: CueLimits = CueLimits {}
+    sounds: Vec<str>
+    project: ProjectCapabilities
+}
+
+pub fn director_capabilities() -> str {
+    std.json.encode(DirectorCapabilities { sounds: director_sounds(), project: project_capabilities([]) })
+}

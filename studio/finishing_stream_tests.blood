@@ -1,0 +1,71 @@
+namespace studio
+
+test "Finish streaming matches whole stereo processing through irregular splits, lookahead grains and the exact echo tail" {
+    provide { std.sys.Host } {
+        let d = long_test_desk(482711)
+        let f = Finish { input:4,knobs:[0.26,0.21,0.4,0.44,0.13,0.42,0.2,0.35,0.75,0.82] }
+        let direct = timeline_mix(d) ?? { assert false; return }
+        let reference = finish_render(direct.view_of(),f) ?? { assert false; return }
+        let n = finish_total(d.sheet.frames,f)
+        assert n == d.sheet.frames+96000 && reference.len() == n*2
+        let stream = finish_cursor(d,f)
+        let start = 0u64
+        for stop in [1u64,4800,12003,147601,384000,482701,482711,486099,578711] {
+            let pcm = finish_span(mut stream,start,stop-start) ?? { assert false; return }
+            assert pcm == reference.slice(2*start,2*stop)
+            start = stop
+        }
+        assert start == n && stream.next == n
+        let wrap = finish_span(mut stream,0,24317) ?? { assert false; return }
+        assert wrap == reference.slice(0,48634)
+        let seek = finish_excerpt(d,f,30999,15132) ?? { assert false; return }
+        assert seek == reference.slice(61998,92262)
+        assert finish_excerpt(d,f,n,1).is_none()
+        let temp = std.r#test.TempDir.new_in("/private/tmp","finish-stream")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/Long FX.wav"
+        let result = finish_timeline(d,f,path) ?? { assert false; return }
+        assert result.frames == n && result.target == 0.0
+        let bytes = resonance.stereo_wave(reference.view_of(),48000)?
+        assert same_print(path,bytes.view_of())
+        f.knobs[9] = 0.0
+        let dry = finish_cursor(d,f)
+        assert finish_total(d.sheet.frames,f) == d.sheet.frames
+        let part = finish_span(mut dry,14003,7123) ?? { assert false; return }
+        assert part == direct.slice(28006,42252)
+    }
+}
+
+test "Finish Cues long preview and proof preserve duration, bounded memory, saved presets and headroom" {
+    provide { std.sys.Host } {
+        let c = long_test_desk(61*48000)
+        let f = finish_preset(2)
+        f.input = 4
+        f.level = 1
+        let w = Workspace { finish:.Some(f.clone()) }
+        w.desks.session_cues = .Some(c.clone())
+        assert finish_long(w,f)
+        let desk = DnaDesk {}
+        let stream = Option<FinishCursor>.None
+        assert finish_prepare(mut desk,mut stream,w,f,false)
+        assert desk.pcm.len() == TIMELINE_PAGE*2 && desk.peak > 0.0
+        let first = finish_excerpt(c,f,0,TIMELINE_PAGE) ?? { assert false; return }
+        assert first == desk.pcm
+        let late = finish_excerpt(c,f,2000000,960000) ?? { assert false; return }
+        assert late.len() == 1920000
+        let temp = std.r#test.TempDir.new_in("/private/tmp","finish-proof")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/Master.wav"
+        let preset = "${temp.path()}/FX.json"
+        std.sys.write_text(preset,std.json.encode(f))?
+        let report = spot_finish(c.sheet,c.root,preset,path) ?? { assert false; return }
+        let proof = std.json.decode<TimelineProof>(report)?
+        assert proof.frames == 63*48000 && proof.clipped == 0
+        assert proof.dbtp <= -1.5 && proof.target == -18.0
+        assert proof.peak_limited || (proof.lufs+18.0).abs() < 0.1
+        let fd = std.sys.Fs.open(path,.ReadNonBlock)?
+        defer std.sys.close_quiet(move fd)
+        assert std.sys.Fs.stat_fd(fd)?.len == 58+proof.frames*8
+        assert spot_finish(c.sheet,c.root,preset,path).is_none()
+    }
+}

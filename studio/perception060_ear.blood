@@ -1,0 +1,160 @@
+/// Packed stereo Hann transform shared with the Timeline. Pair each bin
+/// with its mirror before grouping, so polarity cannot erase side energy.
+/// At 48 kHz one bin is 46.875 Hz and the hop is 10 2/3 ms.
+namespace studio
+
+priv const COUNCIL_BINS:[u64;21] = [1,3,5,7,10,13,17,21,26,32,39,48,59,73,91,115,147,191,255,353,512]
+
+priv struct CouncilEar {
+    rows: u64
+    energy: Vec<f64>
+    band: Vec<f64>
+    pan: Vec<f64>
+    peak: f64 = 0.0
+    mono: f64 = 0.0
+    body: f64 = 0.0
+    edge: f64 = 0.0
+    rough: f64 = 0.0
+    attack: f64 = 0.0
+    movement: f64 = 0.0
+    occupied: f64 = 0.0
+    tail: f64 = 0.0
+    tonal: f64 = 0.0
+    variation: f64 = 0.0
+    overloads: u64 = 0
+    peak_row: u64 = 0
+    over: f64 = 0.0
+    span: f64 = 0.0
+    marks: Vec<u64> = []
+}
+
+priv fn council_ear(pcm:[f32]) -> Option<CouncilEar> {
+    let frames = pcm.len/2
+    let rows = (frames+511)/512
+    let e = CouncilEar { rows,energy:Vec.filled<f64>(rows,0.0),band:Vec.filled<f64>(rows*20,0.0),pan:Vec.filled<f64>(rows,0.0) }
+    let win = audio.hann_window(TL_FFT)
+    let re = Vec.filled<f32>(TL_FFT,0.0)
+    let im = Vec.filled<f32>(TL_FFT,0.0)
+    let total = 0.0f64
+    let mid = 0.0f64
+    let spectral = 0.0f64
+    let sum = 0.0f64
+    for i in 0..rows {
+        let start = i*512
+        let l = 0.0f64
+        let r = 0.0f64
+        for j in start..std.num.min(start+512,frames) {
+            let a = pcm[2*j].to_f64()
+            let b = pcm[2*j+1].to_f64()
+            if !a.is_finite() || !b.is_finite() || a.abs() > 10000.0 || b.abs() > 10000.0 { return .None }
+            if a.abs() > 1.0 || b.abs() > 1.0 { e.overloads += 1 }
+            l += a*a
+            r += b*b
+            mid += 0.5*(a+b)*(a+b)
+        }
+        total += l+r
+        if l+r > 1e-20 { e.pan[i] = (r-l)/(r+l) }
+        timeline_fft(pcm,start+256,win,mut re,mut im)
+        let brightest = 0.0f64
+        let distribution = 0.0f64
+        let mass = 0.0f64
+        for k in 0..20 {
+            let p = 0.0f64
+            for j in COUNCIL_BINS[k]..COUNCIL_BINS[k+1] {
+                let m = TL_FFT-j
+                let energy = (re[j]*re[j]+im[j]*im[j]+re[m]*re[m]+im[m]*im[m]).to_f64()
+                brightest = std.num.max(brightest,energy)
+                p += energy
+            }
+            e.band[i*20+k] = p
+            mass += p
+            distribution += std.f64.sqrt(p)
+            if k <= 3 { e.body += p }
+            if k >= 13 { e.edge += p }
+        }
+        e.energy[i] = mass
+        if mass > e.peak { e.peak = mass; e.peak_row = i }
+        if mass > 1e-20 {
+            let loud = std.f64.sqrt(mass)
+            e.tonal += loud*ear_unit(brightest/mass*1.7)
+            e.rough += loud*ear_unit((distribution*distribution/mass-1.0)/12.0)
+            sum += loud
+            spectral += mass
+        }
+    }
+    if total > 1e-20 { e.mono = -critic_difference(mid,total,total*1e-12) }
+    if sum > 0.0 {
+        e.tonal /= sum
+        e.rough /= sum
+        e.body /= spectral
+        e.edge /= spectral
+    }
+    .Some(move e)
+}
+
+// Eight regions × 48 time positions for level-independent comparisons.
+// Divide each time bin by the duration it represents before quantization.
+priv fn council_trace(e:CouncilEar) -> Vec<u64> {
+    let bands = [0u64,1,3,6,9,12,15,18,20]
+    let values = Vec.filled<f64>(384,0.0)
+    let peak = 0.0f64
+    for t in 0..48 {
+        let first = t*e.rows/48
+        let end = std.num.max(first+1,(t+1)*e.rows/48)
+        for k in 0..8 {
+            let p = 0.0f64
+            for i in first..end {
+                for j in bands[k]..bands[k+1] { p += e.band[20*i+j] }
+            }
+            p = std.f64.sqrt(p/(end-first).to_f64())
+            values[8*t+k] = p
+            peak = std.num.max(p,peak)
+        }
+    }
+    let out = Vec.new<u64>()
+    for t in 0..48 {
+        let code = 0u64
+        if peak > 0.0 {
+            for k in 0..8 {
+                let v = (255.0*ear_unit(values[t*8+k]/peak)).round().to_u64()
+                code |= v << (k*8).to_u32()
+            }
+        }
+        out.push(code)
+    }
+    move out
+}
+
+// A precursor can mask a much quieter detail in the same band. Compare
+// the first 85 ms to a trailing 128 ms per-band envelope decaying towards
+// the contact. Neighbour spread is stronger toward higher frequencies.
+priv fn council_contrast(e:CouncilEar,at:u64) -> (f64,f64,f64) {
+    let floor = e.peak*0.00001
+    let weight = 0.0f64
+    let clear = 0.0f64
+    let delta = 0.0f64
+    let late = 0.0f64
+    for k in 0..20 {
+        let bed = 0.0f64
+        for i in at.saturating_sub(13)..at.saturating_sub(1) {
+            let b = i*20+k
+            let p = e.band[b]
+            if k > 0 { p += 0.23*e.band[b-1] }
+            if k < 19 { p += 0.10*e.band[b+1] }
+            bed = std.num.max(bed*0.86,p)
+        }
+        let signal = 0.0f64
+        let decay = 0.0f64
+        for i in at..std.num.min(e.rows,at+8) { signal = std.num.max(signal,e.band[i*20+k]) }
+        for i in at+12..std.num.min(e.rows,at+33) { decay = std.num.max(decay,e.band[i*20+k]) }
+        if signal <= floor { continue }
+        let w = std.f64.sqrt(signal)*(if k >= 6 && k <= 14 { 1.3f64 } else { 1.0 })
+        let difference = critic_difference(signal,bed,floor)
+        weight += w
+        clear += w*ear_unit((difference+1.0)/13.0)
+        delta += w*difference
+        late += w*critic_difference(signal,decay,floor)
+    }
+    if weight == 0.0 { return (0.0,-36.0,0.0) }
+    (ear_unit(clear/weight),delta/weight,if at+12 >= e.rows { 0.0 } else { late/weight })
+}

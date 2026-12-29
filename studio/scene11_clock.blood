@@ -1,0 +1,260 @@
+/// A beat has a single sample clock and one or more simultaneous
+/// performers. Only sequential changes consume separate slices of time.
+namespace studio
+
+@derive(Copy)
+priv struct SceneBeat {
+    first:u64=0
+    end:u64=0
+    duration:u64=0
+    minimum:u64=24000
+    weight:u64=0
+    absolute:bool=false
+}
+
+priv fn scene11_parallel(link:str)->bool {
+    brief_has(" $link ","while|during|when|as|meanwhile|simultaneously|reaction")
+}
+
+priv fn scene11_weight(p:Phrase10)->u64 {
+    let n=std.num.max(24000u64,p.weight*48)
+    if p.span>0 {return p.span}
+    if p.stop>p.first {return p.stop-p.first}
+    n
+}
+
+priv fn scene11_beats(mut r:SceneReading)->Vec<SceneBeat> {
+    let beats=Vec.new<SceneBeat>()
+    let estimate=0u64
+    let last=0u64
+    for i in 0..r.events.len() {
+        let p=r.events[i].clone()
+        let parallel=scene11_parallel(p.relation)
+        let shared=false
+        if i>0 {
+            let prev=r.events[i-1].clone()
+            let j=beats.len()-1
+            let equal=p.marked && beats[j].absolute && beats[j].first==p.first
+            shared=equal || parallel && !p.marked && !p.fixed_delay
+            if equal && p.actor==prev.actor && p.family==prev.family && !p.actor.is_empty() {
+                r.issue="${p.actor} has two actions at the same time. Give each a distinct name or start."
+                return []
+            }
+            if p.relation=="until" {r.events[i-1].bed=true}
+            // The next absolute onset can fall inside an explicitly timed
+            // sound. Reserve its launch here, and retain its own end below.
+            if p.marked && !equal && p.first>beats[j].first && beats[j].duration>p.first-beats[j].first &&
+                prev.family!="rest" && (prev.span>0 || prev.stop>0) && prev.actor!=p.actor {
+                beats[j].duration=0
+                if prev.family=="weather" || prev.state=="idle" {r.events[i-1].bed=true}
+            }
+            if p.relation=="reaction" && !p.marked {p.delay=8640}
+            if (parallel || shared) && (prev.family=="weather" || prev.state=="idle" ||
+                parallel && p.marked && brief_has(prev.words,"ticks|ticking|hums|humming|buzzes|buzzing|running|drones|whirring|whirs|purring|purrs")) {
+                r.events[i-1].bed=true
+            }
+            if p.fixed_delay {
+                if p.delay==0 {shared=true}
+                else {
+                    if beats[j].duration!=0 && beats[j].duration!=p.delay && !prev.bed {
+                        r.issue="The requested delay conflicts with the preceding action’s length."
+                        return []
+                    }
+                    estimate=beats[j].first+p.delay
+                    beats[j].duration=p.delay
+                }
+            }
+        }
+        let n=scene11_weight(p)
+        if !shared {
+            let start=if p.marked {p.first} else if i==0 && p.fixed_delay {p.delay} else {estimate}
+            let beat=SceneBeat {first:start,weight:n,absolute:p.marked || i==0}
+            if p.span>0 {beat.duration=p.span}
+            if p.stop>0 && p.stop>start {beat.duration=p.stop-start}
+            if p.family=="rest" {beat.minimum=std.num.max(1u64,p.span)}
+            beats.push(move beat)
+            estimate=start+n
+        } else {
+            let j=beats.len()-1
+            beats[j].weight=std.num.max(beats[j].weight,n+p.delay)
+            beats[j].minimum=std.num.max(beats[j].minimum,24000+p.delay)
+            if beats[j].duration>0 && (p.span==0 || p.span>beats[j].duration) {beats[j].duration=0}
+            estimate=beats[j].first+beats[j].weight
+        }
+        p.group=beats.len()-1
+        last=std.num.max(last,p.stop)
+        if p.span>0 && (p.marked || i==0) {last=std.num.max(last,p.first+p.span)}
+        r.events[i]=move p
+    }
+    if !r.total {r.frames=std.num.max(estimate,last)}
+    if r.frames>STORY10_LIMIT {r.issue=story10_length_issue();return []}
+    if r.frames==0 {r.issue="Give a positive duration.";return []}
+    beats
+}
+
+// Divide the free time between two absolute marks. Independent beds may
+// extend past the following event, so reserve only their first attack here.
+priv fn scene11_space(mut beats:Vec<SceneBeat>,total:u64)->bool {
+    let first=0u64
+    while first<beats.len() {
+        let end=first+1
+        while end<beats.len() && !beats[end].absolute {end+=1}
+        let start=beats[first].first
+        let stop=if end==beats.len() {total} else {beats[end].first}
+        let minimum=0u64
+        let weight=0u64
+        for j in first..end {
+            let b=beats[j]
+            if b.duration>0 {
+                if b.duration<b.minimum {return false}
+                minimum+=b.duration
+            } else {
+                minimum+=b.minimum
+                weight+=b.weight
+            }
+        }
+        if stop<start+minimum {return false}
+        let spare=stop-start-minimum
+        let sum=0u64
+        let at=start
+        let used=0u64
+        for j in first..end {
+            let b=beats[j]
+            b.first=at
+            if b.duration>0 {at+=b.duration}
+            else {
+                sum+=b.weight
+                let portion=spare*sum/weight
+                at+=b.minimum+portion-used
+                used=portion
+            }
+            b.end=at
+            beats[j]=move b
+        }
+        first=end
+    }
+    true
+}
+
+priv fn scene11_prepare(mut r:SceneReading,main:str,catalog:bool) {
+    if !r.issue.is_empty() || r.events.is_empty() {return}
+    scene11_cast(mut r,main,catalog)
+    if !r.issue.is_empty() {return}
+    let beats=scene11_beats(mut r)
+    if !r.issue.is_empty() {return}
+    if !scene11_space(mut beats,r.frames) {
+        r.issue="Check your start marks and duration. Allow half a second per sequential action, or say while for overlap."
+        return
+    }
+    let n=r.events.len()
+    for i in 0..n {
+        let p=r.events[i].clone()
+        let b=beats[p.group]
+        p.first=b.first+if p.relation=="reaction" {p.delay} else {0u64}
+        p.end=b.end
+        if i>0 && p.relation=="before" && p.first<=r.events[i-1].first ||
+            i>0 && p.relation=="until" && p.first<=r.events[i-1].first {
+            r.issue="Action $i must start before action ${i+1}. Check the two marks."
+            return
+        }
+        p.total=r.frames
+        p.fixed=p.marked || i==0
+        if i>0 && p.stage=="launch" && sky10_match(r.events[i-1].words) {r.events[i-1].handoff=true}
+        if i>0 && p.family=="weather" && storm10(p.words) && r.events[i-1].family=="weather" && !storm10(r.events[i-1].words) && !brief_has(r.events[i-1].words,"ends|stops|fades|ceases") {
+            r.events[i-1].bed=true
+        }
+        r.events[i]=move p
+    }
+    for i in 0..n {
+        let p=r.events[i].clone()
+        if !p.passenger.is_empty() && scene11_animal(p.passenger) {
+            for q in r.events {
+                if q.kind==p.passenger && q.family=="creature" {p.vocal=true;break}
+            }
+        }
+        if p.state=="open" || p.state=="closed" {
+            for j in 0..n {
+                if j==i || p.group!=r.events[j].group || r.events[j].bed || r.events[j].family=="rest" {continue}
+                if !brief_has(p.words,"slams|foreground|forcefully|loud|hard|emphasis") {p.support=true}
+            }
+        }
+        if p.bed && i+1<n {
+            p.end=r.frames
+            for j in i+1..n {
+                let q=r.events[j]
+                if q.relation=="until" && j==i+1 || q.actor==p.actor || q.family=="rest" && q.state=="silence" {
+                    p.end=q.first
+                    break
+                }
+                if p.family=="weather" && !brief_has(p.words,"continuous|throughout|continues|whole scene|always|entire scene|background") && !scene11_parallel(q.relation) && !storm10(q.words) && j>i+1 {p.end=q.first;break}
+            }
+        }
+        if p.span>0 {p.end=p.first+p.span}
+        if p.stop>0 {p.end=p.stop}
+        if p.first>=p.end || p.end>r.frames || (p.family!="rest" && p.end-p.first<24000) {
+            r.issue="Action ${i+1} does not fit. Allow at least half a second for ${p.actor} before the next mark."
+            return
+        }
+        if p.family=="weather" && storm10(p.words) && range10(p.words)>0.0 && arrival10(range10(p.words))*48+768>=p.end-p.first {
+            r.issue="Thunder from this distance arrives after the action ends. Allow more time for the sound to travel."
+            return
+        }
+        r.events[i]=move p
+    }
+    scene11_scope(mut r)
+    if !r.issue.is_empty() {return}
+    let needed=0u64
+    for p in r.events {
+        needed+=scene11_slots(p)*story10_windows(p)
+        if p.state!="silence" || p.family!="rest" {continue}
+        for action in r.events {
+            if action.family!="rest" && action.first<p.end && p.first<action.end {
+                r.issue="${action.actor} overlaps absolute silence. Change its timing or use quiet to keep the background."
+                return
+            }
+        }
+    }
+    if needed>sound.MAX_CUES {
+        r.issue="This scene requires at least $needed editable cues. Timeline holds ${sound.MAX_CUES}. Split the scene or reduce the count."
+    }
+}
+
+// Carry a local exclusion to every simultaneous track. Sequential sounds
+// remain free to change, e.g. an isolated voice followed by heavy rain.
+priv fn scene11_scope(mut r:SceneReading) {
+    let any=for p in r.events {if !p.exclude.is_empty() {break true}} else {false}
+    if !any {return}
+    let local=Vec.new<Vec<str>>()
+    for p in r.events {local.push(p.exclude.clone())}
+    for i in 0..r.events.len() {
+        let event=r.events[i].clone()
+        for j in 0..r.events.len() {
+            if local[j].is_empty() || event.end<=r.events[j].first || event.first>=r.events[j].end {continue}
+            for term in local[j] {
+                if brief_has(event.words,scene11_aliases(term)) {
+                    r.issue="Action ${i+1} asks for “$term” during action ${j+1}, where it is excluded. Separate their times."
+                    return
+                }
+                if !event.exclude.contains(term) {event.exclude.push(term.clone())}
+            }
+        }
+        r.events[i]=move event
+    }
+}
+
+// Reserve the actual number of independently editable requested contacts.
+// Any remaining capacity may be spent on body, resonance or motion layers.
+priv fn scene11_slots(p:Phrase10)->u64 {
+    if p.family=="rest" {return 0}
+    if p.family=="steps" || p.family=="impact" || p.family=="creature" {
+        return std.num.max(1u64,compose9_count(p.words))
+    }
+    if p.kind=="spacecraft" {return 5}
+    if brief_has(" ${p.kind} ","helicopter|chopper|rotorcraft") {return if p.passenger.is_empty() || p.vocal {2u64} else {3u64}}
+    if p.family=="machine" && !p.passenger.is_empty() {return 2}
+    if p.family=="machine" && brief_has(p.words,"press|cycle|cycles|switch|switches|clock|camera|ratchet|ratchets|clicks|horn|horns|honking|honks|honk") ||
+        p.family=="weather" && brief_has(p.words,"drops|drips|droplets|raindrops|dripping|drip|drops of water") {
+        return std.num.max(1u64,compose9_count(p.words))
+    }
+    1
+}

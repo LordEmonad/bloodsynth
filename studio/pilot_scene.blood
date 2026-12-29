@@ -3,11 +3,17 @@
 namespace studio
 
 priv fn pilot_scene_guide() -> str {
-    let names = Vec.new<str>()
-    for i in 0..SPOT_COUNT { if spot_generated(i) { names.push(spot_name(i)) } }
-    let sounds = std.text.join(names, "|")
-    let s = "Zero-based indexes. Times are integral 48k samples. cue.new replaces sheet, value=duration 128..5760000. cue.add appends. Both name=unique ID, input=exact sound, values=[offset,length,gainDb,pan,pitch,color,force,seed] omit trailing. Riser ends at offset. Sounds $sounds. "
-    s.push("Select cue by index or exact ID in text. cue.copy name=new ID, same optional values. cue.set name=at(relative)|nudge|length(128..1440000)|gain(-96..6)|pan(-1..1)|pitch|color|force(0..1)|seed with value, or name=sound input=sound. cue.link values=[existing body cue index,optional edge cue index]. cue.remove. cue.range value=duration. ")
+    let sounds = model7_guide()
+    let s = "Zero-based indexes. Times are integral 48k samples. cue.new replaces sheet, value=duration 128..$SPOT_FRAMES. cue.add appends. Both name=unique ID, input=exact sound, values=[offset,length,gainDb,pan,pitch,color,force,seed] omit trailing. Riser ends at offset. Sounds $sounds. "
+    s.push("Select cue by index or exact ID in text. cue.copy name=new ID, same optional values. cue.set name=at(relative)|nudge|length(128..$SPOT_CLIP)|gain(-96..6)|pan(-1..1)|pitch|color|force(0..1)|seed with value, or name=sound input=sound. cue.link values=[existing body cue index,optional edge cue index]. cue.remove. cue.range value=duration. ")
+    s.push("cue.set also accepts distance_m(1..200), obstruction or room(0..1). For a hybrid use cue.link values=[existing recorded cue index] input=Driving rain|Window wind|Hearth|River|Demolition|Wood knock|Concrete strike|Glass ring|Steel plate|Fabric drag|Tower bell|Lightning|Gale rise. Then cue.set name=blend value=0..1 recorded fraction. ")
+    s.push("cue.set name=fade_in or fade_out value=0..layer length in frames. For long ambience, use short fades at exposed boundaries. Preserve transient contacts. ")
+    s.push(world_guide())
+    s.push(" cue.fit text=auto uses the same input, name and offset as cue.fit but finds a field recording by sound alone. Use at most 30 s. Appends a neutral native-length model. For refinement follow with cue.match text=new ID input=same project signal value=6. Costs eight renders before refinement. ")
+    s.push(" cue.match compares a generated cue before timeline FX against a project signal. Select by index or exact ID in text. input=signal, optional values=[start,length] in frames, maximum 30 s. Alternatively input=layer and name=another cue ID, no values. value=0 measures only, 1..24 tries reversible refinements (6 quick, 24 thorough). Reports error, shape, validation and level locally. Keeps timing. Takes no paths. Costs eight renders. ")
+    s.push(" Model library: favor supplied field.* (real recordings), then ref.* (measured profiles) for realism. Seed 41 is the first take, 42 the next. object.*, material.*, action.* are physical models. foley.* generates gestures, plink.* stylized, engine.* vehicles and shakers.* granular contacts. inspect.models name=search input=optional section (materials,objects,interactions,generators,references), index=first result, reports up to 12 with take counts. cue.fit input=existing project signal, name=new ID, optional values=[start,length] on input, value=offset in cues. Alternatively input=layer analyzes the selected cue with no values. Append a local resonance or changing texture with no path or audio upload. chip.* is retro, glorb.* is procedural. Edit force/pitch/surface/interaction with cue.set. ")
+    s.push(" cue.select index selects the default for subsequent layer operations until another selection, replacement or removal. Use an explicit index on every layer operation including cue.set for clarity. timeline.seek value=absolute frame relative to sheet start, timeline.loop value=0 or 1. For sheets over 120s the preview measures 20s from the playhead, clamped to the final window. Seek to hear later events. ")
+    s.push("Timeline selects a cue by index. timeline.mute and timeline.solo value=0 or 1. timeline.automation name=gain|pan values=2..33 evenly spaced 0..1 points (centre .5). timeline.fx name=off|lowpass|highpass|drive|echo|width|compress value=amount 0..1 values=[slot 0..3,bypass 0/1]. timeline.spectrum values=[startFraction,endFraction,lowHz,highHz] value=gainDb -72..12 (16 masks max, 0..24000 Hz). timeline.clear resets the strip. ")
     s.push("cue.sync values=[frame,fpsNum,fpsDen] e.g. [24,24000,1001], or values=[guideFrame] input=shape/source. Optional name=all shifts all by selected delta. space.path values=[az,el,meters,endAz,endEl,endMeters,lfe] degrees ±1440,±90 distance .1..1000 lfe 0..1. space.lfe value or space.reset. ")
     s.push("arrange.set input=shape/source name=duration|contact|extra|head|loop(0/1), value=samples or same frame values for positions. arrange.range values=[in,outExclusive]. arrange.motion values=[time,gain,...] increasing times both 0..1 or [] clears. arrange.load input=project signal name=shape/source, value=extra offset, input=clear removes. ")
     s.push("mix.route index=0 live input=shape/cues/rack, index=1 voice or 2 music snapshots input=project signal or clear. mix.lane index=0..2 name=gain(-48..12)|pan(-1..1)|send(0..1)|mute|solo(0/1) and value. mix.master name=duck(0..24 dB)|decay(.2..2.8s)|target(-30..-10 LUFS)|ceiling(-6..-.5 dBTP) and value. mix.impulse input=project signal or clear. Snapshots, extra and impulse optional values=[start,length], max 60s/120s/3s.")
@@ -34,6 +40,19 @@ priv fn pilot_scene_frame(p: PilotStep, m: ShapeMemory) -> Option<i64> {
 
 priv fn pilot_scene_clip(doc: LoadedStudio, p: PilotStep, limit: u64) -> Option<Vec<f32>> needs { std.sys.Fs } {
     if p.values.len() != 0 && p.values.len() != 2 { return .None }
+    if pilot_excerpt(doc,p.input) {
+        if p.values.len() != 2 { return .None }
+        let .Some(c) = doc.work.desks.session_cues else { return .None }
+        let a = p.values
+        if !pilot_scene_integer(a[0],0.0,c.sheet.frames.to_f64()) || !pilot_scene_integer(a[1],1.0,limit.to_f64()) ||
+            a[0]+a[1] > c.sheet.frames.to_f64() { return .None }
+        if p.input == "finish" {
+            let .Some(f) = doc.work.finish else { return .None }
+            if a[1] > 2880000.0 { return .None }
+            return finish_excerpt(c,f,a[0].to_u64(),a[1].to_u64())
+        }
+        return spot_segment(c,a[0].to_u64(),a[1].to_u64())
+    }
     let b = pilot_audio(doc, p.input) ?? return .None
     if b.is_empty() || b.len() % 2 != 0 { return .None }
     let frames = b.len()/2
@@ -48,9 +67,14 @@ priv fn pilot_scene_clip(doc: LoadedStudio, p: PilotStep, limit: u64) -> Option<
 }
 
 priv fn pilot_scene(mut doc: LoadedStudio, step: PilotStep) -> bool needs { std.sys.Fs } {
+    if step.op=="cue.fit" { return model7_fit_step(mut doc,step) }
+    if step.op=="cue.match" {
+        let log=Vec.new<str>()
+        return match8_step(mut doc,step,mut log)
+    }
     if !step.value.is_finite() || step.values.len() > 512 { return false }
     for x in step.values { if !x.is_finite() { return false } }
-    if step.op.starts_with("cue.") || step.op.starts_with("space.") { return pilot_scene_cues(mut doc,step) }
+    if step.op.starts_with("cue.") || step.op.starts_with("space.") || step.op.starts_with("timeline.") { return pilot_scene_cues(mut doc,step) }
     if step.op.starts_with("arrange.") { return pilot_scene_arrange(mut doc,step) }
     if step.op.starts_with("mix.") { return pilot_scene_mix(mut doc,step) }
     false

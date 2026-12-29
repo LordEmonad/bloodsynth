@@ -1,0 +1,93 @@
+/// A synthetic ZIP suffix with only the fields needed by the label reader.
+namespace sound
+
+priv fn modal7_archive(values:[f32]) -> Vec<u8> {
+    let raw=std.bytes.Bytes.new()
+    raw.push_byte(0x93)
+    raw.push_str("NUMPY")
+    raw.push_u16_le(1)
+    raw.push_u16_le(118)
+    raw.push_str("{'descr': '<f4', 'fortran_order': False, 'shape': (${values.len},), }")
+    while raw.len()<127 {raw.push_byte(32)}
+    raw.push_byte(10)
+    for x in values {raw.push_u32_le(x.to_bits())}
+    let compressed=std.compress.deflate.deflate(raw.view_of())
+    let tail=std.bytes.Bytes.new()
+    for _ in 0..128 {tail.push_byte(0)}
+    tail.push_bytes(compressed.view_of())
+    let start=tail.len()
+    for _ in 0..248 {tail.push_byte(0)}
+    let member=start+171
+    let footer=start+226
+    tail.put_u32_le(start,0x02014b50)
+    tail.put_u32_le(member,0x02014b50)
+    tail.put_u16_le(member+10,8)
+    tail.put_u32_le(member+16,std.hash.crc32(raw.view_of()))
+    tail.put_u32_le(member+20,compressed.len().to_u32())
+    tail.put_u32_le(member+24,raw.len().to_u32())
+    tail.put_u16_le(member+28,9)
+    tail.put_u32_le(footer,0x06054b50)
+    tail.put_u16_le(footer+10,4)
+    tail.put_u32_le(footer+12,226)
+    let out=std.bytes.Bytes.into_vec(move tail)
+    for i in 0..9 {out[member+46+i]="freqs.npy".byte(i)}
+    out
+}
+
+test "ImpactMat loader keeps independently sorted frequencies and rejects modified or malformed tables" {
+    let data=modal7_archive([20.0f32,781.06,570.04,570.02,19999.8,20000.0,20000.0])
+    let .Some(list)=modal7_frequencies(data) else {assert false;return}
+    assert list.len()==3 && list[0]==5700 && list[1]==7811 && list[2]==199998
+    assert modal7_frequencies(data[0..279]).is_none()
+    assert modal7_frequencies(data[0..data.len()-1]).is_none()
+    let n=data.len()
+    data[n-77+16]^=1
+    assert modal7_frequencies(data).is_none()
+    data[n-77+16]^=1
+    data[n-25]^=1
+    assert modal7_frequencies(data).is_none()
+    assert modal7_frequencies(modal7_archive([37.0f32,20000.5])).is_none()
+    assert modal7_frequencies(modal7_archive([std.f32.from_bits(0x7fc00000)])).is_none()
+}
+
+test "ImpactMat object 1 retains the simulated glass and plastic frequency labels but drops ceiling slots" {
+    let .Some(g)=modal7_impact("object.impact-1-glass") else {assert false;return}
+    let .Some(p)=modal7_impact("object.impact-1") else {assert false;return}
+    assert g.modes.len()==9 && p.modes.len()==20
+    assert modal7_caption("object.impact-1-glass")=="Glass · 2563 Hz · #1"
+    assert modal7_caption("object.impact-1")=="Plastic · 607 Hz · #1"
+    assert modal7_caption("object.glass")=="object.glass"
+    assert (g.modes[0].hz-2562.5).abs()<0.01 && (p.modes[0].hz-606.9).abs()<0.01
+    for key in ["object.impact-","object.impact-01","object.impact-0","object.impact-1-plastic",
+        "object.impact-23-grass","object.impact-1101","object.impact-1-","object.impact-1-tin-shelf"] {
+        assert !modal7_valid(key)
+    }
+}
+
+test "ImpactMat data preserves unique sorted frequency rows and stable material identities" {
+    let rows=Set.new<str>()
+    let count=0u64
+    for i in 1..=1800 {
+        let row=modal7_numbers(i)
+        assert rows.insert(row.clone())
+        let freqs=row.split(".")
+        assert freqs.len()>=2 && freqs.len()<=20
+        let last=359u64
+        for word in freqs {
+            let hz=modal7_word(word,199999) ?? 0
+            assert hz>last
+            last=hz
+            count+=1
+        }
+    }
+    assert count==34121
+    let keys=Vec.new<str>()
+    modal7_impact_labels(mut keys)
+    assert keys.len()==1800
+    for i in 0..keys.len() {
+        let .Some(b)=modal7_impact(keys[i]) else {assert false;return}
+        assert (modal7_impact_id(keys[i]) ?? 0)==i+1
+        let m=if i<1100 {0u64} else {1+(i-1100)/100}
+        assert b.surface==[22u64,6,3,1,29,25,4,27][m]
+    }
+}

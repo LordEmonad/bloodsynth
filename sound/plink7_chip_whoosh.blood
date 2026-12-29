@@ -1,0 +1,156 @@
+// Air motion from cportka/8bit-sfx whoosh.js, MIT, 2026 Chris Portka.
+namespace sound
+
+priv fn chip7_wind(mut r:u32,hz:Vec<f64>,env:Vec<f64>,q:f64,bed:f64) -> Vec<f64> {
+    let nz = chip7_noise(mut r,1)
+    let floor = if bed > 0.0 { chip7_noise(mut r,1) } else { Chip7Noise {} }
+    let band = Chip7Filter {}
+    let low = Chip7Filter {}
+    let y = Vec.filled<f64>(hz.len(),0.0)
+    let under = Vec.filled<f64>(hz.len(),0.0)
+    for i in 0..hz.len() {
+        chip7_filter(mut band,chip7_next(mut nz),hz[i],q)
+        y[i] = band.band*env[i]
+        if bed > 0.0 {
+            chip7_filter(mut low,chip7_next(mut floor),hz[i]*0.55,0.707)
+            under[i] = low.low*env[i]
+        }
+    }
+    chip7_scale(mut y,1.0)
+    if bed > 0.0 {
+        chip7_scale(mut under,1.0)
+        chip7_mix(mut y,under,0,bed)
+    }
+    move y
+}
+
+priv fn chip7_flyby(mut r:u32,style:u64) -> Vec<f64> {
+    let jet = style == 5
+    let arrow = style >= 6
+    let gate = style == 3 || style == 4
+    let speed = if arrow { chip7_uniform(mut r,45.0,85.0) } else if jet { chip7_uniform(mut r,70.0,130.0) } else { chip7_uniform(mut r,28.0,85.0) }
+    let dur = if arrow { chip7_uniform(mut r,0.22,0.42) } else if jet { chip7_uniform(mut r,0.9,1.7) } else { chip7_uniform(mut r,0.38,0.85) }
+    let mid = dur*chip7_uniform(mut r,0.42,0.55)
+    let dist = speed*dur*(if jet { chip7_uniform(mut r,0.13,0.2) } else { chip7_uniform(mut r,0.09,0.17) })
+    let f = 0.0f64
+    let ratio = 1.0f64
+    let mod_hz = 0.0f64
+    let duty = 0.5f64
+    let level = 0.5f64
+    if gate {
+        f = chip7_midi(67.0+chip7_index(mut r,18).to_f64())
+        ratio = std.f64.pow(2.0,[7.0f64,12.0][chip7_index(mut r,2)]/12.0)*1.004
+        mod_hz = chip7_uniform(mut r,9.0,17.0)
+        level = 0.75
+    } else if arrow {
+        f = chip7_midi(88.0+chip7_index(mut r,13).to_f64())
+        mod_hz = chip7_uniform(mut r,28.0,60.0)
+        level = chip7_uniform(mut r,0.3,0.6)
+    } else if jet {
+        f = chip7_midi(38.0+chip7_index(mut r,15).to_f64())
+        level = 0.45
+    } else {
+        f = chip7_midi(50.0+chip7_index(mut r,20).to_f64())
+        duty = [0.25f64,0.5][chip7_index(mut r,2)]
+        level = chip7_uniform(mut r,0.3,0.65)
+    }
+    let centre = if arrow { chip7_uniform(mut r,2600.0,4600.0) } else if jet { chip7_uniform(mut r,700.0,1500.0) } else { chip7_uniform(mut r,900.0,2400.0) }
+    let n = chip7_count(dur)
+    let hz = Vec.filled<f64>(n,0.0)
+    let env = Vec.filled<f64>(n,0.0)
+    let layer = Vec.filled<f64>(n,0.0)
+    let phase = 0.0f64
+    let dull = Chip7Filter {}
+    for i in 0..n {
+        let t = i.to_f64()/22050.0
+        let along = speed*(t-mid)
+        let range = std.f64.sqrt(dist*dist+along*along)
+        let near = dist/range
+        let shift = 343.0/(343.0+speed*along/range)
+        let edge = std.num.min(1.0,t/0.03)*std.num.min(1.0,(dur-t)/0.05)
+        hz[i] = centre*(0.45+0.75*near)*shift
+        env[i] = std.f64.pow(near,1.25)*edge
+        phase += f*shift/22050.0
+        let voice = if gate {
+            (chip7_triangle(phase)+0.7*chip7_triangle(phase*ratio))*(0.72+0.28*std.f64.sin(TAU*mod_hz*t))
+        } else if arrow {
+            chip7_triangle(phase)*(0.6+0.4*std.f64.sin(TAU*mod_hz*t))
+        } else if jet {
+            0.6*(2.0*chip7_fraction(phase)-1.0)+0.5*(2.0*chip7_fraction(phase*1.507)-1.0)+0.25*chip7_square(phase*4.02,0.25)
+        } else {
+            0.6*chip7_square(phase,duty)+0.5*chip7_triangle(phase*0.5)
+        }
+        chip7_filter(mut dull,voice,std.num.min(9000.0,3.0*f+5200.0*near),0.8)
+        layer[i] = dull.low*near*edge
+    }
+    let bed = if arrow { 0.0 } else if jet { 0.5 } else { 0.2 }
+    let y = chip7_wind(mut r,hz,env,if arrow { 1.6 } else { 0.8 },bed)
+    chip7_mix(mut y,layer,0,level)
+    chip7_master(mut y,4.0,14.0)
+}
+
+priv fn chip7_whoosh(mut r:u32) -> Vec<f64> {
+    let style = chip7_index(mut r,15)
+    if style < 8 { return chip7_flyby(mut r,style) }
+    let hz = Vec.new<f64>()
+    let env = Vec.new<f64>()
+    if style == 13 {
+        let turns = 2+chip7_index(mut r,5)
+        let rate = chip7_uniform(mut r,5.5,13.0)
+        let dur = turns.to_f64()/rate
+        let centre = chip7_uniform(mut r,700.0,2100.0)
+        let fading = chip7_uniform(mut r,0.0,1.0) < 0.5
+        for i in 0..chip7_count(dur) {
+            let t = i.to_f64()/22050.0
+            let near = 0.5-0.5*std.f64.cos(TAU*rate*t)
+            let level = if fading { 1.0-0.75*t/dur } else { 0.25+0.75*t/dur }
+            hz.push(centre*(0.4+1.1*near))
+            env.push((0.2+0.8*std.f64.pow(near,1.6))*level)
+        }
+        let y = chip7_wind(mut r,hz,env,1.3,0.4)
+        return chip7_master(mut y,5.0,12.0)
+    }
+    if style == 12 {
+        let dur = chip7_uniform(mut r,0.2,0.45)
+        let from = chip7_uniform(mut r,260.0,600.0)
+        let ratio = chip7_uniform(mut r,6.0,13.0)
+        let cut = chip7_uniform(mut r,0.0,1.0) < 0.5
+        for i in 0..chip7_count(dur) {
+            let x = i.to_f64()/22050.0/dur
+            hz.push(from*std.f64.pow(ratio,std.f64.pow(x,0.8)))
+            env.push(if cut { std.f64.pow(x,1.6) } else { std.f64.pow(std.num.min(1.0,x/0.35),1.2)*std.f64.pow(1.0-x,1.1) })
+        }
+        let y = chip7_wind(mut r,hz,env,1.1,0.4)
+        let root = chip7_midi(45.0+chip7_index(mut r,13).to_f64())
+        let phase = 0.0f64
+        for i in 0..y.len() {
+            phase += root*std.f64.pow(4.0,i.to_f64()/22050.0/dur)/22050.0
+            y[i] += 0.3*chip7_triangle(phase)*env[i]
+        }
+        return chip7_master(mut y,3.0,if cut { 5.0 } else { 10.0 })
+    }
+    let heavy = style == 10 || style == 11
+    let dur = if heavy { chip7_uniform(mut r,0.24,0.46) } else if style == 14 { chip7_uniform(mut r,0.09,0.17) } else { chip7_uniform(mut r,0.12,0.25) }
+    let low = if heavy { chip7_uniform(mut r,180.0,380.0) } else { chip7_uniform(mut r,700.0,1500.0) }
+    let ratio = if heavy { chip7_uniform(mut r,3.0,5.5) } else { chip7_uniform(mut r,2.4,4.4) }
+    let apex = chip7_uniform(mut r,0.42,0.68)
+    let end = chip7_uniform(mut r,0.5,1.0)
+    let edge = style < 10 && chip7_uniform(mut r,0.0,1.0) < 0.4
+    for i in 0..chip7_count(dur) {
+        let x = i.to_f64()/22050.0/dur
+        if x < apex {
+            hz.push(low*std.f64.pow(ratio,std.f64.pow(x/apex,1.4)))
+            env.push(std.f64.pow(x/apex,1.8))
+        } else {
+            let u = (x-apex)/(1.0-apex)
+            hz.push(low*ratio*std.f64.pow(end/ratio,u))
+            env.push(std.f64.pow(1.0-u,1.3))
+        }
+    }
+    let y = chip7_wind(mut r,hz,env,if heavy { 1.0 } else { 1.4 },if heavy { 0.6 } else { 0.25 })
+    let ring = chip7_uniform(mut r,2600.0,4800.0)
+    if edge {
+        for i in 0..y.len() { y[i] += 0.28*chip7_triangle(ring*i.to_f64()/22050.0)*env[i] }
+    }
+    chip7_master(mut y,3.0,8.0)
+}

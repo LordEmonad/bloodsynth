@@ -89,6 +89,21 @@ priv struct ModelControl {
     pan: f64
     gain_db: f64
     locked: bool
+    distance_m: f64
+    obstruction: f64
+    room: f64
+    blend: f64
+    surface: u64
+    interaction: u64
+    environment: u64
+    scale: f64
+    roughness: f64
+    wetness: f64
+    evolution: f64
+    travel: f64
+    linked: bool
+    fade_in: u64
+    fade_out: u64
 }
 
 priv fn model_controls(sheet: FoleySheet, locked: Vec<str>, make: bool) -> Option<Vec<ModelControl>> {
@@ -97,9 +112,12 @@ priv fn model_controls(sheet: FoleySheet, locked: Vec<str>, make: bool) -> Optio
         for i in 0..sheet.cues.len() {
             let c = sheet.cues[i]
             let at = c.at.samples() ?? return .None
-            controls.push(ModelControl { layer: i + 1, sound: c.sound.clone(), offset: at - sheet.start,
+            controls.push(ModelControl { layer: i + 1, sound: if c.sound.starts_with("fit.") {model7_label(c.sound)} else {c.sound.clone()}, offset: at - sheet.start,
                 length: c.length, pitch: c.pitch, color: c.color, force: c.force, pan: c.pan, gain_db: c.gain_db,
-                locked: model_protected(locked, c.id) })
+                locked: model_protected(locked, c.id), distance_m: c.distance_m, obstruction: c.obstruction,
+                surface: c.surface, interaction: c.interaction, environment: c.environment, scale: c.scale,
+                roughness: c.roughness, wetness: c.wetness, evolution: c.evolution, travel: c.travel,
+                room: c.room, blend: c.blend, linked: !c.body.is_empty(), fade_in: c.fade_in, fade_out: c.fade_out })
         }
     }
     .Some(move controls)
@@ -116,18 +134,22 @@ priv fn model_instructions(make: bool, critique: bool, metrics: bool = false) ->
     if critique {
         return "$guide Read only. Return exactly {\"ticket\":123,\"analysis\":\"...\"} with the actual ticket."
     }
+    let limits = CueLimits {}
+    guide.push(" Cue editor limits ${std.json.encode(limits)}. ")
+    guide.push("Optional distance_m 1..200, obstruction 0..1 and room 0..1 give distance, occlusion and reflections. Only existing linked hybrid layers can change blend 0..1 (recorded fraction). ")
+    guide.push(world_guide())
     if make {
-        let sounds = Vec.new<str>()
-        for i in 0..SPOT_COUNT { if spot_generated(i) { sounds.push(spot_name(i)) } }
-        let allowed = std.json.encode(sounds)
+        let allowed = model7_guide()
         let create = "$guide Create an original layered sound effect to the brief. Use the supplied draft as a reference. "
         create.push("Return {\"ticket\":123,\"analysis\":\"...\",\"frames\":144000,\"layers\":[{\"sound\":\"Metal\",\"offset\":4800,\"length\":24000,\"pitch\":0.35,\"force\":0.7,\"color\":0.6,\"pan\":0.2,\"gain_db\":-14}]} with the actual ticket. ")
-        create.push("Choose 1 to 16 layers. frames 12000 to 576000, length 128 to 288000, offset inside frames. Use pitch, force and color in 0..1, pan in -1..1, gain_db in -60..0. Leave headroom. Exact names $allowed")
+        create.push("Choose 1 to ${limits.max_layers} layers. frames ${limits.min_frames} to ${limits.max_frames}, length ${limits.min_layer_frames} to ${limits.max_layer_frames}, offset inside frames. ")
+        create.push("Sum every layer length, including overlaps. The total must be at most ${limits.combined_layer_frames} frames across all layers. For long ambiences use a few beds and shorter accents. Check this sum before answering. ")
+        create.push("Use pitch, force and color in 0..1, pan in -1..1, gain_db in -60..0. Leave headroom. Exact names $allowed")
         return create
     }
     let edit = "$guide Suggest a precise refinement using absolute new values for existing unlocked layers. "
     edit.push("Return {\"ticket\":123,\"analysis\":\"...\",\"edits\":[{\"layer\":1,\"gain_db\":-14,\"pitch\":0.4}]} with the actual ticket. ")
-    edit.push("Send up to 8 edits with distinct one-based layer numbers. Only change the necessary fields. pitch, force and color range 0..1, pan -1..1 and gain_db -96..0 with at most 6 dB boost per layer. Do not change timing or source names. Use edits:[] if no improvement is warranted.")
+    edit.push("Send up to ${limits.max_edits} edits with distinct one-based layer numbers. Only change the necessary fields. pitch, force and color range 0..1, pan -1..1 and gain_db -96..0 with at most ${limits.max_gain_boost_db} dB boost per layer. Do not change timing or source names. Use edits:[] if no improvement is warranted.")
     edit
 }
 
@@ -135,7 +157,7 @@ priv fn model_request_body(name: str, brief: str, sheet: FoleySheet, samples: [f
     locked: Vec<str>, make: bool, critique: bool, ticket: u64) -> Option<str>
 {
     let plain = critique && !make && sheet.cues.is_empty() && sheet.frames > 0 && sheet.frames <= 5760000
-    if (!plain && !spot_valid(sheet)) || (!make && sheet.cues.len() > 64) || samples.len != 2 * sheet.frames ||
+    if (!plain && !spot_valid(sheet)) || (!make && sheet.cues.len() > (CueLimits {}).max_existing_layers) || samples.len != 2 * sheet.frames ||
         report.frames != sheet.frames || report.peak_frame >= sheet.frames ||
         brief.is_empty() || brief.len() > 3000 || brief.contains("\u{0}") { return .None }
     let count = std.num.min(sheet.frames, 288000u64)
@@ -154,6 +176,10 @@ priv fn model_request_body(name: str, brief: str, sheet: FoleySheet, samples: [f
     let text = "Ticket $ticket. Excerpt begins at frame $first, length $count frames. Preview level divided by $peak. "
     text.push("Full sheet measurements ${std.json.encode(report)}. Controls ${std.json.encode(controls)}. Brief ${std.json.encode(brief)}")
     let system = std.json.encode(model_instructions(make, critique))
+    if make {text.push(field_guide(brief))}
+    if listening_print(samples) is .Some(heard) {
+        text.push(" Measured hearing ${std.json.encode(ear_measure_notes(heard,.Some(sheet.clone())))}.")
+    }
     let prompt = std.json.encode(text)
     let json = "{\"model\":${std.json.encode(name)},\"modalities\":[\"text\"],\"store\":false,\"max_completion_tokens\":2400,\"messages\":["
     json.push("{\"role\":\"system\",\"content\":$system},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":$prompt},")

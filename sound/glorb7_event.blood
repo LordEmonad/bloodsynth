@@ -1,0 +1,261 @@
+/// Glorb one-shot synthesis adapted from Matteo Bassi's main.py (MIT).
+/// The table, duration ranges and event cases share the same private indices.
+namespace sound
+
+priv fn glorb7_duration(k:u64,u:f64)->f64 {
+    let low=[120u64,10,0,300,120,7,150,3,15,300,500,20,2,10,350,10,500,18,0,150,
+        40,250,40,120,300,350,500,500,55,0,160,180,55,80,250,0,250,350,180,0,180,650,300,
+        20,50,80,2,30,8,12,0,40,80,20,80,100,120,120][k]
+    let high=[280u64,40,0,800,450,22,550,9,45,800,2000,70,8,30,1100,50,1400,55,0,550,
+        220,800,110,400,850,1100,1800,1400,160,0,480,520,140,320,800,0,700,950,480,0,500,1600,850,
+        60,140,200,9,120,25,12,0,100,200,40,180,300,350,300][k]
+    0.001*(low.to_f64()+u*(high-low).to_f64())
+}
+
+priv fn glorb7_noise(k:u64,hz:f64,tone:f64)->GlorbBand {
+    let limits:[f64;2]=match k {
+        3|10=>[20.0f64,200.0]
+        6=>[0.85*hz,1.15*hz]
+        7=>[2000.0,6000.0]
+        9=>[100.0,1000.0]
+        11=>[1000.0,4000.0]
+        12=>[1500.0,6000.0]
+        13=>[500.0,8000.0]
+        17=>[1200.0,7000.0]
+        20=>[500.0,10000.0]
+        21=>[1200.0,5000.0]
+        26=>[20.0,180.0]
+        27=>[80.0,850.0]
+        28|30|31|32=>[1800.0,10000.0]
+        34=>[80.0,900.0]
+        36=>[180.0,2400.0]
+        37|38|40=>[350.0,6500.0]
+        41=>[45.0,420.0]
+        42=>[900.0,9500.0]
+        43=>[100.0,600.0]
+        44=>[500.0,2000.0]
+        45=>[200.0,1200.0]
+        46=>[2000.0,8000.0]
+        48=>[18.0,310.0]
+        49=>[600.0,3000.0]
+        51=>[15.0,200.0]
+        52=>[12.0,150.0]
+        53=>[200.0,800.0]
+        55=>[100.0,400.0]
+        56=>[20.0,120.0]
+        _=>[200.0,5400.0]
+    }
+    glorb7_band(limits[0],limits[1],tone)
+}
+
+priv fn glorb7_base(k:u64,u:f64,hz:f64,tint:f64)->f64 {
+    match k {
+        0=>200.0+400.0*u
+        1=>100.0+160.0*u
+        3=>35.0+55.0*u
+        4=>50.0+60.0*u
+        5|32=>hz
+        6=>3000.0+4000.0*u
+        8=>1800.0+2000.0*u
+        11=>1200.0+1600.0*u
+        14=>300.0+600.0*u
+        15=>1800.0+7200.0*u
+        16=>420.0+680.0*u
+        17=>900.0+1300.0*u
+        19=>120.0+140.0*u
+        21|57=>if u<0.5 {50.0} else {60.0}
+        22|47=>90.0+90.0*u
+        23=>80.0+100.0*u
+        24=>500.0+600.0*u
+        25=>70.0+170.0*u
+        28=>(2550.0+990.0*u)*tint
+        30=>(2082.0+735.0*u)*tint
+        31=>(2948.0+804.0*u)*tint
+        33=>180.0+570.0*u
+        34=>45.0+65.0*u
+        37=>330.0+90.0*u
+        38=>575.0+113.0*u
+        40=>459.0+112.0*u
+        41=>75.0+50.0*u
+        43=>140.0+100.0*u
+        44=>50.0+70.0*u
+        51=>40.0+60.0*u
+        53=>100.0+80.0*u
+        54=>800.0+1200.0*u
+        _=>150.0
+    }
+}
+
+priv fn glorb7_event(mut out:Vec<f32>,k:u64,offset:u64,duration:f64,seed:u64,pitch:f64,tint:f64,fixed:f64,amp:f64) {
+    let n=std.num.min((duration*48000.0).to_u64(),out.len()-offset)
+    if n<2 {return}
+    let rng=std.rand.seeded(seed)
+    let u=rng.range_f64(0.0,1.0)
+    let v=rng.range_f64(0.0,1.0)
+    let w=rng.range_f64(0.0,1.0)
+    let z=rng.range_f64(0.0,1.0)
+    let raw=glorb7_base(k,u,fixed,tint)
+    let hz=raw*pitch
+    let cutoff=1.0-(-TAU*(1200.0+1200.0*w)*tint/48000.0).exp()
+    let lo=glorb7_noise(k,raw,pitch*tint)
+    let mid=if k==45 {glorb7_band(1200.0,4000.0,pitch*tint)}
+        else if k==56 {glorb7_band(1500.0,8000.0,pitch*tint)} else {glorb7_band(120.0,500.0,pitch*tint)}
+    let f1=glorb7_band(520.0,980.0,tint)
+    let f2=glorb7_band(1000.0,1750.0,tint)
+    let f3=glorb7_band(2100.0,3600.0,tint)
+    let phase=0.0f64
+    let low=0.0f64
+    let ratios=if k==14 {[1.0f64,2.32,4.25,6.63]} else if k==22 {[1.0f64,1.7,2.8,0.0]} else {[1.0f64,1.47,2.09,3.23]}
+    for i in 0..4 {ratios[i]*=rng.range_f64(0.996,1.004)}
+    let breath=0.5+0.5*v
+    let weights=[0.0f64;12]
+    for i in 0..12 {weights[i]=1.0/std.f64.pow((i+1).to_f64(),1.18)}
+    let start=0u64
+    let value=0.0f64
+    let stride=if k==56 {n/(8+seed%17)} else {0u64}
+    for i in 0..n {
+        let x=i.to_f64()/(n-1).to_f64()
+        let t=i.to_f64()/48000.0
+        let wave=TAU*t
+        let p=wave*hz
+        let arch=std.num.max(0.0,(TAU*0.5*x).sin())
+        let white=modal7_random(seed,i)
+        let noise=glorb7_pass(mut lo,white)
+        let s=0.0f64
+        match k {
+            0=>{s=p.sin()*(-10.0*x).exp()}
+            1|24=>{
+                let target=if k==24 {180.0+240.0*v} else {std.num.max(220.0,raw+80.0)*(1.0-v)+800.0*v}
+                phase+=TAU*hz*std.f64.pow(target/raw,x)/48000.0
+                if k==24 {s=phase.sin()*(-13.0*x).exp()} else {
+                    low+=cutoff*(phase.sin()*std.f64.pow(arch,1.8)-low)
+                    s=low
+                }
+            }
+            3=>{
+                let carrier=(p+0.7*(wave*(0.15+0.35*v)).sin()).sin()
+                s=2.3*noise*(0.55+0.45*(wave*(0.08+0.17*w)+z*TAU).sin())+0.35*carrier
+            }
+            4=>{
+                let f=hz+((180.0+220.0*v)*pitch-hz)*std.f64.pow(x,1.4)
+                phase+=TAU*f*(1.0+0.45*(wave*(1.2+2.3*w)).sin())/48000.0
+                s=(phase+1.3*(wave*f*0.35).sin()).sin()*(-(4.0+6.0*z)*x).exp()
+            }
+            5=>{s=(p.sin()+0.4*glorb7_tone(p,hz,2.0)+0.15*glorb7_tone(p,hz,3.0))*std.f64.sqrt(arch)}
+            6=>{
+                let wing=0.5+0.5*(wave*(50.0+60.0*v)).sin().abs()
+                s=noise*wing*std.num.min(1.0,x/0.03)*(-(1.5+3.5*w)*x).exp()
+            }
+            7|12|46=>{
+                let rate=if k==7 {15.0+20.0*v} else if k==12 {20.0+25.0*v} else {10.0+15.0*v}
+                s=glorb7_sat(1.6*noise*(-rate*x).exp())
+            }
+            8=>{s=(p.sin()+0.5*(p*1.45).sin())*(-(20.0+30.0*w)*x).exp()}
+            9=>{s=noise*(0.65-0.35*(wave*(0.4+1.1*u)).cos())*std.f64.pow(arch,1.4)}
+            10=>{
+                let rise=(0.05+0.15*u)/duration
+                let env=if x<rise {x/rise} else {(-(2.0+4.0*v)*(x-rise)/(1.0-rise)).exp()}
+                let second=glorb7_pass(mut mid,modal7_random(seed,100000+i))
+                s=glorb7_sat((noise+0.25*second)*env*1.7)
+            }
+            11=>{s=noise*(-30.0*x).exp()+0.6*p.sin()*(-18.0*x).exp()}
+            13=>{s=glorb7_sat(2.4*noise*(-(30.0+40.0*v)*x).exp())}
+            14|22|25=>{
+                let decay=if k==22 {15.0f64} else {7.0}
+                for j in 0..4 {
+                    let a=j.to_f64()
+                    s+=glorb7_tone(p,hz,ratios[j])*(-decay*(1.0+0.32*a)*x).exp()/(1.0+0.55*a)
+                }
+                if i<192 {s+=white*(1.0-i.to_f64()/192.0)*(if k==14 {0.08} else if k==22 {0.2} else {0.32f64})}
+            }
+            15=>{s=p.sin()*(-16.0*x).exp()}
+            16=>{
+                phase+=TAU*hz*(1.0+0.002*(wave*(3.0+4.0*v)).sin())/48000.0
+                s=(phase.sin()+0.35*(phase*2.71).sin())*(-5.0*x).exp()
+            }
+            17=>{s=(0.65*p.sin()+0.55*noise)*(-24.0*x).exp()}
+            19=>{
+                phase+=TAU*(hz+((700.0+1100.0*v)*pitch-hz)*arch*arch)/48000.0
+                s=(phase+1.8*(phase*0.37).sin()).sin()*(-7.0*x).exp()
+            }
+            20=>{if modal7_random(seed,70000+i)>0.44+0.36*u {s=glorb7_sat(2.5*noise*(-7.0*x).exp())}}
+            21=>{
+                for j in 1..7 {s+=(p*j.to_f64()).sin()/j.to_f64()}
+                s=s*(0.65+0.35*(wave*(3.0+6.0*v)).sin())*arch+0.08*noise
+            }
+            23=>{
+                let f=hz*std.f64.pow((1800.0+3200.0*v)/raw,x)
+                phase+=TAU*f/48000.0
+                let a=phase*1.013
+                s=(phase.sin()+0.25*(a.sin()+glorb7_tone(a,f,3.0)/3.0+glorb7_tone(a,f,5.0)/5.0))*x
+            }
+            26=>{s=noise*std.f64.pow(arch,0.7)}
+            27=>{s=noise*(0.3+0.7*arch)*(0.75+0.25*(wave*(0.2+0.5*v)).sin())}
+            28|30|31|32=>{
+                let trill=match k {30=>4.0+4.0*v,31=>22.0+16.0*v,32=>7.0+7.0*v,_=>0.0f64}
+                let bend=match k {
+                    28=>0.90+(0.18+0.37*v)*std.f64.pow(arch,0.8)
+                    30=>1.0+(if z<0.5 {1.0} else {-1.0f64})*(0.22+0.48*w)*world_curve(x)
+                    31=>0.90+0.1*w+(0.10+0.08*z)*x
+                    _=>1.0+0.12*arch
+                }
+                let f=std.num.clamp(hz*bend*(1.0+(0.018+0.037*w)*(trill*wave).sin()),470.0,16400.0)
+                phase+=TAU*f/48000.0
+                s=(phase.sin()+0.22*glorb7_tone(phase+0.2,f,2.0)+0.07*glorb7_tone(phase,f,3.0)+0.008*noise)*std.f64.pow(arch,0.48)
+            }
+            33=>{
+                let f=hz*(1.0+(0.4+1.1*v)*std.f64.pow(arch,0.7+1.1*w))*(1.0+(0.01+0.035*z)*(wave*(12.0+23.0*u)).sin())
+                phase+=TAU*f/48000.0
+                s=(phase.sin()+0.35*(2.0*phase).sin()+0.16*(3.0*phase).sin())*std.f64.pow(arch,0.7)
+            }
+            34=>{
+                phase+=TAU*hz*(1.0+0.08*(wave*(3.0+5.0*v)).sin())/48000.0
+                let voice=phase.sin()+0.6*(phase*2.0).sin()+0.35*(phase*3.0).sin()+0.2*(phase*5.0).sin()
+                s=glorb7_sat((voice+0.28*noise)*arch*1.8)
+            }
+            36=>{s=noise*std.f64.pow(arch,1.5)}
+            37|38|40=>{
+                let bend=match k {
+                    37=>(0.88+(0.65+0.60*v)*std.f64.pow(arch,0.7+0.55*w))*(1.0+(0.012+0.023*u)*(wave*(5.0+4.0*z)).sin())
+                    38=>(0.92+0.48*std.f64.pow(arch,0.8)-0.12*x)*(1.0+0.025*(wave*(8.0+5.0*w)).sin())
+                    _=>(0.92+x*(0.13+0.25*v))*(1.0+0.10*(wave*(18.0+12.0*w)).sin())
+                }
+                let f=hz*bend
+                phase+=TAU*f/48000.0
+                let src=0.0f64
+                for j in 0..12 {src+=weights[j]*glorb7_tone(phase,f,(j+1).to_f64())}
+                let voice=0.22*src+glorb7_pass(mut f1,src)+breath*glorb7_pass(mut f2,src)+0.32*glorb7_pass(mut f3,src)
+                s=(voice+0.025*noise)*std.f64.pow(arch,0.62)
+            }
+            41=>{
+                phase+=TAU*hz*(1.0+0.025*(wave*1.3).sin())/48000.0
+                let pulse=0.28+0.72*std.f64.pow(std.num.max(0.0,(wave*(22.0+7.0*v)).sin()),1.7)
+                s=((phase.sin()+0.45*(phase*2.0).sin()+0.2*(phase*3.0).sin())*pulse+0.3*noise)*std.f64.pow(arch,0.7)
+            }
+            42=>{s=noise*(0.82+0.18*(wave*(7.0+7.0*v)).sin())*std.f64.pow(arch,0.45)}
+            43=>{s=glorb7_sat(1.8*(0.8*noise+0.35*p.sin())*(-(25.0+30.0*v)*x).exp())}
+            44=>{s=glorb7_sat(2.0*(0.95*p.sin()*(-16.0*x).exp()+0.55*noise*(-26.0*x).exp()+0.15*(-80.0*x).exp()))}
+            45=>{s=((1.0-x)*noise+x*glorb7_pass(mut mid,white))*std.f64.pow(arch,1.3)}
+            47=>{s=glorb7_sat(2.2*(white*(-(18.0+18.0*v)*x).exp()+0.45*p.sin()*(-20.0*x).exp()))}
+            48=>{s=noise*(-(30.0+50.0*u)*x).exp()}
+            49=>{s=noise*(-60.0*x).exp()}
+            51=>{s=glorb7_sat(2.0*(p.sin()+0.4*noise)*(-(20.0+30.0*v)*x).exp())}
+            52=>{s=noise*(0.6+0.4*(wave*(20.0+30.0*v)).sin())*std.num.min(1.0,t/0.01)*(-8.0*x).exp()}
+            53=>{s=noise*(-55.0*x).exp()+0.45*p.sin()*(-25.0*x).exp()}
+            54=>{s=(p.sin()+0.45*(p*1.6).sin()+0.25*(p*2.2).sin())*(-(8.0+8.0*v)*x).exp()}
+            55=>{s=noise*(0.5+0.5*(wave*(16.0+24.0*v)).sin())*(-(2.0+3.0*w)*x).exp()}
+            56=>{
+                if i%stride==0 {
+                    start=i+rng.range_f64(0.0,0.93*stride.to_f64()).to_u64()
+                    value=rng.range_f64(-1.0,1.0)
+                }
+                let crack=if i>=start && i<start+1+seed%10 {value} else {0.0f64}
+                s=0.35*noise+glorb7_pass(mut mid,crack)
+            }
+            57=>{s=(p.sin()+0.45*(2.0*p).sin()+0.3*(3.0*p).sin()+0.2*(4.0*p).sin())*(-(0.8+1.2*v)*x).exp()}
+            _=>{}
+        }
+        let edge=world_curve((n-i-1).to_f64()/std.num.min(185.0,n.to_f64()*0.15))
+        out[i+offset]+=(s*edge*amp).to_f32()
+    }
+}

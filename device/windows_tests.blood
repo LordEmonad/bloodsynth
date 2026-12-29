@@ -1,0 +1,93 @@
+namespace device
+
+priv fn test_window_render(c: std.ffi.MutPtr<u8>, list: std.ffi.MutPtr<u8>, out: std.ffi.MutPtr<u8>, n: u32)
+    needs { std.Unsafe, Output }
+{
+    std.ffi.MutPtr.from_raw<u32>(list.raw()).write(1)
+    std.ffi.MutPtr.from_raw<Plane>(list.raw()+8).write(Plane { channels:2,bytes:8*n,data:out.raw()+4 })
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    assert transport_core(c.raw(), .None, 0, n, list.raw())
+    assert take_word(c.raw(),FAULT) == 0
+    assert std.perf.heap_allocs() == allocs && std.perf.buffer_copies() == copies
+}
+
+test "window transport crosses buffer seams, replenishes and wraps without dropped stereo samples" {
+    provide { Output, std.Unsafe } {
+        let signal = [0.02f32,-0.02,0.04,-0.04,0.06,-0.06,0.08,-0.08,0.1,-0.1,0.12,-0.12,0.14,-0.14,0.16,-0.16,0.18,-0.18]
+        let .Some(c) = seed_window(signal[0..10],9,0,2,4,true,false) else { assert false }
+        defer Output.release(c)
+        let .Some(list) = Output.allocate(1,24) else { assert false }
+        defer Output.release(list)
+        let .Some(out) = Output.allocate(10,4) else { assert false }
+        defer Output.release(out)
+        let pcm = std.ffi.MutPtr.from_raw<f32>(out.raw())
+        pcm.write(9.0)
+        pcm.write_at(9,9.0)
+        let t = Transport { context:.Some(c), frames:9 }
+        test_window_render(c,list,out,4)
+        let cursor = 0u64
+        for n in [1u32,4,3,4,2,3,4,1,3,4,4] {
+            if t.window_needed() {
+                let offset = t.window_offset()
+                let end = if offset == 0 { 10u64 } else { 18u64 }
+                assert !t.enqueue_window(signal[2*offset..end],offset+1)
+                assert t.enqueue_window(signal[2*offset..end],offset)
+            }
+            assert !t.window_needed() && !t.pending()
+            test_window_render(c,list,out,n)
+            for i in 0..(2*n.to_u64()) { assert pcm.read_at(1+i) == signal[(2*cursor+i)%18] }
+            cursor += n.to_u64()
+            let p = t.progress()
+            assert p.error == 0 && p.delivered == cursor && p.position == cursor % 9 && p.wraps == cursor / 9
+            assert pcm.read() == 9.0 && pcm.read_at(9) == 9.0
+        }
+        t.repeat(false)
+        if t.window_needed() { assert t.enqueue_window(signal[10..18],5) }
+        test_window_render(c,list,out,4)
+        assert t.progress().position == 9 && !t.window_needed()
+        test_window_render(c,list,out,4)
+        for i in 1..9 { assert pcm.read_at(i) == 0.0 }
+    }
+}
+
+test "window transport holds underflow, rejects stale edits, crossfades at the current frame and cancels prefetch" {
+    provide { Output, std.Unsafe } {
+        let .Some(c) = seed_window([0.125f32; 6],72000000,0,2,4,false,false) else { assert false }
+        defer Output.release(c)
+        let .Some(list) = Output.allocate(1,24) else { assert false }
+        defer Output.release(list)
+        let .Some(out) = Output.allocate(10,4) else { assert false }
+        defer Output.release(out)
+        let pcm = std.ffi.MutPtr.from_raw<f32>(out.raw())
+        let t = Transport { context:.Some(c),frames:72000000 }
+        for _ in 0..2 { test_window_render(c,list,out,4) }
+        assert t.progress().position == 3 && t.progress().delivered == 3 && t.window_offset() == 3
+        for i in 1..7 { assert pcm.read_at(i) == 0.125 }
+        assert pcm.read_at(7) == 0.0 && pcm.read_at(8) == 0.0
+        test_window_render(c,list,out,4)
+        assert t.progress().position == 3 && t.progress().error == 0
+        assert t.enqueue_window([0.125f32; 16],3)
+        test_window_render(c,list,out,4)
+        assert t.progress().position == 7 && t.window_offset() == 11
+        assert t.enqueue_window([0.125f32; 16],11)
+        assert !t.play_window([0.5f32; 16],72000000,7,WindowMode {})
+        assert t.play_window([-0.125f32; 16],72000000,6,WindowMode {})
+        assert t.pending() && !t.window_needed() && !t.enqueue_window([0.125f32; 8],11)
+        assert !t.play_window([-0.125f32; 16],72000000,7,WindowMode {})
+        test_window_render(c,list,out,4)
+        assert !t.pending() && t.window_needed() && t.window_offset() == 14 && t.progress().position == 11
+        assert pcm.read_at(1) == 0.0625 && pcm.read_at(3) == 0.0
+        assert pcm.read_at(5) == -0.0625 && pcm.read_at(7) == -0.125
+        assert t.play_window([0.125f32; 8],72000000,71000000,WindowMode { restart:true })
+        test_window_render(c,list,out,4)
+        assert t.progress().position == 71000004 && t.progress().wraps == 0 && t.window_offset() == 71000004
+        assert t.play_window([0.125f32; 2],1,0,WindowMode { restart:true, cycle:true })
+        test_window_render(c,list,out,4)
+        assert !t.window_needed() && t.progress().wraps == 4 && t.progress().position == 0
+        for i in 1..9 { assert pcm.read_at(i) == 0.125 }
+        put_word(c.raw(),STOP,1)
+        test_window_render(c,list,out,4)
+        for i in 1..9 { assert pcm.read_at(i) == 0.0 }
+    }
+}

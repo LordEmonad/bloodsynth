@@ -1,0 +1,66 @@
+namespace studio
+
+priv fn taste_axis(i: u64) -> str {
+    match i { 0 => "weight", 1 => "brightness", 2 => "width", 3 => "punch", _ => "tail" }
+}
+
+priv fn taste_value(p: TasteProfile,i: u64) -> f64 {
+    match i { 0 => p.weight, 1 => p.brightness, 2 => p.width, 3 => p.punch, _ => p.tail }
+}
+
+priv fn taste_set(mut p: TasteProfile,i: u64,x: f64) {
+    match i {
+        0 => { p.weight = x }
+        1 => { p.brightness = x }
+        2 => { p.width = x }
+        3 => { p.punch = x }
+        _ => { p.tail = x }
+    }
+}
+
+/// Explicit targets survive later votes. Clearing one also removes its pin.
+pub fn taste_adjust(profile: TasteProfile,axis: str,value: f64) -> Option<TasteProfile> {
+    if !taste_valid(profile) || !value.is_finite() || (value != -1.0 && (value < 0.0 || value > 1.0)) { return .None }
+    let next = profile
+    for i in 0..5 {
+        if axis != taste_axis(i) { continue }
+        let bit = 1u32 << i.to_u32()
+        next.manual = if value == -1.0 { next.manual & (31u32-bit) } else { next.manual | bit }
+        taste_set(mut next,i,value)
+        return .Some(next)
+    }
+    .None
+}
+
+priv fn taste_measured(r: EarReport) -> bool {
+    if r.frames == 0 || r.frames > 6000000 || !r.lufs.is_finite() || r.lufs <= -70.0 { return false }
+    for x in [r.weight,r.brightness,r.width,r.punch,r.tail] {
+        if !x.is_finite() || x < 0.0 || x > 1.0 { return false }
+    }
+    true
+}
+
+/// Learn only from audible A/B pairs, and only on controls which differ.
+/// A two-point dead band prevents numerical noise from becoming a target.
+/// Subsequent comparisons move an existing target up to one quarter
+/// toward the winner. No level, peak, text or audio goes into the profile.
+pub fn taste_learn(profile: TasteProfile,a: EarReport,b: EarReport,prefer_b: bool) -> Option<TasteProfile> {
+    if !taste_valid(profile) || !taste_measured(a) || !taste_measured(b) || profile.votes >= 1000000 { return .None }
+    let before = [a.weight,a.brightness,a.width,a.punch,a.tail]
+    let after = [b.weight,b.brightness,b.width,b.punch,b.tail]
+    let next = profile
+    let used = false
+    for i in 0..5 {
+        if profile.manual & (1u32 << i.to_u32()) != 0 { continue }
+        let gap = (before[i]-after[i]).abs()
+        if gap < 0.02 { continue }
+        let winner = if prefer_b { after[i] } else { before[i] }
+        let old = taste_value(profile,i)
+        let value = if old < 0.0 { winner } else { old+(winner-old)*std.num.clamp(gap,0.08,0.25) }
+        taste_set(mut next,i,value)
+        used = true
+    }
+    if !used { return .None }
+    next.votes += 1
+    .Some(next)
+}

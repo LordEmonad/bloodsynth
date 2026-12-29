@@ -1,0 +1,251 @@
+/// A small offline index. Definition data stays in the shared sound package.
+/// These records are shared by CLI, AppKit, local briefs and model tools.
+namespace studio
+
+@derive(std.Json)
+priv struct LibraryModel {
+    key: str
+    section: str
+    label: str
+    family: str
+    takes: u64
+    terms: str
+    source: str = ""
+    frames: u64 = 0
+}
+
+priv fn cut9_label(key:str,cut:sound.Cut9)->str {
+    if cut.frames==0 {return "Unknown cut"}
+    let ordinal=key.split(".")[2]
+    "Cut $ordinal · ${model7_plain(cut.parent)} · ${cut.kind}"
+}
+
+priv fn model7_label(key:str) -> str {
+    if key.starts_with("cut.") {return cut9_label(key,sound.cut9_info(key))}
+    model7_plain(key)
+}
+
+priv fn model7_plain(key:str) -> str {
+    if key.starts_with("object.impact-") {return sound.modal7_caption(key)}
+    if key.starts_with("fit.2.") {return "Captured texture"}
+    if key.starts_with("fit.") {return "Captured resonance"}
+    let start = (key.find(".") ?? return key.clone())+1
+    if key.starts_with("field.") {start=8}
+    let b = std.bytes.Bytes.new()
+    let upper = true
+    for i in start..key.len() {
+        let ch = key.byte(i)
+        if ch==95 || ch==45 || ch==46 { b.push_byte(32); continue }
+        if !upper && ch>=65 && ch<=90 { b.push_byte(32) }
+        b.push_byte(if upper && ch>=97 && ch<=122 { ch-32 } else { ch })
+        upper=false
+    }
+    b.to_str() ?? "Sound"
+}
+
+priv fn model7_display(key:str,n:u64=22)->str {
+    if !key.contains(".") {return key.clone()}
+    sounds_short(model7_label(key),n)
+}
+
+priv fn model10_family(key:str,tags:str)->str {
+    let source=if key.starts_with("field.r.") || tags.contains("foleyset") {"FoleySet"} else {"FSD50K"}
+    if tags.contains(" by3") {"$source · CC BY 3.0"} else {source}
+}
+
+priv fn model7_entry(key:str)->LibraryModel {
+    if key.starts_with("cut.") {
+        let cut=sound.cut9_info(key)
+        let label=cut9_label(key,cut)
+        let family="${model10_family(cut.parent,cut.tags)} cut"
+        let terms="$key $family $label references recorded real slice ${cut.parent} ${cut.tags}".ascii_lower_str()
+        if terms.contains("step") {terms.push(" walk steps footsteps footfall")}
+        if terms.contains("bark") {terms.push(" dog canine")}
+        return LibraryModel {key:key.clone(),section:"references",label,family,takes:1,terms,frames:cut.frames,source:cut.source.clone()}
+    }
+    let group = key.split(".")[0]
+    let section=match group {
+        "material"=>"materials"
+        "object"=>"objects"
+        "action"=>"interactions"
+        "ref"|"fit"|"field"=>"references"
+        _=>"generators"
+    }
+    let field_tags=if group=="field" {sound.field8_meta(key).tags.clone()} else {""}
+    let family=match group {
+        "ref"=>"Earshot"
+        "field"=>model10_family(key,field_tags)
+        "fit"=>"Local analysis"
+        "plink"=>"plinkfx · ${sound.plink7_category(key)}"
+        "shakers"=>"Shakers"
+        "engine"=>"Engine"
+        "chip"=>"8-bit SFX"
+        "glorb"=>"Glorb"
+        "gesture"=>"Bloodsynth"
+        "object"=>if key.starts_with("object.impact-") { "ImpactMat" } else { "Physical" }
+        "foley"=>sound.foley7_source(key)
+        _=>"Physical"
+    }
+    let label=model7_label(key)
+    let meta=sound.field8_meta(key)
+    let takes=if meta.id!=0 {1u64} else {sound.reference_takes(key)}
+    let words="$group $section $family $label $key".ascii_lower_str()
+    let terms = words.clone()
+    if meta.id!=0 {terms.push(" recorded real field recording ${meta.tags}")}
+    if words.contains("step") {terms.push(" walk steps footsteps footfall")}
+    if words.contains("glass") {terms.push(" crystal clink")}
+    if words.contains("cloth") {terms.push(" fabric textiles")}
+    if words.contains("door") {terms.push(" panel")}
+    if words.contains("shut") || words.contains("close") {terms.push(" closing close shut")}
+    if words.contains("bark") {terms.push(" dog canine")}
+    if words.contains("pebbles") {terms.push(" gravel")}
+    if words.contains("squeal") {terms.push(" hinge brake chalk")}
+    if group=="gesture" {
+        terms.push(" procedural synthetic modeled synthesised synthesized")
+        let aliases=match key {
+            "gesture.rain-shower"=>" rain wet shower weather rainfall diffuse"
+            "gesture.gravel-crunch"=>" walk step footsteps path pebbles gravel"
+            "gesture.canine-bark"=>" dog canine bark creature single"
+            "gesture.heel-click"=>" high heels stilettos footsteps walk shoe marble"
+            "gesture.work-boot"=>" boots heavy steps stomp footsteps footfalls"
+            "gesture.bare-foot"=>" barefoot footsteps feet walk gentle"
+            "gesture.paw-pad"=>" paws pads animal cat dog feet footsteps"
+            "gesture.hoof-clop"=>" hooves horse pony trot gallop footsteps"
+            "gesture.diesel-idle"=>" diesel engine truck lorry van idling stationary"
+            "gesture.motor-run"=>" engine fan pump compressor machine running electric"
+            "gesture.rotor-wash"=>" helicopter aircraft blades rotors flight"
+            "gesture.winch-load"=>" gearing gears gearbox hoist pulleys machine"
+            "gesture.engine-rundown"=>" motor stops stopping shutoff shutdown power down"
+            "gesture.rain-on-tin"=>" rain weather roof metal steel patter"
+            "gesture.rain-on-canvas"=>" rain weather umbrella tent awning tarp"
+            "gesture.window-rain"=>" rain weather glass windowpane droplets"
+            "gesture.leaf-drizzle"=>" rain weather leaves trees forest soft"
+            "gesture.hailstones"=>" rain weather hail sleet storm ice"
+            "gesture.owl-hoot"=>" bird birds night call hooting"
+            "gesture.bullfrog"=>" frog croak croaking call pond amphibian"
+            "gesture.canine-chuff"=>" dog bark barking chest puppy breath"
+            "gesture.lamb-bleat"=>" sheep bleating animal call"
+            "gesture.insect-trill"=>" crickets cricket cicada chirps chirping night"
+            "gesture.bronze-bell"=>" metal chime church tower ring bell toll"
+            "gesture.steel-shell"=>" metal impact strike ring can clang"
+            "gesture.oak-block"=>" wood impact wooden knock tap strike"
+            "gesture.glass-rim"=>" impact bottle pane ring crystal"
+            _=>" soft impact muffled carpet cushion blanket"
+        }
+        terms.push(aliases)
+    }
+    let frames=if group=="gesture" {sound.model_frames(key,41)} else {meta.frames}
+    LibraryModel {key:key.clone(),section,label,family,takes,terms,frames,source:meta.source.clone()}
+}
+
+priv fn model7_list()->Vec<LibraryModel> {
+    let index=Vec.new<LibraryModel>()
+    let shapes=Vec.new<LibraryModel>()
+    for k in sound.model_keys() {
+        if k.starts_with("object.impact-") {shapes.push(model7_entry(k))}
+        else {index.push(model7_entry(k))}
+    }
+    for v in shapes {index.push(v.clone())}
+    index
+}
+
+priv fn model7_find(index:Vec<LibraryModel>,query:str,section:str="")->Vec<u64> {
+    let q=query.ascii_lower_str().trim()
+    let parts=q.replace("."," ").replace("_"," ").replace("-"," ").split(" ")
+    let out=Vec.new<u64>()
+    let rest=Vec.new<u64>()
+    for i in 0..index.len() {
+        let v=index[i]
+        if !section.is_empty() && section!=v.section { continue }
+        if q.is_empty() { out.push(i);continue }
+        if v.key.ascii_lower_str()==q {return [i]}
+        let match_all = for part in parts {
+            if !part.is_empty() && !v.terms.contains(part) {break false}
+        } else {true}
+        if !match_all {continue}
+        if v.label.ascii_lower_str().contains(q) {out.push(i)} else {rest.push(i)}
+    }
+    for i in rest {out.push(i)}
+    out
+}
+
+priv fn model7_sheet(key:str,seed:u64)->Option<FoleySheet> {
+    let n=sound.model_frames(key,seed)
+    if n<128 || n>sound.MAX_LENGTH {return .None}
+    let cue=SpotSound {id:"model",sound:key.clone(),seed,length:n,gain_db:-3.0,
+        at:session.Time {ticks:0,scale:48000}}
+    if key.starts_with("field.") || key.starts_with("cut.") {cue.gain_db=0.0}
+    .Some(FoleySheet {frames:n,cues:[move cue]})
+}
+
+priv fn model7_read(path:str)->Option<str> needs {std.sys.Fs} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,session.PCM_MAX_BYTES) ?? return .None
+    let source=session.Source.for_analysis(std.bytes.Bytes.into_vec(move bytes)) ?? return .None
+    let pcm=lab_input(source) ?? return .None
+    sound.modal7_fit(pcm.view_of())
+}
+
+// Only compiler-generated canonical keys or validated numeric modal fingerprints
+// may enter the source export. No filenames, labels or user code are emitted.
+priv fn model7_export(c:SpotSound)->Option<str> {
+    if !sound.model_valid(c.sound) {return .None}
+    if c.sound.starts_with("field.") || c.sound.starts_with("cut.") {return field_export(c)}
+    for i in 0..c.sound.len() {
+        let x=c.sound.byte(i)
+        if !(x>=48 && x<=57 || x>=97 && x<=122 || x>=65 && x<=90 || x==45 || x==95 || x==46) {return .None}
+    }
+    if !sound.valid(spot_cue(c)) {return .None}
+    let src="namespace instrument\n\n/// Requires Bloodsynth 0.11 sound and audio. Stereo, 48 kHz.\n"
+    src.push(model11_instrument(c))
+    src.push("    sound.render(cue)\n}\n")
+    .Some(move src)
+}
+
+priv fn model11_instrument(c:SpotSound)->str {
+    let src="pub fn strike(seed:u64=${c.seed},force:f64=${c.force},pitch:f64=${c.pitch})->Option<audio.Buffer> {\n"
+    src.push("    let cue=sound.Cue {sound:\"${c.sound}\",length:${c.length},gain_db:${c.gain_db},color:${c.color},room:${c.room},seed,force,pitch,\n")
+    src.push("        wetness:${c.wetness},roughness:${c.roughness},scale:${c.scale},obstruction:${c.obstruction},pan:${c.pan},distance_m:${c.distance_m},\n")
+    if c.motion is .Some(m) {
+        let ending=if m.obstruction_end is .Some(v) {".Some($v)"} else {".None"}
+        src.push("        motion:.Some(sound.Motion {speed_mps:${m.speed_mps},offset_m:${m.offset_m},doppler:${m.doppler},obstruction_end:$ending}),\n")
+    }
+    if c.field_pan is .Some(panned) {src.push("        field_pan:.Some($panned),\n")}
+    if c.dc_filter is .Some(active) {src.push("        dc_filter:.Some($active),\n")}
+    src.push("        blend:${c.blend},surface:${c.surface},interaction:${c.interaction},environment:${c.environment},travel:${c.travel},evolution:${c.evolution},fade_in:${c.fade_in},fade_out:${c.fade_out}}\n")
+    src
+}
+
+priv fn model7_command(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    if args[0]=="models" {
+        if args.len>3 {return 2}
+        let index=model7_list()
+        let query=if args.len>=2 {args[1].clone()} else {""}
+        let section=if args.len>=3 {args[2].clone()} else {""}
+        let found=model7_find(index,query,section)
+        let result=Vec.new<LibraryModel>()
+        for i in found {result.push(index[i].clone())}
+        std.sys.Stdio.write_out(std.json.encode(result))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    if args.len<3 || args.len>4 {return 2}
+    let key=args[1].clone()
+    if args[0]=="fit" {
+        let .Some(fitted)=model7_read(args[1]) else {std.sys.Stdio.eprintln("No usable signal. Try a short mono or stereo WAV with a clear sound.");return 1}
+        key=fitted
+    }
+    let seed=if args.len==4 {std.num.parse_u64(args[3]) ?? return 2} else {41u64}
+    let .Some(sheet)=model7_sheet(key,seed) else {std.sys.Stdio.eprintln("Unknown model. Try sound models.");return 1}
+    if args[2].ends_with(".wav") {
+        let .Some(pcm)=sound.render(spot_cue(sheet.cues[0])) else {return 1}
+        let wave=audio.encode_wav_f32(pcm) ?? return 1
+        if !shot_save_file(args[2],wave.view_of()) {return 1}
+    } else {
+        let text=if args[2].ends_with(".blood") {model7_export(sheet.cues[0]) ?? return 1}
+            else if args[2].ends_with(".json") {std.json.encode_pretty(sheet)} else {return 2}
+        if !shot_save_file(args[2],std.bytes.of_str(text)) {return 1}
+    }
+    let label=if key.starts_with("fit.") {sound.modal7_report(key)} else {model7_label(key)}
+    std.sys.Stdio.write_out("$label · ${sheet.frames} frames · seed $seed\n")?
+    0
+}

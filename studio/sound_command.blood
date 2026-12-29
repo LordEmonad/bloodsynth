@@ -1,0 +1,135 @@
+/// Both hosts dispatch the same audio commands. No player, model or UI is
+/// started by this entry point. Paths refer to the caller's working directory.
+namespace studio
+
+@derive(std.Json)
+priv struct SoundCatalog {
+    schema: u64 = 1
+    sample_rate: u64 = 48000
+    signals: Vec<str>
+    generated: Vec<str>
+    recorded: Vec<str>
+    max_buffer_frames: u64 = RENDER_MAX_FRAMES
+    max_scene_frames: u64 = SPOT_CLIP
+}
+
+priv fn sound_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  sound edition [FILE]                            Recording counts and missing field or cut keys in Cues or Studio\n")?
+    std.sys.Stdio.write_out("  sound credits FILE                              Field recording credits from cue JSON or current .bloodstudio cues\n")?
+    std.sys.Stdio.write_out("  sound calibration FIELD_KEY [NEW.wav|NEW.json|NEW.blood]   Recall Director's tested match\n")?
+    std.sys.Stdio.write_out("  sound compare TARGET.wav CANDIDATE.wav           Compare two local WAVs up to 30 seconds\n  sound refine TARGET.wav KEY|fit|auto NEW.wav|NEW.json|NEW.blood [BUDGET [SEED]]\n  Use auto to find a close field recording by sound.\n")?
+    std.sys.Stdio.write_out("  sound models [WORDS [SECTION]]                  Search built-in sound models\n  sound model KEY NEW.wav|NEW.json|NEW.blood [SEED]\n  sound fit INPUT.wav NEW.wav|NEW.json|NEW.blood [SEED]    Analyze a local sound\n  sound verify-models                             Render the bank and report levels\n")?
+    std.sys.Stdio.write_out("  sound relink JOURNAL.json ORIGINAL.wav          Restore one missing recovery file by digest\n")?
+    std.sys.Stdio.write_out("  sound events CUES.json                           Share signed-frame events as JSON\n  sound cues EVENTS.json                          Convert shared events to editable cue JSON\n  sound measure CUES.json [--master]               Inspect a short render without a file\n  sound measure PROJECT SIGNAL [INDEX]             Inspect a saved project signal\n")?
+    std.sys.Stdio.write_out("  sound list                                      Voices and project signals as JSON\n  sound sheet CUES.json NEW.wav [--master]        Full Timeline or raw Foley sheet\n  sound print PROJECT.bloodstudio SIGNAL NEW.wav [INDEX]\n  Use a zero-based index for layer, rack-track, mix-lane or director.\n  New files only. Output is 48 kHz stereo float. Finish uses the saved effects.\n")?
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SoundEvents {
+    schema: u64
+    sample_rate: u64
+    start: i64
+    frames: u64
+    events: Vec<sound.Cue>
+}
+
+// The in-memory event form normalizes time to signed 48 kHz frames. It has
+// no UI or timeline state. Refuse richer documents instead of losing edits.
+priv fn sound_exchange(path: str,events: bool) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,1048576) ?? return .None
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    if events {
+        let sheet = std.json.decode<FoleySheet>(text) ?? return .None
+        let items = sound_events(sheet) ?? return .None
+        return .Some(std.json.encode(SoundEvents { schema:1,sample_rate:48000,start:sheet.start,
+            frames:sheet.frames,events:move items }))
+    }
+    let row = std.json.decode<SoundEvents>(text) ?? return .None
+    if row.schema != 1 || row.sample_rate != 48000 { return .None }
+    let sheet = sound_sheet(row.events.view_of(),row.frames,row.start) ?? return .None
+    .Some(std.json.encode(sheet))
+}
+
+priv fn sound_measure(args: [str]) -> Option<str> needs { std.sys.Fs } {
+    let wave = if args.len == 2 || (args.len == 3 && args[2] == "--master") {
+        render_foley(args[1],args.len == 3) ?? return .None
+    } else if args.len == 3 || args.len == 4 {
+        let signal = render_signal(args[2]) ?? return .None
+        let index = if args.len == 4 { std.num.parse_u64(args[3]) ?? return .None } else { 0u64 }
+        render_project(args[1],signal,index) ?? return .None
+    } else { return .None }
+    let report = ear_measure(wave.samples.view_of()) ?? return .None
+    .Some(std.json.encode(report))
+}
+
+pub fn render_command(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 0 || args[0] == "--help" || args[0] == "help" {
+        sound_usage()?
+        return 0
+    }
+    if args[0]=="compare" || args[0]=="refine" {return match8_command(args)?}
+    if args[0]=="edition" {return edition12_check(args)?}
+    if args[0]=="credits" {
+        if args.len()!=2 {sound_usage()?;return 2}
+        let .Some(text)=credits10_read(args[1]) else {
+            std.sys.Stdio.eprintln("Expected valid cue JSON or a .bloodstudio project with saved Cues.")
+            return 1
+        }
+        std.sys.Stdio.write_out(text)?
+        return 0
+    }
+    if args[0]=="calibration" {return field_calibration(args)?}
+    if args[0]=="verify-models" && args.len()==1 {return model7_verify()?}
+    if args[0]=="models" || args[0]=="model" || args[0]=="fit" {return model7_command(args)?}
+    if args.len() == 1 && args[0] == "list" {
+        let catalog = SoundCatalog { signals:render_signals(),generated:[],recorded:[] }
+        for i in 0..sound.COUNT {
+            if sound.generated(i) { catalog.generated.push(sound.name(i)) }
+            else { catalog.recorded.push(sound.name(i)) }
+        }
+        std.sys.Stdio.write_out(std.json.encode_pretty(catalog))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    if (args.len == 2 && (args[0] == "cues" || args[0] == "events")) || args[0] == "measure" {
+        let result = if args[0] == "measure" { sound_measure(args) } else { sound_exchange(args[1],args[0] == "events") }
+        let .Some(text) = result else {
+            std.sys.Stdio.eprintln("Expected a valid sheet, signed 48 kHz events or a project signal. Measurements are limited to 125 seconds.")
+            return 1
+        }
+        std.sys.Stdio.write_out("$text\n")?
+        return 0
+    }
+    if args.len == 3 && args[0] == "relink" {
+        if timeline_relink(args[1],args[2]) { return 0 }
+        std.sys.Stdio.eprintln("The WAV must match a missing recording in this Timeline recovery file. Existing files are preserved.")
+        return 1
+    }
+    let ok = if args[0] == "sheet" && (args.len() == 3 || (args.len() == 4 && args[3] == "--master")) {
+        render_foley_wav(args[1],args[2],args.len() == 4)
+    } else if args[0] == "print" && (args.len() == 4 || args.len() == 5) {
+        let .Some(signal) = render_signal(args[2]) else {
+            std.sys.Stdio.eprintln("Unknown signal. Use sound list to see the project signals.")
+            return 2
+        }
+        let index = if args.len() == 4 { 0u64 } else {
+            let parsed: Option<u64> = try std.num.parse_u64(args[4])
+            let .Some(n) = parsed else {
+                std.sys.Stdio.eprintln("Expected a zero-based signal index.")
+                return 2
+            }
+            n
+        }
+        render_project_wav(args[1],args[3],signal,index)
+    } else {
+        sound_usage()?
+        return 2
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("Audio render failed. Check the source, signal, index and linked media. Choose a new output path.")
+        return 1
+    }
+    0
+}

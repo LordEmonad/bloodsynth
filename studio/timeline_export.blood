@@ -1,0 +1,217 @@
+/// Offline stereo delivery. Never stage a whole session in memory. The
+/// destination is published only after the complete file has been synced.
+namespace studio
+
+@derive(std.Json)
+priv struct TimelineProof {
+    frames: u64
+    target: f64
+    ceiling: f64
+    before_lufs: f64
+    before_dbtp: f64
+    gain_db: f64
+    lufs: f64
+    dbtp: f64
+    clipped: u64
+    peak_limited: bool
+}
+
+priv struct TimelinePrint {
+    finish: Option<Finish> = .None
+    only: Option<u64> = .None
+    start: u64 = 0
+    frames: u64
+    pad: u64 = 0
+    gain: f64 = 1.0
+    meter: bool = false
+    ceiling: f64 = 0.0
+    replace: bool = false
+}
+
+priv struct TimelineScan {
+    meter: TimelineMeter = TimelineMeter {}
+    peak: f32 = 0.0
+}
+
+priv fn timeline_header(n: u64) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(58)
+    b.push_str("RIFF")
+    b.push_u32_le((50 + 8*n).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(18)
+    b.push_u16_le(3)
+    b.push_u16_le(2)
+    b.push_u32_le(48000)
+    b.push_u32_le(384000)
+    b.push_u16_le(8)
+    b.push_u16_le(32)
+    b.push_u16_le(0)
+    b.push_str("fact")
+    b.push_u32_le(4)
+    b.push_u32_le(n.to_u32())
+    b.push_str("data")
+    b.push_u32_le((n*8).to_u32())
+    b
+}
+
+priv fn timeline_analyze(d: CueDesk, route: TimelinePrint) -> Option<TimelineScan> needs { std.sys.Fs } {
+    if !spot_valid(d.sheet) || !timeline_valid(d.sheet,d.timeline) { return .None }
+    let pages = TimelinePages {}
+    let memory = FinishMemory {}
+    let result = TimelineScan {}
+    let at = 0u64
+    while at < route.frames {
+        let count = std.num.min(route.frames-at,TIMELINE_PAGE)
+        let chunk = timeline_take(d,route,at,count,mut pages,mut memory) ?? return .None
+        if route.meter { timeline_meter(mut result.meter,chunk.view_of()) }
+        for x in chunk.view_of() { result.peak = std.num.max(result.peak,x.abs()) }
+        at += count
+    }
+    .Some(move result)
+}
+
+priv fn timeline_write_body(d: CueDesk, route: TimelinePrint, file: std.sys.AtomicFile)
+    -> Option<TimelineScan> needs { std.sys.Fs }
+{
+    let header = timeline_header(route.frames+route.pad)
+    file.write_all(header.view_of()) ?? return .None
+    let pages = TimelinePages {}
+    let memory = FinishMemory {}
+    let result = TimelineScan {}
+    let at = 0u64
+    while at < route.frames {
+        let count = std.num.min(route.frames-at,TIMELINE_PAGE)
+        let chunk = timeline_take(d,route,at,count,mut pages,mut memory) ?? return .None
+        let body = Vec.with_capacity<u8>(count*8)
+        for x in mut chunk {
+            if route.gain != 1.0 { x = (x.to_f64()*route.gain).to_f32() }
+            if !x.is_finite() { return .None }
+            result.peak = std.num.max(result.peak,x.abs())
+            body.push_u32_le(x.to_bits())
+        }
+        if route.meter { timeline_meter(mut result.meter,chunk.view_of()) }
+        file.write_all(body.view_of()) ?? return .None
+        at += count
+    }
+    if route.pad != 0 {
+        let pad = Vec.filled<u8>(route.pad*8,0)
+        file.write_all(pad.view_of()) ?? return .None
+    }
+    if route.meter && route.ceiling < 1.0 {
+        let (lufs,peak) = timeline_levels(result.meter)
+        if lufs <= -120.0 || peak > route.ceiling || result.meter.clipped > 0 { return .None }
+    }
+    .Some(move result)
+}
+
+priv fn timeline_write(d: CueDesk, route: TimelinePrint, path: str) -> Option<TimelineScan> needs { std.sys.Fs } {
+    let available = if route.finish is .Some(fx) { finish_total(d.sheet.frames,fx) } else { d.sheet.frames }
+    if path.is_empty() || path.contains("\u{0}") || !spot_valid(d.sheet) || !timeline_valid(d.sheet,d.timeline) ||
+        route.start >= available || route.frames == 0 || route.frames > available-route.start ||
+        route.pad >= 800 || !route.gain.is_finite() || route.gain <= 0.0 { return .None }
+    if route.replace && timeline_linked(d.sheet,d.root,path) { return .None }
+    if !route.replace && (std.sys.Fs.exists(path) ?? return .None) { return .None }
+    let staged = std.sys.AtomicFile.create(path,384u32) ?? return .None
+    let .Some(result) = timeline_write_body(d,route,staged) else {
+        std.sys.AtomicFile.abort(move staged)
+        return .None
+    }
+    if route.replace {
+        std.sys.AtomicFile.commit_durable(move staged,.Stable) ?? return .None
+    } else {
+        let (temp,fd) = std.sys.AtomicFile.into_parts(move staged)
+        defer { let _ = try std.sys.Fs.remove_os(temp) }
+        let synced = try std.sys.Fs.sync(fd,.Stable)
+        if (try std.sys.Fs.close(move fd)).is_err() || synced.is_err() { return .None }
+        std.sys.Fs.link_os(temp,std.path.OsPath.from_str(path)) ?? return .None
+    }
+    .Some(move result)
+}
+
+// A constant trim keeps the original dynamics intact. Compute it from
+// the whole programme. Measure the actual rounded output independently.
+priv fn timeline_master(d: CueDesk, path: str, target: f64, ceiling: f64, replace: bool = false)
+    -> Option<TimelineProof> needs { std.sys.Fs }
+{
+    let route = TimelinePrint { frames:d.sheet.frames,meter:true,ceiling,replace }
+    timeline_delivery(d,path,target,route)
+}
+
+priv fn timeline_delivery(d: CueDesk,path: str,target: f64,route: TimelinePrint)
+    -> Option<TimelineProof> needs { std.sys.Fs }
+{
+    let ceiling = route.ceiling
+    if !target.is_finite() || target < -30.0 || target > -10.0 || !ceiling.is_finite() ||
+        ceiling < -6.0 || ceiling > 0.0 || (!route.replace && (std.sys.Fs.exists(path) ?? return .None)) { return .None }
+    let before = timeline_analyze(d,route) ?? return .None
+    let (loud,peak) = timeline_levels(before.meter)
+    if loud <= -120.0 || peak <= -120.0 { return .None }
+    let gain_db = std.num.min(target-loud,ceiling-peak-0.01)
+    let delivery = route.clone()
+    delivery.gain = std.f64.pow(10.0,gain_db/20.0)
+    let after = timeline_write(d,delivery,path) ?? return .None
+    let (lufs,dbtp) = timeline_levels(after.meter)
+    .Some(TimelineProof { frames:route.frames, target, ceiling, before_lufs:loud, before_dbtp:peak,
+        gain_db, lufs, dbtp, clipped:after.meter.clipped, peak_limited:gain_db < target-loud })
+}
+
+pub fn spot_print(sheet: FoleySheet, root: str, path: Option<str>) -> Option<f32> needs { std.sys.Fs } {
+    if !spot_valid(sheet) { return .None }
+    let d = CueDesk { sheet:sheet.clone(),root:root.clone() }
+    let result = if path is .Some(file) {
+        timeline_write(d,TimelinePrint { frames:sheet.frames },file) ?? return .None
+    } else { timeline_analyze(d,TimelinePrint { frames:sheet.frames }) ?? return .None }
+    .Some(result.peak)
+}
+
+pub fn spot_master(sheet: FoleySheet, root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !spot_valid(sheet) { return .None }
+    let d = CueDesk { sheet:sheet.clone(), root:root.clone() }
+    let proof = timeline_master(d,path,-18.0,-1.5) ?? return .None
+    .Some(std.json.encode_pretty(proof))
+}
+
+priv fn timeline_export(d: CueDesk, layer: bool, master: bool = false, finish: Option<Finish> = .None) -> str needs { Kit, std.sys.Fs } {
+    let .Some(panel) = Kit.save_panel(Kit.save_panel_class()) else { return "Cannot open save panel" }
+    let name = if finish.is_some() { "Finish.wav" } else if layer { "Timeline Layer ${d.selected+1}.wav" } else if master { "Master.wav" } else { "Timeline.wav" }
+    Kit.save_name(panel,text_id(name))
+    if Kit.save_modal(panel) != 1 { return "Save cancelled" }
+    let .Some(url) = Kit.save_url(panel) else { return "Missing output URL" }
+    let .Some(file) = Kit.path_of(url) else { return "Invalid output path" }
+    let path = native_text(file)
+    if timeline_linked(d.sheet,d.root,path) { return "Choose a destination other than a linked recording." }
+    if finish is .Some(f) {
+        let .Some(r) = finish_timeline(d,f,path,true) else { return "Cannot finish. Check linked WAVs and disk space." }
+        return "Finish saved   ·   ${short_number(r.lufs)} LUFS   ·   ${short_number(r.dbtp)} dBTP   ·   ${r.clipped} clips"
+    }
+    if master {
+        let .Some(r) = timeline_master(d,path,-18.0,-1.5,true) else { return "Master unavailable. Check audible tracks, disk space and WAV links." }
+        return "Master saved   ·   ${short_number(r.lufs)} LUFS   ·   ${short_number(r.dbtp)} dBTP   ·   ${r.clipped} clips"
+    }
+    let route = TimelinePrint { frames:d.sheet.frames, only:if layer { .Some(d.selected) } else { .None }, replace:true }
+    if timeline_write(d,route,path).is_none() { return "Cannot print. Check linked WAVs and free disk space." }
+    "Saved a full-length stereo WAV at 48 kHz"
+}
+
+priv fn timeline_drag(panel: Id, first: Id, d: CueDesk, layer: bool, finish: Option<Finish> = .None) -> str needs { Kit, std.sys.Fs } {
+    let label = if finish.is_some() { "Finish" } else if layer { "Layer ${d.selected+1}" } else { "Timeline" }
+    if finish.is_none() && d.sheet.frames <= SPOT_BUFFER { return drag_print(panel,first,label,timeline_wave(d,layer)) }
+    defer Kit.attach(panel, Kit.selector(c"bloodsynthExportDown"), .None, 1)
+    defer clear_preparing(panel)
+    let .Some(home) = Kit.path_of(Kit.home_dir(Kit.files(Kit.files_class()))) else { return "Home folder unavailable" }
+    let root = std.path.join(native_text(home),"Music/Bloodsynth/Exports")
+    std.sys.Fs.make_dir_all(root) ?? return "Cannot create the exports folder"
+    let (_,token) = std.sys.Fs.temp_seed("timeline")
+    let path = std.path.join(root,"Bloodsynth $label $token.wav")
+    let route = TimelinePrint { frames:d.sheet.frames, only:if layer { .Some(d.selected) } else { .None } }
+    if finish is .Some(f) {
+        if finish_timeline(d,f,path).is_none() { return "Cannot finish. Check linked WAVs and disk space." }
+    } else if timeline_write(d,route,path).is_none() { return "Cannot print. Check linked WAVs and free disk space." }
+    clear_preparing(panel)
+    if released_during_print(first) { return print_receipt(path,true) }
+    let url = Kit.location_url(Kit.url_class(),text_id(path))
+    let .Some(item) = make_drag_item(url,Kit.location(first),label,"wav") else { return print_receipt(path,true) }
+    defer Kit.release(item)
+    let session = Kit.begin_drag(panel,Kit.array_one(Kit.array_class(),item),first,panel)
+    print_receipt(path,session.is_none())
+}

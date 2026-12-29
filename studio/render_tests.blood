@@ -1,0 +1,195 @@
+namespace studio
+
+priv fn render_matches(b: audio.Buffer,path: str) -> bool needs { std.sys.Fs } {
+    if b.sample_rate != 48000 || !b.all_finite() || b.frames() == 0 { return false }
+    let bytes = resonance.stereo_wave(b.samples.view_of(),48000) ?? return false
+    same_print(path,bytes.view_of())
+}
+
+test "Render catalog names are unique and resolve to all supported signals" {
+    let names = render_signals()
+    assert names.len() == 19
+    for i in 0..names.len() {
+        let a = render_signal(names[i]) ?? { assert false; return }
+        for j in 0..i { assert a != (render_signal(names[j]) ?? { assert false; return }) }
+    }
+    assert render_signal("project").is_none() && render_signal("").is_none()
+    assert render_signal("timeline/../source").is_none()
+}
+
+test "Headless rendering reads project sources, arrangements, expression, rack stems and the complete saved finish" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","studio-render")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let path = "$base/All.bloodstudio"
+        assert studio_example(path)
+        let doc = render_open(path) ?? { assert false; return }
+        let w = move doc.work
+        let cut = Cut { total:96000,end:12000,cue:10,dry:[],room:[],extra:[0.01f32,0.02] }
+        w.field.cut = .Some(cut.clone())
+        w.source.cut = .Some(move cut)
+        w.source.patch_json = std.json.encode(patch(1))
+        let src = session.Source.take(recipe_input())?
+        src.trim(100,src.frames()-5)?
+        src.reverse()?
+        let expected = lab_input(src) ?? { assert false; return }
+        let desk = MixDesk { source:1 }
+        mixdesk_set(mut desk,1,[0.18f32,-0.12,0.31,-0.29])
+        w.desks.session_mix = .Some(move desk)
+        assert play_midi(mut w.desks.performance,PilotStep { op:"midi.notes",index:4,values:[0.0,173.0,69.0,96.0] })
+        let room = DirectorRoom {}
+        let points = spot_example()
+        let take = spot_mix(points,".")?
+        review_receive(mut room,Directed { sheet:move points,samples:take.clone(),original:[],
+            info:DirectionReport { title:"Layer",message:"",action:"create" } })
+        w.desks.direction = .Some(move room)
+        let image = project_bytes(doc.s,w,.Some(move src)) ?? { assert false; return }
+        let project = "$base/Studio.bloodstudio"
+        assert shot_save_file(project,image.view_of())
+        let loaded = render_open(project) ?? { assert false; return }
+        for key in render_signals() {
+            let signal = render_signal(key) ?? { assert false; return }
+            let pcm = render_track(loaded,signal,0) ?? { assert false; return }
+            assert render_buffer(move pcm).is_some()
+        }
+        let source = render_project(project,.Source) ?? { assert false; return }
+        assert source.samples == expected
+        let midi = render_project(project,.Midi) ?? { assert false; return }
+        assert midi.frames() >= 8304 && midi.all_finite()
+        let voice = render_project(project,.MixLane,1) ?? { assert false; return }
+        assert voice.frames() == 2 && voice.samples[1] == -0.12f32
+        let prior = render_project(project,.Director) ?? { assert false; return }
+        assert prior.samples == take
+        let wet = render_project(project,.Finish) ?? { assert false; return }
+        assert render_project_wav(project,"$base/Finish.wav",.Finish)
+        assert render_matches(wet,"$base/Finish.wav")
+        assert !render_project_wav(project,"$base/Finish.wav",.Gesture)
+        assert !render_project_wav(project,project,.Gesture)
+        assert same_print(project,image.view_of())
+        assert render_project(project,.Layer,99).is_none()
+        assert render_project(project,.Director,1).is_none()
+        assert render_project(project,.RackTrack,1).is_none()
+        assert render_project(project,.MixLane,3).is_none()
+        assert render_project(project,.Gesture,1).is_none()
+        image[18] ^= 1
+        assert shot_save_file("$base/Damaged.bloodstudio",image.view_of())
+        assert render_project("$base/Damaged.bloodstudio",.Finish).is_none()
+    }
+}
+
+test "Headless project reads only internal recordings for Sample, Kit, World, Mix and Finish" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","studio-media")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let one = recipe_input()
+        let two = resonance.stereo_wave(spot_mix(spot_example(),".")?.view_of(),48000)?
+        assert shot_save_file("$dir/body.wav",one.view_of())
+        assert shot_save_file("$dir/edge.wav",two.view_of())
+        let d = cue_model()
+        d.root = dir.clone()
+        for i in 1..4 {
+            d.sheet.cues[i].sound = if i == 1 { "Sample" } else if i == 2 { "Kit impact" } else { "Driving rain" }
+            d.sheet.cues[i].body = "body.wav"
+            d.sheet.cues[i].fade_in = 79
+            d.sheet.cues[i].fade_out = 49
+        }
+        d.sheet.cues[1].fade_in = 30000
+        d.sheet.cues[1].fade_out = 27000
+        d.sheet.cues[2].edge = "edge.wav"
+        let strip = timeline_get(d,2)
+        strip.fx[0] = TimelineFx { kind:2,amount:0.33 }
+        strip.pan = [0.27,0.68]
+        timeline_put(mut d,move strip)
+        let dry = timeline_mix(d) ?? { assert false; return }
+        let layer = timeline_render(d,.Some(2)) ?? { assert false; return }
+        let fx = finish_preset(2)
+        fx.input = 4
+        let wet = finish_render(dry.view_of(),fx) ?? { assert false; return }
+        let w = Workspace { finish:.Some(move fx) }
+        w.desks.session_cues = .Some(move d)
+        w.desks.session_mix = .Some(MixDesk { source:1 })
+        let image = project_bytes(initial(),w,.None) ?? { assert false; return }
+        let file = "$dir/Samples.bloodstudio"
+        assert shot_save_file(file,image.view_of())
+        std.sys.Fs.remove("$dir/body.wav")?
+        std.sys.Fs.remove("$dir/edge.wav")?
+        let a = render_project(file,.Cues) ?? { assert false; return }
+        let b = render_project(file,.Layer,2) ?? { assert false; return }
+        let c = render_project(file,.Finish) ?? { assert false; return }
+        assert a.samples == dry && b.samples == layer && c.samples == wet
+        assert render_project(file,.Mix).is_some()
+        assert !std.sys.Fs.exists("$dir/body.wav")? && !std.sys.Fs.exists("$dir/edge.wav")?
+    }
+}
+
+test "Project streaming preserves an embedded long recording after the original disappears" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","render-long")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let file = "$root/Source.wav"
+        let project = "$root/Long.bloodstudio"
+        let desk = long_test_desk(TIMELINE_SHORT+4127)
+        let frames = desk.sheet.frames
+        assert timeline_write(desk,TimelinePrint { frames },file).is_some()
+        let c = long_test_desk(48000)
+        assert cue_attach(mut c,file,false,frames)
+        let f = finish_preset(1)
+        f.input = 4
+        f.level = 1
+        let w = Workspace { finish:.Some(move f) }
+        w.desks.session_cues = .Some(move c)
+        let img = project_bytes(initial(),w,.None) ?? { assert false; return }
+        assert shot_save_file(project,img.view_of())
+        let reference = std.sys.Fs.read_regular_bounded_nofollow(file,session.PCM_MAX_BYTES)?
+        std.sys.Fs.remove(file)?
+        assert render_project_wav(project,"$root/Paged.wav",.Cues)
+        assert same_print("$root/Paged.wav",reference.view_of())
+        let mix = render_project(project,.Finish) ?? { assert false; return }
+        assert mix.frames() == frames+96000
+        assert render_project_wav(project,"$root/Finish.wav",.Finish)
+        assert render_matches(mix,"$root/Finish.wav")
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+test "Full raw sheets and Timeline files use the same samples and loudness as offline delivery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","studio-foley")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = "$dir/Sheet.json"
+        let sheet = spot_example()
+        std.sys.write_text(path,std.json.encode(sheet))?
+        let raw = render_foley(path) ?? { assert false; return }
+        assert raw.samples == spot_mix(sheet,dir)?
+        let master = render_foley(path,true) ?? { assert false; return }
+        assert spot_master(sheet,dir,"$dir/Reference.wav").is_some()
+        assert render_matches(master,"$dir/Reference.wav")
+        assert render_foley_wav(path,"$dir/Master.wav",true)
+        assert render_matches(master,"$dir/Master.wav")
+        assert !render_foley_wav(path,"$dir/Master.wav")
+        let d = CueDesk { sheet:move sheet }
+        let strip = timeline_get(d,1)
+        strip.solo = true
+        strip.gain = [0.25,0.9,0.55]
+        timeline_put(mut d,move strip)
+        std.sys.write_text("$dir/Timeline.json",std.json.encode(project_cues(d)))?
+        let edited = render_foley("$dir/Timeline.json") ?? { assert false; return }
+        assert edited.samples != raw.samples
+        assert edited.samples == (timeline_mix(d) ?? { assert false; return })
+        d.sheet.frames = RENDER_MAX_FRAMES+1
+        std.sys.write_text("$dir/Long.json",std.json.encode(d.sheet))?
+        assert render_foley("$dir/Long.json").is_none()
+        assert render_foley_wav("$dir/Long.json","$dir/Long.wav")
+        let fd = std.sys.Fs.open("$dir/Long.wav",.ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        assert std.sys.Fs.stat_fd(fd)?.len == d.sheet.frames*8+58
+        std.sys.write_text("$dir/Invalid.json","[]")?
+        assert render_foley("$dir/Invalid.json").is_none()
+        assert !render_foley_wav("$dir/Invalid.json","$dir/Invalid.wav")
+        assert !std.sys.Fs.exists("$dir/Invalid.wav")?
+    }
+}

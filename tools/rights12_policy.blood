@@ -1,0 +1,110 @@
+/// Bloodsynth 0.12.0 offline evidence review. Standalone namespace tool.
+/// The shortlist is editorial data, never a substitute for matching credits.
+namespace tool
+
+priv fn shortlist()->Map<str,str> {
+    let names=["impact","steps","weather","machine","creature"]
+    let picks=[
+        "330523 405647 118073 391496 119831 32518 235481 213979 329032 422633 188393 422639 219499 164566 154378 193830 336392 406197 381865 349267 349269 378287 390858 386135 389999 369074 369081 336487 348033 338211 141563 371092 135039 404477 203372 194682 257350 127543 96138 378683 337813 400112 360516 48980 364775 63515 270364 378286 119072 371330 428961 429130 240684 52161 433586 195849 389698 216872 144945",
+        "260248 368283 388509 392483 259697 320512 106115 405632 422687 50724 389659 234860 429314 392482 119913 181583 154702 137743 127955 51163 406678 207125 179339 274679 424600 392303 232567 137746 364702 231852 272556 430007 389658 427684 275252 155920 419931 423710 278929 245676 273402 402801",
+        "137022 393442 365007 348024 325503 195522 432106 195439 38244 381853 333923 363118 364701 202149 45522 275468 335749 343168 273868 249806 418009 316579 406773 392647 186374 42143 421589 323781 245683 363868 414393 407024 393003 368684 379193 182120 423809 178615",
+        "420442 401255 403316 154795 209683 209684 409093 401554 401558 401552 50898 379382 379383 36830 404975 267904 181137 426731 218298 328616 26344 147019 235609 361212 404071 148957 386365 386352 386359 386202 114618 232443 184291 198017 232526 141450 429112 318671 383368 406190 257436 423792 406616 151796 406498 398275 416619 162804 96147 218301",
+        "236967 372530 381799 413544 261286 393573 319392 100030 66518 406613 173117 343927 26769 213347 233129 233130 233134 347036 354132 149189 233092 240231 233185 244329 120107 115608 159727 263865 192432 220281 188708 278985 94920 403714 138029 59462 415019 56234 346318 182507 389742 360306 152722 398430 390804 390805 328729 118961 379170"
+    ]
+    let table=Map.new<str,str>()
+    for i in 0..names.len() {
+        for id in picks[i].split(" ") {table.insert(id.clone(),names[i].clone())}
+    }
+    move table
+}
+
+priv fn archive_cc0()->str {"http://creativecommons.org/publicdomain/zero/1.0/"}
+priv fn archive_by()->str {"http://creativecommons.org/licenses/by/3.0/"}
+
+priv fn digest_ok(s:str)->bool {
+    if s.len()!=64 {return false}
+    for b in std.bytes.of_str(s) {
+        if (b<48 || b>57) && (b<97 || b>102) {return false}
+    }
+    true
+}
+
+priv fn digest(s:str)->str {
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(s).view_of()))
+}
+
+// Keep all untrusted metadata in a single text cell. Escape malformed legacy
+// C1 bytes visibly rather than guessing the uploader's intended spelling.
+priv fn cell(s:str)->str {
+    let bad=[194u8,142u8,194u8,150u8,194u8,151u8]
+    let a=std.text.from_utf8_slice(bad[0..2]) ?? return "[encoding error]"
+    let b=std.text.from_utf8_slice(bad[2..4]) ?? return "[encoding error]"
+    let c=std.text.from_utf8_slice(bad[4..6]) ?? return "[encoding error]"
+    let t=s.replace("\t"," ").replace("\r"," ").replace("\n"," ").replace(a,"[U+008E]").replace(b,"[U+0096]").replace(c,"[U+0097]")
+    let v=t.trim()
+    if v.starts_with("=") || v.starts_with("+") || v.starts_with("-") || v.starts_with("@") {return "'$t"}
+    t
+}
+
+priv fn caution(id:str,title:str,tags:str)->str {
+    match id {
+        "329610"|"74924"|"429322"|"153282"|"385913"|"379082"|"181578"|"174936"|"208849"|"208862"=>{return "voice-or-chatter"}
+        "138099"|"119844"|"210866"|"265034"|"162208"|"241756"|"233292"|"233291"|"119534"|"348767"=>{return "recheck-background"}
+        _=>()
+    }
+    if cell(title)!=title {return "metadata-escape"}
+    let scan="$title $tags".ascii_lower_str().replace("_"," ").replace("-"," ")
+    for w in "music|melody|soundtrack|singing|concert|piano|guitar|vocals|radio|jingle|sample pack|speech|speaker|voice|spoken|dialog|talking|narrat|slate|interview|conversation|announcement|crowd|applause|scream|laughter|children|copyright|license|licence|attribution|credit|remix|youtube|iphone|ringtone|television|game sound|cartoon|beatbox|synthesized|synthesised".split("|") {
+        if scan.contains(w) {return "review-$w"}
+    }
+    ""
+}
+
+priv struct Credit {
+    owner:str
+    title:str
+    url:str
+    first:u64
+    end:u64
+    file:str
+    license:str
+    raw:str
+    curator:bool
+    recorded_key:str=""
+}
+
+priv fn credit_ok(id:str,c:Credit)->bool {
+    let num=std.num.parse_u64(id) ?? return false
+    if num==0 || "$num"!=id || c.url!="https://freesound.org/s/$id/" || c.first>=c.end {return false}
+    if c.owner.trim().is_empty() || c.title.trim().is_empty() {return false}
+    match c.file {
+        "Archive.md"=>c.license==archive_cc0() && !c.curator && c.raw=="-"
+        "Extended.md"=>(c.license==archive_cc0() || c.license==archive_by()) && digest_ok(c.raw) &&
+            c.curator==c.title.starts_with("FoleySet ") && (!c.curator || c.license==archive_cc0())
+        "Record.md"=>c.curator && c.license==archive_cc0() && c.raw=="-" && c.recorded_key.starts_with("field.r.")
+        _=>false
+    }
+}
+
+priv fn matching(key:str,id:str,tags:str,c:Credit)->bool {
+    if !credit_ok(id,c) || !key.ends_with("-$id") {return false}
+    let by=" $tags ".contains(" by3 ")
+    let cc=" $tags ".contains(" cc0 ")
+    let curator=" $tags ".contains(" foleyset ")
+    match c.file {
+        "Archive.md"=>key.starts_with("field.a.") && !by && !cc && !curator
+        "Record.md"=>key==c.recorded_key && !by && !cc
+        "Extended.md"=>key.starts_with("field.x.") && by!=cc && by==(c.license==archive_by()) && curator==c.curator
+        _=>false
+    }
+}
+
+// Derive the collection and eligibility from the archived credit, not the
+// runtime CC0 bit. A FoleySet row remains on hold even when tagged CC0.
+priv fn decision(c:Credit,flag:str,picked:bool)->str {
+    if c.curator {return "curator-only"}
+    if c.license!=archive_cc0() {return "requires-attribution"}
+    if !flag.is_empty() {return "manual-review"}
+    if !picked {return "outside-shortlist"}
+    "starter"
+}

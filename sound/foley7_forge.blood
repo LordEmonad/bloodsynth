@@ -1,0 +1,125 @@
+/// SFX Forge at 978dcf04c945, presets.py and engine.py.
+/// MIT, copyright 2026 SFX Forge contributors.
+/// A preset has at most 29,760 mono frames. Compute its intrinsic fade
+/// and peak over that bounded voice before copying the requested slice.
+namespace sound
+
+priv fn f7_forge_ring(mut out:Vec<f64>,seed:u64,hz:f64,tau:f64,n:u64,decay:f64,gain:f64) {
+    let rng = std.rand.seeded(seed)
+    let radius = std.f64.exp(-1.0/(48000.0*std.num.max(0.012,tau)))
+    let pole = 2.0*radius*std.f64.cos(TAU*std.num.clamp(hz,20.0,21600.0)/48000.0)
+    let x = 0.0f64
+    let y = 0.0f64
+    for i in 0..out.len() {
+        let impulse = 0.0f64
+        if i < n {
+            let u = i.to_f64()/n.to_f64()
+            impulse = rng.range_f64(-1.0,1.0)*(if decay == 0.0 { 1.0-u } else { std.f64.exp(-decay*u) })
+        }
+        let z = impulse+pole*x-radius*radius*y
+        y = x
+        x = z
+        out[i] += z*(1.0-radius)*gain
+    }
+}
+
+priv fn f7_forge_grains(mut out:Vec<f64>,seed:u64,count:u64,center:f64,width:f64,latest:f64,gain:f64) {
+    let rng = std.rand.seeded(seed^517)
+    for _ in 0..count {
+        let n = f7_sec(rng.range_f64(0.006,0.032))
+        let at = rng.range_f64(0.0,latest*(out.len()-n).to_f64()).to_u64()
+        let hz = std.num.clamp(center*rng.range_f64(1.0-width,1.0+width),40.0,20900.0)
+        let phase = rng.range_f64(0.0,TAU)
+        let amp = rng.range_f64(0.12,0.44)*gain
+        let hiss = rng.range_f64(0.0,1.0) < 0.42
+        for j in 0..n {
+            let env = f7_sq(std.f64.sin(std.f64.PI*j.to_f64()/(n-1).to_f64()))
+            let tone = if hiss { rng.range_f64(-1.0,1.0) } else { std.f64.sin(phase+TAU*hz*j.to_f64()/48000.0) }
+            out[at+j] += amp*tone*env
+        }
+    }
+}
+
+priv fn f7_forge(mut p:F7,id:str) {
+    let preset:[f64;4] = match id {
+        "forge_impact" => [0.62f64,0.48,0.72,0.35]
+        "forge_pickup" => [0.48,0.78,0.61,0.28]
+        "forge_ui_click" => [0.11,0.72,0.38,0.18]
+        _ => [0.34,0.42,0.52,0.62]
+    }
+    let n = f7_sec(preset[0])
+    if p.first >= n { return }
+    let out = Vec.filled<f64>(n,0.0)
+    let rng = std.rand.seeded(p.seed)
+    let brightness = std.num.clamp(preset[1]+0.60*(p.bright-0.73),0.0,1.0)
+    let res = std.num.clamp(preset[2]+0.40*(p.mass-0.5)-0.28*p.wet,0.0,1.0)
+    let variation = std.num.clamp(preset[3]+0.58*(p.grit-0.5),0.0,1.0)
+    if id == "forge_pickup" {
+        let hz = p.pitch*rng.range_f64(360.0,470.0)*(0.88+brightness*0.24)
+        let ratio = rng.range_f64(2.1,2.75)
+        let phase = rng.range_f64(0.0,TAU)
+        for i in 0..n {
+            let u = i.to_f64()/(n-1).to_f64()
+            let env = std.f64.pow(std.num.max(0.0,std.f64.sin(std.f64.PI*u)),0.7)*std.f64.exp(-0.65*u)
+            phase += TAU*hz*std.f64.pow(ratio,u)/48000.0
+            out[i] = env*0.46*(std.f64.sin(phase)+0.28*std.f64.sin(phase*2.01))
+        }
+        f7_forge_grains(mut out,p.seed,6+(variation*12.0).to_u64(),hz*ratio*(1.2+brightness*0.9),0.58,0.9,0.28+res*0.26)
+        f7_forge_ring(mut out,p.seed^854,hz*ratio*rng.range_f64(1.45,1.65),0.09+res*0.34,240,0.0,9.5)
+    } else {
+        let surface:[f64;5] = match p.surface {
+            1 | 15 => [0.34f64,168.0,1350.0,7.0,0.20]
+            4 | 13 => [0.58,310.0,2700.0,5.0,0.31]
+            2 | 3 | 6 | 7 | 10 | 14 => [0.41,128.0,1900.0,8.0,0.17]
+            5 | 8 | 11 => [0.20,78.0,880.0,18.0,0.10]
+            _ => [0.13,92.0,580.0,13.0,0.13]
+        }
+        let ui = id == "forge_ui_click"
+        let impact = id == "forge_impact"
+        let lp = f7_pole(if ui { 1800.0+brightness*11000.0 } else if impact { 900.0+brightness*9500.0 }
+            else { 650.0+surface[0]*8500.0+brightness*2100.0 })
+        let hp = f7_pole(if ui { 160.0 } else if impact { 30.0 } else { 28.0+surface[0]*170.0 })
+        let hz = p.pitch*rng.range_f64(720.0,980.0)*(0.72+brightness*0.6)
+        let phase = rng.range_f64(0.0,TAU)
+        let attack = rng.range_f64(0.006,0.019)
+        let decay = surface[4]*rng.range_f64(0.86,1.17)
+        let high = 0.0f64
+        let low = 0.0f64
+        for i in 0..n {
+            let t = i.to_f64()/48000.0
+            high += lp*(rng.range_f64(-1.0,1.0)-high)
+            low += hp*(high-low)
+            let noise = high-low
+            if ui {
+                let tone = std.f64.sin(phase+TAU*hz*t)*std.f64.exp(-t*(42.0-22.0*res))
+                out[i] = 0.62*tone+0.52*noise*std.f64.exp(-t*(105.0-24.0*variation))
+            } else if impact { out[i] = 0.92*noise*std.f64.exp(-t*(24.0-7.0*variation)) }
+            else { out[i] = 0.78*noise*std.num.min(1.0,t/attack)*std.f64.exp(-t/decay) }
+        }
+        if impact {
+            let base = p.pitch*rng.range_f64(68.0,112.0)*(0.82+brightness*0.36)
+            for j in 0..4 {
+                let ratio = [1.0f64,2.17,3.63,6.1][j]
+                let gain = [1.0f64,0.58,0.31,0.14][j]
+                f7_forge_ring(mut out,p.seed^748,base*ratio*rng.range_f64(0.96,1.04),
+                    0.08+res*0.5/std.f64.sqrt(ratio),576,4.0,30.0*gain)
+            }
+            f7_forge_grains(mut out,p.seed,4+(variation*10.0).to_u64(),1100.0+brightness*3800.0,0.72,0.52,0.2+variation*0.28)
+        } else if !ui {
+            let base = p.pitch*surface[1]*rng.range_f64(1.0-variation*0.13,1.0+variation*0.13)
+            f7_forge_ring(mut out,p.seed^157,base,0.045+res*surface[4],768,3.0,20.0+res*14.0)
+            let count = surface[3].to_u64()+rng.range_f64(0.0,4.0).to_u64()
+            f7_forge_grains(mut out,p.seed,count,surface[2]*(0.8+brightness*0.38),0.62+variation*0.2,0.78,0.22+variation*0.25)
+        }
+    }
+    let peak = 0.00000001f64
+    for i in 0..n {
+        out[i] *= std.num.min(1.0,std.num.min(i,n-1-i).to_f64()/384.0)
+        peak = std.num.max(peak,out[i].abs())
+    }
+    let norm = 0.94*(std.f64.exp(2.30)+1.0)/(std.f64.exp(2.30)-1.0)
+    for i in p.first..std.num.min(p.end,n) {
+        let z = std.f64.exp(2.30*0.94*out[i]/peak)
+        physical_stereo(mut p.data,i-p.first,norm*(z-1.0)/(z+1.0),1.0,1.0)
+    }
+}

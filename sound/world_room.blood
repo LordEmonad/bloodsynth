@@ -1,0 +1,118 @@
+/// Two diffuse spaces with a listener-relative first arrival. The early
+/// field uses fractional sample delays for the side walls, floor, ceiling
+/// and four second-order paths. The late field is an eight-line network.
+namespace sound
+
+@derive(Copy)
+priv struct ReturnPath {
+    delay: u64 = 0
+    fraction: f64 = 0.0
+    level: f64 = 0.0
+    warmth: f64 = 0.0
+    memory: f64 = 0.0
+}
+
+priv fn room_paths(mut paths: [ReturnPath],c: Cue,atrium: bool) -> u64 {
+    let boundaries: [f64;8] = if atrium { [4.8,7.3,1.4,12.2,7.6,9.9,13.5,16.8] }
+        else { [0.81,1.13,1.22,1.44,1.65,2.27,2.61,3.07] }
+    let distance = c.distance_m
+    let size = 1u64
+    for j in 0..8 {
+        let bias = if j%2 == 0 { 1.0 } else { -1.0 }
+        let width = 2.0*boundaries[j]*(1.0+0.22*c.pan*bias)
+        let path = std.f64.sqrt(distance*distance+width*width)
+        let arrival = std.num.max(1.0,(path-distance)*48000.0/343.0)
+        let delay = arrival.to_u64()
+        let level = (if atrium { 0.23 } else { 0.14 })/(1.0+j.to_f64()*0.24+0.022*path)
+        let warmth = (if atrium { 0.76 } else { 0.36 })/(1.0+0.016*path+0.075*j.to_f64())
+        paths[j] = ReturnPath { delay,fraction:arrival-delay.to_f64(),level,warmth }
+        size = std.num.max(size,delay+2)
+    }
+    size
+}
+
+priv fn room_diffuse(mut data: Vec<f32>,c: Cue,phase:u64,duration:u64) {
+    let atrium = c.environment == 8
+    let wet = c.room
+    let stop = c.obstruction
+    let span = c.distance_m-1.0
+    let distance = 1.0/std.f64.sqrt(1.0+0.19*span)
+    let direct = 0.92*distance*(1.0-0.76*stop)
+    let air_loss = 1.0/(1.0+0.022*span)
+    let shadow = 1.0/(1.0+12.0*stop*stop)
+    let reflected = (1.0-0.39*stop)/std.f64.sqrt(1.0+0.036*span)
+    let field = (if atrium { 0.51 } else { 0.115 })*(1.0+0.72*wet)
+    let paths = [ReturnPath {};8]
+    let size = room_paths(mut paths[0..8],c,atrium)
+    let ring = Vec.filled<f64>(size,0.0)
+    let taps: [u64;8] = if atrium { [1429,1567,1823,2017,2371,2557,2803,3191] }
+        else { [269,307,349,397,443,521,577,659] }
+    let stride = taps[7]
+    let store = Vec.filled<f64>(stride*8,0.0)
+    let scatter = Vec.filled<f64>(if atrium { 4*512 } else { 0 },0.0)
+    let clouds = [157u64,199,401,433]
+    let tails = [0.0f64;8]
+    let decay = [0.0f64;8]
+    let low = [0.0f64;8]
+    let t60 = if atrium { 2.38+2.43*wet } else { 0.19+0.42*wet }
+    for j in 0..8 {
+        decay[j] = std.f64.exp(-6.907755279*taps[j].to_f64()/(48000.0*t60))
+    }
+    let warmth = if atrium { 0.37 } else { 0.21 }
+    let air = [0.0f64;2]
+    let wall = [0.0f64;2]
+    let taper = std.num.min(0.17*c.length.to_f64(),96.0+1490.0*t60)
+    for i in 0..c.length {
+        if c.motion is .Some(m) {
+            let (range,barrier)=motion_space(m,c,phase+i,duration)
+            direct=0.92*(1.0-0.76*barrier)/std.f64.sqrt(1.0+0.19*range)
+            air_loss=1.0/(1.0+0.022*range)
+            shadow=1.0/(1.0+12.0*barrier*barrier)
+            reflected=(1.0-0.39*barrier)/std.f64.sqrt(1.0+0.036*range)
+        }
+        for k in 0..2 {
+            air[k] += air_loss*(data[i*2+k].to_f64()-air[k])
+            wall[k] += shadow*(air[k]-wall[k])
+        }
+        ring[i%size] = (air[0]+air[1])*0.5
+        let early = [0.0f64;2]
+        let sum = 0.0
+        for j in 0..8 {
+            let a = i+size-paths[j].delay
+            let x = ring[a%size]+paths[j].fraction*(ring[(a-1)%size]-ring[a%size])
+            paths[j].memory += paths[j].warmth*(x-paths[j].memory)
+            early[j%2] += paths[j].level*paths[j].memory
+            let r = store[j*stride+i%taps[j]]
+            low[j] += warmth*(r-low[j])
+            // Preserve a little treble on the first pass. Every return
+            // loses more high than low energy, especially in the booth.
+            tails[j] = low[j]+(r-low[j])*(if atrium { 0.44 } else { 0.19 })
+            sum += tails[j]
+        }
+        // An orthogonal reflection scatters energy, with independent
+        // per-path absorption below unity guaranteeing a dying response.
+        let late = [0.0f64;2]
+        for j in 0..8 {
+            let side = j%2
+            let inject = (0.71*air[side]+early[side]+0.24*early[1-side])*(if j < 4 { 0.5 } else { -0.5 })
+            store[j*stride+i%taps[j]] = inject+decay[j]*(tails[j]-sum*0.25)
+            late[side] += tails[j]*(if j%4 < 2 { 1.0 } else { -1.0 })
+        }
+        let fade = world_curve((c.length-1-i).to_f64()/taper)
+        // Scatter only the atrium's late return through two all-pass
+        // stages on each ear. Keep the first wall reflections localized.
+        if atrium {
+            for j in 0..4 {
+                let index = j*512+i%clouds[j]
+                let value = late[j%2]
+                let diffused = scatter[index]-0.61*value
+                scatter[index] = value+0.61*diffused
+                late[j%2] = diffused
+            }
+        }
+        for k in 0..2 {
+            let room = early[k]+0.18*early[1-k]+field*late[k]
+            data[i*2+k] = ((direct*wall[k]+reflected*room)*fade).to_f32()
+        }
+    }
+}

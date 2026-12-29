@@ -1,0 +1,312 @@
+namespace studio
+
+// Alternate load and release. Uphill and downhill weight shifts, changes
+// in gait, surface and distance happen inside one clock, not via looping.
+priv fn compose9_steps(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
+    let fast=brief_has(s,"sprint|sprinting|run|runs|running|runner|runners|fast|rapid|race|races|jogging|galloping|hurry|hurries|hurried|rush|rushing|quick|quickly")
+    let slow=brief_has(s,"slow|slowly|carefully|careful|stalking|sneaking|heavy|cautious|hesitant|creeping|tiptoe")
+    let boot=if brief_has(s,"boot|boots|workboots|soldier|military") {"boots"}
+        else if brief_has(s,"heels|heel|stiletto|stilettos|high heels") {"heels"}
+        else if brief_has(s,"barefoot|bare feet") {"barefoot"} else {"shoes"}
+    let gait=if fast {"run"} else {"walk"}
+    let mat=compose9_material(s)
+    let wet=brief_has(s,"wet|water|stream|puddles|puddle|splashing|splash|rain|soggy|mud|muddy|slush|flooded|marsh")
+    let steps=brief_has(s,"stairway|steps up|stairs|stairwell|staircase|ladder|stair|upstairs|downstairs|ramp|slope|hill")
+    let hoof=brief_has(s,"deer|doe|stag|fawn|horse|pony|galloping|gallop|gallops|hooves|hoofbeats|donkey|mule|canter|canters")
+    let paws=brief_has(s,"paws|dog|cat|puppy|hound|wolf|fox|paw|small animal")
+    let drag=brief_has(s,"drags|dragging|limp|limps|limping|shuffles|shuffling|shuffle")
+    let tip=brief_has(s,"stealthy|stealthily|sneak|sneaks|sneaking|tiptoe|tiptoes|tiptoeing|quietly|slippers|socks")
+    let stomp=brief_has(s,"stomp|stomps|stomping|march|marches|marching|trudge|trudges|trudging")
+    let uphill=steps && brief_has(s,"up|climbs|climbing|upstairs|ascending")
+    let downhill=steps && brief_has(s,"down|downstairs|descending|descends")
+    let slip=brief_has(s,"slips|slip|slipping|trips|stumble|stumbles|skids")
+    let stop=brief_has(s,"slowing|slows|halts|stops|stopping|decelerating|slows down")
+    let ramp:f64=if brief_has(s,"accelerates|accelerating|faster|speeds up|breaks into") {0.73} else if stop {-0.56} else {0.0}
+    let hold=brief_has(s,"pauses|pause|hesitates|hesitant|hesitation")
+    let pace_ms=physics11_period(s)
+    let subject=if steps {"stairs"} else if brief_has(s,"carpet|carpeted|rug") {"carpet"} else {mat.clone()}
+    let count=compose9_count(s)
+    let crossing=s.replace(" to "," onto ").replace(" into "," onto ").split(" onto ")
+    let change=crossing.len()==2 && !compose9_material(" ${crossing[1]} ").is_empty()
+    let ground=if change {compose9_material(" ${crossing[0]} ")} else if steps {mat.clone()} else {subject.clone()}
+    let landing=if change {compose9_material(" ${crossing[1]} ")} else {ground.clone()}
+    let period=if pace_ms>0 {pace_ms} else if paws {223u64}
+        else if hoof || fast {295u64} else if drag || slow {690u64} else if uphill {588u64} else if downhill {414u64} else {486u64}
+    let desired=if count!=0 {count} else {std.num.clamp(1+span.saturating_sub(225)/period,2u64,10u64)}
+    let hits=std.num.min(desired,a.limit.saturating_sub(a.sheet.cues.len()))
+    if hits==0 {return}
+    let interval=std.num.min(period,span.saturating_sub(110)/hits)
+    let approach=brief_has(s,"approaching|approach|closer|toward|towards|approaches|arriving")
+    let away=brief_has(s,"leaving|away|receding|fading|vanishing|retreating")
+    let gear=if brief_has(s,"chain|chains|armour|armor|keys|key|mail|jingle|jingling|jangling|collar") {"chain|keys jingle metal"} else if boot=="boots" || hoof {"leather cloth movement"} else {"clothing cloth movement"}
+    let at=67u64
+    // Keep an actor's own heel-to-toe rhythm when timing is unconstrained.
+    // An explicit count or change of pace needs individually placed contacts.
+    if count==0 && !approach && !away && !drag && !hoof && !paws && !change && !steps && !slip && !tip && !stomp && ramp==0.0 && !hold && pace_ms==0 && (boot=="shoes" || boot=="boots" && mat=="gravel" && !b.is_empty()) {
+        let speed=if fast {0.575} else if slow {0.448} else {0.493}
+        let pace=if fast {"fast"} else if slow {"slow"} else {"walking"}
+        voice9(mut a,b,"lead","footstep $gait $subject $subject $boot $pace","performance",at,span-67,-7.0,speed,0.0,"Walk",-0.055)
+        voice9(mut a,b,"motion",gear,"gesture",11,span/2,if gear.starts_with("chain") {-13.0} else {-18.0},0.47,0.15,"Fabric drag")
+        if brief_has(s,"glass|twig|twigs|branches|snapping") {
+            let debris=if brief_has(s,"glass") {"glass crunch break"} else {"snap wood crack"}
+            voice9(mut a,b,"detail",debris,"hit",span/2,394,-11.0,0.50,0.12,"Pop")
+        }
+        if wet {
+            voice9(mut a,b,"detail","splash footstep water","gesture",at+29,729,-17.0,0.46,-0.13,"Bubble plume")
+            voice9(mut a,b,"detail","splash water","gesture",at+2*interval,563,-19.0,0.44,0.16)
+        } else if steps || mat=="wood" {
+            voice9(mut a,b,"detail","creak wood","gesture",at+interval,791,-17.0,0.48,0.16,"Friction")
+        } else if mat=="gravel" || mat=="leaves" || mat=="snow" {
+            voice9(mut a,b,"detail","crunch $mat","gesture",at+20,426,-18.0,0.45,-0.08)
+        }
+        voice9(mut a,b,"motion",gear,"gesture",span*2/3,span/3,-20.0,0.51,-0.09,"Fabric drag")
+        return
+    }
+    let schedule=kinetic10_gait(a.seed,hits,span,period.to_f64(),ramp,drag,hold || slip)
+    if count>1 && pace_ms>0 && (hits-1)*period>span.saturating_sub(188) {
+        a.notes.push("Fitted $hits contacts inside $span ms. The nominal pace requires a longer shot.")
+    }
+    if paws || hoof {kinetic10_stride(mut schedule,s,paws)}
+    let pace=if uphill {"ascent"} else if downhill {"descent"} else if drag {"asymmetric"} else if tip {"light"} else {gait}
+    let terrain=if change {"$ground → $landing"} else if !ground.is_empty() {ground} else if steps {"stairs"} else {"unspecified floor"}
+    a.notes.push("$hits contacts · $pace · nominal $period ms · $terrain")
+    for i in 0..hits {
+        at=schedule[i].at
+        let rate=schedule[i].rate
+        let gap=if i+1<hits {schedule[i+1].at-at} else {std.num.min(span-at,period)}
+        let side:f64=if i%2==0 {-1.0} else {1.0}
+        let amount=i.to_f64()/std.num.max(1u64,hits-1).to_f64()
+        let distance=if approach {1.0-amount} else if away {amount} else {0.0}
+        let weight=if paws {-6.1} else if tip {-4.1} else if stomp || downhill {1.6} else if uphill {-1.4} else {0.0}
+        let level= -7.8+weight+side*0.75-11.0*distance+3.8*(rate-1.0)
+        let pitch=0.49+0.011*side+0.061*(rate-1.0)+(if fast {0.026} else {0.0})
+        let floor=if i<hits/2 {ground} else {landing}
+        let brush=drag && i%2==1
+        let surface=if floor=="cloth" {"carpet"} else if floor=="ceramic" || floor=="stone" && boot=="heels" {"tile"}
+            else if floor.is_empty() && steps {"stairs"} else {floor}
+        let action=if rate>1.23 {"run"} else if rate<0.77 {"walk"} else {gait}
+        let q=if hoof {"footstep $action $surface boots hard"}
+            else if paws {"footstep walk $surface soft barefoot !boots !heels"} else if tip && boot=="shoes" {"footstep walk $surface light"} else {"footstep $action $surface $boot"}
+        let prior=a.sheet.cues.len()
+        let max_length=if boot=="heels" {214u64} else if paws {147u64} else if brush {240u64} else {448u64}
+        let trim=if brush {4.5} else if paws {5.0} else if boot=="heels" {5.5} else {0.0}
+        voice9(mut a,b,"step",q,"hit",at,std.num.min(max_length,gap+21),level-trim,
+            if paws {pitch+0.113} else if hoof {pitch-0.087} else if boot=="heels" {pitch+0.052} else {pitch},0.07*side,if surface=="gravel" {"gesture.gravel-crunch"} else {"Footfall"},-0.15*distance-if drag || tip || paws {0.20} else {0.074})
+        let stage=if i<hits/2 {0u64} else {1u64}
+        let floor_wet=if change {brief_has(" ${crossing[stage]} ","wet|water|stream|puddles|puddle|mud|muddy|slush")} else {wet}
+        if prior<a.sheet.cues.len() {
+            a.sheet.cues[prior].wetness=if floor_wet {0.39} else {0.0}
+            a.sheet.cues[prior].force=std.num.clamp(0.57+0.07*weight+0.18*(rate-1.0),0.23,0.86)
+        }
+        if a.limit.saturating_sub(a.sheet.cues.len())<hits-i {continue}
+        if slip && i+1==hits/2 {
+            voice9(mut a,b,"motion","scrape|skid $surface","gesture",at+57,gap*2/3,-11.0,0.43,0.23,"Friction")
+        } else if floor_wet && !hoof && !paws && (i%2==0 || hits<4 || i==hits/2) {
+            voice9(mut a,b,"detail","splash water footstep","hit",at+20,253,level-11.0,0.47,side*0.15,"Bubble plume")
+        } else if !brush && (hoof || paws || boot!="shoes") {
+            let key=if hoof {"gesture.hoof-clop"} else if paws {"gesture.paw-pad"} else if boot=="heels" {"gesture.heel-click"}
+                else if boot=="barefoot" {"gesture.bare-foot"} else {"gesture.work-boot"}
+            let drop=if hoof {0.8} else if paws {1.2} else if boot=="heels" {2.5}
+                else if floor=="leaves" || floor=="gravel" || floor=="snow" {14.0} else {8.9}
+            let start=a.sheet.cues.len()
+            voice9(mut a,b,"body","","hit",at,std.num.min(gap,363u64),level-drop,pitch,side*0.08,key)
+            if start<a.sheet.cues.len() {
+                let c=a.sheet.cues[start].clone()
+                c.force=std.num.clamp(0.55+0.17*(rate-1.0),0.21,0.85)
+                c.roughness=if floor=="gravel" {0.79} else if paws && !brief_has(s,"claws|nails") {0.04} else {0.42}
+                c.wetness=if floor_wet {0.59} else if floor=="cloth" || floor=="snow" {0.71} else {0.0}
+                a.sheet.cues[start]=move c
+            }
+        } else if brush || tip {
+            let delay=if brush {std.num.min(gap/3,153u64)} else {15u64}
+            voice9(mut a,b,"motion","","gesture",at+delay,std.num.min(251u64,gap/2),level-15.0,0.43,0.08*side,"Brush",-0.17)
+        } else if !drag && (i%2==1 || hits==1 || steps) && (!floor.is_empty() || steps) {
+            let q2=if floor=="leaves" || floor=="gravel" || floor=="snow" {"crunch $floor"} else if floor=="wood" {"creak wood"} else {"tap|thud $floor"}
+            let toe=std.num.clamp(gap/(if uphill {4u64} else if downhill {10u64} else {7u64}),25u64,134u64)
+            let start=a.sheet.cues.len()
+            voice9(mut a,b,"detail",q2,"hit",at+toe,239,level-14.0,0.45,0.12*side,"Tap")
+            kinetic10_surface(mut a,start,floor," ",1,if uphill {0.69} else {0.44},0.5)
+        }
+        if i%3==0 && gear.starts_with("chain") && a.limit.saturating_sub(a.sheet.cues.len())>=hits-i {
+            voice9(mut a,b,"motion",gear,"gesture",at.saturating_sub(47),490,level-if gear.starts_with("chain") {8.0} else {16.5},0.51,0.19*side,"Fabric drag")
+        }
+    }
+    if hoof && brief_has(s,"brush|bush|bushes|bracken|branches|leaves|undergrowth") {
+        voice9(mut a,b,"air","rustle|leaves crackle foley !metal !paper","whole",18,span-18,-15.0,0.46,-0.15,"Brush")
+    }
+}
+
+priv fn compose9_machine(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
+    if brief_has(s,"horn|horns|honking|honks|honk") && !brief_has(s,"goose|geese|duck|bird|deer|antlers") {
+        let n=std.num.max(1u64,compose9_count(s))
+        let gap=std.num.min(span/n,if brief_has(s,"long|sustained|holds|blaring") {1120u64} else {508u64})
+        for i in 0..n {
+            let start=i*gap+std.num.min(84u64,gap/6)
+            let duration=if brief_has(s,"short|brief|quick|sharp|toots") {gap/3} else {gap*3/4}
+            let pitch=if brief_has(s,"truck|lorry|ship|train|bus") {0.36} else {0.50}
+            voice9(mut a,b,"strike","","hit",start,duration,-9.0,pitch,0.0,"plink.carHorn")
+        }
+        a.notes.push("$n synthetic horn pulse(s)")
+        return
+    }
+    if physics11_machine(mut a,b,s,span) {return}
+    let travel=span*2/3
+    if brief_has(s,"swing|pendulum|swingset") {
+        arc10_pendulum(mut a,b,s,span)
+        return
+    }
+    if brief_has(s,"tape|adhesive|dispenser|spool|reel") && !brief_has(s,"sewing|winch|hoist|motor|engine") {
+        voice9(mut a,b,"lead","tape duct packing","whole",123,travel,-7.0,0.49,-0.05,"Friction")
+        voice9(mut a,b,"motion","rattle plastic","gesture",39,travel,-15.0,0.46,0.11,"Clatter")
+        voice9(mut a,b,"strike","rip tape tear","hit",travel,span/3,-9.0,0.59,0.16,"Pop")
+        voice9(mut a,b,"detail","plastic click","hit",travel+96,318,-16.0,0.49,0.19,"Key tick")
+        return
+    }
+    if brief_has(s,"grinder|mixer|blender|juicer|shredder|grinding machine") {
+        voice9(mut a,b,"lead","motor|drill electric spin !car","performance",117,span-140,-7.0,0.59,0.01,"Turbine")
+        voice9(mut a,b,"detail","switch click","hit",59,224,-14.0,0.51,0.16,"Click")
+        let liquid=brief_has(s,"water|fruit|milk|liquid|juice|ice")
+        let grains=if liquid {"ice|glass clink"} else {"rattle|crunch dry"}
+        let pulses=kinetic10_drive(span-118,370.0,true,true,true)
+        for j in 0..pulses.len() {
+            let p=pulses[j]
+            voice9(mut a,b,"motion",grains,"hit",118+p.at,312,-11.5-j.to_f64(),0.43+0.16*p.rate,0.06,"Thunk")
+        }
+        if liquid {voice9(mut a,b,"body","water splash","whole",228,span-228,-11.0,0.46,-0.17,"River")}
+        return
+    }
+    if brief_has(s,"faucet|drainpipe|pipework|plumbing|tap handle") {
+        voice9(mut a,b,"lead","faucet|tap water pour sink","whole",167,span-169,-7.0,0.48,-0.04,"River")
+        voice9(mut a,b,"detail","squeak metal","hit",38,341,-14.0,0.51,0.22,"Friction")
+        voice9(mut a,b,"tail","drain|gurgle water","whole",span/2,span/2,-10.0,0.41,-0.18,"Bubble plume")
+        return
+    }
+    if brief_has(s,"press|piston|stamper|stamping") && !brief_has(s,"button|engine|switch|keys") {
+        let n=std.num.clamp(compose9_count(s),1u64,4u64)
+        let cycle=span/n
+        for i in 0..n {
+            let contact=cycle*i+cycle*38/100
+            voice9(mut a,b,"strike","metal thump thud hit impact !door !glass !hammer","hit",contact,std.num.min(cycle/2,422u64),-7.0,0.36,0.06,"Steel plate")
+        }
+        for i in 0..n {
+            let contact=cycle*i+cycle*38/100
+            let pressure=0.02*compose9_number(a.seed,357+i)
+            voice9(mut a,b,"stroke","motor electric industrial machine !break !hammer !saw !tools !car !truck","texture",cycle*i+12,cycle/3,-16.0,0.39+pressure,-0.16,"Turbine")
+            voice9(mut a,b,"body","","hit",contact+9,std.num.min(1250u64,cycle/2),-15.0,0.39,0.0,"Thunk")
+            voice9(mut a,b,"exhaust","hiss gas air pressure !bottle !voice","gesture",contact+cycle/10,cycle/3,-14.5-pressure*44.0,0.49-pressure,0.19,"Vent")
+        }
+        a.notes.push("$n press cycle(s) · $cycle ms · stroke, impact, pressure release")
+        return
+    }
+    let closing=brief_has(s,"slams|shuts|shut|closing|closes|closed|sealed|seals|locking|locks|slam|snaps")
+    let shield=brief_has(s,"behind|through|under|beyond|outside|inside|closed door|closed window") &&
+        brief_has(s,"fan|engine|vehicle|car|van|truck|motor|pump|machine|vacuum|generator|compressor|motorbike|motorcycle")
+    let hinge=brief_has(s,"door|doors|hatch|gate|hinge|locker|vault|cabinet|drawer|window|shutter|lid|airlock|chest|trapdoor|portcullis|turnstile|lock|padlock|latch") && !shield
+    let driven=brief_has(s,"motor|motorized|hydraulic|powered|electric|automatic|robot|robotic|servo|compressor|piston|lift|steam|pneumatic|airlock|elevator|factory|winch|garage|crane|industrial")
+    let engine=brief_has(s,"car|engine|jeep|vehicle|bike|motorbike|truck|train|tractor|van|diesel|petrol|motorcycle|boat|bus|scooter|ignition|starter")
+    let chain=brief_has(s,"chains|chain|winch|drawbridge|portcullis|hoist") || hinge && brief_has(s,"rust|rusty|rusted|medieval")
+    let hiss=brief_has(s,"hiss|hissing|hydraulic|steam|pressure|gas|compressed|piston|brakes|airlock|pneumatic|valve|vent")
+    let spin=brief_has(s,"spinning|spin|winds up|revving|revs|accelerates|rising|whir|whirring|rpm|rev|spools|startup|wind up|spins|spins up|powers up")
+    let stop=physics11_shutdown(s)
+    let start=brief_has(s,"starts|starting|start|starter|ignition|cranks|cranking|fires up|engages|engaging|spins up|powers up")
+    let rotary=brief_has(s,"winch|sewing|flywheel|lathe|ratchet|ratcheting|printer|printing|hoist|gears|cogs|drill|drilling|rotor|motor|generator|compressor|turbine|fan|gearbox|pump|conveyor|propeller|clutch|pulley|saw|chainsaw|vacuum|fridge|freezer|refrigerator|dryer|projector")
+    let creak=brief_has(s,"creaks|creak|creaking|squeak|squeaks|squeaking|squeaky|rusted|rusty|groans|groaning")
+    let mode=if closing {"close !opening !creak !squeak"} else {"open !slam !squeak !creak"}
+    let mat=compose9_material(s)
+    let slam=brief_has(s,"slams|slam|slamming|snaps|bangs|violently")
+    let slow=brief_has(s,"slow|slowly|heavy|massive|rusty|stuck|gently|creaking|groaning")
+    let latch=if hinge && slam {std.num.min(span/2,434u64)} else if hinge && slow {span*3/4} else {std.num.min(span*3/5,2310u64)}
+    let q=if brief_has(s,"drawer") {"drawer $mode $mat"}
+        else if brief_has(s,"camera|shutter|photograph") {"camera shutter"}
+        else if hinge {"door $mode $mat"}
+        else if brief_has(s,"keyboard|typewriter|typing|keys") && !engine {"keyboard|typewriter typing"}
+        else if brief_has(s,"wheelchair|wheel|caster|trolley") {"squeak|rolling wheel"}
+        else if brief_has(s,"washing|washer|dishwasher") {"machine washing water"}
+        else if brief_has(s,"switch|switches|button|toggle") {"switch click toggle"}
+        else if brief_has(s,"bicycle|pedal|pedals|pedaling") {"bicycle chain"}
+        else if brief_has(s,"sewing") {"sewing|machine motor stitch"}
+        else if brief_has(s,"winch|hoist|crane") {"machine|motor industrial chain"}
+        else if brief_has(s,"pulley") {"squeak|creak metal rusty !animal !dog !cat"}
+        else if brief_has(s,"ratchet|ratcheting|gearbox|gears|cogs") {"ratchet|metal gear rattle"}
+        else if engine && !start && !stop && brief_has(s,"idle|idling|idles|steady|stationary") {
+            if brief_has(s,"diesel|tractor|truck") {"engine truck diesel idle idling !start !ignition !revving !horn"}
+            else {"engine car idle idling !start !starting !ignition !revving !accelerating !keys !cranking"}
+        }
+        else if brief_has(s,"diesel|tractor|truck") {"engine truck diesel"}
+        else if brief_has(s,"motorcycle|motorbike|scooter") {"motorcycle motor revving !gate"}
+        else if engine {if start {"engine car start complete"} else if spin {"engine car revving"} else if stop {"engine car stop"} else {"engine car idle idling !start !starting !ignition !revving !accelerating !keys !cranking"}}
+        else if brief_has(s,"drill|drilling") {"drill power spin"}
+        else if brief_has(s,"printer|printing") {"printer|typing machine"}
+        else if brief_has(s,"clock|watch|timer") {"tick clock"}
+        else if brief_has(s,"vacuum|fan|dryer|turbine|blender|vent") {"fan|hairdryer|motor electric"}
+        else {"motor machine electric"}
+    q=subject10_machine(s,q)
+    if engine && !hinge {
+        let passing=brief_has(s,"passes|passes by|drives past|flies by|roars past|rides past|passing|rushes past|races past|speeds past|zooms past")
+        let moto=brief_has(s,"motorcycle|motorbike|scooter")
+        if moto {
+            q=if start {"motorcycle|motorbike motorcycle starting start !traffic !pass !stop"}
+                else if stop {"motorcycle|motorbike idle engine !starting !pass !traffic !revving"}
+                else if passing {"motorcycle|motorbike engine motor !starting !revving !pass !traffic !bird !car"}
+                else if brief_has(s,"idles|idle|idling") {"motorcycle|motorbike idling idle engine !pass !revving"}
+                else {"motorcycle|motorbike motor revving !gate"}
+        } else if passing {
+            let kind=if brief_has(s,"truck|lorry|diesel") {"truck|diesel"}
+                else if brief_has(s,"car|taxi|van|automobile") {"car|vehicle"} else {""}
+            if brief_has(s,"van|truck|lorry") {q="engine motor diesel truck idling !car !pass !start !horn !door !stop !sports !racing !electric"}
+            else if !kind.is_empty() {q="$kind engine motor moving !pass !traffic !start !horn !door !stop !electric !lever !window"}
+            else {q.push(" pass passing !idle")}
+        }
+        if stop && !start && !moto && brief_has(s,"car|truck|lorry|van|diesel|jeep|automobile|taxi|engine") {
+            q=if brief_has(s,"truck|lorry|diesel") {"engine truck diesel idle idling !start !ignition !revving !horn"}
+                else {"engine car idle idling !start !starting !ignition !revving !accelerating !keys !cranking"}
+        }
+    }
+    if !hinge && (rotary || engine || spin) && !brief_has(s,"switch|button|toggle|camera|car door|keyboard") {
+        kinetic10_rotor(mut a,b,s,q,span,engine,spin,start,stop,chain,hiss)
+        return
+    }
+    let clip=if hinge {std.num.max(172u64,latch.saturating_sub(112))} else {span-60}
+    if hinge && slam {q="door slam close $mat !open !creak !squeak"}
+    voice9(mut a,b,"lead",q,if hinge {"gesture"} else {"whole"},if hinge {123u64} else {92u64},clip,-8.0,0.49,-0.02,"Mechanism")
+    let prep=if hinge {"lock|latch click metal"} else {"switch|button click"}
+    if hinge && !closing || !hinge && start {voice9(mut a,b,"detail",prep,"hit",41,261,-14.0,0.49,0.13,"Click")}
+    if chain {
+        voice9(mut a,b,"motion","chain metal rattle","whole",121,latch+244,-10.0,0.39,-0.17,"Clatter")
+        voice9(mut a,b,"tail","chain rattle","hit",latch+90,660,-19.5,0.40,0.21)
+    }
+    if hinge {
+        if creak {
+            let squeak=if mat=="wood" {"creak wood !squeak !slam"} else {"creak door !squeak !slam !car"}
+            voice9(mut a,b,"motion",squeak,"gesture",149,latch.saturating_sub(143),if slam {-22.0} else {-15.0},if chain {0.33} else {0.42},0.09,"Friction")
+        }
+        let contact=if slam {"slam door $mat"} else if closing {"door close $mat"} else {"thump|knock $mat"}
+        let index=a.sheet.cues.len()
+        voice9(mut a,b,"strike",contact,"hit",latch,722,if slam {-6.9} else if closing {-10.5} else {-16.0},0.43,0.14,"Thunk")
+        kinetic10_surface(mut a,index,mat,s,1,if slam {0.85} else {0.46},0.64)
+        if closing {voice9(mut a,b,"detail","lock|click door","hit",latch+64,295,-16.4,0.53,0.19,"Key tick")}
+        let sequence=if closing {"bolt seats after contact"} else {"release before travel"}
+        a.notes.push("Hinge stop at $latch ms · $sequence")
+    }
+    if brief_has(s,"typewriter|typing|keyboard") {
+        for i in 0..9 {
+            let j=compose9_number(a.seed,i+8)
+            voice9(mut a,b,"detail","click key","hit",118+span*i/12+(43.0*j).to_u64(),213,-15.5-4.0*j,0.49+0.11*j,0.14*j,"Key tick")
+        }
+    }
+    if brief_has(s,"squeaky|squeals|squeaking|belt|wheelchair") {
+        for i in 0..3 {
+            voice9(mut a,b,"detail","squeak metal","hit",113+span*i/3,393,-14.0,0.54,0.09,"Friction")
+        }
+    }
+    if driven {
+        voice9(mut a,b,"body","motor|machine industrial","texture",119,if hinge {latch-97} else {span-120},-16.0,0.38,-0.20,"Turbine")
+    }
+    if engine || spin {
+        voice9(mut a,b,"body","engine motor idle","texture",436,span-165,-14.0,0.42,0.12,"Rumble")
+    }
+    if hiss {voice9(mut a,b,"air","hiss air","gesture",latch.saturating_sub(282),1090,-12.5,0.49,-0.23,"Vent")}
+    if brief_has(s,"rattling|clank|ratchet|gears|gear|gearbox|cogs") {
+        for i in 0..3 {voice9(mut a,b,"strike","metal clank hit","hit",211+i*177,281,-17.0-i.to_f64(),0.49,0.22,"Key tick")}
+    }
+}

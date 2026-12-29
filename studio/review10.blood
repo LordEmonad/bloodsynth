@@ -1,0 +1,204 @@
+/// A fixed reference survives the entire search, including source changes.
+/// Do not reward a new candidate for changing its own target.
+namespace studio
+
+priv struct Peers10 {
+    score:[f64;6]=[-100000.0f64;6]
+    index:[u64;6]=[0u64;6]
+}
+
+priv struct Role10 {
+    query:str
+    mode:str
+    target:u64
+    lo:u64
+    hi:u64
+    span:u64
+    pinned:bool
+    joined:u64=16
+    peer:sound.Profile10=sound.Profile10 {}
+    witness:str=""
+    neighbors:u64=0
+    rank:f64=0.0
+}
+
+priv fn peers10_insert(mut p:Peers10,i:u64,quality:f64) {
+    if quality<=p.score[5] {return}
+    let k=5u64
+    while k>0 && quality>p.score[k-1] {
+        p.score[k]=p.score[k-1]
+        p.index[k]=p.index[k-1]
+        k-=1
+    }
+    p.score[k]=quality
+    p.index[k]=i
+}
+
+priv fn peers10_gap(a:sound.Profile10,b:sound.Profile10)->f64 {
+    let dt=std.f64.ln((a.width.to_f64()+2400.0)/(b.width.to_f64()+2400.0)).abs()
+    (a.center-b.center).abs()+0.8*(a.density-b.density).abs()+0.30*dt+
+        (a.bass-b.bass).abs()+1.5*(a.air-b.air).abs()+0.1*std.num.min(4.0,(a.pulses.to_f64()-b.pulses.to_f64()).abs())
+}
+
+// Medoid among the closest descriptions. The chosen source cannot be
+// its own witness. A singleton has no independent acoustic reference.
+priv fn peers10_choose(mut pick:Pick9,p:Peers10,bank:Vec<Stock9>,chosen:u64) {
+    let best=100000.0
+    for i in 0..6 {
+        if p.score[i]<p.score[0]-24.0 || p.index[i]==chosen {continue}
+        let a=bank[p.index[i]]
+        pick.neighbors+=1
+        let cost:f64=0.012*(p.score[0]-p.score[i])
+        for j in 0..6 {
+            if p.score[j]<p.score[0]-24.0 || p.index[j]==chosen || j==i {continue}
+            cost+=peers10_gap(a.profile,bank[p.index[j]].profile)
+        }
+        if cost<best {
+            best=cost
+            pick.peer=a.profile
+            pick.witness=a.key.clone()
+        }
+    }
+}
+
+priv fn review10_advance(hit:Pick9,speed:f64)->u64 {
+    let t=if hit.fragment {std.num.min(2400u64,hit.peak)} else {
+        sound.field10_profile(sound.field8_meta(hit.parent).id).start
+    }
+    std.num.min((t.to_f64()/speed).to_u64(),6720u64)
+}
+
+priv struct Evidence10 {
+    loss:f64=0.0
+    misses:[f64;16]=[0.0f64;16]
+    matched:u64=0
+    late:u64=0
+    repeats:u64=0
+    witness:str=""
+    count:u64=0
+}
+
+priv fn review10_measure(sheet:FoleySheet,bank:Vec<Judge9Layer>,roles:Vec<Role10>)->Evidence10 {
+    let r=Evidence10 {}
+    let n=roles.len()
+    if n==0 || n>16 || n!=sheet.cues.len() || bank.len()!=n {return r}
+    let last=0u64
+    let actual=0u64
+    for i in 0..n {
+        let job=roles[i]
+        let v=sheet.cues[i]
+        let p=bank[i].profile
+        let at=std.num.max(0i64,judge9_origin(v,sheet)).to_u64()+p.start
+        let lead=judge9_primary(i,v.id)
+        let hit=job.mode=="hit"
+        let steady=job.mode=="performance" || job.mode=="texture"
+        let cost:f64=0.0
+        if p.width==0 {cost+=5.0}
+        if hit {
+            let delay=(at.to_f64()-job.target.to_f64()).abs()/48.0
+            if delay>42.0 {r.late+=1}
+            cost+=std.num.clamp((delay-21.0)/64.0,0.0,3.0)
+            if p.pulses>1 {cost+=0.44*std.num.min(4u64,p.pulses-1).to_f64()}
+            if lead {
+                if last>0 && job.target>last+1920 && at<=actual+1440 {cost+=2.3}
+                last=job.target
+                actual=at
+            }
+        }
+        if !hit && lead && !job.query.is_empty() && p.width>0 {
+            // Compare to the intended onset, not the beginning of the
+            // scene. Keep a natural intake or slow attack but penalize an
+            // unplanned delay before the foreground enters.
+            let late=at.saturating_sub(job.target)/48
+            let budget=if steady {420u64} else {225u64}
+            cost+=std.num.min(2.5,late.saturating_sub(budget).to_f64()/365.0)
+        }
+        if job.joined<i {
+            let gap=join10_difference(sheet,bank,job.joined,i)
+            cost+=0.23*std.num.max(0.0,gap.abs()-1.5)
+        }
+        if steady && !job.query.is_empty() {
+            let span=std.num.min(job.span,job.hi.saturating_sub(job.target))
+            let coverage=p.width.to_f64()/std.num.max(1u64,span).to_f64()
+            cost+=2.1*std.num.max(0.0,0.65-coverage)
+        }
+        let q=job.peer
+        if q.width>0 && p.width>0 {
+            r.matched+=1
+            if r.witness.is_empty() {r.witness=job.witness.clone();r.count=job.neighbors}
+            let color=std.num.max(0.0,(q.air-p.air).abs()-0.07)+0.6*std.num.max(0.0,(q.bass-p.bass).abs()-0.13)
+            let shape=if hit && q.pulses>1 {0.0} else {
+                0.5*(q.center-p.center).abs()+0.24*(q.density-p.density).abs()
+            }
+            let trust=if job.neighbors>=3 {1.0} else {0.47}
+            cost+=trust*(1.6*color+shape)
+        }
+        for j in 0..i {
+            let prior=sheet.cues[j]
+            if prior.sound!=v.sound || !v.sound.contains(".") || (prior.pitch-v.pitch).abs()>0.032 {continue}
+            if !v.id.starts_with("stroke-") && !v.id.starts_with("exhaust-") {cost+=0.68}
+            r.repeats+=1
+            break
+        }
+        r.misses[i]=cost*if lead {1.4} else {0.80}
+        r.loss+=r.misses[i]
+    }
+    r.loss/=std.f64.sqrt(n.to_f64())
+    r
+}
+
+priv fn review10_parent(k:str)->str {
+    if k.starts_with("cut.") {sound.cut9_info(k).parent.clone()} else {k.clone()}
+}
+
+priv fn review10_swap(mut next:FoleySheet,roles:Vec<Role10>,stock:Vec<Stock9>,e:Evidence10,fit:Judge9Fit,
+    mut tried:Vec<str>,seed:u64)->Option<Judge9Move> {
+    if roles.len()!=next.cues.len() || stock.is_empty() {return .None}
+    let used=Vec.new<str>()
+    let pieces=Vec.new<str>()
+    for c in next.cues {
+        pieces.push(c.sound.clone())
+        used.push(review10_parent(c.sound))
+    }
+    for k in tried {used.push(k.clone())}
+    for _ in 0..3 {
+        let idx=roles.len()
+        let high=0.0
+        for i in 0..roles.len() {
+            let v=roles[i]
+            if v.pinned || group10(roles,i) || v.query.is_empty() || tried.contains(used[i]) || !used[i].starts_with("field.") {continue}
+            let cost=e.misses[i]+0.075*fit.trim[i].abs()+if i==fit.worst {0.24} else {0.0}
+            if cost>high {high=cost;idx=i}
+        }
+        if idx==roles.len() {break}
+        let r=roles[idx]
+        tried.push(used[idx].clone())
+        let pick=compose9_find(stock,used,pieces,r.query,r.span,seed+idx*9089,r.mode,used[idx]) ?? continue
+        if pick.rank<r.rank-21.0 || pick.key==pieces[idx] || pick.parent==r.witness || pick.size<768 {continue}
+        let cue=next.cues[idx].clone()
+        let speed=std.f64.pow(2.0,(cue.pitch-0.5)*2.0)
+        let shift=if r.mode=="hit" {review10_advance(pick,speed)} else {0u64}
+        let at=std.num.max(r.lo,r.target.saturating_sub(shift))
+        if r.hi<at+768 {continue}
+        let tail=if cue.environment==0 {240u64} else {10560u64}
+        let length=std.num.min((pick.size.to_f64()/speed).to_u64()+tail,r.span)
+        cue.length=std.num.min(std.num.min(length,r.hi-at),288000u64)
+        if cue.length<768 {continue}
+        cue.at=session.Time {ticks:at.to_i64(),scale:48000}
+        cue.sound=pick.key.clone()
+        cue.fade_in=std.num.min(cue.fade_in,cue.length/6)
+        cue.fade_out=std.num.min(cue.fade_out,cue.length/4)
+        if !sound.valid(spot_cue(cue)) {continue}
+        let label="Rebuild ${cue.id} · ${pieces[idx]} → ${pick.key}"
+        next.cues[idx]=move cue
+        return .Some(Judge9Move {label,render:idx})
+    }
+    .None
+}
+
+priv fn review10_note(first:Evidence10,last:Evidence10)->str {
+    let peer=if last.witness.is_empty() {"No independent peer"} else {
+        "Reference ${last.witness} from ${last.count} peers"
+    }
+    "Hearing · ${last.matched} layers compared · $peer · loss ${match8_value(first.loss)} → ${match8_value(last.loss)} · ${last.late} late contacts · ${last.repeats} repeats"
+}

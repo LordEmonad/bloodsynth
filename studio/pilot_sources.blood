@@ -1,0 +1,101 @@
+namespace studio
+
+priv fn pilot_replaces_source(op: str) -> bool {
+    op == "source.graph" || op == "source.world" || op == "source.shape" ||
+        op == "source.load" || op == "source.sampler" || op == "library.source" || op == "library.similar"
+}
+
+priv fn pilot_import(mut doc: LoadedStudio,move bytes: Vec<u8>) -> bool {
+    let source = session.Source.take(move bytes) ?? return false
+    doc.audio = .Some(move source)
+    doc.work.source = ShapeMemory {}
+    doc.work.effect = 0
+    doc.work.edge = 1
+    true
+}
+
+priv fn pilot_sampler(raw: Vec<f32>,s: PilotStep) -> Option<Vec<f32>> {
+    let mode = match s.name {
+        "original" => resonance.Treatment.Original
+        "loop" => resonance.Treatment.Loop
+        "grains" => resonance.Treatment.Grains
+        "transient" => resonance.Treatment.Transient
+        "partials" => resonance.Treatment.Partials
+        "residual" => resonance.Treatment.Residual
+        "rebuild" => resonance.Treatment.Rebuild
+        _ => return .None
+    }
+    let a = s.values
+    if !play_toggle(s.value) || s.index > 1 { return .None }
+    let p = resonance.Playback { backwards: s.index == 1 }
+    let out = Vec.new<f32>()
+    if mode == .Loop || mode == .Grains || mode == .Original {
+        if !a.is_empty() { p.speed = a[0] }
+        if mode == .Loop {
+            if a.len() > 3 { return .None }
+            if a.len() > 1 { if !play_uint(a[1],1024) { return .None }; p.loops = a[1].to_u64() }
+            if a.len() > 2 { if !play_uint(a[2],48000) { return .None }; p.crossfade = .Some(a[2].to_u64()) }
+        } else if mode == .Grains {
+            if a.len() > 7 { return .None }
+            if a.len() > 1 { if !play_uint(a[1],65536) { return .None }; p.grain = .Some(a[1].to_u64()) }
+            if a.len() > 2 { if !play_uint(a[2],SPOT_BUFFER) { return .None }; p.duration = .Some(a[2].to_u64()) }
+            if a.len() > 3 { if !play_uint(a[3],8) { return .None }; p.overlap = a[3].to_u64() }
+            if a.len() > 4 { p.spread = a[4] }
+            if a.len() > 5 && a[5] != -1.0 { p.freeze = .Some(a[5]) }
+            if a.len() > 6 { if !play_uint(a[6],4294967295) { return .None }; p.seed = a[6].to_u64() }
+        } else if a.len() > 1 { return .None }
+        out = resonance.play_sample(raw,48000,mode,move p) ?? return .None
+    } else {
+        if !a.is_empty() || s.index != 0 { return .None }
+        let fit = resonance.separate(raw,48000) ?? return .None
+        out = fit.solo(mode,false) ?? return .None
+    }
+    if s.value == 1.0 { for x in mut out { x = -x } }
+    .Some(move out)
+}
+
+priv fn pilot_source(mut doc: LoadedStudio,s: PilotStep) -> bool needs { std.sys.Fs } {
+    let pcm = if s.op == "source.load" {
+        if !timbre_args(s,"ia") { return false }
+        pilot_scene_clip(doc,s,SPOT_BUFFER) ?? return false
+    } else {
+        if !timbre_args(s,"inkva") || pilot_excerpt(doc,s.input) { return false }
+        let b = pilot_audio(doc,s.input) ?? return false
+        pilot_sampler(b,s) ?? return false
+    }
+    let wave = resonance.stereo_wave(pcm.view_of(),48000) ?? return false
+    pilot_import(mut doc,move wave)
+}
+
+priv fn pilot_star(mut doc: LoadedStudio,s: PilotStep) -> bool {
+    if !timbre_args(s,"kv") || s.index == 0 || s.index > FORGE_COUNT || !play_toggle(s.value) { return false }
+    let f = doc.work.desks.forge.clone() ?? forge_model()
+    if f.book.stars.contains(s.index-1) != (s.value == 1.0) { forge_star(mut f,s.index-1) }
+    timbre_forge_commit(mut doc,move f)
+}
+
+priv fn pilot_take(mut doc: LoadedStudio,s: PilotStep) -> bool needs { Kit,std.sys.Env,std.sys.Process,std.sys.Fs } {
+    if s.op == "director.match" {
+        if !timbre_args(s,"ia") { return false }
+        let pcm = pilot_scene_clip(doc,s,SPOT_BUFFER) ?? return false
+        let meter = ear_measure(pcm.view_of()) ?? return false
+        if meter.lufs <= -70.0 { return false }
+        let room = std.mem.replace(mut doc.work.desks.direction,Option<DirectorRoom>.None) ?? DirectorRoom {}
+        room.reference = .Some(director_reference(meter))
+        room.reference_print = .Some(listening_print(pcm.view_of()) ?? return false)
+        doc.work.desks.direction = .Some(move room)
+        return pilot_direct(mut doc,PilotStep { op: "director.refine" })
+    }
+    if !timbre_args(s,"k") { return false }
+    let .Some(d) = std.mem.replace(mut doc.work.desks.direction,Option<DirectorRoom>.None) else { return false }
+    if s.index >= d.takes.len() { return false }
+    review_pick(mut d,s.index)
+    if s.op == "take.apply" {
+        if d.takes[s.index].print.info.dissent { return false }
+        let .Some(c) = std.mem.replace(mut doc.work.desks.session_cues,Option<CueDesk>.None) else { return false }
+        if !review_commit(mut d,mut c) { return false }
+        doc.work.desks.session_cues = .Some(move c)
+    } else if s.op != "take.select" { return false }
+    doc.work.desks.direction = .Some(move d)
+    true
+}

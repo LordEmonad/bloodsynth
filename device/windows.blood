@@ -1,0 +1,176 @@
+/// Windowed transport. The editor owns all synthesis and file reads.
+/// The audio thread only sees published, interleaved 48 kHz stereo.
+namespace device
+
+priv const WINDOW_SIZE: u64 = 72
+priv const WINDOW_NEXT: u64 = 80
+priv const WINDOW_CURRENT: u64 = 88
+priv const WINDOW_META: u64 = 248
+priv const WINDOW_FRAMES: u64 = 384000
+priv const WINDOW_BYTES: u64 = WINDOW_FRAMES * 8
+
+@derive(Copy)
+priv struct Span {
+    slot: u64
+    offset: u64
+    count: u64
+    length: u64
+}
+
+priv fn window_valid(pcm: [f32], length: u64, offset: u64) -> bool {
+    length <= 0xffffffff && offset < length && pcm.len <= 2 * WINDOW_FRAMES &&
+        pcm.len / 2 <= length - offset && safe_print(pcm)
+}
+
+priv fn fill_window(base: u64, slot: u64, pcm: [f32], length: u64, offset: u64) needs { Output } {
+    let m = WINDOW_META + slot * 24
+    let _ = Output.seed_program(base + PROGRAM + slot * WINDOW_BYTES, pcm, pcm.len * 4)
+    put_word(base, m, offset)
+    put_word(base, m + 8, pcm.len / 2)
+    put_word(base, m + 16, length)
+}
+
+priv fn window_at(base: u64, slot: u64) -> Span needs { Output } {
+    let m = WINDOW_META + slot * 24
+    Span { slot, offset:take_word(base,m), count:take_word(base,m+8), length:take_word(base,m+16) }
+}
+
+priv fn seed_window(pcm: [f32], length: u64, offset: u64, channels: u64, cap: u64, wrap: bool, mute: bool)
+    -> Option<std.ffi.MutPtr<u8>> needs { Output }
+{
+    if !window_valid(pcm,length,offset) { return .None }
+    // Double-buffer playback with one additional slot for interactive
+    // edits. An edit must never overwrite a published look-ahead buffer.
+    let c = Output.allocate(1,PROGRAM+WINDOW_BYTES*3) ?? return .None
+    let b = c.raw()
+    put_word(b,WINDOW_SIZE,WINDOW_FRAMES)
+    put_word(b,CHANNELS,channels)
+    put_word(b,CAP,cap)
+    put_word(b,CONTROL,if wrap { 1 } else { 0 })
+    put_word(b,MUTED,if mute { 1 } else { 0 })
+    put_word(b,RETIRED,offset)
+    put_word(b,PLAYHEAD,offset)
+    fill_window(b,0,pcm,length,offset)
+    .Some(c)
+}
+
+@derive(Copy)
+pub struct WindowMode { pub cycle: bool = false, pub restart: bool = false }
+
+/// Start or edit a windowed preview. For edits submit a window covering
+/// the current cursor. Only a deliberate seek restarts at the offset.
+pub fn Transport.play_window(mut t: Transport, pcm: [f32], overall: u64, offset: u64, mode: WindowMode)
+    -> bool needs { Output }
+{
+    if !window_valid(pcm,overall,offset) { return false }
+    let .Some(c) = t.context else { return transport_start(mut t,pcm,mode.cycle,false,false,overall,offset) }
+    let base = c.raw()
+    if take_word(base,WINDOW_SIZE) == 0 || t.pending() || take_word(base,FAULT) != 0 { return false }
+    // Read NEXT first. An observed zero after a hand-off acquires CURRENT.
+    // If it is still set both named slots are excluded until the next ack.
+    let next = take_word(base,WINDOW_NEXT)
+    let current = take_word(base,WINDOW_CURRENT)
+    let slot = 0u64
+    while slot == current || slot+1 == next { slot += 1 }
+    fill_window(base,slot,pcm,overall,offset)
+    t.frames = overall
+    t.repeat(mode.cycle)
+    let toggle = (take_word(base,ACK) ^ 8) & 8
+    put_word(base,CUT,toggle | slot | (if mode.restart { 4u64 } else { 0u64 }))
+    true
+}
+
+priv fn next_window(t: Transport) -> Option<u64> needs { Output } {
+    let c = t.context ?? return .None
+    let base = c.raw()
+    if take_word(base,WINDOW_SIZE) == 0 || t.pending() || take_word(base,FAULT) != 0 ||
+        take_word(base,WINDOW_NEXT) != 0 { return .None }
+    let w = window_at(base,take_word(base,WINDOW_CURRENT))
+    let end = w.offset + w.count
+    if end < w.length { return .Some(end) }
+    if w.offset > 0 && take_word(base,CONTROL) != 0 { return .Some(0) }
+    .None
+}
+
+pub fn Transport.window_needed(t: Transport) -> bool needs { Output } { next_window(t).is_some() }
+pub fn Transport.window_offset(t: Transport) -> u64 needs { Output } { next_window(t) ?? 0u64 }
+
+/// One producer. A prefetched window must be contiguous, or frame zero
+/// when looping at the end. Edits supersede a pending prefetch.
+pub fn Transport.enqueue_window(mut t: Transport, pcm: [f32], offset: u64) -> bool needs { Output } {
+    let wanted = next_window(t) ?? return false
+    if offset != wanted || !window_valid(pcm,t.frames,offset) { return false }
+    let c = t.context ?? return false
+    let b = c.raw()
+    let slot = (take_word(b,WINDOW_CURRENT)+1) % 3
+    fill_window(b,slot,pcm,t.frames,offset)
+    put_word(b,WINDOW_NEXT,slot+1)
+    true
+}
+
+priv fn covers(w: Span, pos: u64) -> bool { pos >= w.offset && pos < w.offset + w.count }
+
+priv fn window_span(base: u64, list: u64, count: u64) -> bool needs { Output, std.Unsafe } {
+    let planes = std.ffi.Ptr.from_raw<Plane>(list + 8)
+    let first = planes.read()
+    let n = std.ffi.Ptr.from_raw<u32>(list).read()
+    if n.to_u64()*first.channels.to_u64() != take_word(base,CHANNELS) { put_word(base,FAULT,1); return false }
+    if take_word(base,STOP) != 0 || take_word(base,FAULT) != 0 { return false }
+    if take_word(base,WARM) != 2 { put_word(base,WARM,2); return false }
+    let a = std.ffi.MutPtr.from_raw<f32>(first.data)
+    let b = if n == 2 { std.ffi.MutPtr.from_raw<f32>(planes.read_at(1).data) } else { a }
+    let old = window_at(base,take_word(base,WINDOW_CURRENT))
+    let w = old
+    let pos = take_word(base,RETIRED)
+    let wraps = take_word(base,WRAPS)
+    let wrap = take_word(base,CONTROL) == 1
+    let muted = take_word(base,MUTED) != 0
+    let request = take_word(base,CUT)
+    let changed = request != take_word(base,ACK) && count > 0
+    let next = take_word(base,WINDOW_NEXT)
+    let swapped = false
+    let prior = if covers(old,pos) { pos-old.offset } else { 0u64 }
+    let fade = 0u64
+    if changed {
+        w = window_at(base,request & 3)
+        if request & 4 != 0 { pos = w.offset }
+        else if pos == old.length && !wrap { pos = w.length }
+        else if !covers(w,pos) { pos = w.offset }
+        if covers(old,take_word(base,RETIRED)) && covers(w,pos) {
+            fade = std.num.min(std.num.min(count,64u64),std.num.min(old.count-prior,w.offset+w.count-pos))
+        }
+    }
+    let previous = std.ffi.Ptr.from_raw<f32>(base+PROGRAM+old.slot*WINDOW_BYTES)
+    let source = std.ffi.Ptr.from_raw<f32>(base+PROGRAM+w.slot*WINDOW_BYTES)
+    let active = false
+    let copied = 0u64
+    if pos == w.length && wrap { pos = 0; wraps += 1 }
+    for i in 0..count {
+        if pos >= w.length { break }
+        if !covers(w,pos) {
+            // Underflow leaves the pre-cleared tail silent. Hold the exact
+            // cursor so the next published window cannot skip any frames.
+            if changed || swapped || next == 0 { break }
+            let ahead = window_at(base,next-1)
+            if ahead.length != w.length || !covers(ahead,pos) { put_word(base,FAULT,1); break }
+            w = ahead
+            source = std.ffi.Ptr.from_raw<f32>(base+PROGRAM+w.slot*WINDOW_BYTES)
+            swapped = true
+        }
+        if transport_pair(source,pos-w.offset,a,b,i,n,first.channels,muted,previous,prior+i,fade) { active = true }
+        copied += 1
+        pos += 1
+        if pos == w.length && wrap { pos = 0; wraps += 1 }
+    }
+    if active { put_word(base,ENERGIZED,1) }
+    put_word(base,WRAPS,wraps)
+    put_word(base,DELIVERED,take_word(base,DELIVERED)+copied)
+    put_word(base,RETIRED,pos)
+    put_word(base,PLAYHEAD,(wraps << 32) | pos)
+    if changed || swapped {
+        put_word(base,WINDOW_CURRENT,w.slot)
+        put_word(base,WINDOW_NEXT,0)
+    }
+    if changed { put_word(base,ACK,request) }
+    active && !muted
+}

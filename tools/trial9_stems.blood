@@ -1,0 +1,143 @@
+/// Solo every event on its native timeline. Measure energy by parent
+/// recording, even where several of its slices share the same performance.
+namespace tool
+
+priv struct Contribution {
+    parent:str
+    field:bool
+    wave:audio.Buffer
+}
+
+priv struct Counts {
+    audited:u64=0
+    unavailable:u64=0
+    equal:u64=0
+    within:u64=0
+    extreme:f64=0.0
+    muted:u64=0
+    weak:u64=0
+    layers:u64=0
+    multiple:u64=0
+    recordings:u64=0
+}
+
+priv fn to_db(ratio:f64)->f64 {
+    if ratio<1e-18 {-180.0} else {4.342944819032518*std.f64.ln(ratio)}
+}
+
+priv fn energy(w:audio.Buffer)->f64 {
+    let total=0.0
+    for sample in w.samples {total+=sample.to_f64()*sample.to_f64()}
+    total
+}
+
+priv fn solo_sheets(id:str,t:Trial,out:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    for i in 0..t.sheet.cues.len() {
+        let s=Sheet {schema:t.sheet.schema,start:t.sheet.start,frames:t.sheet.frames,cues:[t.sheet.cues[i].clone()]}
+        std.sys.write_text("$out/$id-$i.json",std.json.encode_pretty(s))?
+    }
+}
+
+priv fn compare_voices(id:str,t:Trial,root:str,mut counts:Counts,mut levels:str,mut parents:str)->Option<str> needs {std.sys.Fs} {
+    let n=t.take.frames()
+    let sum=audio.Buffer.silent(48000,n)
+    let groups=Vec.new<Contribution>()
+    let main=energy(t.take)
+    if main<=1e-18 {return .None}
+    let muted=0u64
+    let weak=0u64
+    let entries=""
+    for i in 0..t.sheet.cues.len() {
+        let wave=read_wav("$root/$id-$i.wav") ?? return .None
+        if wave.frames()!=n {return .None}
+        let c=t.sheet.cues[i]
+        let raw=recording(c.sound)
+        let parent=if raw is .Some(rec) {"fs-$rec"} else {c.sound.clone()}
+        let slot=for j in 0..groups.len() {if groups[j].parent==parent {break j}} else {groups.len()}
+        if slot==groups.len() {groups.push(Contribution {parent:parent.clone(),field:raw.is_some(),wave:audio.Buffer.silent(48000,n)})}
+        let peak=0.0f32
+        for j in 0..wave.samples.len() {
+            let y=wave.samples[j]
+            peak=std.num.max(peak,y.abs())
+            sum.samples[j]+=y
+            groups[slot].wave.samples[j]+=y
+        }
+        let power=energy(wave)
+        let rel=to_db(power/main)
+        let mark=if peak==0.0 {muted+=1;"zero"} else if peak<0.00001 || rel< -40.0 {weak+=1;"weak"} else {"signal"}
+        entries.push("$id\t$i\t${c.id}\t${c.sound}\t$parent\t$peak\t${to_db(power/(2*n).to_f64())}\t$rel\t$mark\n")
+    }
+    let active=0u64
+    let recorded=0u64
+    let best=0.0
+    let second=0.0
+    for g in groups {
+        let ratio=energy(g.wave)/main
+        if ratio>=0.01 {
+            active+=1
+            if g.field {recorded+=1}
+        }
+        if ratio>=best {second=best;best=ratio}
+        else if ratio>second {second=ratio}
+        parents.push("$id\t${g.parent}\t${g.field}\t${to_db(ratio)}\t${ratio>=0.01}\n")
+    }
+    levels.push(entries)
+    let high=0.0
+    let noise=0.0
+    for j in 0..sum.samples.len() {
+        let gap=sum.samples[j].to_f64()-t.take.samples[j].to_f64()
+        high=std.num.max(high,gap.abs())
+        noise+=gap*gap
+    }
+    counts.audited+=1
+    counts.layers+=t.sheet.cues.len()
+    counts.muted+=muted
+    counts.weak+=weak
+    if high==0.0 {counts.equal+=1}
+    if high<=0.000001 {
+        counts.within+=1
+        if active>=2 {counts.multiple+=1}
+        if recorded>=2 {counts.recordings+=1}
+    }
+    counts.extreme=std.num.max(counts.extreme,high)
+    .Some("$id\t${t.sheet.cues.len()}\t${groups.len()}\t$muted\t$weak\t$active\t$recorded\t${to_db(best)}\t${to_db(second)}\t$high\t${to_db(noise/main)}")
+}
+
+priv fn stems(rows:Vec<str>,root:str,out:str,option:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let split=option=="--split"
+    let counts=Counts {}
+    let table="id\tlayers\tparents\tzero_outputs\tweak_outputs\tpresent_parents\tpresent_recordings\tstrongest_relative_db\tsecond_relative_db\tmax_sample_error\tnull_relative_db\n"
+    let levels="id\tindex\trole\tmodel\tparent\tpeak_linear\trms_dbfs\trelative_db\tflag\n"
+    let parents="id\tparent\tis_recording\trelative_db\tpresent\n"
+    for row in rows {
+        let id=row.split("\t")[0].clone()
+        let trial=read_trial("$root/$id")
+        if trial is .Some(t) {
+            if split {
+                solo_sheets(id,t,out)?
+                counts.audited+=1
+                counts.layers+=t.sheet.cues.len()
+                continue
+            }
+            if compare_voices(id,t,option,mut counts,mut levels,mut parents) is .Some(values) {
+                table.push("$values\n")
+                continue
+            }
+        }
+        counts.unavailable+=1
+        table.push("$id\t\t\t\t\t\t\t\t\t\t\n")
+    }
+    std.sys.Stdio.write_out("${counts.audited} available scores and ${counts.layers} solo layers. ${counts.unavailable} unavailable scores.\n")?
+    if !split {
+        let msg="# What the layers contribute\n\n${counts.audited} of 100 takes had a complete set of solo renders. ${counts.equal} summed to the exact sample values of the final WAV. ${counts.within} were within one millionth of full scale at every sample. The largest absolute difference was ${counts.extreme}.\n\n"
+        msg.push("Among the takes within tolerance, ${counts.multiple} contained at least two different sources within 20 dB RMS of the mix. ${counts.recordings} reached that threshold using two different recording IDs. Of ${counts.layers} solo events, ${counts.muted} were silent and ${counts.weak} were very weak.\n\n")
+        msg.push("Every cue was replayed alone at its original time and gain on the complete timeline. Clips and slices of one recording were added together by Freesound ID. Repeated procedural voices were added by model key. Contribution uses integrated stereo energy over the whole take. A short but audible detail can fall below this threshold. Masking, cancellations and playback equipment affect what you hear. The figures cannot establish audible prominence.\n\n")
+        msg.push("[Take checks](Presence.tsv) include the two strongest relative levels, the largest absolute error when recombining all solo renders, and the null energy relative to the final mix. [Source groups](Parents.tsv) show the combined contribution by underlying recording or procedural key. [Solo measurements](Layers.tsv) flag exact zeros separately. Weak means below −40 dB relative to the full mix or a peak below 0.00001. Level readings are floored at −180 dB.\n")
+        std.sys.write_text("$out/Presence.tsv",table)?
+        std.sys.write_text("$out/Parents.tsv",parents)?
+        std.sys.write_text("$out/Layers.tsv",levels)?
+        std.sys.write_text("$out/README.md",msg)?
+        std.sys.Stdio.write_out(msg)?
+    }
+    if counts.unavailable==0 && (split || counts.within==100) {0u8} else {1u8}
+}

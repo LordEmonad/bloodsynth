@@ -1,0 +1,57 @@
+namespace sound
+
+test "A shortened reference keeps the absolute rhythm of the performed gestures" {
+    let query=Vec.filled<u64>(24,0u64)
+    query[15]=63
+    let code="AAAAAAAAAAAA_AAAAAAAAAAA"
+    let straight=near8_range(query.view_of(),code,0,24)
+    let prefix=near8_prefix(query.view_of(),code,0,24,0.80)
+    assert prefix<straight && straight==1.0
+}
+
+test "Local retrieval signature is compact, literal-safe, level independent and pitch sensitive" {
+    let a=match8_probe(961.0,0.11,100,0.31)
+    let b=match8_probe(961.0,0.11,100,-0.155)
+    let c=match8_probe(2800.0,0.11,100,0.31)
+    let .Some(sig)=nearest8_signature(a) else {assert false;return}
+    assert sig.len()==80
+    for i in 0..sig.len() {
+        let x=sig.byte(i)
+        assert x>=65 && x<=90 || x>=97 && x<=122 || x>=48 && x<=57 || x==45 || x==95
+    }
+    assert nearest8_signature(b)==.Some(sig.clone())
+    assert nearest8_signature(c)!=.Some(sig.clone())
+    assert nearest8_signature([]).is_none()
+}
+
+test "Reference search skips damaged entries and caps the shortlist" {
+    let .Some(sig)=nearest8_signature(match8_probe(430.0,0.03,0,0.5)) else {assert false;return}
+    let query=Vec.new<u64>()
+    for i in 0..sig.len() {query.push(near8_value(sig.byte(i)))}
+    let hits=Vec.new<Near8Hit>()
+    let bad="field.a.invalid,24000,!${sig[1..sig.len()]}|a,7,ABC|field.b,foo,$sig|field.c,127,$sig"
+    assert near8_page(query,24000,bad,mut hits)==0 && hits.is_empty()
+    let page=""
+    for i in 0..32 {page.push("field.a.$i,${1000+i},$sig|")}
+    assert near8_page(query,24000,page,mut hits)==32 && hits.len()==6
+    assert near8_page(query,24000,"field.a.perfect,24000,$sig",mut hits)==1
+    let found=false
+    for hit in hits {if hit.key=="field.a.perfect" && hit.cost==0.0 {found=true}}
+    assert found && hits.len()==6
+}
+
+test "Blind field retrieval renders and verifies the shortlist even with a quiet polarity-flipped query" {
+    for key in ["field.a.glass-bottle-clink-135039","field.a.knock-door-knocks-408590"] {
+        let c=Cue {sound:key.clone(),length:model_frames(key,41),gain_db:0.0}
+        let .Some(w)=render(c) else {assert false;return}
+        for x in mut w.samples {x*= -0.125}
+        let .Some(hit)=nearest8_find(w.samples) else {assert false;return}
+        assert hit.cue.sound==key && hit.cue.length==c.length && hit.cue.seed==41
+        assert hit.report.shape<0.00001 && hit.report.level_db>18.0
+        assert hit.searched>=6 && hit.rendered==6
+        let .Some(best)=match8_refine(w.samples,hit.cue,3) else {assert false;return}
+        assert best.after.error<0.00001
+    }
+    assert nearest8_find([]).is_none()
+    assert nearest8_find(Vec.filled<f32>(600,0.0)).is_none()
+}

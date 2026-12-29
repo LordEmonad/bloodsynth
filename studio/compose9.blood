@@ -1,0 +1,183 @@
+/// Local multitrack scene construction. Model providers may request this
+/// same bounded search with a text brief and data-only parameters.
+namespace studio
+
+priv fn compose9_trigger(words:str)->bool {
+    words.starts_with(" compose ") || words.starts_with(" combine ") || words.starts_with(" build from recordings ") ||
+        words.contains(" from the library ") && brief_has(words,"layered|combine|compose|build")
+}
+
+priv fn compose9_duration(family:str,s:str)->u64 {
+    if sky10_match(s) {return sky10_duration(s)}
+    if family=="weather" {return 5120}
+    if family=="machine" {return if brief_has(s,"switch|click|camera|lock") {2320u64} else {3860u64}}
+    if family=="creature" {return span11_animal(s)}
+    if family=="steps" {return span10_steps(s)}
+    let base=if brief_has(s,"slide|rolling|rolls|falling|debris|explosion|cave|hall|cavern") {3060u64} else {2220u64}
+    std.num.max(base,span10_contact(s))
+}
+
+priv fn compose9_ok(s:str)->bool {
+    if !subject10_specific(s).is_empty() || brief_has(s,"crumples|crumpling|unzip|zipper|zips|snip|snipping|writes|writing|pages|magazine|tears|rips|tear|crunches|crushed|crushes|crinkles") {return true}
+    if design_family(s)!="general" || compose9_family(s)!="impact" {return true}
+    brief_has(s,"tap|slide|skid|tumble|ricochet|topple|topples|ricochets|rolls|bounces|smash|slam|shatter|crack|rips|tear|snap|collapse|clatter|shatters|knocks|clink|landing|tossed|blow|bang|clang|drag|scrape|scraping|rattles|clank|splits|splinter|ring|taps|shards|struck|strikes|split|falls|break|breaks|collide|collision|dropped|fall|crashes|thump|squeak|squash|whack|impact|thrown|crackling|snaps|clacks|creaks|slams|dented|tear|slaps|splash|bursts|bricks|stone|carpet|plank|skids|kicks|pops|ripping|drop|ball|crash|smash|cup|object|bottle|tray|bomb|thump|explodes|panel|rope|crunch|coin|coins|bell|key|keys|luggage|bucket|chair|punch|hammer|slap|falls|tree|box|crate|log|tile|sword|bag|slam|knocking|axe|rocks|jar|book|crushing|drum|skid|crack|sliding|splash|splashing|water|cannon|pot|pan|cracking|thud|bouncing|clatter|rolling|stone|fist|thuds|drag|rattle|clanking|wood|wooden|ice|glass|ceramic|blade|boulder|metal|drops|dropped|rustle|paper|rustling|clothing|fabric|leather|plastic|throw|breaking") ||
+        !compose9_material(s).is_empty()
+}
+
+priv fn compose9_score(bank:Vec<Stock9>,parts:Vec<Phrase10>,frames:u64,seed:u64,
+    requested:str,room_strength:f64,detail:f64,catalog:bool=false,slots:u64=16)->Option<Score9> {
+    let a=Score9 {sheet:FoleySheet {frames,cues:[]},seed,space:0,mass:0.0,air:0.0,far:1.0,move_by:0.0,muffled:0.0,
+        key:requested.clone(),depth:room_strength,density:detail}
+    for j in 0..parts.len() {
+        a.exclude=parts[j].exclude.clone()
+        let w=parts[j].words.clone()
+        if sky10_match(w) {
+            for term in parts[j].exclude {
+                if brief_has(" $term ","owl|owls|crickets|insects|beam|cow|moo|boom") {w.push("no $term ")}
+            }
+        }
+        let family=parts[j].family
+        if !parts[j].room.is_empty() {a.space=compose9_space(" ${parts[j].room} ")}
+        perspective10(mut a,w,if scene11_dry(parts[j]) {0.0} else {room_strength})
+        a.anchor=parts[j].first
+        a.end=parts[j].end
+        if parts.len()==1 && a.anchor==0 && range10(w)>0.0 && !storm10(w) {
+            a.anchor=std.num.min(frames/4,arrival10(a.far)*48)
+        }
+        if parts.len()>1 || parts[j].first>0 {
+            a.notes.push("Phase ${j+1} · $family · ${a.anchor/48}–${a.end/48} ms")
+        }
+        let span=(a.end-a.anchor)/48
+        let prior=a.sheet.cues.len()
+        a.limit=slots*(j+1)/parts.len()
+        if !parts[j].stage.is_empty() {sky_trip_score(mut a,bank,w,span,parts[j].stage)}
+        else if sky10_match(w) {sky10_score(mut a,bank,w,span,parts[j].handoff)}
+        else if catalog && j==0 {request10_catalog(mut a,bank,span)}
+        else {match family {
+            "machine"=>compose9_machine(mut a,bank,w,span)
+            "steps"=>compose9_steps(mut a,bank,w,span)
+            "creature"=>compose9_creature(mut a,bank,w,span)
+            "weather"=>compose9_weather(mut a,bank,w,span)
+            _=>compose9_impact(mut a,bank,w,span)
+        }
+        }
+        if a.sheet.cues.len()==prior {return .None}
+        scene11_response(mut a,bank,parts[j],span)
+        perspective10_falloff(mut a,prior,w,family)
+        coverage12_stage(mut a,prior,w)
+        let clean=parts[j].exclude.contains("background") || parts[j].exclude.contains("ambience") || parts[j].exclude.contains("ambient")
+        if !clean && !sky10_match(w) && (parts.len()==1 || a.sheet.cues.len()+4*(parts.len()-j)<16) {
+            let context=if parts[j].passenger.is_empty() {w.clone()} else {w.replace(" ${parts[j].passenger} "," ")}
+            if parts[j].blocked && !brief_has(w,"creak|creaks|creaking|opens|closes") {context=context.replace(" door "," opening ")}
+            compose9_context(mut a,bank,context,if catalog {"recording"} else {family},span)
+        }
+    }
+    sustain10(mut a,bank)
+    for phase in parts {arc10_apply(mut a,phase)}
+    // A Core score may consist entirely of deliberate procedural fallbacks.
+    // Never relax an explicit catalog pin or retry an exclusion with media.
+    if !spot_valid(a.sheet) || a.sheet.cues.is_empty() {return .None}
+    if a.used.is_empty() {
+        if sound.field12_size()!=0 || !requested.is_empty() || catalog || a.misses==0 {return .None}
+        a.notes.push("Core · procedural approximation. Field recordings are absent from this edition.")
+    }
+    .Some(move a)
+}
+
+priv fn compose9_run(brief:str,which:str,seed:u64,passes:u64,key:str="",room_strength:f64=1.0,detail:f64=1.0)->Option<Directed> {
+    if brief.len()>3000 || brief.trim().is_empty() || brief.contains("\0") || seed>1000000000 || passes>96 ||
+        !room_strength.is_finite() || room_strength<0.0 || room_strength>2.0 ||
+        !detail.is_finite() || detail<0.25 || detail>2.0 {return .None}
+    if !key.is_empty() && (!(key.starts_with("field.") || key.starts_with("cut.")) || !sound.model_valid(key)) {return .None}
+    let raw=brief_words(brief)
+    if brief_question(raw,brief) || brief_has(raw,"delete|remove|erase|no changes|keep layer|without changing") {return .None}
+    let reading=scene11_read(brief)
+    if !reading.issue.is_empty() || reading.events.is_empty() {return .None}
+    let words=reading.events[0].words.clone()
+    let family=if which.is_empty() {compose9_family(words)} else {which.clone()}
+    if !design_valid(family,"realistic") {return .None}
+    let head=words.clone()
+    for sep in [" with "," in "," under "," near "," beside "," while "," behind "," over "] {
+        if head.contains(sep) {head=" ${head.split(sep)[0].trim()} "}
+    }
+    let single=reading.events.len()==1
+    let rest=brief_has(words,"silence|hold the quiet|pause")
+    let needs_lead=key.is_empty() && which.is_empty() && !compose9_ok(words) && !rest
+    let backdrop=(family=="weather" || family=="creature") && head!=words && !compose9_ok(head)
+    let lookup=needs_lead || (backdrop && key.is_empty() && which.is_empty() && single && !sky10_match(words))
+    let lead=if lookup {find10_key(words)} else {key.clone()}
+    let catalog=lookup && !lead.is_empty()
+    if needs_lead && !catalog && single {return .None}
+    let restricted=reading.cc0
+    if !lead.is_empty() && !scene11_source_allowed(lead,reading.events[0].exclude,restricted) {return .None}
+    if single && !reading.total && reading.events[0].stop==0 {
+        let natural=compose9_duration(family,words)*48
+        if catalog {natural=std.num.clamp(sound.model_frames(lead,41),24000u64,288000u64)}
+        if reading.events[0].span>0 {natural=reading.events[0].span}
+        if family=="weather" && storm10(words) && range10(words)>0.0 {
+            natural=std.num.max(natural,arrival10(range10(words))*48+137280)
+        }
+        reading.frames=natural+reading.events[0].first+reading.events[0].delay
+        reading.total=true
+    }
+    scene11_prepare(mut reading,which,catalog)
+    if !reading.issue.is_empty() {return .None}
+    let frames=reading.frames
+    let timeline=move reading.events
+    if !single || frames>STORY10_WINDOW || timeline[0].end!=frames {
+        return story10_render(timeline,seed,passes,lead,room_strength,detail,restricted,catalog)
+    }
+    if timeline[0].family=="rest" {return .None}
+    let bank=compose9_stock(restricted,words,timeline[0].exclude)
+    let lowest=1000000.0
+    let take=Option<Score9>.None
+    let decisions=Vec.new<str>()
+    let variants=if passes==0 {1u64} else if passes<4 {2u64} else {3u64}
+    let selected=0u64
+    for j in 0..variants {
+        let a=compose9_score(bank,timeline,frames,seed+104729*j,lead,room_strength,detail,catalog) ?? continue
+        let probe=judge10_search(a.sheet,words,family,0,a.roles,bank,a.seed) ?? continue
+        let quality=if a.used.is_empty() {0.0} else {a.quality/a.used.len().to_f64()}
+        let offset=if probe.first.dc>0.006 {4.0+40.0*probe.first.dc} else {0.0}
+        let value=probe.before+0.42*(1.0-quality)+0.45*a.misses.to_f64()+offset
+        decisions.push("Take ${j+1} · ${a.lead} · ${a.sheet.cues.len()} layers · score ${match8_value(value)}")
+        if value<lowest {lowest=value;selected=j+1;take=.Some(move a)}
+    }
+    let choice=take ?? return .None
+    let best=judge10_search(choice.sheet,words,family,passes,choice.roles,bank,choice.seed) ?? return .None
+    if !scene11_check(best.draft,timeline[0],restricted) || !scene11_check(best.sheet,timeline[0],restricted) {return .None}
+    let count=best.sheet.cues.len()
+    let info=DirectionReport {action:"create",title:"Compose · $family",revision:seed,design:"compose",
+        message:"$count editable layers · take $selected of ${decisions.len()} · room ${choice.space}",
+        original:best.first.clone(),before:best.first.clone(),after:best.last.clone(),goal:best.goal,
+        family:family.clone(),intent:"realistic",match_before:best.before,match_after:best.after,
+        feedback:"${best.accepted} of ${best.attempts} edits kept · ${match8_value(best.before)} → ${match8_value(best.after)}",
+        attempts:best.attempts,accepted:best.accepted,trials:best.trials.clone(),flags:pilot_flags(best.last),
+        performance:best.note.clone(),phases:choice.notes.clone(),design_loss:lowest}
+    if catalog {info.title="Closest recording";info.message="Closest recording · $lead"}
+    else if sky10_match(words) {info.title="Spacecraft"}
+    let event=scene11_event(timeline[0],0,restricted)
+    scene11_record(mut info,mut event,best.sheet,0)
+    director_judge(mut info,best.samples.view_of(),.Some(best.sheet.clone()),.None)
+    info.match_after=best.after
+    info.performance=best.note.clone()
+    hearing11_review(mut info,mut best.sheet,mut best.samples,passes)
+    coverage12_report(mut info,best.sheet)
+    if restricted {info.phases.push("Field recordings restricted to CC0")}
+    info.phases.push(best.hearing.clone())
+    let notices=credits10_lines(best.draft,best.sheet)
+    for text in notices {info.phases.push(text.clone())}
+    for trial in best.trials {
+        if trial.action.starts_with("Rebuild ") {
+            let state=if trial.accepted {"kept"} else {"rejected · ${trial.reason}"}
+            info.phases.push("${trial.action} · $state")
+        }
+    }
+    for c in best.sheet.cues {
+        info.phases.push("${c.id}  ${c.sound}  ·  ${c.at.ticks/48} ms  ·  ${c.length/48} ms")
+    }
+    info.judgment.push(best.note.clone())
+    for line in decisions {info.judgment.push(line.clone())}
+    for line in info.phases {info.judgment.push(line.clone())}
+    .Some(Directed {info:move info,sheet:move best.sheet,original:move best.original,samples:move best.samples})
+}

@@ -1,0 +1,113 @@
+/// Resynthesis from the measured ERB envelopes in ref7_set_*.blood.
+/// Frequency mapping adapted from Leon Lin's Earshot (MIT). Native oscillators
+/// and complex narrowband noise replace the upstream FFT/phase reconstruction.
+/// The 76 ASCII digits per 8 ms store no waveform or source file.
+namespace sound
+
+priv fn ref7_value(s:str,n:u64) -> u64 {
+    let b = s.byte(n).to_u64()
+    if b>92 { b-49 } else { b-48 }
+}
+
+pub fn reference_takes(key:str) -> u64 { let (_,count)=ref7_index(key); count }
+
+pub fn reference_keys()->Vec<str> {ref7_names()}
+
+priv fn ref7_take(key:str,seed:u64)->str {
+    let (base,n) = ref7_index(key)
+    if n==0 { return "" }
+    ref7_data(base+((seed%n+n-41%n)%n))
+}
+
+priv fn ref7_frames(key:str,seed:u64) -> u64 { ref7_take(key,seed).len()/76*384 }
+
+priv fn ref7_render(key:str,c:Cue,start:u64,span:u64) -> Option<audio.Buffer> {
+    let source = ref7_take(key,c.seed)
+    let ticks = source.len()/76
+    if ticks==0 { return .None }
+    let end = std.num.min(if span==0 { start+c.length } else { span },ticks*384)
+    let frames = std.num.min(end,start+c.length)
+    let out = Vec.filled<f32>(2*c.length,0.0)
+    if start>=frames { return .Some(audio.Buffer { sample_rate:48000,samples:move out }) }
+    let rng = std.rand.seeded(c.seed)
+    let amps = [0.0f64;64]
+    for i in 1..64 { amps[i]=std.f64.exp((i.to_f64()-63.0)*0.11512925465) }
+    let ratio = std.f64.pow(2.0,(c.pitch-0.5)*2.0+(0.5-c.scale)*1.4)
+    let step = std.f64.ln((1.0+0.00437*20000.0)/(1.0+0.00437*40.0))/55.0
+    // Per-slice onset envelope. Interpolate quarter frames as well as the band levels.
+    let pulse = Vec.filled<f64>(ticks*4+1,0.0)
+    let peak = 0.0
+    for t in 0..ticks {
+        let norm = 0.0
+        let m = 0.0
+        for b in 0..56 { let a = amps[ref7_value(source,t*76+4+b)]; norm+=a*a }
+        for part in 0..4 {
+            let level=ref7_value(source,t*76+part).to_f64()/63.0
+            pulse[t*4+part]=level
+            m+=level*level
+        }
+        let strength=std.f64.sqrt(4.0/std.num.max(m,0.4))
+        for part in 0..4 { pulse[t*4+part]*=strength }
+        peak=std.num.max(peak,norm*strength*strength)
+    }
+    let direct = (0.07+0.20*c.force)/std.f64.sqrt(std.num.max(0.01,peak))
+    for b in 0..56 {
+        let center=((1.0+0.00437*40.0)*std.f64.exp(step*b.to_f64())-1.0)/0.00437
+        let width=step*24.7*(21.4/std.f64.ln(10.0))*(0.00437*center+1.0)
+        if center*ratio>22200.0 { continue }
+        let shade=std.f64.pow(2.0,(c.color-0.65)*(b.to_f64()/55.0-0.5)*2.8)
+        let radius=std.f64.exp(-std.f64.PI*width*ratio*0.66/48000.0)
+        let noise=std.f64.sqrt(3.0*(1.0-radius*radius))
+        let re=0.0
+        let im=0.0
+        let phase=rng.range_f64(0.0,TAU)
+        let mix=0.0
+        for t in 0..((frames+383)/384) {
+            let j = t*76
+            let level=amps[ref7_value(source,j+4+b)]
+            let next=if t+1<ticks { amps[ref7_value(source,j+80+b)] } else { 0.0 }
+            let offset=0.0
+            let tone=0.0
+            for k in 0..8 {
+                let ix=j+60+k*2
+                if ref7_value(source,ix)==b {
+                    tone=0.94-0.31*c.roughness
+                    offset=(ref7_value(source,ix+1).to_f64()-32.0)*0.02
+                }
+            }
+            let step_angle=TAU*std.num.clamp(ratio*(center+width*offset),20.0,22400.0)/48000.0
+            let u=std.f64.cos(step_angle)
+            let v=std.f64.sin(step_angle)
+            let x=std.f64.cos(phase)
+            let y=std.f64.sin(phase)
+            let delta=(tone-mix)/384.0
+            let stop=std.num.min(384u64,frames-t*384)
+            for n in 0..stop {
+                let r0=(u*re-v*im)*radius+noise*rng.range_f64(-1.0,1.0)
+                im=(v*re+u*im)*radius+noise*rng.range_f64(-1.0,1.0)
+                re=r0
+                let x0=u*x-v*y
+                y=v*x+u*y
+                x=x0
+                let pos=t*384+n
+                mix+=delta
+                if pos<start { continue }
+                let g=level+(next-level)*n.to_f64()/384.0
+                let wave=(1.0-mix)*re+1.41421356*mix*x
+                out[(pos-start)*2]+=(wave*g*shade).to_f32()
+            }
+            mix=tone
+            phase+=384.0*step_angle
+        }
+    }
+    for pos in start..frames {
+        let i=pos/96
+        let amp=pulse[i]+(pulse[i+1]-pulse[i])*(pos%96).to_f64()/96.0
+        let u=out[(pos-start)*2].to_f64()*amp*direct*world_curve(pos.to_f64()/32.0)*world_curve((end-1-pos).to_f64()/480.0)
+        let x=(u/std.f64.sqrt(1.0+u*u)).to_f32()
+        out[(pos-start)*2]=x
+        out[(pos-start)*2+1]=x
+    }
+    cinema.position(mut out[0..(2*c.length)],c.pan,1.0)
+    .Some(audio.Buffer {sample_rate:48000,samples:move out})
+}

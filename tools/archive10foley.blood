@@ -1,0 +1,229 @@
+/// Select previously unused, physically described FoleySet effects.
+/// Run as standalone tool.main inside archive10/fx. Use the same source
+/// and excluded.ids as record8, plus old.ids for every older bank ID.
+/// Inspect review.tsv before extracting only requested members. Archive10
+/// validates and converts qualifying WAVs in the common audio pipeline.
+/// Only the fixed front
+/// columns are used as fields. Free text after the uploader can contain
+/// embedded commas, so it is considered only as a bag of context words.
+namespace tool
+
+priv fn words(name:str) -> str {
+    let b=std.bytes.Bytes.new()
+    for k in 0..name.len() {
+        let c=name.byte(k)
+        if std.text.is_ascii_upper(c) && k!=0 { b.push_byte(' ') }
+        b.push_byte(std.text.ascii_lower(c))
+    }
+    (b.to_str() ?? "").replace("metal scape","metal scrape")
+}
+
+// Require physical performance or recording evidence in addition to the
+// FoleySet category. Ambiguous rights and signs of composites, synthesis,
+// music, conversation or other unsuitable material veto the entire row.
+priv fn capture(s:str) -> bool {
+    let denied=[
+        "synth", "simulat", "pitched", "pitch-shift", "pitch shift", "pitchshift", "generat",
+        "digitally", "artificial", "text-to", "sample pack", "soundfont", "oscillator",
+        "virtual", "download", "music", "guitar", "piano", "song", "soundtrack", "chord",
+        "melody", "drum", "video game", "instrument", "youtube", "speech", "voice", "speak",
+        "talk", "dialog", "chat", "radio", "crowd", "people", "language", "vocal", "commercial",
+        "copyright", "attribution", "license", "licence", "cartoon", "plugin", "sci-fi", "scifi",
+        "remix", "remaster", "sped up", "slowed", "processed with", "layered", "layering",
+        "sampled from", "midi", "television", "soundbank", "sample library", "ableton",
+        "gameplay", "minecraft", "vst", "computer-generated", "stock sound", "background conversation",
+        "sound effect composed", "fabricated", "noncommer", "conversat", "sung", "garageband",
+        "composed of", "edited version of", "monetary", "redistribut", "permission", "all rights",
+        "resale", "do not sell", "must be used", "non-profit", "cannot use", "don't sell",
+        "not for sale", "prohibited", "credit required", "must credit", "creative commons by",
+        "cc-by", "royalty", "third party", "sound library", "not intended", "audio book",
+        "royalties", "text to", "sound design class", "post-process", "combination of", "public domain song",
+        "remixed", "composite", "manipulat", "realistic", "dialogue", "children", "credit", "licence",
+        "restricted", "processed", "free use only", "cc by", "my pack", "my library", "credit me", "creatit",
+        "artific", "effects applied", "not for", "sounds from", "third-party", "kinetic", "synthes",
+        "clipping", "white noise", "filtered", "layer", "distort", "added effects", "vocals", "made in",
+        "video", "vocal", "game", "speaking", "reversed", "slowed", "loop", "reverb added", "audiosauna",
+        "melod", "pitch", "source file", "ringtone", "modified", "other recording", "scream", "yell",
+        "child", "humming", "chant", "mouth", "clone", "tune", "sang", "laugh", "said", "vocaliz",
+        "compile", "combined", "filter", "poor quality", "not super clean", "mix normalize", "noise reduction",
+        "http:", "https:", "sipping", "homage", "from another", "percussive", "fake", "movie", "background noise"
+    ]
+    for term in denied {if s.contains(term) {return false}}
+    let clues=[
+        "record", "zoom ", "tascam", " mic ", " mic,", "microphone", "sony ", "rode ", "shure ",
+        "sennheiser", "sm57", "sm58", "h4n", "h2n", "grabado", "grabación", "enregistr", "aufnahme",
+        "captured", "sound of ", "sounds of ", "made by ", "made using ", "i used ", "using a ",
+        "i was ", " my ", " i ", "fieldrec", "take ", "walking on ", "walking in ", "running on ",
+        "stepping on ", "stepping in ", "footsteps on ", "opening a ", "closing a ", "pouring ",
+        "dropping ", "shaking ", "hitting ", "breaking a ", "playing with ", "falling on ",
+        "turning on ", "ripping ", "tearing ", "typing on ", "a pair of ", "walking up ",
+        "walking down ", "walking through ", "walking across ", "clicking a ", "being ", "knocking on ",
+        "slam a ", "crushing ", "faucet in ", "rubbing ", "writing with ", "walking barefoot",
+        "walking around ", "filling a ", "turning off ", "i'm ", "steps in ", "steps on ", "windshield",
+        "binaural", "mixpre", "contact mic", "mkh416", "olympus", "neumann", "grabada", "enregistré",
+        "iphone mic", "handheld", "stereo pair", "taped ", "real-world",
+        "stomping ", "footsteps in ", "footsteps through ", "walking over ", "opening and closing ",
+        "sinking ", "slamming ", "cutting ", "striking ", "shuffling ", "tapping on ", "rattling ",
+        "opened and closed", "in my ", "poured into ", "spinning on ", "dripping ", "flushing ",
+        "paper being ", "glass breaking", "shattering ", "filling up ", "emptying ", "walking with ",
+        "hiking ", "crunching ", "sliding ", "rustling ", "dragging ", "fallen on ", "stirring ",
+        "crinkling ", "several takes", "foley session", "audio technica", "ntg-", "akg ", "sound devices",
+        "bend", " snapped", "scraping ", "scratching ", "scuff", "knuckle", "knuckles", "tearing",
+        "slam", "opened", "shut", "dragged", "glass cup", "glass of", "pour ", "hitting", "shattered",
+        "shards", "cut ", "cutting", "slam", "rubbed", "falling", "wet", "rattle", "rubbing",
+        " on a ", " on the ", " against ", " across ", " onto ", " along ", " into ", " down a ", " down the ",
+        "dripping", "footsteps ", "footstep ", "walking ", "opening", "closing", "barefoot", "walk ",
+        "in a ", "in the ", "running", "across ", "heels", "close up", "slowly", "crunchy", "pressing",
+        "rapidly", "pulled ", "squeaky", "unlock", "clips of", "hinges", "door knob", "jacket ",
+        "clicks", "keyboard", "long steps", "switching", "hand-held", "held in", "choque", "golpe",
+        "été enregistré", "pasos sobre", "pasos de", "schritte", "bottle cap", "lock and key"
+    ]
+    for clue in clues {if s.contains(clue) {return true}}
+    false
+}
+
+priv fn descriptor(tag:str,s:str) -> str {
+    // Ignore broad tag inventories that describe whole packs and would
+    // attach contradictory materials or shoe types to individual clips.
+    let parts=s.split("\",")
+    let context=s.clone()
+    if s.starts_with("\"") && parts.len()>1 && parts[0].split(",").len()>12 {
+        context=parts[1].clone()
+    }
+    let data=" $context ".replace(","," ").replace("\""," ").replace("."," ").replace("-"," ")
+    let key=if tag=="bone break" {"bone break prop"} else {tag.clone()}
+    let n=0u64
+    let terms=[
+        "celery","pasta","carrot","branches","screws","brass","casing","padlock","suitcase",
+        "slam","scrape","spinning","gravel","concrete","asphalt","leaves","sand","snow","dirt",
+        "mud","grass","stone","stairs","tile","carpet","marble","hardwood","wood","forest","leather",
+        "boots","barefoot","heels","sneakers","shoes","plastic","glass","bottle","sink","kitchen",
+        "paper","water","metal","bag","door","cabinet","jacket","jeans","purse","toilet","chair",
+        "window","light","lamp","book","wet","dry","fabric","denim","cotton","fleece","shirt",
+        "bucket","faucet","ceramic","shards","cardboard","outdoor","slow","fast"
+    ]
+    for word in terms {
+        if data.contains(" $word ") && !key.contains(word) {
+            key.push(" $word")
+            n+=1
+            if n==2 {break}
+        }
+    }
+    key
+}
+
+// A few FoleySet members are identical despite different source numbers
+// or credited uploaders. Reject the entire ambiguous group, including
+// any match to a member already present in the 0.8 capture ledger.
+priv fn digest(bytes:[u8])->Option<str> {
+    if bytes.len<44 || std.bytes.load_u32_le(bytes,0)!=0x46464952 ||
+       std.bytes.load_u32_le(bytes,8)!=0x45564157 || std.bytes.load_u32_le(bytes,20)!=65537 ||
+       std.bytes.load_u32_le(bytes,24)!=44100 || std.bytes.load_u16_le(bytes,34)!=16 {return .None}
+    let p=36u64
+    while p+8<=bytes.len {
+        let n=std.bytes.load_u32_le(bytes,p+4).to_u64()
+        if p+8+n>bytes.len {return .None}
+        if std.bytes.load_u32_le(bytes,p)==0x61746164 {
+            if n<13230 || n>441000 || n%2!=0 {return .None}
+            return .Some(std.enc.hex_32(std.hash.blake3(bytes[p+8..p+8+n])))
+        }
+        p+=8+n+n%2
+    }
+    .None
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let rows=std.sys.Fs.read_text("source.csv") ?? return 3
+        let denied=std.sys.Fs.read_text("excluded.ids") ?? return 3
+        let meta=std.bytes.of_str(rows)
+        let blocked=std.bytes.of_str(denied)
+        if std.enc.hex_32(std.hash.blake3(meta.view_of()))!="ab095b11fdea11231760870d93079f94d2196f12202600ce5c608e984f3dbf9c" ||
+           std.enc.hex_32(std.hash.blake3(blocked.view_of()))!="d2f409d8efec9243bb5f26d50733afb5fea6de88799c238ff1bc26ea3eae4472" {return 6}
+        let known=Set.new<str>()
+        for id in denied.lines() {known.insert(id.clone())}
+        for id in (std.sys.Fs.read_text("old.ids") ?? return 3).lines() {known.insert(id.clone())}
+        for id in (std.sys.Fs.read_text("omit.ids") ?? return 3).lines() {known.insert(id.clone())}
+        let keep=std.sys.Fs.read_text("keep.ids") ?? ""
+        let wanted=Set.new<str>()
+        for id in keep.lines() {wanted.insert(id.clone())}
+        let fields=""
+        let inspect=""
+        let extract=""
+        let n=0u64
+        for raw in rows.lines() {
+            let f=raw.split(",")
+            if f.len()<10 {return 1}
+            if f[0]=="name" || f[2]=="Human" {continue}
+            let file=f[0]
+            let id=f[5]
+            if known.contains(id) || id=="489747" || id=="265360" || (!keep.is_empty() && !wanted.contains(id)) {continue}
+            if (std.num.parse_u64(id) ?? 0)==0 || file.len()!=9 || !file.ends_with(".wav") || (std.num.parse_u64(file[0..5]) ?? 0)==0 {return 2}
+            let author=f[7]
+            if author.contains("@") || author.contains("|") || author.contains("<") || author.contains(">") || author.trim().is_empty() || author.starts_with("deleted_user") {continue}
+            let url="https://freesound.org/s/$id/"
+            if f[6]!=url && f[6]!="https://freesound.org/people/$author/sounds/$id/" {continue}
+            let offset=0u64
+            for k in 0..8 {offset+=f[k].len()+1}
+            let s=raw[offset..].clone().ascii_lower_str().replace("\t"," ").trim()
+            if !capture(s) {continue}
+            let tag=words(f[3])
+            let event=if f[4]=="One-shot" {"single"} else {"sequence"}
+            let category=f[2].ascii_lower_str().replace("/"," ").replace("-"," ")
+            let key=descriptor(tag,s)
+            let slug=if f[2]=="Footstep" {"footstep $key"} else {key.clone()}
+            slug=slug.replace(" ","-")
+            let terms=if tag=="single step" {"footstep $key foleyset"} else if key.starts_with(category) {"$key $event foleyset"} else {"$category $key $event foleyset"}
+            if slug.len()>56 || terms.len()>96 {continue}
+            fields.push("$id\t$file\t$author\t$slug\t$terms\t$tag\n")
+            inspect.push("$id\t$slug\t$s\n")
+            extract.push("FoleySet/audio/$file\n")
+            known.insert(id.clone())
+            n+=1
+        }
+        if std.sys.Fs.exists("FoleySet/audio")? {
+            let old=std.sys.Fs.read_text("hashes.tsv") ?? return 3
+            let used=Set.new<str>()
+            let conflict=Set.new<str>()
+            let map=Map.new<str,str>()
+            for line in old.lines() {
+                let values=line.split("\t")
+                if values.len()!=6 {return 3}
+                used.insert(values[2].clone())
+            }
+            for line in fields.lines() {
+                let v=line.split("\t")
+                let file=v[1]
+                let wav=std.sys.Fs.read_regular_bounded_nofollow("FoleySet/audio/$file",2500000)?
+                let hash=digest(wav.view_of()) ?? continue
+                if !used.insert(hash.clone()) {conflict.insert(hash.clone())}
+                map.insert(file.clone(),hash.clone())
+            }
+            let clean=""
+            let rejected=""
+            n=0
+            for line in fields.lines() {
+                let v=line.split("\t")
+                let hash=map.get(v[1]) ?? continue
+                if conflict.contains(hash) {rejected.push("$line\t$hash\n");continue}
+                clean.push("$line\n")
+                n+=1
+            }
+            std.sys.write_text("duplicates.tsv",rejected)?
+            std.sys.write_text("additional.tsv",clean)?
+        } else {std.sys.write_text("candidates.tsv",fields)?}
+        std.sys.write_text("review.tsv",inspect)?
+        std.sys.write_text("extract.txt",extract)?
+        std.sys.Stdio.eprintln("Selected $n FoleySet candidates.")
+        return 0
+    }
+}
+
+test "Additional descriptive clues still yield to rights or content warnings" {
+    assert capture("steps, run along the corridor")
+    assert capture("drops, bottle falling into the sink")
+    assert !capture("water")
+    for t in ["voice","attribution","copyright","remix","drum","no license","layered","processed"] {
+        assert !capture("run along the corridor with $t")
+    }
+}

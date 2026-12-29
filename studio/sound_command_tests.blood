@@ -1,0 +1,28 @@
+namespace studio
+
+test "Sound commands round-trip signed times and reject the wrong schema and rate" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/private/tmp","sound-commands")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let cue = sound.Cue { sound:"Driving rain",at:-220,length:16384,surface:3,evolution:0.5,seed:768 }
+        let sheet = sound_sheet([cue],18000,-240) ?? { assert false; return }
+        std.sys.write_text("$path/original.json",std.json.encode(sheet))?
+        let row = sound_exchange("$path/original.json",true) ?? { assert false; return }
+        std.sys.write_text("$path/events.json",row)?
+        let replay = sound_exchange("$path/events.json",false) ?? { assert false; return }
+        assert replay == std.json.encode(sheet)
+        assert sound_exchange("$path/events.json",true).is_none()
+        assert sound_exchange("$path/original.json",false).is_none()
+        let doc = std.json.decode<SoundEvents>(row)?
+        doc.sample_rate = 44100
+        std.sys.write_text("$path/rate.json",std.json.encode(doc))?
+        assert sound_exchange("$path/rate.json",false).is_none()
+        doc.sample_rate = 48000
+        doc.schema = 2
+        std.sys.write_text("$path/schema.json",std.json.encode(doc))?
+        assert sound_exchange("$path/schema.json",false).is_none()
+        let facts = sound_measure(["measure","$path/original.json"]) ?? { assert false; return }
+        assert std.json.decode<EarReport>(facts)?.frames == 18000
+    }
+}

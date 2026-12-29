@@ -18,6 +18,7 @@ priv fn pilot_scene_voice(mut c: SpotSound, sound: str) -> bool {
     let .Some(n) = spot_type(sound) else { return false }
     if !spot_generated(n) { return false }
     c.sound = sound.clone()
+    c.printed_from = .None
     c.body = ""
     c.edge = ""
     true
@@ -26,24 +27,32 @@ priv fn pilot_scene_voice(mut c: SpotSound, sound: str) -> bool {
 priv fn pilot_scene_parameter(mut c: SpotSound, key: str, x: f64, start: i64) -> bool {
     match key {
         "at" | "nudge" => {
-            if !pilot_scene_integer(x,-5760000.0,5760000.0) { return false }
+            if !pilot_scene_integer(x,-SPOT_FRAMES.to_f64(),SPOT_FRAMES.to_f64()) { return false }
             let base = if key == "at" { start } else { c.at.samples() ?? return false }
             c.at = session.Time { ticks: base + x.to_i64(), scale: 48000 }
         }
         "length" => {
-            if !pilot_scene_integer(x,128.0,1440000.0) { return false }
+            if !pilot_scene_integer(x,128.0,SPOT_CLIP.to_f64()) { return false }
             c.length = x.to_u64()
         }
         "gain" => { c.gain_db = x }
-        "pan" => { c.pan = x }
+        "pan" => { spot_pan(mut c,x) }
         "pitch" => { c.pitch = x }
         "color" => { c.color = x }
         "force" => { c.force = x }
+        "fade_in" | "fade_out" => {
+            if !pilot_scene_integer(x,0.0,c.length.to_f64()) { return false }
+            if key == "fade_in" { c.fade_in = x.to_u64() } else { c.fade_out = x.to_u64() }
+        }
+        "distance_m" => { c.distance_m = x }
+        "obstruction" => { c.obstruction = x }
+        "room" => { c.room = x }
+        "blend" => { if !world_voice(c.sound) || c.body.is_empty() { return false }; c.blend = x }
         "seed" => {
             if !pilot_scene_integer(x,0.0,9007199254740991.0) { return false }
             c.seed = x.to_u64()
         }
-        _ => { return false }
+        _ => { return world_set(mut c,key,x) }
     }
     true
 }
@@ -76,16 +85,22 @@ priv fn pilot_scene_insert(mut d: CueDesk, p: PilotStep) -> bool {
 
 // Links are copied from the active sheet only, never decoded from model text.
 // The same no-follow regular WAV checks as a real print run before adoption.
-priv fn pilot_scene_link(mut d: CueDesk, i: u64, a: Vec<f64>) -> bool needs { std.sys.Fs } {
+priv fn pilot_scene_link(mut d: CueDesk, i: u64, a: Vec<f64>,plain: bool) -> bool needs { std.sys.Fs } {
     if d.root.is_empty() || a.is_empty() || a.len() > 2 { return false }
     let files = Vec.new<str>()
+    let parents = Vec.new<str>()
     for x in a {
         if !pilot_scene_integer(x,0.0,511.0) || x.to_u64() >= d.sheet.cues.len() { return false }
         let src = d.sheet.cues[x.to_u64()]
         let file = if files.len() == 1 && !src.edge.is_empty() { src.edge.clone() } else { src.body.clone() }
-        if !valid_title(file) || file.contains("\\") || file.starts_with(".") || (try spot_file(d.root,file)).is_err() { return false }
+        if !valid_title(file) || file.contains("\\") || file.starts_with(".") || !timeline_valid_link(d.root,file,plain && a.len() == 1) { return false }
+        if src.printed_from is .Some(keys) {
+            for key in keys {if !parents.contains(key) {parents.push(key.clone())}}
+        }
         files.push(move file)
     }
+    if parents.len()>sound.MAX_CUES {return false}
+    d.sheet.cues[i].printed_from = if parents.is_empty() {.None} else {.Some(move parents)}
     d.sheet.cues[i].body = files[0].clone()
     d.sheet.cues[i].edge = if files.len() == 2 { files[1].clone() } else { "" }
     d.sheet.cues[i].sound = if files.len() == 2 { "Kit impact" } else { "Sample" }
@@ -133,9 +148,12 @@ priv fn pilot_scene_cues(mut doc: LoadedStudio, p: PilotStep) -> bool needs { st
     let d = if doc.work.desks.session_cues is .Some(old) { old.clone() }
         else { CueDesk { sheet: FoleySheet { frames: 192000, cues: [] } } }
     if p.op == "cue.new" || p.op == "cue.range" {
-        if !pilot_scene_integer(p.value,128.0,5760000.0) { return false }
+        if !pilot_scene_integer(p.value,128.0,SPOT_FRAMES.to_f64()) { return false }
         if p.op == "cue.new" {
             d.layout = GameLayout {}
+            d.scene = []
+            d.scene_key = ""
+            d.timeline = TimelineMix {}
             d.sheet = FoleySheet { frames: p.value.to_u64(), cues: [] }
             d.head = 0
         } else {
@@ -147,20 +165,38 @@ priv fn pilot_scene_cues(mut doc: LoadedStudio, p: PilotStep) -> bool needs { st
     if p.op == "cue.add" || p.op == "cue.new" || p.op == "cue.copy" {
         if p.op != "cue.new" && p.value != 0.0 { return false }
         if !pilot_scene_insert(mut d,p) { return false }
+    } else if p.op == "timeline.seek" || p.op == "timeline.loop" {
+        if !timbre_args(p,"v") || d.sheet.cues.is_empty() { return false }
+        if p.op == "timeline.seek" {
+            if !pilot_scene_integer(p.value,0.0,(d.sheet.frames-1).to_f64()) { return false }
+            d.head = p.value.to_u64()
+        } else {
+            if !pilot_scene_integer(p.value,0.0,1.0) { return false }
+            d.cycle = p.value == 1.0
+        }
     } else if p.op != "cue.range" {
         let .Some(i) = pilot_scene_index(d.sheet,p) else { return false }
         d.selected = i
-        if p.op.starts_with("space.") {
+        if p.op == "cue.select" {
+            if !timbre_args(p,"kt") { return false }
+        } else if p.op == "timeline.swap" || p.op == "timeline.bypass" || p.op == "timeline.unmask" {
+            if !pilot_strip(mut d,p) { return false }
+        } else if p.op.starts_with("timeline.") {
+            if !pilot_timeline(mut d,p) { return false }
+        } else if p.op.starts_with("space.") {
             if !pilot_scene_space(mut d,i,p) { return false }
         } else if p.op == "cue.sync" {
             if p.value != 0.0 || !pilot_scene_sync(mut d,p,i,doc.work) { return false }
         } else if p.op == "cue.link" {
-            if !p.input.is_empty() || !p.name.is_empty() || p.value != 0.0 || !pilot_scene_link(mut d,i,p.values) { return false }
+            if !p.name.is_empty() || p.value != 0.0 || !pilot_scene_link(mut d,i,p.values,p.input.is_empty()) { return false }
+            if !p.input.is_empty() {
+                if !world_voice(p.input) || p.values.len() != 1 { return false }
+                d.sheet.cues[i].sound = p.input.clone()
+            }
         } else if p.op == "cue.remove" {
             if d.sheet.cues.len() < 2 || !p.values.is_empty() || !p.input.is_empty() || !p.name.is_empty() || p.value != 0.0 { return false }
             let _ = d.sheet.cues.remove(i) ?? return false
             d.selected = std.num.min(i,d.sheet.cues.len()-1)
-            retain_layout(mut d)
         } else if p.op == "cue.set" && p.values.is_empty() {
             if p.name == "sound" {
                 if p.value != 0.0 || !pilot_scene_voice(mut d.sheet.cues[i],p.input) { return false }
@@ -170,7 +206,9 @@ priv fn pilot_scene_cues(mut doc: LoadedStudio, p: PilotStep) -> bool needs { st
             }
         } else { return false }
     }
+    retain_layout(mut d)
     let _ = game_layout(d.sheet,d.layout) ?? return false
+    if !timeline_valid(d.sheet,d.timeline) { return false }
     doc.work.desks.session_cues = .Some(move d)
     true
 }

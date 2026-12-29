@@ -1,0 +1,235 @@
+/// Keep original language evidence distinct from the current audio
+/// measurements. Notes follow event IDs through the layer selection.
+namespace studio
+
+priv fn welcome12_event_index(d:DirectorRoom,t:Directed)->u64 {
+    if d.groups {d.event} else {room_event_index(t,d.layer)}
+}
+
+priv fn welcome12_status(d:DirectorRoom,t:Directed)->str {
+    let scene=t.info.scene
+    let summary=coverage12_summary(scene)
+    if summary.is_empty() {return "Learn to revise this take and compare versions"}
+    let index=welcome12_event_index(d,t)
+    let note=if index<scene.len() {coverage12_hint(scene[index])} else {""}
+    let line="Original plan    ·    $summary"
+    if note.is_empty() {line} else {"$line        /        $note"}
+}
+
+priv fn welcome12_warning(e:SceneEvent)->bool {
+    for item in e.coverage {if item.status!="mapped" {return true}}
+    false
+}
+
+priv fn welcome12_next(scene:Vec<SceneEvent>,current:u64)->Option<u64> {
+    if scene.is_empty() {return .None}
+    for offset in 1..=scene.len() {
+        let n=(current%scene.len()+offset)%scene.len()
+        if welcome12_warning(scene[n]) {return .Some(n)}
+    }
+    .None
+}
+
+priv fn welcome12_issue(mut d:DirectorRoom) {
+    if d.takes.is_empty() {return}
+    let t=d.takes[d.selected].print
+    let next=welcome12_next(t.info.scene,welcome12_event_index(d,t))
+    let .Some(index)=next else {d.status="No unresolved or estimated details in this plan.";return}
+    d.guide=true
+    d.groups=true
+    d.review=false
+    d.searching=false
+    d.scroll=0
+    room_event_select(mut d,index)
+}
+
+priv fn welcome12_edit(mut d:DirectorRoom)->bool {
+    if d.busy || d.takes.is_empty() {return false}
+    if d.remote {d.status="Choose Local in AI models to follow this offline exercise.";return false}
+    let t=d.takes[d.selected]
+    if t.brief==WELCOME12_PROMPTS[5] {
+        d.route=0
+        d.prompt=WELCOME12_EDIT.clone()
+        d.guide_edit=d.prompt.clone()
+    } else {
+        if d.groups && d.event<t.print.info.scene.len() && t.print.info.scene[d.event].cues.is_empty() {
+            d.status="This event has no layers. Select a sound with the arrow keys."
+            return false
+        }
+        d.route=23
+        d.prompt="3 dB quieter"
+        d.guide_edit="Revise selection ${d.prompt}"
+    }
+    d.guide=true
+    d.review=false
+    d.scroll=0
+    d.status="Edit the suggestion, then press Return. Your current take stays available for comparison."
+    true
+}
+
+priv fn welcome12_steps(d:DirectorRoom,t:ReviewTake)->str {
+    if d.remote {return "Choose Local in AI models. This exercise runs offline."}
+    if !d.guide_edit.is_empty() && t.brief==d.guide_edit {
+        return "1 plays before. 2 plays after. Use take applies B to Cues. ⌘Z undoes it."
+    }
+    if t.brief==WELCOME12_PROMPTS[5] {
+        return "Space plays both barks. Load the edit below, then press Return to move just the second."
+    }
+    "Space plays the take. Use ↑ ↓ to select a sound. Load the edit and press Return."
+}
+
+// Present the same recording names as the layer list. The machine-readable
+// evidence and stable library IDs remain in the saved plan.
+priv fn welcome12_source(text:str)->str {
+    if !text.contains("field.") && !text.contains("cut.") {return text.clone()}
+    let words=Vec.new<str>()
+    for word in text.split(" ") {
+        if (word.starts_with("field.") && word.len()>8) || (word.starts_with("cut.") && word.split(".").len()==3) {
+            words.push(model7_display(word,56))
+        } else {words.push(word.clone())}
+    }
+    std.text.join(words," ")
+}
+
+priv fn welcome12_evidence(e:SceneEvent)->Vec<str> {
+    let notes=Vec.new<str>()
+    for status in ["unresolved","estimated","mapped"] {
+        for item in e.coverage {
+            if item.status!=status {continue}
+            let label=if status=="unresolved" {"Unresolved"} else if status=="estimated" {"Estimate"} else {"Mapped"}
+            notes.push("$label   ·   ${item.text}")
+            if !item.evidence.is_empty() {notes.push(welcome12_source(item.evidence))}
+            if !item.advice.is_empty() {notes.push(item.advice.clone())}
+            notes.push("")
+        }
+    }
+    if notes.is_empty() {notes.push("No interpretation notes were saved for this event.")}
+    if !e.words.is_empty() {notes.push("Original request   ·   ${e.words}")}
+    move notes
+}
+
+priv fn welcome12_guidance(d:DirectorRoom,t:ReviewTake)->str {
+    let text=welcome12_status(d,t.print)
+    if !d.guide || d.review {return text}
+    text.push(". ${welcome12_steps(d,t)} Y loads a suggested edit. N selects the next event with a warning.")
+    let index=welcome12_event_index(d,t.print)
+    if index<t.print.info.scene.len() {
+        let lines=welcome12_evidence(t.print.info.scene[index])
+        text.push(" Event ${index+1}. ${std.text.join(lines," ")}")
+    }
+    move text
+}
+
+priv fn welcome12_strip(c:Id,l:Layout,d:DirectorRoom,t:Directed) needs {Kit} {
+    let b=room_box(l,62)
+    let line=welcome12_status(d,t)
+    let attention=welcome12_next(t.info.scene,0).is_some()
+    if d.hover==62 {tile(c,b,5.0,0x252529)}
+    let lines=room_lines(line,b.w-117.0)
+    if !lines.is_empty() {
+        let text=if lines.len()>1 {"${lines[0]}…"} else {lines[0].clone()}
+        type_in(text,b.x+6.0,middle(b).y,12.0,if attention {WARM} else {SUB})
+    }
+    words(if d.guide && !d.review {"Guide  H"} else {"Guide  H   ›"},b.x+b.w-7.0,middle(b).y,12.0,0.27,MINT,false,2)
+}
+
+// Prefer a complete finding on the next page to a stranded heading.
+// A detail taller than one page continues normally.
+priv fn welcome12_flow(rows:Vec<str>,count:u64)->Vec<str> {
+    let text=Vec.new<str>()
+    let first=0u64
+    for i in 0..=rows.len() {
+        if i<rows.len() && !rows[i].is_empty() {continue}
+        if i>first {
+            let used=text.len()%count
+            if used>0 {
+                if used+1+(i-first)>count {
+                    for _ in used..count {text.push("")}
+                } else {text.push("")}
+            }
+            for k in first..i {text.push(rows[k].clone())}
+        }
+        first=i+1
+    }
+    move text
+}
+
+priv fn welcome12_guide(c:Id,l:Layout,d:DirectorRoom,t:ReviewTake) needs {Kit} {
+    let x=room_side(l)+25.0
+    let width=l.w-x-29.0
+    let y=l.h-145.0
+    let changed= !d.guide_edit.is_empty() && d.guide_edit==t.brief
+    title(if changed {"Compare your edit"} else {"Revise one sound"},x,y,19.0,PAPER)
+    let steps=room_lines(welcome12_steps(d,t),width)
+    for i in 0..std.num.min(2u64,steps.len()) {type_in(steps[i],x,y-26.0-18.0*i.to_f64(),13.0,SUB)}
+    let lesson=t.brief==WELCOME12_PROMPTS[5]
+    room_button(c,l,d,63,if lesson {"Load edit   ·   Move second bark    Y"} else {"Load edit   ·   3 dB quieter    Y"},true)
+    box(c,row(x,y-111.0,width,1.0),EDGE)
+    let scene=t.print.info.scene
+    let index=welcome12_event_index(d,t.print)
+    let lines=Vec.new<str>()
+    if index<scene.len() {
+        mono("ORIGINAL PLAN    /    EVENT ${index+1} OF ${scene.len()}",x,y-134.0,10.5,MINT,0)
+        for note in welcome12_evidence(scene[index]) {
+            if note.is_empty() {lines.push("");continue}
+            for line in room_lines(note,width) {lines.push(line.clone())}
+        }
+    } else {
+        mono("WORK WITH LAYERS",x,y-134.0,10.5,MINT,0)
+        for note in ["S solos the selected sound. L locks it for later edits.","G toggles the plan when a take has events.",
+            "Choose Examples to create a scene. Save layers keeps the editable mix. WAV saves the finished sound."] {
+            for line in room_lines(note,width) {lines.push(line.clone())}
+            lines.push("")
+        }
+    }
+    let count=std.num.max(1u64,((y-388.0)/18.0).to_u64())
+    lines=welcome12_flow(lines,count)
+    let pages=std.num.max(1u64,(lines.len()+count-1)/count)
+    let page=d.scroll%pages
+    for i in 0..count {
+        let k=page*count+i
+        if k>=lines.len() {break}
+        let v=lines[k]
+        let ink=if v.starts_with("Unresolved") || v.starts_with("Estimate") {WARM}
+            else if v.starts_with("Mapped") {MINT} else if v.starts_with("Try") {PAPER} else {SUB}
+        type_in(v,x,y-159.0-i.to_f64()*18.0,13.0,ink)
+    }
+    let warning=welcome12_next(scene,index).is_some()
+    if warning {room_button(c,l,d,64,"Next issue   N",false)}
+    if pages>1 {
+        mono("${page+1} / $pages",x+if warning {109.0} else {0.0},225.0,11.0,SUB,0)
+        room_button(c,l,d,27,"‹",false)
+        room_button(c,l,d,28,"›",false)
+    }
+}
+
+// A first request may fail before a waveform exists. Keep the description
+// editable and show the complete reason in the otherwise empty work area.
+priv fn welcome12_empty(c:Id,l:Layout,d:DirectorRoom) needs {Kit} {
+    let x=37.0
+    let edge=room_side(l)
+    let top=l.h-147.0
+    let message=if d.busy {d.waiting.clone()} else if !d.status.is_empty() {d.status.clone()}
+        else if d.remote {"Describe what you want below. Review the sharing details, then click Send to confirm."}
+        else {"Type a description below or choose Examples for eight editable ideas."}
+    let state=if d.busy {"Working on your take…"} else if d.status.starts_with("No new take") {"Try a different description"} else {"Describe a sound"}
+    title(state,x,top,29.0,PAPER)
+    let lines=room_lines(message,edge-x-36.0)
+    for i in 0..std.num.min(5u64,lines.len()) {
+        type_in(lines[i],x,top-41.0-i.to_f64()*20.0,13.0,if d.status.is_empty() {SUB} else {WARM})
+    }
+    if d.busy && !d.opening.is_empty() {
+        room_button(c,l,d,6,if d.playing {"■   Stop"} else {"▶   Draft"},false)
+    }
+    let px=edge+26.0
+    let width=l.w-px-24.0
+    mono("YOUR FIRST TAKE",px,top,11.0,MINT,0)
+    let labels=["Listen","Revise","Keep"]
+    let tips=["Press Space to play or stop the preview.","Open Guide for an edit you can change before you run it.","Use take sends the result to Cues. Save layers keeps an editable file."]
+    for i in 0..3 {
+        let y=top-46.0-i.to_f64()*86.0
+        title(labels[i],px,y,16.0,PAPER)
+        let rows=room_lines(tips[i],width)
+        for j in 0..std.num.min(2u64,rows.len()) {type_in(rows[j],px,y-22.0-j.to_f64()*18.0,13.0,SUB)}
+    }
+}

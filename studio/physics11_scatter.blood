@@ -1,0 +1,68 @@
+/// A collection poured or overturned onto a surface spreads in time
+/// and stereo as its last few pieces lose energy and slide outward.
+namespace studio
+
+// Groups of opposing limbs move together. A startled animal pauses
+// briefly halfway through the crossing before accelerating.
+priv fn physics11_small_feet(mut a:Score9,b:Vec<Stock9>,s:str,span:u64)->bool {
+    let gnaw=brief_has(s,"gnaws|gnawing|chews|chewing|nibbles|nibbling")
+    let moving=brief_has(s,"scurry|scurries|scurrying|skitters|scuttles|scuttle|scuttling|crawling|crawls")
+    if !gnaw && !moving {return false}
+    if !brief_has(s,"spider|spiders|beetle|beetles|insect|centipede|rat|rats|mouse|mice|rodent|ants|squirrel|lizard|roach|cockroach") {return false}
+    let material=compose9_material(s)
+    let metal=material=="metal"
+    let heavy=brief_has(s,"huge|giant|massive|large")
+    let q=if gnaw {"scratch|scrape wood short !metal !door !knife !pencil"} else if metal {"tap|click metal single !knock !hammer !keys !gun !door !mouse"}
+        else {"tap|knock wood light single !door !hammer !metal !knuckle"}
+    let dt=if gnaw {159.0} else if heavy {123.0} else {74.0}
+    let n=std.num.min(a.limit.saturating_sub(a.sheet.cues.len()),if gnaw {9u64} else {12u64})
+    let period=std.num.min(dt,span.saturating_sub(130).to_f64()/(n+2).to_f64())
+    for i in 0..n {
+        let u=i.to_f64()/n.to_f64()
+        let phase=i.to_f64()+if i>=n/2 {1.62} else {0.0}
+        let jitter=compose9_number(a.seed,i*111+29)
+        let at=53+((phase+0.14*jitter)*period).to_u64()
+        let pitch=if heavy {0.49} else {0.612}
+        let gain=if i%4==0 {-9.0} else {-13.0-2.7*jitter}
+        let key=if metal {"gesture.steel-shell"} else {"gesture.oak-block"}
+        let pan=if gnaw {0.0} else {0.53*(u-0.5)}
+        if !gnaw && i%2==1 {voice9(mut a,b,"step","","hit",at,76,gain,pitch+0.06*jitter,pan,key)}
+        else {voice9(mut a,b,"step",q,"hit",at,if gnaw {149u64} else {84u64},gain,pitch+0.06*jitter,pan,key)}
+    }
+    a.notes.push("$n short contacts · $material · clustered rhythm")
+    true
+}
+
+priv fn physics11_scatter(mut a:Score9,b:Vec<Stock9>,c:Contact10,s:str,span:u64)->bool {
+    if !brief_has(s,"spill|spills|spilling|scatter|scatters|scattering|tipped out|pour out|pours out|strewn|dumped|dumps") {return false}
+    let small_metal=brief_has(s,"paper clips|paperclips|pins|nails|screws|bolts|nuts|keys|tacks|washers|cutlery|coins|change")
+    let glass=brief_has(s,"marbles|beads|glass|pebbles")
+    if !small_metal && !glass && !brief_has(s,"sticks|blocks|dice|tiles") {return false}
+    let q=if small_metal {"coins|keys|metal dropping metal jingle !knife !door !hammer !slam !crash !silverware"}
+        else if glass {"clink glass small !break !shatter !metal"} else {"knock|tap wood short !door !metal"}
+    let body=if small_metal {"gesture.steel-shell"} else if glass {"gesture.glass-rim"} else {"gesture.oak-block"}
+    let count=compose9_count(s)
+    let requested=if count>0 {count} else {if brief_has(s,"few|handful") {6u64} else {10u64}}
+    let n=std.num.min(requested,a.limit.saturating_sub(a.sheet.cues.len()))
+    let period=std.num.min(2360u64,span*77/100)
+    for i in 0..n {
+        let t=(i.to_f64()+0.3*compose9_number(a.seed,i*131+814))/n.to_f64()
+        let at=58+(period.to_f64()*(0.31*t+0.69*t*t)).to_u64()
+        let strength=compose9_number(a.seed,i*31+346)
+        let gain= -9.6-5.8*t-2.4*strength
+        let pitch=0.51+0.14*strength
+        let pan=(0.2+0.54*t)*(2.0*compose9_number(a.seed,i+1181)-1.0)
+        if count==0 && i>0 && i%3!=0 {
+            voice9(mut a,b,"strike","","hit",at,262,gain,pitch,pan,body,0.12)
+        } else {
+            voice9(mut a,b,"strike",q,"hit",at,172,gain,pitch,pan,body)
+        }
+    }
+    if count==0 && !c.floor.is_empty() {
+        let start=a.sheet.cues.len()
+        voice9(mut a,b,"tail","","gesture",period*7/10,span/4,-24.0,0.59,0.18,"Friction")
+        kinetic10_surface(mut a,start,c.floor,s,4,0.33,0.28)
+    }
+    a.notes.push("$n falling pieces · increasing separation and spread")
+    true
+}

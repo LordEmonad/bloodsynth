@@ -1,0 +1,186 @@
+namespace studio
+
+// Keep the strongest objection first. Zero-cost members still describe
+// their evidence and carry their exact contribution in the review.
+priv fn council_vote(mut c:Council,name:str,cost:f64,note:str) {
+    c.loss += cost
+    let i = c.penalties.len()
+    c.penalties.push(cost)
+    c.roles.push(name.clone())
+    c.notes.push("$name · $note")
+    while i > 0 && c.penalties[i-1] < cost {
+        c.penalties[i] = c.penalties[i-1]
+        c.roles[i] = c.roles[i-1].clone()
+        c.notes[i] = c.notes[i-1].clone()
+        i -= 1
+    }
+    c.penalties[i] = cost
+    c.roles[i] = name.clone()
+    c.notes[i] = "$name · $note"
+}
+
+priv fn council_material(e:CouncilEar,mut c:Council,scale:f64) {
+    let size = c.evidence[1]
+    let dry = c.material == 1 || c.material == 15 || c.material == 5 || c.material == 8
+    let glass = c.material == 3 || c.material == 14
+    let rigid = c.family == "impact" || c.family == "machine"
+    let cost = 0.0f64
+    let message = "Low body ${pct(size)}, tonal concentration ${pct(e.tonal)}."
+    if dry && e.tonal > 0.39 && e.tail > 0.18 {
+        cost += 0.94*ear_unit((e.tonal-0.39)/0.32)*e.tail
+        message.push(" A sustained ring may read as metal. Dampen the support.")
+    } else if glass && rigid && e.edge < 0.025 {
+        cost += 0.34*ear_unit(1.0-e.edge/0.025)
+        message.push(" Check for a missing high glass edge.")
+    } else if rigid && c.action == "shatter" && e.tail < 0.19 {
+        cost += 0.48*ear_unit(1.0-e.tail/0.19)
+        message.push(" Little trailing energy. Try a second fracture.")
+    }
+    if scale >= 0.0 && (rigid || c.family == "creature") {
+        let mismatch = if scale < 0.31 { size-0.48 } else if scale > 0.72 { 0.53-size } else { 0.0f64 }
+        if mismatch > 0.0 {
+            cost += 0.84*ear_unit(mismatch*2.0)
+            message.push(if scale < 0.31 { " Check for excess weight on this small source." } else { " Try more structural weight on this large source." })
+        }
+    }
+    council_vote(mut c,"Physicist",cost,message)
+}
+
+priv fn council_perform(e:CouncilEar,mut c:Council) {
+    let penalty = 0.0f64
+    let note = "${c.events} rises"
+    if c.events >= 2 { note.push(" · median spacing ${short_number(c.interval_ms)} ms · similarity ${pct(c.repetition)}") }
+    note.push(".")
+    if c.family == "steps" {
+        if c.events < 2 && e.span > 1.35 { penalty += 0.9; note.push(" Check heel audibility.") }
+        if c.events >= 2 && c.action == "run" && c.interval_ms > 420.0 {
+            penalty += 0.90*ear_unit((c.interval_ms-420.0)/300.0)
+            note.push(" Long intervals for a run. Check the cadence.")
+        } else if c.events >= 2 && c.action == "walk" && c.interval_ms < 310.0 {
+            penalty += 0.90*ear_unit((310.0-c.interval_ms)/160.0)
+            note.push(" Closely spaced rises. Check heel and toe grouping.")
+        }
+    }
+    if c.action == "howl" && e.tonal < 0.14 {
+        penalty += 0.55*ear_unit(1.0-e.tonal/0.14)
+        note.push(" Check for a sustained vowel.")
+    } else if (c.action == "growl" || c.action == "roar") && e.tonal > 0.52 {
+        penalty += 0.72*ear_unit((e.tonal-0.52)/0.34)
+        note.push(" A steady pitch can hide the throat texture.")
+    } else if c.action == "shatter" && c.events < 2 {
+        penalty += 0.4
+        note.push(" No separate fragment rise. Check the scatter.")
+    } else if c.action == "crack" && c.events > 6 {
+        penalty += 0.35
+        note.push(" Many separate breaks. Check whether a single split reads.")
+    }
+    let tolerance = if c.family == "weather" || c.action == "howl" { 0.75f64 }
+        else if c.family == "creature" { 0.45 } else { 0.25 }
+    if c.family != "machine" && c.events >= 3 && c.repetition > tolerance {
+        penalty += (if c.intent == "realistic" { 1.3f64 } else { 0.72 })*(c.repetition-tolerance)
+        note.push(" Repeated attacks sound alike. Vary the excitation.")
+    }
+    council_vote(mut c,"Performer",penalty,note)
+}
+
+priv fn council_art(e:CouncilEar,mut c:Council) {
+    let cost = 0.0f64
+    let v = c.evidence[4]
+    let text = "Internal variation ${pct(v)} · active ${pct(e.occupied)}."
+    if c.intent == "minimal" || c.intent == "game" && c.family != "weather" {
+        cost += 0.64*ear_unit((e.occupied-0.72)/0.28)
+        if cost > 0.0 { text.push(" Try leaving a clearer gap.") }
+    } else if c.intent == "cinematic" {
+        cost += 0.58*ear_unit((0.58-c.evidence[1])/0.58)
+        if cost > 0.0 { text.push(" Compare a weightier interpretation.") }
+    } else if c.intent == "sci-fi" || c.intent == "horror" {
+        cost += 0.48*ear_unit((0.46-v)/0.46)
+        if cost > 0.0 { text.push(" Try a changing texture through the return.") }
+    }
+    if c.family == "weather" && c.action != "strike" {
+        let target = if c.action == "downpour" { 0.88f64 } else { 0.65 }
+        if e.occupied < target { cost += 0.75*ear_unit((target-e.occupied)/target); text.push(" Listen for a break in the bed.") }
+    }
+    if e.span > 0.6 && v < 0.16 && c.family != "machine" {
+        cost += 0.66*ear_unit(1.0-v/0.16)
+        text.push(" Nearly fixed spectrum over the gesture.")
+    }
+    council_vote(mut c,"Designer",cost,text)
+}
+
+priv fn council_mix(e:CouncilEar,mut c:Council) {
+    let hit = c.family == "impact" || c.family == "machine" || c.action == "strike"
+    let local = c.anchored && c.focus >= 1536
+    let cost = 0.0f64
+    let text = if local { "Band lift ${short_number(c.masking_db)} dB." } else { "Insufficient lead-in for anchored masking." }
+    if local && hit {
+        cost += 1.4*ear_unit((0.57-c.evidence[7])/0.57)
+        if cost > 0.0 { text.push(" Try a short dip on the competing bed.") }
+    }
+    if c.family == "machine" && c.action == "close" && c.recovery_db < 2.0 {
+        cost += 0.4*ear_unit((2.0-c.recovery_db)/9.0)
+        text.push(" Compare the catch against the preceding decay.")
+    }
+    if e.mono > 3.5 { cost += 0.8*ear_unit((e.mono-3.5)/9.0); text.push(" Check mono compatibility.") }
+    council_vote(mut c,"Mixer",cost,text)
+    let offset = c.offset_ms.abs()
+    let sync = if c.anchored && hit { 0.76*ear_unit((offset-24.0)/95.0) } else { 0.0f64 }
+    let sync_note = if !c.anchored { "No verified picture anchor. Using the strongest window." }
+        else if !hit { "Sustained gesture. Arrival timing left for picture review." }
+        else if offset >= 150.0 { "No clear rise by the marker. Check sync and obstruction." }
+        else { "Strongest nearby rise ${short_number(c.offset_ms)} ms from the cue, at 11 ms resolution." }
+    if c.missing > 0 {
+        sync += 2.5
+        c.rejected = true
+        sync_note = "${c.missing} scheduled gestures are over 40 dB below the strongest window. Check placement and routing."
+    } else if c.anchored && hit && local && offset >= 150.0 && c.masking_db < 1.0 {
+        sync += 1.6
+        c.rejected = true
+        sync_note = "No distinct rise at the marked hit. Check the timing against the bed."
+    } else if c.marks.len() > 1 {
+        sync_note.push(" ${c.marks.len()} scheduled gestures checked for energy.")
+    }
+    council_vote(mut c,"Picture editor",sync,sync_note)
+}
+
+priv fn council_safety(e:CouncilEar,mut c:Council) {
+    let cost = 0.0f64
+    let note = "Mono fold-down loss ${short_number(e.mono)} dB."
+    if e.overloads > 0 {
+        cost += 4.0
+        note.push(" ${e.overloads} frames exceed full scale.")
+        c.rejected = true
+    }
+    if e.mono > 12.0 {
+        cost += 2.0
+        note.push(" Severe cancellation in mono.")
+        c.rejected = true
+    }
+    if e.peak < 1e-8 {
+        cost += 7.0
+        note = "No measurable programme. Check the source and routing."
+        c.rejected = true
+    }
+    council_vote(mut c,"Quality engineer",cost,note)
+}
+
+priv fn council_listener(mut c:Council,memory:Option<CreativeMemory>) {
+    let .Some(m) = memory else {
+        council_vote(mut c,"Listener",0.0,"No personal targets applied. Compare at matched loudness.")
+        return
+    }
+    let total = 0.0f64
+    let worst = -1.0f64
+    let axis = 0u64
+    let count = 0u64
+    for i in 0..10 {
+        if m.values[i] < 0.0 { continue }
+        let gap = (m.values[i]-c.evidence[i]).abs()
+        if gap > worst { worst = gap; axis = i }
+        total += gap*gap
+        count += 1
+    }
+    c.memory_gap = std.f64.sqrt(total/count.to_f64())
+    let message = "Largest gap · ${MEMORY_AXIS[axis]} ${pct(c.evidence[axis])}, target ${pct(m.values[axis])}. $count personal axes."
+    council_vote(mut c,"Listener",3.4*c.memory_gap,message)
+}

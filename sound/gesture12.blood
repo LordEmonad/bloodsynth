@@ -1,0 +1,97 @@
+/// Spatially distributed rainfall. The fine spray is made from independent
+/// filtered streams, the slower gust component is correlated between ears.
+/// A drop excites several short modes rather than the same pitched bell.
+namespace sound
+
+priv fn rain12(mut g:Gesture) {
+    let low=[0.0f64;2]
+    let high=[0.0f64;2]
+    let air=[0.0f64;2]
+    let fog=0.0
+    let seed=g.seed
+    let grit=g.grit
+    let pitch=g.pitch
+    let tilt=std.num.clamp((0.17+0.29*g.color)*pitch,0.09,0.76)
+    for i in g.start.saturating_sub(4096)..g.end {
+        let t=i.to_f64()/48000.0
+        let swell=0.92+0.067*std.f64.sin(1.83*t)+0.035*std.f64.sin(3.527*t+1.0)
+        fog+=0.012*(gesture_noise(seed^703,i)-fog)
+        for ch in 0..2 {
+            let x=gesture_noise(seed^(ch+1)*851,i)
+            low[ch]+=0.046*(x-low[ch])
+            high[ch]+=tilt*(x-high[ch])
+            air[ch]+=0.58*(high[ch]-air[ch])
+            if i<g.start {continue}
+            g.pcm[2*(i-g.start)+ch]=(swell*(0.186*fog+0.202*low[ch]+0.093*air[ch]+0.042*(x-high[ch]))).to_f32()
+        }
+    }
+    for j in g.start.saturating_sub(6400)/490..((g.end+489)/490) {
+        let h=std.rand.splitmix_word(seed,j+741)
+        let at=j*490+h%490
+        if at>=g.end {continue}
+        let m=0.5+0.5*gesture_noise(h,1)
+        let size=0.5+0.5*gesture_noise(h,2)
+        let f=pitch*(413.0+2448.0*size*size)
+        let level=(0.009+0.089*m*m*m*m)*(0.71+0.43*grit)
+        let pan=0.77*gesture_noise(h,3)
+        gesture_ring(mut g,at,f,0.007+0.022*m,level*0.42,pan)
+        gesture_ring(mut g,at+9,1.72*f,0.012+0.015*size,level*0.22,pan)
+        gesture_scuff(mut g,at,9+h%17,level*2.9,0.35+0.49*size)
+    }
+}
+
+/// Loose aggregate takes the load from the heel, rolls toward the toe,
+/// then releases a few larger pieces as the shoe lifts.
+priv fn gravel12(mut g:Gesture) {
+    let seed=g.seed
+    let pitch=g.pitch
+    let load=0.55+0.66*g.force
+    let stride=4200+(std.rand.splitmix_word(seed,1)%2611)
+    let density=(61.0+54.0*g.grit).to_u64()
+    gesture_ring(mut g,153,79.0*pitch,0.187,0.115*load,0.0)
+    gesture_ring(mut g,204,142.0*pitch,0.123,0.052*load,0.04)
+    gesture_scuff(mut g,520,216,0.29*load,0.094)
+    gesture_scuff(mut g,stride,220,0.24*load,0.188)
+    for j in 0..density {
+        let h=std.rand.splitmix_word(seed,j+898)
+        let u=0.5+0.5*gesture_noise(h,2)
+        let toe=j%3==0
+        let at=(if toe {stride} else {80u64})+(u*u*8150.0+u*1880.0).to_u64()
+        let pan=0.32*gesture_noise(h,4)
+        let size=0.5+0.5*gesture_noise(h,5)
+        let f=(612.0+4210.0*size*size)*pitch
+        let power=load*(0.79+0.36*std.f64.sin(4.17*u)-0.17*u)*(0.013+0.034*size)
+        gesture_scuff(mut g,at,18+h%75,power*3.6,0.17+0.51*size)
+        gesture_ring(mut g,at,f,0.008+0.035*u,power*0.61,pan)
+        if u>0.77 {gesture_ring(mut g,at+446,1.47*f,0.023,power*0.84,-pan)}
+    }
+}
+
+// The constriction opens quickly and closes with falling pressure. The
+// short impulse train excites a pair of damped vocal tract resonances.
+priv fn bark12(mut g:Gesture) {
+    let seed=g.seed
+    let pitch=g.pitch
+    let length=10800+(std.rand.splitmix_word(seed,79)%4320)
+    let duration=length.to_f64()
+    let weight=0.88+0.11*gesture_noise(seed,31)
+    let at=81u64
+    let j=0u64
+    while at<length {
+        let u=at.to_f64()/duration
+        let flutter=gesture_noise(seed,210+j)
+        let open=world_curve(u*9.4)
+        let p=open*(1.0-world_curve((u-0.28)*1.4))
+        let f=pitch*weight*(211.0+202.0*open-232.0*u+25.0*flutter)
+        let amp=p*(0.216+0.06*flutter)
+        let tract=pitch*(0.71+0.45*open-0.34*u)
+        gesture_ring(mut g,at,(542.0+55.0*flutter)*tract,0.019,amp*1.3,0.0)
+        gesture_ring(mut g,at+6,(1123.0+89.0*flutter)*tract,0.013,amp*0.88,0.03)
+        gesture_ring(mut g,at+13,2346.0*tract,0.007,amp*0.27,-0.03)
+        gesture_scuff(mut g,at,7,amp*0.81,0.43)
+        at+=std.num.max(24u64,(48000.0/std.num.max(60.0,f)).to_u64())
+        j+=1
+    }
+    gesture_scuff(mut g,54,109,0.23,0.27)
+    gesture_scuff(mut g,length*5/8,123,0.137,0.14)
+}

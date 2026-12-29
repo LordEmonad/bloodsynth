@@ -1,0 +1,110 @@
+/// Blind preference pack. Labels hide the independently assigned order.
+/// The key includes editable sheets and the gain applied to each WAV.
+namespace bloodsynth
+
+@derive(std.Json)
+priv struct FoleyStimulus {
+    file: str
+    variant: str
+    sheet: studio.FoleySheet
+    gain_db: f64
+    lufs: f64
+    true_peak_dbtp: f64
+    wav_blake3: str
+}
+
+@derive(std.Json)
+priv struct FoleyComparison {
+    seed: str
+    takes: Vec<FoleyStimulus> = []
+}
+
+priv fn foley_scene(i: u64,seed: u64,variant: bool) -> studio.FoleySheet {
+    let names = ["Driving rain","Wood knock","Concrete strike","Wood knock","Wood knock"]
+    let c = studio.SpotSound { id:"contact",sound:names[i].clone(),at:session.Time { ticks:2400,scale:48000 },
+        seed,length:168000,gain_db:-7.0 }
+    if i == 0 {
+        c.surface = if variant { 14 } else { 3 }
+        c.evolution = 0.69
+        c.wetness = 0.32
+        c.color = 0.61
+    } else if i == 1 {
+        c.surface = if variant { 13 } else { 4 }
+        c.interaction = 2
+        c.force = 0.82
+    } else if i == 2 {
+        c.environment = if variant { 8 } else { 5 }
+        c.room = 0.35
+        c.distance_m = 4.0
+    } else if i == 3 {
+        c.surface = if variant { 15 } else { 1 }
+        c.interaction = 6
+        c.scale = 0.75
+    } else {
+        c.environment = if variant { 9 } else { 7 }
+        c.room = 0.4
+    }
+    studio.FoleySheet { frames:172800,cues:[move c] }
+}
+
+// One constant gain per whole cue. Preserve the hit-to-tail balance and
+// remeasure after the adjustment in case a loudness gate changed.
+priv fn foley_stimulus(dir: str,file: str,sheet: studio.FoleySheet,variant: bool,move pcm: Vec<f32>,
+    before: studio.EarReport,target: f64) -> FoleyStimulus needs { std.sys.Fs } fails { UsageFault,std.sys.IoError }
+{
+    let gain_db = target-before.lufs
+    let scaled = pcm.clone()
+    let report = before.clone()
+    for _ in 0..4 {
+        let scale = audio.db_to_lin(gain_db.to_f32())
+        for i in 0..pcm.len() { scaled[i] = pcm[i]*scale }
+        report = studio.ear_measure(scaled.view_of()) ?? fail UsageFault.Option
+        if (report.lufs-target).abs() <= 0.05 { break }
+        gain_db += target-report.lufs
+    }
+    if (report.lufs-target).abs() > 0.05 || report.true_peak > -1.99 || report.clipped > 0 { fail UsageFault.Option }
+    let wav = resonance.stereo_wave(scaled.view_of(),48000) ?? fail UsageFault.Option
+    pcm_save("$dir/$file",wav.view_of())?
+    FoleyStimulus { file:file.clone(),variant:if variant { "panel or diffuse room" } else { "original" },
+        sheet:sheet.clone(),gain_db,lufs:report.lufs,true_peak_dbtp:report.true_peak,
+        wav_blake3:std.enc.hex_32(std.hash.blake3(wav.view_of())) }
+}
+
+priv fn foley_compare(root: str,seed: u64) -> str needs { std.sys.Fs } fails { UsageFault,std.sys.IoError } {
+    if root.is_empty() || root.ends_with("/") || root.contains("\0") || root.len() > 3800 || std.sys.Fs.exists(root)? {
+        fail UsageFault.Option
+    }
+    let parent = std.path.parent(root) ?? "."
+    let (pid,tag) = std.sys.Fs.temp_seed(root)
+    let dir = std.path.join(parent,".bloodsynth-pairs-$pid-$tag")
+    std.sys.Fs.create_dir_mode(dir,448u32)?
+    let staged = true
+    defer { if staged { let _ = try std.sys.Fs.remove_tree(dir) } }
+    std.sys.Fs.create_dir_mode("$dir/Sources",448u32)?
+    let keys = FoleyComparison { seed:"$seed" }
+    let names = ["Rain","Bounce","Hall","Footsteps","Close"]
+    for i in 0..names.len() {
+        let swap = (std.rand.splitmix_word(seed,i)&1) == 1
+        let a = foley_scene(i,seed,swap)
+        let b = foley_scene(i,seed,!swap)
+        let x = studio.spot_mix(a,".") ?? fail UsageFault.Option
+        let y = studio.spot_mix(b,".") ?? fail UsageFault.Option
+        let left = studio.ear_measure(x.view_of()) ?? fail UsageFault.Option
+        let right = studio.ear_measure(y.view_of()) ?? fail UsageFault.Option
+        let crest = std.num.max(left.true_peak-left.lufs,right.true_peak-right.lufs)
+        let target = std.num.min(-23.0,-3.5-crest)
+        let prefix = "0${i+1}-${names[i]}"
+        keys.takes.push(foley_stimulus(dir,"$prefix-A.wav",a,swap,move x,left,target)?)
+        keys.takes.push(foley_stimulus(dir,"$prefix-B.wav",b,!swap,move y,right,target)?)
+        pcm_save("$dir/Sources/$prefix-A.json",std.bytes.of_str(std.json.encode_pretty(a)))?
+        pcm_save("$dir/Sources/$prefix-B.json",std.bytes.of_str(std.json.encode_pretty(b)))?
+    }
+    pcm_save("$dir/Reveal.json",std.bytes.of_str(std.json.encode_pretty(keys)))?
+    std.sys.Fs.create_dir_mode(root,448u32)?
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(dir),std.path.OsPath.from_str(root)) catch { err => {
+        std.sys.Fs.remove(root)?
+        fail err
+    } }
+    staged = false
+    "Five matched pairs in $root. Record A, B or tie and why before opening Reveal.json or Sources."
+}

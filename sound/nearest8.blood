@@ -1,0 +1,135 @@
+/// Find a field recording by its sound alone. The index is an acceleration
+/// structure. Only rendered candidates can win the final comparison.
+namespace sound
+
+@derive(std.Json)
+pub struct Nearest8Match {
+    pub cue:Cue
+    pub report:Match8Report
+    pub searched:u64
+    pub rendered:u64
+}
+
+priv struct Near8Hit {
+    key:str
+    frames:u64
+    cost:f64
+}
+
+priv const NEAR8_LIMIT:u64=6
+
+priv fn near8_value(b:u8)->u64 {
+    if b>=65 && b<=90 {return b.to_u64()-65}
+    if b>=97 && b<=122 {return b.to_u64()-71}
+    if b>=48 && b<=57 {return b.to_u64()+4}
+    if b==45 {return 62}
+    if b==95 {return 63}
+    64
+}
+
+priv fn near8_range(query:[u64],code:str,start:u64,end:u64)->f64 {
+    let power=0.0f64
+    for j in start..end {
+        let v=near8_value(code.byte(j))
+        if v>63 {return 100.0}
+        let d=query[j].to_f64()-v.to_f64()
+        power+=d*d
+    }
+    std.f64.sqrt(power*0.5)/63.0
+}
+
+// An excerpt cut from the beginning of a longer take can displace
+// each later impact in normalized time. Compare at the same absolute
+// time as well, with a small penalty for the unobserved tail.
+priv fn near8_prefix(query:[u64],code:str,start:u64,n:u64,ratio:f64)->f64 {
+    let power=[0.0f64;24]
+    let sum=0.0
+    for j in 0..n {
+        let t=(j.to_f64()+0.5)/ratio-0.5
+        if t>=n.to_f64() {break}
+        let k=t.to_u64()
+        let frac=t-k.to_f64()
+        let a=near8_value(code.byte(start+j)).to_f64()
+        let e=a*a
+        power[k]+=e*(1.0-frac)
+        sum+=e*(1.0-frac)
+        if k+1<n {power[k+1]+=e*frac;sum+=e*frac}
+    }
+    if sum<1.0 {return 1.0}
+    let error=0.0
+    for j in 0..n {
+        let d=query[start+j].to_f64()/63.0-std.f64.sqrt(power[j]/sum)
+        error+=d*d
+    }
+    std.f64.sqrt(error*0.5)
+}
+
+priv fn near8_page(query:[u64],frames:u64,lines:str,mut hits:Vec<Near8Hit>)->u64 {
+    let tested=0u64
+    for row in lines.split("|") {
+        if row.is_empty() {continue}
+        let fields=row.split(",")
+        if fields.len()!=3 || !fields[0].starts_with("field.") || fields[2].len()!=NEAREST8_SIZE {continue}
+        if field12_size()!=12587 && field8_meta(fields[0]).id==0 {continue}
+        let n=std.num.parse_u64(fields[1]) ?? continue
+        if n<128 || n>MAX_LENGTH {continue}
+        let length=1.0-std.num.min(frames,n).to_f64()/std.num.max(frames,n).to_f64()
+        let code=fields[2]
+        let timing=0.25*near8_range(query,code,44,68)+0.14*near8_range(query,code,68,80)
+        if frames<n && length>0.02 && length<0.42 {
+            let ratio=frames.to_f64()/n.to_f64()
+            timing=std.num.min(timing,0.25*near8_prefix(query,code,44,24,ratio)+
+                0.14*near8_prefix(query,code,68,12,ratio)+0.04*length)
+        }
+        let cost=0.46*near8_range(query,code,0,44)+timing+0.15*length
+        if cost>2.0 {continue}
+        tested+=1
+        let worst=0u64
+        if hits.len()==NEAR8_LIMIT {
+            for j in 1..NEAR8_LIMIT {if hits[j].cost>hits[worst].cost {worst=j}}
+            if cost>=hits[worst].cost {continue}
+        }
+        let h=Near8Hit {key:fields[0].clone(),frames:n,cost}
+        if hits.len()<NEAR8_LIMIT {hits.push(move h)} else {hits[worst]=move h}
+    }
+    tested
+}
+
+/// Native duration, fixed requested seed. Rank independently of overall
+/// level so a quiet reference can still find the correct source. Keep
+/// the full unadjusted report so the user can see any initial level error.
+pub fn nearest8_find(target:[f32],seed:u64=41)->Option<Nearest8Match> {
+    if field12_size()==0 {return .None}
+    let f=match8_features(target) ?? return .None
+    let code=nearest8_code(f) ?? return .None
+    let query=Vec.new<u64>()
+    for i in 0..code.len() {query.push(near8_value(code.byte(i)))}
+    let hits=Vec.new<Near8Hit>()
+    let searched=0u64
+    let page=0u64
+    loop {
+        let lines=if page<(FIELD10_BASE+31)/32 {nearest8_group(page)} else {nearest10_group(page-(FIELD10_BASE+31)/32)}
+        if lines.is_empty() {break}
+        searched+=near8_page(query,f.frames,lines,mut hits)
+        page+=1
+    }
+    let best=Option<Nearest8Match>.None
+    let min_score=100.0f64
+    let rendered=0u64
+    for h in hits {
+        if model_frames(h.key,seed)!=h.frames {continue}
+        let c=Cue {sound:h.key.clone(),length:h.frames,seed,gain_db:0.0}
+        let wave=render(c) ?? continue
+        let other=match8_features(wave.samples) ?? continue
+        let r=match8_score(f,other)
+        let score=r.shape+1.25*h.cost+0.10*r.duration+0.003*r.offset_ms.abs()*48.0/256.0
+        rendered+=1
+        if score<min_score {
+            min_score=score
+            best=.Some(Nearest8Match {cue:move c,report:move r,searched,rendered})
+        }
+    }
+    let result=best ?? return .None
+    result.rendered=rendered
+    .Some(move result)
+}

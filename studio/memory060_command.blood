@@ -1,0 +1,62 @@
+namespace studio
+
+// Keep local provenance independent of the action or rank. A relabeled
+// pair is still the same comparison and cannot be counted twice per axis.
+@derive(std.Json)
+priv struct MemoryReport {
+    council: Option<Council> = .None
+}
+
+priv fn memory_print(path:str) -> Option<Council> needs { std.sys.Fs } {
+    if !panel_path(path) { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,2097152) ?? return .None
+    let report = std.json.decode<MemoryReport>(data.to_str() ?? return .None) ?? return .None
+    let c = report.council ?? return .None
+    if c.rejected || c.evidence.len() != 10 || c.trace.len() != 48 || !design_valid(c.family,c.intent) { return .None }
+    for v in c.evidence { if !v.is_finite() || v < 0.0 || v > 1.0 { return .None } }
+    .Some(move c)
+}
+
+priv fn memory_choose(mut m:MemoryFile,a:Council,b:Council,axis:u64) -> bool {
+    if m.stamps.len() >= 1024 || a.family != m.targets.family || a.intent != m.targets.intent ||
+        a.family != b.family || a.intent != b.intent || a.action != b.action || axis >= 10 ||
+        a.evidence.len() != 10 || b.evidence.len() != 10 || a.trace.len() != 48 || b.trace.len() != 48 ||
+        a.rejected || b.rejected || council_difference(a,b) < 0.025 { return false }
+    let x = a.evidence[axis]
+    let y = b.evidence[axis]
+    if (x-y).abs() < 0.025 { return false }
+    let left = panel_digest(std.json.encode(a.trace))
+    let right = panel_digest(std.json.encode(b.trace))
+    let stamp = panel_digest(if left < right { "$left$right-$axis" } else { "$right$left-$axis" })
+    if m.stamps.contains(stamp) { return false }
+    let old = m.targets.values[axis]
+    let alpha = 1.0/(2.0+std.num.min(8u64,m.choices[axis]).to_f64())
+    m.targets.values[axis] = if old < 0.0 { x } else { ear_unit(old+(x-old)*alpha) }
+    m.choices[axis] += 1
+    m.stamps.push(move stamp)
+    true
+}
+
+pub fn creative_memory_command(args:[str]) -> Option<str> needs { std.sys.Fs } {
+    if args.len < 3 || args[0] != "memory" { return .None }
+    if args[1] == "inspect" && args.len == 3 {
+        let m = memory_file(args[2]) ?? return .None
+        return .Some(memory_inspect(m))
+    }
+    if args[1] == "set" && (args.len == 7 || args.len == 8) {
+        let m = if args.len == 8 { memory_file(args[7]) ?? return .None } else { memory_empty(args[2],args[3]) }
+        if m.targets.family != args[2] || m.targets.intent != args[3] { return .None }
+        let axis = memory_axis(args[4]) ?? return .None
+        m.targets.values[axis] = std.num.parse_f64(args[5]) ?? return .None
+        return memory_write(args[6],m)
+    }
+    if args[1] == "learn" && (args.len == 6 || args.len == 7) {
+        let a = memory_print(args[2]) ?? return .None
+        let b = memory_print(args[3]) ?? return .None
+        let axis = memory_axis(args[4]) ?? return .None
+        let m = if args.len == 7 { memory_file(args[6]) ?? return .None } else { memory_empty(a.family,a.intent) }
+        if !memory_choose(mut m,a,b,axis) { return .None }
+        return memory_write(args[5],m)
+    }
+    .None
+}

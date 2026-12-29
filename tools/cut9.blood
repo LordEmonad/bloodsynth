@@ -1,0 +1,283 @@
+/// Reproduce the cut index beside the private 0.8 bank.tsv and WAVs.
+/// The first argument is the sound source tree, the second a fresh folder.
+/// Compile as tool.main in a workspace with just the local audio package.
+namespace tool
+
+priv struct Region {
+    lo:u64
+    hi:u64
+    role:str
+}
+
+// One entry per MDCT hop. The first and last analysis windows overlap
+// the selected signal. Keep both in the exported instrument.
+priv fn positions(code:str,frames:u64)->Option<Vec<u64>> {
+    let out=Vec.new<u64>()
+    let p=0u64
+    for _ in 0..((frames+255)/256+1) {
+        out.push(p)
+        for band in 0..16 {
+            if p>=code.len() {return .None}
+            let b=code.byte(p)
+            p+=1
+            if b==37 {continue}
+            if band<4 {p+=16}
+            else if b==126 {p+=17}
+            else {p+=8}
+        }
+    }
+    if p!=code.len() {return .None}
+    out.push(p)
+    .Some(move out)
+}
+
+// Adaptive energy valleys. Separate gestures only if they have distinct
+// peaks and the valley is deep relative to the quieter of the two.
+priv fn divides(env:[f64],top:f64)->Vec<u64> {
+    let marks=Vec.new<u64>()
+    marks.push(0)
+    let left=0.0
+    let valley=0.0
+    let crest=0u64
+    let floor=0u64
+    for i in 0..env.len {
+        let v=env[i]
+        if valley>v {valley=v; floor=i}
+        if left>=top*0.008 && v>=top*0.008 && valley<std.num.min(left,v)*0.022 &&
+           i>=crest+21 && floor>=marks[marks.len()-1]+12 && i>=floor+1 {
+            marks.push(floor)
+            left=v
+            valley=v
+            crest=i
+            floor=i
+        } else if v>left || (i>=crest+23 && v>top*0.008 && v>valley*8.0) {
+            left=v
+            valley=v
+            crest=i
+            floor=i
+        }
+    }
+    marks.push(env.len)
+    marks
+}
+
+priv fn regions(env:[f64],top:f64)->Vec<Region> {
+    let cuts=Vec.new<Region>()
+    let marks=divides(env,top)
+    let long=env.len>=140
+    for i in 1..marks.len() {
+        let start=marks[i-1]
+        let stop=marks[i]
+        if stop<=start+11 {continue}
+        let peak=start
+        for j in start..stop {if env[j]>env[peak] {peak=j}}
+        let high=env[peak]
+        if high<top*0.012 {continue}
+        let floor=high*0.002
+        let low=start
+        let high_end=stop
+        while low<peak && env[low]<floor {low+=1}
+        while high_end>peak+1 && env[high_end-1]<floor {high_end-=1}
+        let a=std.num.max(start,low.saturating_sub(3))
+        let b=std.num.min(stop,std.num.max(low+18,high_end+7))
+        if b-a<13 || peak+4>=b {continue}
+        if marks.len()>2 && b-a<env.len*88/100 {
+            // Reject cuts with a second strong event close to either splice.
+            if (a!=0 && env[a]>high*0.035) || (b!=env.len && env[b-1]>high*0.070) {continue}
+            let role=if peak-a<18 {"hit"} else {"gesture"}
+            cuts.push(Region {lo:a,hi:b,role})
+            continue
+        }
+        // An exposed decay after the principal event must remain audible
+        // for 130 ms or longer and never rise back to attack strength.
+        if b-a<45 {continue}
+        let tail=peak
+        for j in peak..b {if env[j]>high*0.085 {tail=j}}
+        tail+=1
+        if tail+25<b && env[tail]>high*0.004 {
+            let active=0u64
+            let mass=0.0
+            let early=0.0
+            let late=0.0
+            for j in tail..b {
+                if env[j]>high*0.002 {active+=1}
+                mass+=env[j]
+                if j<tail+(b-tail)/3 {early+=env[j]}
+                if j>=b-(b-tail)/3 {late+=env[j]}
+            }
+            if active>=23 && mass>high*0.38 && early>late*2.4 && early>mass*0.45 {
+                cuts.push(Region {lo:tail,hi:b,role:"tail"})
+                continue
+            }
+        }
+        // Locate a stable sustained region between transient edges. A
+        // texture must survive 400 ms with consistent, nontrivial energy.
+        if !long || b-a<105 {continue}
+        let best=0u64
+        let last=0u64
+        let run=0u64
+        for j in a+5..b-5 {
+            if env[j]>=high*0.023 && env[j]<high*0.88 {run+=1} else {run=0}
+            if run>best {best=run;last=j+1}
+        }
+        if best>=76 && best<env.len*88/100 {
+            cuts.push(Region {lo:last-best,hi:last,role:"texture"})
+        }
+    }
+    cuts
+}
+
+// Coarse gain-independent energy and brightness profile. Reject matching
+// shapes within a 10 ms duration bin in addition to exact byte duplicates.
+priv fn fingerprint(pcm:[f32],from:u64,frames:u64,peak:f64)->str {
+    let result="${frames/480}."
+    for k in 0..16 {
+        let energy=0.0
+        let diff=0.0
+        let prev=0.0
+        for j in from+k*frames/16..from+(k+1)*frames/16 {
+            let v=pcm[2*j].to_f64()
+            energy+=v*v
+            diff+=(v-prev)*(v-prev)
+            prev=v
+        }
+        let loud=(24.0*std.f64.sqrt(energy*16.0/(peak*peak*frames.to_f64()))).to_u64()
+        let color=(4.0*std.f64.sqrt(diff/std.num.max(1e-10,energy))).to_u64()
+        result.push("$loud-$color.")
+    }
+    result
+}
+
+priv fn evaluate(pcm:[f32],marks:[u64],id:str,parent:str,code:str,mut unique:Set<str>,mut shapes:Set<str>,mut ledger:str)->str {
+    // Earlier listening notes identify a spoken cue and overlapping
+    // animal sounds. Cutting those takes makes context even less clear.
+    if id=="45199" || id=="138099" {return ""}
+    let n=pcm.len/512
+    let env=Vec.filled<f64>(n,0.0)
+    let top=0.0
+    let sample_peak=0.0
+    for i in 0..n {
+        let energy=0.0
+        for j in i*256..(i+1)*256 {
+            let x=pcm[2*j].to_f64()
+            sample_peak=std.num.max(sample_peak,x.abs())
+            energy+=x*x
+        }
+        env[i]=energy
+        top=std.num.max(top,energy)
+    }
+    for j in n*256..pcm.len/2 {sample_peak=std.num.max(sample_peak,pcm[2*j].to_f64().abs())}
+    if n<28 || sample_peak<0.0001 || top<1e-12 {return ""}
+    let roll=0.0
+    for i in 0..n {
+        let v=env[i]
+        env[i]=0.60*v+0.20*roll+0.20*env[std.num.min(i+1,n-1)]
+        roll=v
+    }
+    let row=""
+    let index=0u64
+    for sel in regions(env.view_of(),top) {
+        let from=sel.lo*256
+        let to=sel.hi*256
+        let frames=to-from
+        let peak=0.0
+        let peak_at=0u64
+        let prev=0.0
+        let mass=0.0
+        let high=0.0
+        let dc=0.0
+        for j in from..to {
+            let x=pcm[2*j].to_f64()
+            if x.abs()>peak {peak=x.abs();peak_at=j-from}
+            dc+=x
+            mass+=x*x
+            high+=(x-prev)*(x-prev)
+            prev=x
+        }
+        if peak<sample_peak*0.14 || peak<0.0001 || mass<peak*peak*5.0 || dc.abs()>frames.to_f64()*peak*0.085 {continue}
+        if sel.role=="tail" && peak_at>frames/3 {continue}
+        if sel.role=="hit" && frames<7200 && peak<sample_peak*0.25 {continue}
+        if parent.contains("-meow") || parent.contains("-bark") || parent.contains("-howl") {
+            if frames<8192 || peak<sample_peak*0.26 || sel.role=="tail" {continue}
+        }
+        if sel.role!="tail" && sel.role!="texture" && (peak_at<85 || peak_at+420>=frames) {continue}
+        let lift=std.num.clamp(sample_peak/peak,1.0,6.0)
+        let from_byte=marks[sel.lo]
+        let to_byte=marks[sel.hi+1]
+        let tone=if high<mass*0.012 {"low"} else if high>mass*0.29 {"bright"} else {"mid"}
+        let body=std.bytes.of_str(code[from_byte..to_byte].clone())
+        let digest=std.enc.hex_32(std.hash.blake3(body.view_of()))
+        let shape=fingerprint(pcm,from,frames,peak)
+        if unique.contains(digest) || shapes.contains(shape) {continue}
+        let _=unique.insert(digest.clone())
+        let _=shapes.insert(move shape)
+        index+=1
+        row.push(";$from,$frames,$peak_at,${sel.role},$tone,$lift,$from_byte,$to_byte")
+        ledger.push("cut.$id.$index\t$parent\t$from\t$frames\t$peak_at\t${sel.role}\t$tone\t$lift\t$digest\n")
+    }
+    row
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=2 && (args.len()!=3 || args[2]!="extended") {return 2}
+        let tag=if args.len()==3 {"10"} else {"8"}
+        let cut=if args.len()==3 {"10"} else {"9"}
+        let source=args[0]
+        let dest=args[1]
+        if std.sys.Fs.exists("$dest/cut${cut}_index.blood")? || std.sys.Fs.exists("$dest/Cuts.tsv")? {return 1}
+        let bank=std.sys.Fs.read_text("bank.tsv") ?? return 1
+        let count=0u64
+        let used=0u64
+        let unique=Set.new<str>()
+        let shapes=Set.new<str>()
+        let ids=Set.new<str>()
+        let pieces=Vec.new<str>()
+        let buckets=Vec.filled<str>(2048,"")
+        let ledger="key\tparent\tfirst\tframes\tpeak\tkind\ttone\tlift\tcoefficient_blake3\n"
+        for line in bank.lines() {
+            if line.is_empty() {continue}
+            let cols=line.split("\t")
+            if cols.len()!=10 || cols[0].len()>90 || !cols[0].starts_with("field.") {return 1}
+            let key=cols[0]
+            for p in 0..key.len() {
+                let b=key.byte(p)
+                if !(b>=97 && b<=122 || b>=48 && b<=57 || b==45 || b==46) {return 1}
+            }
+            let id=cols[2].replace("https://freesound.org/s/","").replace("/","")
+            let value=std.num.parse_u64(id) ?? return 1
+            if value==0 || !key.ends_with("-$id") || !ids.insert(id.clone()) {return 1}
+            if !(cols[1].starts_with("record/wav/") || cols[1].starts_with("archive/wav/") || cols[1].starts_with("archive10/wav/")) || cols[1].contains("..") {return 1}
+            if count%24==0 {
+                let block=std.sys.Fs.read_regular_bounded_nofollow("$source/field${tag}_set_${count/24}.blood",20000000)?
+                pieces=(block.to_str() ?? return 1).lines()
+            }
+            let piece=pieces[5+count%24].split("\"")
+            if piece.len()!=3 || !piece[0].contains(" $count => ") {return 1}
+            let code=piece[1]
+            let raw=std.bytes.of_str(code)
+            let wav=std.sys.Fs.read_regular_bounded_nofollow(cols[1],3200000)?
+            if std.enc.hex_32(std.hash.blake3(wav.view_of()))!=cols[5] ||
+                std.enc.hex_32(std.hash.blake3(raw.view_of()))!=cols[6] {return 1}
+            let decoded=audio.decode_wav(wav.view_of()) ?? return 1
+            if decoded.frames()!=(std.num.parse_u64(cols[4]) ?? 0) || !decoded.all_finite() || decoded.sample_rate!=48000 {return 1}
+            let marks=positions(code,decoded.frames()) ?? return 1
+            let row=evaluate(decoded.samples.view_of(),marks.view_of(),id,key,code,mut unique,mut shapes,mut ledger)
+            if !row.is_empty() {
+                buckets[value%2048].push("$id,$key$row|")
+                used+=1
+            }
+            count+=1
+        }
+        let index="/// Generated by tools/cut9.blood. Parent recording credits accompany the bank.\nnamespace sound\n\npriv fn cut${cut}_group(i:u64)->str {\n    match i {\n"
+        for i in 0..2048 {
+            if !buckets[i].is_empty() {index.push("        $i => \"${buckets[i]}\"\n")}
+        }
+        index.push("        _=>\"\"\n    }\n}\n")
+        std.sys.write_text("$dest/Cuts.tsv",ledger)?
+        std.sys.write_text("$dest/cut${cut}_index.blood",index)?
+        std.sys.Stdio.write_out("$count sources, $used used for ${unique.len()} cuts\n")?
+        0u8
+    }
+}

@@ -1,0 +1,102 @@
+/// The scene namespace and its routing travel with an audition. The cue ID
+/// "lead" only identifies a strip inside that namespace.
+namespace studio
+
+priv const DIRECTOR_RESIDENT:u64 = 86400000
+
+priv fn take_strips(t:Directed)->Option<TimelineMix> {
+    if t.info.processing.is_empty() {return .Some(TimelineMix {})}
+    if t.info.processing.len()>4194304 {return .None}
+    let mix=std.json.decode<TimelineMix>(t.info.processing) ?? return .None
+    if !timeline_valid(t.sheet,mix) {return .None}
+    .Some(move mix)
+}
+
+priv fn take_solo(t:Directed,index:u64,root:str)->Option<Audition> needs {std.sys.Fs} {
+    if index>=t.sheet.cues.len() {return .None}
+    let desk=CueDesk {sheet:t.sheet.clone(),timeline:take_strips(t) ?? return .None,root:root.clone()}
+    if t.sheet.frames<=SPOT_BUFFER {return director_solo(t.sheet,index,desk)}
+    let cue=t.sheet.cues[index]
+    let at=(spot_first(cue) ?? return .None)-t.sheet.start
+    let first=std.num.max(0i64,at).to_u64()
+    let end=std.num.min(t.sheet.frames.to_i64(),at+cue.length.to_i64())
+    if end<=first.to_i64() {return .None}
+    let pages=TimelinePages {}
+    let pcm=timeline_segment(desk,first,end.to_u64()-first,.Some(index),mut pages) ?? return .None
+    let peak=1.0f32
+    for v in pcm {peak=std.num.max(peak,v.abs())}
+    for v in mut pcm {v*=0.25f32/peak}
+    .Some(Audition {samples:move pcm,start:first,frames:t.sheet.frames})
+}
+
+// Page boundaries are absolute on the clip clock. No preceding silence
+// needs to be synthesized to start a late audition.
+priv fn director_region(d:CueDesk,first:u64,n:u64)->Option<Vec<f32>> needs {std.sys.Fs} {
+    if first>=d.sheet.frames || n==0 || n>d.sheet.frames-first || n>STORY10_LIMIT {return .None}
+    let samples=Vec.with_capacity<f32>(2*n)
+    let pages=TimelinePages {}
+    let start=first
+    while start<first+n {
+        let span=std.num.min(TIMELINE_PAGE,n+first-start)
+        let block=timeline_segment(d,start,span,.None,mut pages) ?? return .None
+        for v in block {samples.push(v)}
+        start+=span
+    }
+    .Some(move samples)
+}
+
+priv fn scene_relink(events:Vec<SceneEvent>,sheet:FoleySheet)->Vec<SceneEvent> {
+    let result=Vec.new<SceneEvent>()
+    if events.is_empty() || events.len()>sound.MAX_CUES {return result}
+    let ids=Set.new<str>()
+    for c in sheet.cues {let _=ids.insert(c.id.clone())}
+    let seen=Set.new<str>()
+    for event in events {
+        if event.first>=sheet.frames || event.first>=event.end || event.id.is_empty() ||
+            event.id.len()>128 || !seen.insert(event.id.clone()) {continue}
+        let item=event.clone()
+        item.end=std.num.min(sheet.frames,item.end)
+        item.cues=[]
+        for id in event.cues {
+            if ids.contains(id) && !item.cues.contains(id) {item.cues.push(id.clone())}
+        }
+        if item.cues.is_empty() && item.family!="rest" {continue}
+        result.push(move item)
+    }
+    move result
+}
+
+// Keep one self-contained undo checkpoint. A history entry with a link
+// outside the portable document must never acquire a different local WAV.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct SceneHistory {
+    sheet:FoleySheet
+    scene_key:str
+    scene:Vec<SceneEvent>
+    layer:u64
+    timeline:TimelineMix
+    layout:GameLayout
+    head:u64
+}
+
+priv fn scene_history(d:CueDesk)->Option<SceneHistory> {
+    if d.undo.is_empty() || d.scene_key.is_empty() {return .None}
+    let u=d.undo[d.undo.len()-1]
+    let sheet=std.json.decode<FoleySheet>(u.json) ?? return .None
+    for c in sheet.cues {if !c.body.is_empty() || !c.edge.is_empty() {return .None}}
+    if !spot_valid(sheet) || !timeline_valid(sheet,u.timeline) || u.layer>=sheet.cues.len() {return .None}
+    let _=game_layout(sheet,u.layout) ?? return .None
+    .Some(SceneHistory {sheet:move sheet,layer:u.layer,scene_key:u.scene_key.clone(),scene:u.scene.clone(),
+        timeline:u.timeline.clone(),layout:u.layout.clone(),head:u.head})
+}
+
+priv fn scene_restore(mut desk:CueDesk,u:SceneHistory)->bool {
+    if !spot_valid(u.sheet) || !timeline_valid(u.sheet,u.timeline) || u.layer>=u.sheet.cues.len() {return false}
+    for c in u.sheet.cues {if !c.body.is_empty() || !c.edge.is_empty() {return false}}
+    let _=game_layout(u.sheet,u.layout) ?? return false
+    desk.undo.push(CueUndo {json:std.json.encode(u.sheet),layer:u.layer,root:desk.root.clone(),
+        scene_key:u.scene_key.clone(),scene:scene_relink(u.scene,u.sheet),timeline:u.timeline.clone(),
+        layout:u.layout.clone(),head:std.num.min(u.head,u.sheet.frames-1)})
+    true
+}
