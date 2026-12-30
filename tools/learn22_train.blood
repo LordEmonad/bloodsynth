@@ -1,0 +1,298 @@
+/// Offline training and comparison. Stage in train22/ of a Core worktree.
+/// See docs/Learn22.md. One held-out recording per family (last column).
+namespace trainer
+
+priv fn training22(f:u64)->[u64;9] {
+    match f {
+        0=>[659998u64,405320,659996,660001,659999,660000,659995,447926,653952]
+        1=>[710161u64,406399,366909,676617,804710,795091,489962,535361,657766]
+        2=>[272015u64,59878,398897,114299,371897,197179,270364,215849,235617]
+        3=>[193826u64,193829,193841,193845,148945,148946,144947,144949,66397]
+        4=>[740412u64,210304,517762,462485,267504,379068,164658,399740,394945]
+        _=>[173611u64,173619,173577,173580,209996,244238,194682,371091,346173]
+    }
+}
+
+priv fn source22(path:str)->Option<audio.Buffer> needs {std.sys.Fs} {
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,4000000) ?? return .None
+    let clip=audio.decode_wav(data.view_of()) ?? return .None
+    if clip.sample_rate!=48000 || clip.frames()<9600 || clip.frames()>288000 || !clip.all_finite() {return .None}
+    .Some(move clip)
+}
+
+priv fn review22(mut pcm:std.bytes.Bytes,b:audio.Buffer) {
+    let high=0.00001
+    for x in b.samples {high=std.num.max(high,x.to_f64().abs())}
+    for i in 0..b.frames()/2 {
+        let a=b.samples[4*i].to_f64()+b.samples[4*i+1].to_f64()
+        let d=b.samples[4*i+2].to_f64()+b.samples[4*i+3].to_f64()
+        pcm.push_u16_le(((((a+d)*6500.0/high).to_i64()+65536)%65536).to_u16())
+    }
+    for _ in 0..6000 {pcm.push_u16_le(0)}
+}
+
+priv fn write22(path:str,pcm:std.bytes.Bytes) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let wav=std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le((pcm.len()+36).to_u32())
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(24000)
+    wav.push_u32_le(48000)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(pcm.len().to_u32())
+    wav.push_bytes(pcm.view_of())
+    std.sys.Fs.write(path,std.bytes.Bytes.into_vec(move wav))?
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()==3 && args[0]=="review" {return listen22(args[1],args[2])?}
+        if args.len()==3 && args[0]=="fit" {return fit22(args[1],args[2])?}
+        if args.len()!=2 {return 2}
+        let dir=args[0]
+        if std.sys.Fs.exists(dir)? {return 2}
+        std.sys.Fs.make_dir_all(dir)?
+        let keys=Map.new<u64,str>()
+        let data=std.sys.Fs.read_text("docs/licenses/field/Evidence.csv") ?? return 2
+        for line in data.split("\n") {
+            if !line.starts_with("field.a.") && !line.starts_with("field.r.") {continue}
+            let key=line.split(",")[0].clone()
+            let parts=key.split("-")
+            let id=std.num.parse_u64(parts[parts.len()-1]) ?? return 3
+            keys.insert(id,move key)
+        }
+        for f in 0..6 {
+            let pcm=std.bytes.Bytes.new()
+            let take=0u64
+            for id in training22(f) {
+                let key=keys.get_cloned(id) ?? return 3
+                let path="$dir/$id.wav"
+                let cmd=std.sys.command(args[1])
+                for x in ["sound","model",key.clone(),path.clone(),"41"] {std.sys.arg(mut cmd,x)}
+                std.sys.timeout(mut cmd,30000000000)
+                let r=std.sys.Process.run_status(cmd) ?? return 4
+                if r.status!=(std.sys.Exit.Code {code:0u8}) {return 5}
+                let clip=source22(path) ?? return 6
+                review22(mut pcm,clip)
+                take+=1
+                if take%3==0 {
+                    write22("$dir/source$f-$take.wav",pcm)?
+                    pcm.clear()
+                }
+                std.sys.Stdio.write_out("$key ${clip.frames()}\n")?
+            }
+        }
+        0
+    }
+}
+
+priv const C:u64=32
+priv const D:u64=529
+
+priv struct Patch {
+    phase:u64
+    signal:Vec<f64>
+    feature:Vec<f64>
+    state:u64=0
+}
+
+priv fn patch(wave:Vec<f64>,at:u64,t:u64,peak:f64)->Patch {
+    let re=Vec.filled<f32>(1024,0.0)
+    let im=Vec.filled<f32>(1024,0.0)
+    let signal=Vec.filled<f64>(D,0.0)
+    let energy=1e-12
+    for i in 0..768 {
+        if at+i<384 || at+i-384>=wave.len() {continue}
+        let x=wave[at+i-384]/peak
+        signal[i/48]+=x*x
+        re[i]=(x*std.f64.sin(std.f64.PI*(i.to_f64()+0.5)/768.0)).to_f32()
+        energy+=x*x
+    }
+    for k in 0..16 {signal[k]=std.f64.sqrt(signal[k]*16.0/energy)}
+    let level=std.f64.sqrt(energy/768.0)
+    signal[16]=level
+    audio.fft_radix2_inplace(mut re,mut im,1024)
+    let power=1e-12
+    for i in 1..512 {
+        let p=(re[i]*re[i]+im[i]*im[i]).to_f64()
+        power+=p
+        signal[17+i]=std.f64.sqrt(p)
+    }
+    let feature=Vec.new<f64>()
+    feature.push(2.1*std.f64.ln(0.0003+level))
+    let bounds=[1u64,3,5,8,12,16,21,28,37,48,62,79,101,129,165,211,270,345,441,512]
+    for j in 1..bounds.len() {
+        let mass=0.0
+        for k in bounds[j-1]..bounds[j] {
+            signal[k+17]/=std.f64.sqrt(power)
+            mass+=signal[k+17]*signal[k+17]
+        }
+        feature.push(6.0*std.f64.sqrt(mass))
+    }
+    for i in 0..16 {feature.push(0.61*signal[i])}
+    Patch {phase:t,signal:move signal,feature:move feature}
+}
+
+priv fn analyse(mut rows:Vec<Patch>,clip:audio.Buffer,f:u64,n:u64) {
+    let x=Vec.new<f64>()
+    let low=0.0
+    for i in 0..clip.frames() {
+        let z=clip.samples[2*i].to_f64()
+        low+=(if f==0 {0.022f64} else {0.005})*(z-low)
+        x.push(z-low)
+    }
+    let peak=0.0
+    let at=0u64
+    let power=Vec.new<f64>()
+    for j in 0..x.len()/96 {
+        let p=0.0
+        for i in j*96..j*96+96 {p+=x[i]*x[i]}
+        power.push(p)
+        if p>peak {peak=p;at=j}
+    }
+    if peak<1e-12 {return}
+    let first=0u64
+    while first<at && power[first]<peak*(if f==0 || f==2 {0.002} else {0.045}) {first+=1}
+    // Learn aligned individual strikes (including release) rather than a fixed keyboard rhythm.
+    for j in 0..power.len() {
+        if f==4 {
+            if j<first || power[j]<0.14*peak {continue}
+            first=j+65
+        } else if j!=first {continue}
+        let stop=std.num.min(power.len(),j+n*4)
+        let hi=1e-12
+        for k in j..stop {hi=std.num.max(hi,power[k])}
+        let norm=std.f64.sqrt(hi/96.0)
+        for t in 0..n {
+            rows.push(patch(x,j*96+384*t,t,norm))
+        }
+        if f!=4 {break}
+    }
+}
+
+priv fn distance(a:Vec<f64>,b:Vec<f64>)->f64 {
+    let sum=0.0
+    for i in 0..a.len() {
+        let d=a[i]-b[i]
+        sum+=d*d
+    }
+    sum
+}
+
+// Farthest-first initialization and Lloyd iterations in a perceptual space.
+// Re-estimate linear spectral amplitudes, fine envelope, state likelihood by
+// time and transition counts after the last assignment.
+priv fn fit(rows_in:Vec<Patch>,n:u64)->(str,f64,f64) {
+    let rows=rows_in.clone()
+    let means=Vec.new<Vec<f64>>()
+    let dist=Vec.filled<f64>(rows.len(),1e15)
+    let next=0u64
+    for k in 0..C {
+        means.push(rows[next].feature.clone())
+        for i in 0..rows.len() {
+            dist[i]=std.num.min(dist[i],distance(rows[i].feature,means[k]))
+            if dist[i]>dist[next] {next=i}
+        }
+    }
+    let initial=0.0f64
+    let loss=0.0f64
+    for it in 0..24 {
+        let counts=Vec.filled<f64>(C,0.0)
+        let acc=Vec.filled<Vec<f64>>(C,Vec.filled<f64>(36,0.0))
+        loss=0.0
+        for row in mut rows {
+            let best=1e15
+            let pick=0u64
+            for k in 0..C {
+                let d=distance(row.feature,means[k])
+                if d<best {best=d;pick=k}
+            }
+            row.state=pick
+            counts[pick]+=1.0
+            for j in 0..36 {acc[pick][j]+=row.feature[j]}
+            loss+=best
+        }
+        if it==0 {initial=loss}
+        for k in 0..C {
+            if counts[k]>0.0 {for j in 0..36 {means[k][j]=acc[k][j]/counts[k]}}
+        }
+    }
+    let mass=Vec.filled<f64>(C,0.0)
+    let raw=Vec.filled<f64>(C*(D+C+n),0.0)
+    for i in 0..rows.len() {
+        let k=rows[i].state
+        mass[k]+=1.0
+        for j in 0..D {raw[k*D+j]+=rows[i].signal[j]}
+        if rows[i].phase>0 {raw[C*D+rows[i-1].state*C+k]+=1.0}
+        raw[C*(D+C+rows[i].phase)+k]+=1.0
+    }
+    let buf=std.bytes.Bytes.new()
+    for j in 0..raw.len() {
+        let z=raw[j]
+        if j<C*D {
+            z/=std.num.max(1.0,mass[j/D])
+            z=if j%D<16 {z*21.0} else {88.0+9.4*std.f64.ln(1e-6+z)}
+        } else {z=std.f64.sqrt(z)*4.0}
+        let v=std.num.clamp(z+0.5,0.0,88.0).to_u64()+37
+        buf.push_byte((if v>=92 {v+1} else {v}).to_u8())
+    }
+    (buf.to_str() ?? "",initial/rows.len().to_f64(),loss/rows.len().to_f64())
+}
+
+priv fn fit22(dir:str,path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    if std.sys.Fs.exists(path)? {return 2}
+    let out="/// Generated by tools/learn22_train.blood. Spectral states and categorical counts.\nnamespace sound\n\npriv fn learned22(f:u64)->str {\n    match f {\n"
+    for f in 0..6 {
+        let n=[94u64,81,144,44,16,188][f]
+        let rows=Vec.new<Patch>()
+        let ids=training22(f)
+        for i in 0..8 {
+            let clip=source22("$dir/${ids[i]}.wav") ?? return 3
+            analyse(mut rows,clip,f,n)
+        }
+        if rows.len()<C {return 4}
+        let (bank,initial,loss)=fit(rows,n)
+        if bank.len()!=C*(D+C+n) {return 5}
+        std.sys.Stdio.write_out("class $f frames ${rows.len()} mse $initial -> $loss\n")?
+        let cond=if f==5 {"_"} else {"$f"}
+        out.push("        $cond=>\"$bank\"\n")
+    }
+    out.push("    }\n}\n")
+    std.sys.write_text(path,out)?
+    0
+}
+
+priv fn listen22(dir:str,out:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    if std.sys.Fs.exists(out)? {return 2}
+    std.sys.Fs.make_dir_all(out)?
+    let names=["page-turn","paper-tear","paper-crumple","wood-knock","typing","glass-shatter"]
+    for f in 0..6 {
+        let pcm=std.bytes.Bytes.new()
+        let hold=source22("$dir/${training22(f)[8]}.wav") ?? return 3
+        review22(mut pcm,hold)
+        let key="gesture.${names[f]}"
+        for seed in [41u64,317,6402,9521] {
+            let length=sound.model_frames(key,seed)
+            let clip=sound.layer(sound.Cue {sound:key.clone(),length,seed},[]) ?? return 4
+            if !clip.all_finite() {return 5}
+            let sum=0.0
+            let high=0.0
+            for x in clip.samples {
+                high=std.num.max(high,x.to_f64().abs())
+                sum+=x.to_f64()*x.to_f64()
+            }
+            std.sys.Stdio.write_out("$key $seed peak=$high RMS=${std.f64.sqrt(sum/clip.samples.len().to_f64())}\n")?
+            review22(mut pcm,clip)
+            let data=audio.encode_wav_f32(clip) ?? return 5
+            std.sys.Fs.write("$out/$key-$seed.wav",data)?
+        }
+        write22("$out/$f.wav",pcm)?
+    }
+    0
+}

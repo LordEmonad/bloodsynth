@@ -1,0 +1,97 @@
+/// Synthetic stereo probes for offline analysis only. No device access.
+namespace studio
+
+priv fn listen15_probe(kind:str,scale:f64=0.1)->Vec<f32> {
+    let pcm=Vec.with_capacity<f32>(96000)
+    let seed=101u64
+    for i in 0..48000 {
+        let t=i.to_f64()/48000.0
+        let u=i%16000
+        let tone=std.f64.sin(std.f64.TAU*430.0*t)
+        let v=tone
+        if kind=="three" && u>1200 || kind=="two" && (u>1200 || i>=32000) {v=0.0}
+        if kind=="tail" {v*=std.f64.exp(-24.0*t)}
+        if kind=="noise" {
+            seed=(seed*48271)%2147483647
+            v=seed.to_f64()/1073741824.0-1.0
+        }
+        if kind=="rise" {v*=t}
+        if kind=="fall" {v*=1.0-t}
+        let pan=if kind=="right" {t} else if kind=="left" {1.0-t} else {0.5}
+        pcm.push((scale*v*(1.0-pan)).to_f32())
+        pcm.push((scale*v*pan).to_f32())
+    }
+    pcm
+}
+
+test "Listen15 measured attacks resist level changes and distinguish a missing transient" {
+    let w=brief_words("Three knocks on a door")
+    let a=listen15_probe("three")
+    let b=listen15_probe("two")
+    let c=listen15_probe("three",0.001)
+    let good=listen15(a.view_of(),w)
+    assert good.loss==0.0 && good.note.contains("3 isolated attacks")
+    assert listen15(b.view_of(),w).loss>good.loss+0.9
+    assert listen15(c.view_of(),w).loss==good.loss
+    assert listen15_target(brief_words("Two men clapping"))==0
+    assert listen15_target(brief_words("A dog barks for two seconds"))==0
+    assert listen15_target(brief_words("A dog barks twice"))==2
+}
+
+test "Listen15 stereo motion and dynamics require the requested direction" {
+    let left=listen15_probe("left")
+    let right=listen15_probe("right")
+    let louder=listen15_probe("rise")
+    let quieter=listen15_probe("fall")
+    let a=brief_words("A passing truck from left to right")
+    let b=brief_words("A motor fades out")
+    assert listen15(left.view_of(),a).loss>listen15(right.view_of(),a).loss+1.0
+    assert listen15(louder.view_of(),b).loss>listen15(quieter.view_of(),b).loss+0.8
+}
+
+test "Listen15 steady sounds need sustained energy and tonal words need periodicity" {
+    let tone=listen15_probe("tone")
+    let burst=listen15_probe("tail")
+    let noisy=listen15_probe("noise")
+    let a=brief_words("A continuous sound")
+    let b=brief_words("A pure tone")
+    let c=brief_words("White noise")
+    assert listen15(burst.view_of(),a).loss>listen15(tone.view_of(),a).loss+0.6
+    assert listen15(noisy.view_of(),b).loss>listen15(tone.view_of(),b).loss+0.3
+    assert listen15(tone.view_of(),c).loss>listen15(noisy.view_of(),c).loss+0.3
+}
+
+test "Listen15 unmapped phrases and ambiguous measurements remain neutral" {
+    let a=listen15_probe("tone")
+    for w in ["The library door opens","A knock then a whistle","No beeps","Three knocks with long echoes"] {
+        let measured=listen15(a.view_of(),brief_words(w))
+        assert measured.loss==0.0 && measured.note.is_empty()
+    }
+    let silent=listen15_probe("tone",0.0)
+    assert listen15(silent.view_of(),brief_words("a pure tone")).note.is_empty()
+}
+
+test "Listen15 printed bursts are scored by ear against competing counts" {
+    provide {std.sys.Host} {
+        let brief="A pager beeps three times."
+        let take=compose9_run(brief,"",41,2) ?? {assert false;return}
+        let heard=listen15(take.samples.view_of(),brief_words(brief))
+        let wrong=listen15(take.samples.view_of(),brief_words("A pager beeps once."))
+        assert heard.note.contains("3 isolated attacks") && heard.loss<wrong.loss
+        let pass=compose9_run("A car speeds past from right to left","",41,2) ?? {assert false;return}
+        let left=listen15(pass.samples.view_of(),brief_words("From right to left"))
+        let right=listen15(pass.samples.view_of(),brief_words("From left to right"))
+        assert left.loss<right.loss
+    }
+}
+
+test "Listen15 mix loss includes a requested feature only for automatic performances" {
+    let .Some(p)=physics11_draft("A pager beeps three times",[]) else {assert false;return}
+    let one="A pager beeps once"
+    let .Some(a)=judge10_search(p.sheet,one,"machine",0,p.roles,[],41,true) else {assert false;return}
+    let .Some(b)=judge10_search(p.sheet,one,"machine",0,p.roles,[],41,false) else {assert false;return}
+    assert a.samples==b.samples && a.before>b.before+0.3
+    let .Some(c)=judge10_search(p.sheet,one,"machine",0,[],[],41,true) else {assert false;return}
+    let .Some(d)=judge9_search(p.sheet,one,"machine",0) else {assert false;return}
+    assert c.before==d.before && c.samples==d.samples
+}

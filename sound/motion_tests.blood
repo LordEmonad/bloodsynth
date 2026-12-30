@@ -91,3 +91,33 @@ test "Motion reverses stereo movement, preserves mono and brightens through an o
     }
     assert end>1.8*start
 }
+
+test "Motion speaker pass preserves summed phase and reverses exactly" {
+    let path=Motion {speed_mps:6.0,offset_m: -1.5}
+    assert !std.json.encode(path).contains("speakers")
+    path.speakers=.Some(true)
+    let restored=std.json.decode<Motion>(std.json.encode(path)) ?? {assert false;return}
+    assert restored.speakers ?? false
+    let c=Cue {sound:"Click",length:24000,travel:1.0,distance_m:1.2}
+    let a=Vec.filled<f32>(48000,0.0)
+    for i in 0..24000 {
+        let x=(0.1*std.f64.sin(i.to_f64()*0.321)).to_f32()
+        a[2*i]=x
+        a[2*i+1]=x
+    }
+    let b=a.clone()
+    let center=a.clone()
+    motion_pass(mut a,c,restored,0)
+    c.travel= -1.0
+    motion_pass(mut b,c,restored,0)
+    c.travel=0.0
+    motion_pass(mut center,c,restored,0)
+    assert a!=b
+    for i in 0..24000 {
+        let l=a[2*i].to_f64()
+        let r=a[2*i+1].to_f64()
+        let x=center[2*i].to_f64()
+        assert a[2*i]==b[2*i+1] && a[2*i+1]==b[2*i] && l*r>=0.0
+        assert (l*l+r*r-2.0*x*x).abs()<0.000001
+    }
+}

@@ -1,0 +1,182 @@
+namespace studio
+
+priv fn trial25_plan()->PilotOption {
+    PilotOption {listen:"cues",note:"A single contact",steps:[
+        PilotStep {op:"cue.new",name:"Contact",input:"gesture.ball-floor",value:48000.0,
+            values:[3400.0,36000.0,-8.0,0.0,0.5,0.5,0.7,41.0]}
+    ]}
+}
+
+test "Audition25 accepts only explicit new-effect requests and bounded synthetic voices" {
+    let r=PilotRequest {brief:"A contact",provider:"audio",audition:true}
+    assert audition25_options(r)
+    r.share_history=true
+    assert !audition25_options(r)
+    r.share_history=false
+    r.provider="chatgpt"
+    assert !audition25_options(r)
+    let p=trial25_plan()
+    assert audition25_validate(p)
+    for key in ["Sample","Kit impact","field.a.egg-frying-398771","cut.631535.1","ref.door.slam","private.wav","gesture.unknown"] {
+        let other=p.clone()
+        other.steps[0].input=key.clone()
+        assert !audition25_validate(other)
+        let swap=p.clone()
+        swap.steps.push(PilotStep {op:"cue.set",name:"sound",input:key.clone()})
+        assert !audition25_validate(swap)
+    }
+    for op in ["cue.copy","library.source","cue.link","cue.remove","cue.fit","cue.new","director.compose","deliver.wav","timeline.seek","source.load"] {
+        let more=p.clone()
+        more.steps.push(PilotStep {op:op.clone()})
+        assert !audition25_validate(more)
+    }
+    let lead=p.clone()
+    lead.steps[0].input="Riser"
+    assert !audition25_validate(lead)
+    lead.steps[0].values[0]=40000.0
+    assert audition25_validate(lead)
+    lead.steps.push(PilotStep {op:"cue.set",name:"sound",input:"Click"})
+    assert !audition25_validate(lead)
+    let bad=p.clone()
+    bad.steps[0].values[1]=48000.0
+    assert !audition25_validate(bad)
+    bad.steps[0].value=288001.0
+    assert !audition25_validate(bad)
+    let more=p.clone()
+    let step=p.steps[0].clone()
+    step.op="cue.add"
+    step.value=0.0
+    for i in 1..17 {step.name="Part$i";more.steps.push(step.clone())}
+    assert !audition25_validate(more)
+}
+
+test "Audition25 pair is aligned centered on edits capped and invariant to swapping" {
+    let a=Vec.filled<f32>(576000,0.0)
+    let b=Vec.filled<f32>(576000,0.0)
+    for i in 0..288000 {
+        let y=0.13f32*std.f64.sin(0.05*i.to_f64()).to_f32()
+        a[i*2]=y
+        b[i*2]=y*0.5
+        if i>256000 && i<257000 {b[i*2+1]=0.17f32-y}
+    }
+    let m=ear_measure(a.view_of()) ?? {assert false;return}
+    let n=ear_measure(b.view_of()) ?? {assert false;return}
+    let p=audition25_pair(a.view_of(),b.view_of(),m,n,false) ?? {assert false;return}
+    let q=audition25_pair(a.view_of(),b.view_of(),m,n,true) ?? {assert false;return}
+    assert p.frames==138000 && p.samples.len()==576000 && p.start+p.frames>=257000
+    assert p.start==q.start && p.samples.slice(0,276000)==q.samples.slice(300000,576000)
+    assert p.samples.slice(300000,576000)==q.samples.slice(0,276000)
+    for j in 276000..300000 {assert p.samples[j]==0.0f32}
+    let x=ear_measure(p.samples[0..276000]) ?? {assert false;return}
+    let y=ear_measure(p.samples[300000..576000]) ?? {assert false;return}
+    assert (x.lufs-y.lufs).abs()<0.03 && x.true_peak< -1.0 && y.true_peak< -1.0
+    assert audition25_pair(a.view_of(),a.view_of(),m,m,false).is_none()
+    b[123]=std.f32.from_bits(0x7fc00000)
+    assert audition25_pair(a.view_of(),b.view_of(),m,n,false).is_none()
+}
+
+test "Audition25 vote cannot inject edits, change ticket, select failed audio or force a tie" {
+    let m=EarReport {frames:48000,peak: -5.0,true_peak: -4.0,lufs: -23.0,correlation:0.78}
+    let c=PilotChoice {listen:"cues",note:"",steps:[],after:m}
+    let p=Pair25 {samples:[],start:0,frames:48000,flipped:true}
+    let prefer=r#"{"ticket":7283,"pick":"A","note":"Clearer impact."}"#
+    for bad in [prefer.replace("7283","7284"),prefer.replace("A","C"),prefer.replace("}",",\"steps\":[]}")] {
+        let r=PilotReport {choices:[c.clone(),c.clone()]}
+        assert !audition25_decide(bad,7283,p,mut r).is_empty() && r.recommended==0
+    }
+    for pick in ["A","B","tie","neither"] {
+        for flip in [true,false] {
+            p.flipped=flip
+            let r=PilotReport {choices:[c.clone(),c.clone()]}
+            assert audition25_decide(prefer.replace("A",pick),7283,p,mut r).is_empty()
+            assert (r.recommended==1)==((flip && pick=="A") || (!flip && pick=="B"))
+        }
+    }
+    p.flipped=true
+    let r=PilotReport {choices:[c.clone(),c.clone()]}
+    r.choices[1].after.clipped=2
+    assert !audition25_decide(prefer,7283,p,mut r).is_empty() && r.recommended==0
+    r.choices[1].after.clipped=0
+    r.choices[1].after.clicks=1
+    assert !audition25_eligible(r.choices[0].after,r.choices[1].after)
+}
+
+test "Audition25 replays resolved trims and protects a frozen or locked project" {
+    provide { std.sys.Host,Kit } {
+        let d=std.r#test.TempDir.new_in("/private/tmp","bs-audition")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir=d.path()
+        let raw=project_bytes(initial(),Workspace {},.None) ?? {assert false;return}
+        let r=PilotRequest {brief:"A ball on concrete",provider:"audio",audition:true}
+        let p=trial25_plan()
+        let s=p.steps[0].clone()
+        s.op="cue.add"
+        s.value=0.0
+        for j in 1..14 {s.name="Hit$j";p.steps.push(s.clone())}
+        let original=raw.clone()
+        let report=PilotReport {}
+        assert pilot_try(raw.view_of(),dir,r,p,mut report).is_empty()
+        let first=report.choices[0]
+        assert first.steps.len()>p.steps.len() && first.after.clipped==0 && first.after.true_peak<= -1.0
+        let plan=std.sys.Fs.read_text("$dir/1/Plan.json")?
+        std.sys.Fs.make_dir_all("$dir/repeat")?
+        let replay=pilot_test_run(raw.view_of(),"$dir/repeat",plan,[])
+        assert replay.issue.is_empty() && replay.choices[0].after==first.after
+        let audio1=std.sys.Fs.read_regular_bounded_nofollow("$dir/1/Preview.wav",4000000)?
+        let audio2=std.sys.Fs.read_regular_bounded_nofollow("$dir/repeat/1/Preview.wav",4000000)?
+        assert audio1.view_of().to_vec()==audio2.view_of().to_vec() && raw==original
+        let locked=pilot_test_snapshot()
+        let next=PilotReport {}
+        std.sys.Fs.make_dir_all("$dir/locked")?
+        let problem=pilot_make(locked.view_of(),"$dir/locked",r,mut next)
+        assert problem.contains("locked layers") && next.choices.is_empty()
+        r.locks=["cues"]
+        std.sys.Fs.make_dir_all("$dir/frozen")?
+        assert pilot_make(raw.view_of(),"$dir/frozen",r,mut next).contains("Unfreeze")
+    }
+}
+
+test "Audition25 keeps procedural scenes with full width seeds replayable offline" {
+    provide {std.sys.Host,Kit} {
+        let d=std.r#test.TempDir.new_in("/private/tmp","bs-local25")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir=d.path()
+        let raw=project_bytes(initial(),Workspace {},.None) ?? {assert false;return}
+        let r=PilotRequest {brief:"A 4 second airlock",provider:"audio",audition:true}
+        let scene=director_plan(spot_example(),0,r.brief,41,true)
+        assert scene.action=="create" && scene.sheet.frames==192000
+        scene.sheet.cues[0].seed=18446744073709551615u64
+        let plan=audition25_local(scene.sheet) ?? {assert false;return}
+        assert plan.steps[0].values[7]==3709551615.0
+        let report=PilotReport {}
+        let issue=audition25_fallback(raw.view_of(),dir,r,"No account.",mut report)
+        if !issue.is_empty() {std.sys.Stdio.eprintln(issue)}
+        assert issue.is_empty() && report.audition==.Some("local") && report.choices[0].after.frames==192000
+        let saved=std.sys.Fs.read_text("$dir/1/Plan.json")?
+        std.sys.Fs.make_dir_all("$dir/replay")?
+        let replay=pilot_test_run(raw.view_of(),"$dir/replay",saved,[])
+        assert replay.issue.is_empty() && replay.choices[0].after==report.choices[0].after
+    }
+}
+
+test "Audition25 CLI routes only explicit audio requests and leaves local plans local" {
+    provide {std.sys.Host} {
+        let prefix:Vec<str> = ["director","project","run","input","out","--brief","A clock chimes","--audition"]
+        let r=PilotRequest {brief:""}
+        let bounce=false
+        assert !pilot_options(prefix,mut r,mut bounce)
+        prefix.push("--provider")
+        prefix.push("audio")
+        let q=PilotRequest {brief:""}
+        assert pilot_options(prefix,mut q,mut bounce)
+        assert q.audition && audition25_options(q)
+        for bad in ["--history","--variants","--learn","--audition"] {
+            let options=prefix.clone()
+            options.push(bad.clone())
+            let next=PilotRequest {brief:""}
+            assert !pilot_options(options,mut next,mut bounce)
+        }
+        let local=pilot_plan(std.json.encode(trial25_plan()),0) ?? {assert false;return}
+        assert local.ticket==0 && local.steps.len()==1
+    }
+}

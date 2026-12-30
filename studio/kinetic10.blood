@@ -222,6 +222,25 @@ priv fn kinetic10_slide(mut a:Score9,b:Vec<Stock9>,c:Contact10,s:str,at:u64,span
 }
 
 priv fn kinetic10_rotor(mut a:Score9,b:Vec<Stock9>,s:str,q:str,span:u64,engine:bool,spin:bool,start:bool,stop:bool,chain:bool,hiss:bool) {
+    let attempts=compose9_count(s)
+    if start && attempts>1 && span>=attempts*180 && a.key.is_empty() &&
+        brief_has(s,"engine|truck|car|tractor|diesel|generator|motorcycle|starter") &&
+        brief_has(s,"tries|attempts|struggles|cranks|sputters|fails|catches") {
+        let catches=brief_has(s,"catches|fires up|kicks in|finally starts") && !brief_has(s,"fails|stalls")
+        let interval=span/(attempts+if catches {2u64} else {0u64})
+        for i in 0..attempts {
+            let at=42+i*interval
+            let pitch=if i%2==0 {0.442} else {0.48}
+            industrial_voice(mut a,b,"strike","foley.car_start",at,interval*3/4,-7.0,pitch,0.0,0.58)
+        }
+        if catches {
+            let onset=attempts*interval-interval/3
+            let motor=if brief_has(s,"truck|diesel|tractor|generator") {"gesture.diesel-idle"} else {"foley.engine"}
+            industrial_voice(mut a,b,"body",motor,onset,span-onset,-8.0,0.51,0.0,0.59)
+        }
+        a.notes.push("Starter · $attempts attempts")
+        return
+    }
     let load=brief_has(s,"strains|straining|load|loaded|heavy|grinds|grinding|jam|jammed|struggling|gears|shift|shifts|clutch")
     let clicks=brief_has(s,"ratchet|ratcheting|sewing|printer|printing|clockwork|gearbox|cogs|gears|rattle|rattles|clicks|knocking")
     let rpm=kinetic10_unit(s,"rpm")
@@ -233,14 +252,22 @@ priv fn kinetic10_rotor(mut a:Score9,b:Vec<Stock9>,s:str,q:str,span:u64,engine:b
     let pulses=kinetic10_drive(duration,rpm,ignition,stop,load)
     let abrupt=brief_has(s,"cuts out|dies|seizes|jams|jammed|stalled|stalls|suddenly|abruptly|cut off")
     let live=if stop {if abrupt {std.num.min(duration*55/100,795u64)} else {duration*79/100}} else {duration}
-    voice9(mut a,b,"lead",q,"performance",origin,live,-7.0,if load {0.443} else {0.499},-0.02,"Mechanism")
+    let road_diesel=engine && a.key.is_empty() && !spin && !load && !abrupt &&
+        brief_has(s,"truck|diesel|lorry") && (start || stop || brief_has(s,"idle|idles|idling")) &&
+        !brief_has(s,"electric|motorcycle|generator|tractor|bus|boat|ship|drives|passes|accelerates")
+    let continuous=road_diesel && scene13_recording(mut a,b,"lead","field.x.idle-truck-22882",origin,live,-9.0,0.473,-0.02,if start {465u64} else {72u64},108)
+    if !continuous {
+        voice9(mut a,b,"lead",q,"performance",origin,live,-7.0,if load {0.443} else {0.499},-0.02,"Mechanism")
+    } else if start {
+        industrial_voice(mut a,b,"detail","foley.car_start",29,std.num.min(1213u64,span),-7.5,0.36,0.04,0.6)
+    }
     let transmission=brief_has(s,"winch|hoist|pulley|lift|chain|crane")
     let diesel=brief_has(s,"diesel|truck|tractor|bus|lorry|van")
     let key=if transmission {"gesture.winch-load"} else if diesel {"gesture.diesel-idle"} else {"gesture.motor-run"}
     let nominal:f64=if transmission {768.0} else if diesel {804.0} else {2868.0}
     let pitch=if kinetic10_unit(s,"rpm")>0.0 {std.num.clamp(0.50+std.f64.ln(rpm/nominal)/1.338,0.21,0.77)}
         else if diesel {0.515} else if brief_has(s,"fan|vacuum|drill|sewing|motorcycle|motorbike") {0.571} else {0.422}
-    let level=if transmission {-14.0} else if diesel {-13.0} else if engine {-16.0} else {-18.0}
+    let level=if transmission {-14.0} else if diesel && engine {-9.0} else if diesel {-13.0} else if engine {-16.0} else {-18.0}
     let shaft=a.sheet.cues.len()
     voice9(mut a,b,"body","","texture",origin,live,level,pitch,0.03,key)
     if shaft<a.sheet.cues.len() && ignition {
@@ -256,6 +283,9 @@ priv fn kinetic10_rotor(mut a:Score9,b:Vec<Stock9>,s:str,q:str,span:u64,engine:b
         let coast=end-std.num.min(live/4,580u64)
         let release=if abrupt {std.num.min(span-coast,427u64)} else {span-coast}
         voice9(mut a,b,"tail","","texture",coast,release,level+1.0,pitch,-0.02,"gesture.engine-rundown")
+        if diesel && engine && !abrupt {
+            industrial_voice(mut a,b,"detail","foley.engine_shutdown",coast,release,-8.5,0.47,-0.06,0.58)
+        }
         for i in 0..a.sheet.cues.len() {
             if a.roles[i].lo==a.anchor && a.roles[i].target==a.anchor+origin*48 {a.sheet.cues[i].fade_out=a.sheet.cues[i].length/4}
         }

@@ -1,0 +1,50 @@
+namespace studio
+
+test "Ear20 every calibrated broad head matches the native trainer" {
+    let x=ear16_center()
+    let scale=ear16_scale()
+    for i in 0..28 {
+        x[i]+=(if i%2==0 {0.517f64} else {-0.517f64})/scale[i]
+    }
+    let groups=trait15_groups()
+    let sum=0.0f64
+    for k in 0..groups.len() {
+        let tag=groups[k].split("|")[0].clone()
+        for i in 0..3 {
+            let (row,mean,inv)=ear20_weights(i,tag)
+            assert row.len()==4480 && mean.is_finite() && inv.is_finite() && inv>0.0
+            for c in row.chars() {assert c>=48 && c<80}
+        }
+        let score=ear20_score(x,[move tag])
+        assert score.is_finite() && score>=-2.0 && score<=2.0
+        sum+=score*(k+1).to_f64()
+    }
+    assert (sum-373.8060088906418).abs()<1e-7
+}
+
+test "Ear20 rejects absent features, invalid tags and malformed tree rows" {
+    let x=ear16_center()
+    assert ear20_score([],["rain"])==0.0
+    assert ear20_score(x,[])==0.0
+    assert ear20_score(x,["rain","wind","thunder","water"])==0.0
+    assert ear20_score(x,["unknown"])==0.0
+    x[5]=1248.0
+    assert ear20_score(x,["wind"])==0.0
+    assert ear20_trees(Vec.filled<u64>(28,3),"short",0.0,1.0).is_none()
+}
+
+test "Ear20 scores synthesized rain above a single click and averages tags" {
+    provide {std.sys.Host} {
+        let rain=model7_sheet("foley.rain",41) ?? {assert false;return}
+        let click=model7_sheet("foley.mouse_click",41) ?? {assert false;return}
+        let wet=judge9_render(rain.cues[0]) ?? {assert false;return}
+        let tick=judge9_render(click.cues[0]) ?? {assert false;return}
+        let x=trait15_features(wet.pcm.view_of())
+        let y=trait15_features(tick.pcm.view_of())
+        let a=ear20_score(x,["rain"])
+        let b=ear20_score(x,["water"])
+        assert a>ear20_score(y,["rain"])
+        assert ear20_score(y,["click"])>ear20_score(x,["click"])
+        assert (ear20_score(x,["rain","water"])-0.5*(a+b)).abs()<1e-8
+    }
+}

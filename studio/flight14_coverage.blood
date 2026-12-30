@@ -1,0 +1,92 @@
+/// Describe only mechanisms that survived the layer budget and audition.
+namespace studio
+
+priv fn flight14_coverage(mut e:SceneEvent,sheet:FoleySheet) {
+    let w=" ${e.words} "
+    let moving=false
+    let whistle=false
+    let spray=false
+    let crest=false
+    let submerged=false
+    let pressure=false
+    let rolling=false
+    let treads=0u64
+    let material=""
+    let rim=false
+    let glass=false
+    let arcs=0u64
+    let rise=false
+    let draw=false
+    let rupture=false
+    for id in e.cues {
+        let .Some(i)=hearing11_index(sheet,id) else {continue}
+        let c=sheet.cues[i]
+        if c.motion is .Some(m) {
+            if c.sound=="foley.wind_gust" && c.travel.abs()>0.4 && m.speed_mps>0.0 && m.doppler {moving=true}
+            if c.sound=="foley.wind_whistle" && id.starts_with("plummet-") {whistle=true}
+        }
+        if id.starts_with("plume-") && c.sound=="foley.bubbles_rising" {spray=true}
+        if id.starts_with("crest-") && c.sound=="foley.big_splash" {crest=true}
+        if id.starts_with("wash-") && c.sound=="foley.underwater" {submerged=true}
+        if id.starts_with("pressure-") && c.sound=="Rumble" {pressure=true}
+        if c.sound=="foley.rolling" {rolling=true}
+        if id.starts_with("tread-") {treads+=1;material=c.sound.clone()}
+        if id.starts_with("resonance-") && c.sound=="glorb.glass.rim" {rim=true}
+        if id.starts_with("fracture-") && c.sound=="ref.glass.break" {glass=true}
+        if id.starts_with("charge-") && c.sound=="glorb.electricity.arc" {arcs+=1}
+        if id.starts_with("vacuum-") && c.sound=="Whoosh" {draw=true}
+        if id.starts_with("rupture-") && c.sound=="Stress crack" {rupture=true}
+        if c.sound=="foley.riser" {rise=true}
+    }
+    if moving && whistle {
+        coverage12_add(mut e,"flyby","Doppler pass",.Mapped,"Air and whistle follow a shared stereo path.")
+        coverage12_add(mut e,"speed","Apparent speed",.Estimated,"Designed flyby speed","Check the pitch change at closest approach.")
+    }
+    if spray && (e.source=="foley.big_splash" || e.source=="foley.splash") {
+        coverage12_add(mut e,"plunge","Plunge",.Mapped,"Splash followed by rising bubbles")
+    }
+    if crest && e.source=="foley.wave_crash" {
+        coverage12_add(mut e,"breaker","Breaking wave",.Mapped,"Wave and a separate crest impact")
+        if submerged {coverage12_add(mut e,"wash","Submersion",.Estimated,"Underwater wash under the receding foam")}
+    }
+    if pressure {coverage12_add(mut e,"mass","Scale",.Estimated,"Low rumble reinforces the pressure change.")}
+    if rolling && treads>=2 {
+        coverage12_add(mut e,"stairs","Roll down steps",.Mapped,"$treads contacts · $material")
+    }
+    if glass && e.source=="Shatter" && brief_has(w,"table|tabletop|window|pane|mirror") {
+        coverage12_add(mut e,"pane","Breaking glass",.Estimated,"Glass impact and fragments","Check whether the pane sounds the right size.")
+    }
+    if rim {coverage12_add(mut e,"resonance","Vibration",.Mapped,"Two overlapping glass resonances")}
+    if arcs>0 {
+        coverage12_add(mut e,"arcs","Electric crackle",.Mapped,"$arcs spatial accents around the main arc")
+        if arcs>=4 && brief_has(w,"circle|circular|ring") {
+            coverage12_add(mut e,"circle","Circular shape",.Estimated,"Arc positions across the stereo field","Depth and shape are implied.")
+        }
+    }
+    if rise && draw {
+        coverage12_add(mut e,"vacuum","Suction",.Estimated,"Rising air and inward sweep")
+        if rupture {coverage12_add(mut e,"rupture","Rupture",.Estimated,"A stress crack cuts through the air.")}
+        if rupture && brief_has(w,"reality|spacetime|dimension") {
+            coverage12_add(mut e,"rift","Rift",.Estimated,"An air sweep and a fracture stand in for the imagined source.")
+        }
+    }
+}
+
+priv fn flight14_explained(e:SceneEvent,token:str)->bool {
+    for item in e.coverage {
+        if item.kind=="mass" && industrial_massive(token) {return true}
+        if item.kind=="pane" && brief_has(token,"table|tabletop|window|pane|mirror|crashes") {return true}
+        if item.kind=="circle" && brief_has(token,"circle|circular|ring") {return true}
+        if item.kind=="rift" && brief_has(token,"reality|spacetime|dimension") {return true}
+        if item.kind=="flyby" && brief_has(token,"screams|screaming|whistles|whistling|flies|flying|streaks|streaking|passes|through|atmosphere|sky|incoming|past|flyby|overhead") {return true}
+        if item.kind=="plunge" && brief_has(token,"lands|splashes|plunges|strikes|impacts|sinks|dives|into|swimming") {return true}
+        if item.kind=="breaker" && brief_has(token,"wave|water|wall|crashes|tidal|breaks|breaking|surf|crashing|tsunami") {return true}
+        if item.kind=="wash" && brief_has(token,"over|us|me|engulfs|underwater|submerges") {return true}
+        if item.kind=="stairs" && brief_has(token,"bowling|rolls|rolling|down|stairs|staircase|steps|tumbles|bounces") {return true}
+        if item.kind=="resonance" && brief_has(token,"begins|vibrating|vibrates|vibrate|resonates|resonating") {return true}
+        if item.kind=="arcs" && brief_has(token,"electricity|electric|electrical|crackles|crackling|around|arcs") {return true}
+        if item.kind=="vacuum" && brief_has(token,"sucks|suction|inward|sucking|vacuum|sucked|implodes") {return true}
+        if item.kind=="rupture" && brief_has(token,"tears|rips|open|violent|violently") {return true}
+    }
+    false
+}

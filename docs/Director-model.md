@@ -46,7 +46,15 @@ The same configured endpoint supports two request formats. Choose the editor for
 
 [Project Director](Director-project.md) keeps the audio focus under your control. A pending proposal may route a recording into a new signal. The app asks for confirmation before sending audio from that proposal. The project plan uses zero-based cue indexes. Cue editor replies use one-based layer numbers.
 
-## What leaves the app
+## Generated audio only
+
+Project Director also supports [New effect](Director-project.md#audition-a-new-effect) with `--provider audio --audition`. The endpoint must accept text-only design requests and stereo PCM16 WAV input for listening, and return text in a single complete chat completion. Each call has a separate ticket, a 60 second network timeout and a 6,000 token completion ceiling. Calls are sequential. The service can charge for each one.
+
+The design request includes the brief and public synthesis instructions. A second request can include the generated draft, controls, flags and measurements. A third can include the brief and one anonymous comparison of the generated takes. Each audio attachment is at most six seconds. The current focus is only measured locally. History, source audio, file links, recordings, library and profile targets do not enter these requests. Keep private details out of the brief. Provider storage rules still apply.
+
+A loopback fixture exercises these requests with synthetic test data. It cannot establish how well an actual provider listens or how quickly it responds.
+
+## What leaves the app for ordinary edits
 
 - The brief as written, up to 3,000 bytes. Leave names, secrets and paths out of your brief.
 - A stereo 48 kHz PCM16 WAV excerpt encoded as base64. Short prints are sent in full. Longer prints use six seconds starting two seconds before the largest sample peak, shifted to fit. Peaks above unity are attenuated for the excerpt and the scale factor travels with it.

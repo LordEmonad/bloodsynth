@@ -1,0 +1,111 @@
+/// Score a rendered event against both broad sound types and finer actions.
+/// Blind to the selected model, source name, seed, level and candidate order.
+namespace studio
+
+priv struct Aim16 {
+    detail:Vec<u64>=[]
+    names:Vec<str>=[]
+    actions:Vec<str>=[]
+}
+
+priv fn rank16_query(words:str)->Aim16 {
+    let q=Aim16 {}
+    if words.is_empty() || words.len()>3000 || scene11_negation(words) ||
+        brief_has(words,"rather than|anything but|instead of|unlike|minus|only silence") {return q}
+    let text=words.clone()
+    // Distinguish the main sound from a container, barrier or figure of
+    // speech. These changes are local to the acoustic query.
+    if brief_has(words,"drizzle|drizzling|rain|downpour|raindrops") {
+        text.push(" rain ")
+        if brief_has(words,"on glass|against glass|on the glass|through glass") {text=text.replace(" glass "," ")}
+    }
+    if brief_has(words,"waves|surf|ocean|sea") {text=text.replace(" breaking "," ")}
+    if brief_has(words,"engine|ignition|truck|diesel|tractor|lorry") && !brief_has(words,"horn|honking") {text.push(" engine ")}
+    if brief_has(words,"bee|mosquito|wasp|bumblebee") {text.push(" insect ")}
+    if brief_has(words,"footfalls|footstep|walking|jogging|stomping") {text.push(" footsteps ")}
+    if brief_has(words,"keys") && brief_has(words,"typing|keyboard|piano|computer") {text=text.replace(" keys "," ")}
+    q.names=ear16_query(text)
+    q.detail=detail20_query(text)
+    for group in rank16_groups() {
+        if !brief_has(text,group) {continue}
+        let key=group.split("|")[0].clone()
+        if q.names.contains(key) {continue}
+        if key=="cup" && brief_has(text,"into|pour|pouring|fills|filling") {continue}
+        if key=="air" && !brief_has(text,"escaping air|compressed air|blast of air|air hiss") {continue}
+        if key=="hands" && brief_has(text,"hand held|hand painted|hand made|by hand") {continue}
+        if key=="opening" && brief_has(text,"through|window|gap") {continue}
+        if key=="motor" && brief_has(text,"motor bike|motor cycle|motor vehicle") {continue}
+        if key=="computer" && brief_has(text,"keyboard|typing|mouse") {continue}
+        q.actions.push(move key)
+    }
+    if q.actions.len()>3 {q.actions.clear()}
+    q
+}
+
+priv fn rank16_value(x:Vec<f64>,actions:Vec<str>)->f64 {
+    if actions.is_empty() || actions.len()>3 || x.len()!=28 {return 0.0}
+    let center=rank16_center()
+    let scale=rank16_scale()
+    let total=0.0f64
+    for action in actions {
+        let w=rank16_row(action)
+        if w.len()!=56 {return 0.0}
+        let z=0.0f64
+        for i in 0..28 {
+            if !x[i].is_finite() {return 0.0}
+            let v=std.num.clamp((x[i]-center[i])*scale[i],-3.0,3.0)
+            z+=w[i]*v+w[i+28]*(v*v-1.0)
+        }
+        total+=std.num.clamp(z,-2.0,2.0)
+    }
+    total/actions.len().to_f64()
+}
+
+priv fn rank16_active(q:Aim16)->bool {!q.names.is_empty() || !q.actions.is_empty() || !q.detail.is_empty()}
+
+// Listen again after joining, master trim and any masking repair. Sample
+// overlapping passages as heard in context, never label them isolated.
+priv fn rank16_final(mut info:DirectionReport,plan:Vec<Phrase10>,pcm:[f32]) {
+    let remaining=STORY10_WINDOW*6
+    for p in plan {
+        if p.family=="rest" || p.repeat>0 || !p.library.is_empty() ||
+            p.end>pcm.len/2 || p.first>=p.end {continue}
+        let length=p.end-p.first
+        if length>STORY10_WINDOW || length>remaining {continue}
+        let query=rank16_query(p.words)
+        if !rank16_active(query) {continue}
+        remaining-=length
+        let score=rank16_hear(pcm[(2*p.first)..(2*p.end)],query)
+        if score.note.is_empty() {continue}
+        let hint=if score.loss>0.39 {" · weak match, check by ear"} else {""}
+        info.phases.push("Final mix · ${p.first/48}–${p.end/48} ms · ${score.note}$hint")
+    }
+}
+
+priv fn rank16_hear(pcm:[f32],q:Aim16)->TagReview15 {
+    if !rank16_active(q) {return TagReview15 {}}
+    let x=trait15_features(pcm)
+    if x.len()!=28 {return TagReview15 {}}
+    // A controlled Core comparison found no convincing improvement when
+    // the only options were procedural variations. Keep its prior score.
+    let broad=if q.names.is_empty() {0.0} else if sound.field12_size()==0 {ear20_score(x,q.names)}
+        else {ear21_score(pcm,x,q.names)}
+    let specific=rank16_value(x,q.actions)
+    let z=if q.names.is_empty() {specific} else if q.actions.is_empty() {broad} else {0.60*broad+0.40*specific}
+    if !q.detail.is_empty() {
+        let fine=detail20_score(x,q.detail)
+        z=if q.names.is_empty() && q.actions.is_empty() {fine} else {0.64*z+0.36*fine}
+    }
+    if !z.is_finite() {return TagReview15 {}}
+    let names=q.names.clone()
+    for action in q.actions {names.push(action.clone())}
+    if !q.detail.is_empty() {
+        let terms=detail20_terms()
+        for j in q.detail {
+            if j<terms.len() {names.push("within family · ${terms[j].split("/")[1].split("|")[0]}")}
+        }
+    }
+    let text=std.text.join(names," + ")
+    TagReview15 {loss:0.13*(2.0-std.num.clamp(z,-2.0,2.0)),
+        note:"Learned sound traits · Bloodhound · $text · relative fit ${short_number(z)} (−2 to 2)"}
+}

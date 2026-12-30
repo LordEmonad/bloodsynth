@@ -1,0 +1,59 @@
+namespace studio
+
+// Synthetic metadata keeps the admission, time window and exclusion
+// tests independent of recording availability and source licensing.
+priv fn archive22_fixture(key:str,title:str,tags:str,start:u64=480)->Stock9 {
+    Stock9 {key:key.clone(),title:" $title ",caption:" $tags ",frames:144000,
+        profile:sound.Profile10 {start,width:52080,rise:6000,pulses:1,density:0.58}}
+}
+
+test "Archive22 admits unseen object and action pairs, rejects unrelated tags and late crests" {
+    let b:Vec<Stock9>=[
+        archive22_fixture("field.x.fixture-a","barnacle closing","barnacle open close"),
+        archive22_fixture("field.x.fixture-b","barnacle opening","barnacle open",72000),
+        archive22_fixture("field.x.fixture-c","barnacle opening","barnacle open"),
+        archive22_fixture("field.x.fixture-d","barnacle opening closing","barnacle open close")]
+    let query=brief_words("A barnacle opens")
+    let chosen=archive22_choice(b,query,1550,41,[]) ?? {assert false;return}
+    assert chosen.index==2 && chosen.ms==1550
+    assert archive22_choice(b,query,190,41,[]).is_none()
+    assert archive22_choice(b,query,1550,41,["barnacle"]).is_none()
+    for raw in ["a barnacle shatters","a boot opens","open the barnacle twice","a synthetic barnacle opens",
+        "a field key opens a barnacle","a barnacle opens while a dog barks","a barnacle opens without a click"] {
+        assert archive22_choice(b,brief_words(raw),2200,41,[]).is_none()
+    }
+}
+
+test "Archive22 limits audible events and refuses distractors" {
+    let b:Vec<Stock9>=[
+        archive22_fixture("field.x.key-metal-lock-423823","key metal lock","jingle chain metal"),
+        archive22_fixture("field.x.dog-bark-235915","dog bark","dog bark panting"),
+        archive22_fixture("field.x.bottle-opening-pouring-glass-395639","bottle opening pouring glass","bottle cork popping pouring"),
+        archive22_fixture("field.r.chain-metal-209380","chain metal","chain metal")]
+    let chain=archive22_choice(b,brief_words("A metal chain jingles"),2500,41,[]) ?? {assert false;return}
+    assert chain.index==3
+    assert archive22_choice(b,brief_words("A dog pants"),2000,41,[]).is_none()
+    let q=brief_words("A cork pops")
+    let cork=archive22_choice(b,q,2700,41,[]) ?? {assert false;return}
+    assert cork.index==2 && cork.ms==282
+    assert archive22_choice(b,q,190,41,[]).is_none()
+    assert archive22_choice(b,q,2700,41,["wine"]).is_none()
+    assert archive22_choice(b,brief_words("A bottle pouring"),2800,41,[]).is_none()
+}
+
+test "Archive22 appends only available recordings and preserves a pinned cue" {
+    let bank=compose9_stock()
+    let a=Score9 {sheet:FoleySheet {frames:120000,cues:[]},seed:83,space:0,mass:0.18,air:0.0,far:1.0,
+        move_by:0.0,muffled:0.0,end:120000,key:"field.x.pinned"}
+    let q=brief_words("A cork pops")
+    assert !archive22(mut a,bank,q,2500)
+    assert a.sheet.cues.is_empty()
+    a.key=""
+    assert !archive22(mut a,[],q,2500)
+    if sound.field12_size()<12587 {return}
+    assert archive22(mut a,bank,q,2500)
+    assert a.sheet.cues.len()==1 && a.roles[0].pinned
+    let c=a.sheet.cues[0]
+    assert c.sound=="field.x.bottle-opening-pouring-glass-395639"
+    assert c.pitch==0.5 && c.length<=282*48
+}

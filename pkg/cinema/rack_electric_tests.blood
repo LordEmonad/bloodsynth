@@ -1,0 +1,120 @@
+namespace cinema
+
+priv fn electric_energy(b: audio.Buffer) -> f64 {
+    let energy = 0.0f64
+    for x in b.samples { energy += x.to_f64() * x.to_f64() }
+    energy
+}
+
+test "Electric Rack: held notes keep usable levels and mono energy in all three banks" {
+    let voices = rack_electric_list()
+    assert voices.len() == 30
+    for voice in voices {
+        let t = ScoreTrack { instrument: voice.key.clone(), name: voice.name.clone(),
+            notes: [ScoreNote { at: 73, frames: 42240, midi: 60.0, velocity: 0.8 }] }
+        let b = rack_electric(t, 49513)
+        assert b.all_finite() && b.frames() == 49513
+        let peak = 0.0f32
+        let mono = 0.0f64
+        let energy = 0.0f64
+        for i in 0..b.frames() {
+            let x = b.samples[i*2]
+            let y = b.samples[i*2+1]
+            if i <= 73 || i + 1 == b.frames() { assert x == 0.0 && y == 0.0 }
+            peak = std.num.max(peak, std.num.max(x.abs(), y.abs()))
+            if i < 42313 {
+                energy += (x*x + y*y).to_f64()
+                mono += (x+y).to_f64() * (x+y).to_f64()
+            }
+        }
+        let rms = std.f64.sqrt(energy / 84480.0)
+        assert rms > 0.14 && rms < 0.255
+        assert peak > 0.3 && peak < 0.9
+        assert mono > 1.1 * energy
+    }
+}
+
+test "Electric Rack: deterministic velocity, short releases and extreme pitches" {
+    for voice in rack_electric_list() {
+        let t = ScoreTrack { instrument: voice.key.clone(), name: voice.name.clone(),
+            notes: [ScoreNote { at: 127, frames: 4096, midi: 42.5, velocity: 0.8 }] }
+        let a = rack_electric(t, 7601)
+        let b = rack_electric(t, 7601)
+        assert a.samples == b.samples
+        t.notes[0].velocity = 0.31
+        let soft = rack_electric(t, 7601)
+        assert electric_energy(a) > 1.35 * electric_energy(soft)
+        t.bright = 1.0
+        t.grit = 1.0
+        t.tight = 0.0
+        t.notes = [
+            ScoreNote { at: 0, frames: 8192, midi: 16.0, slide_st: -24.0, glide_ms: 25.0 }
+            ScoreNote { at: 32, frames: 8160, midi: 114.0, slide_st: 24.0, glide_ms: 30.0 }
+            ScoreNote { at: 8128, frames: 64, midi: 55.0, velocity: 1.0 }
+        ]
+        let edge = rack_electric(t, 8192)
+        assert edge.all_finite() && edge.samples[16382] == 0.0 && edge.samples[16383] == 0.0
+    }
+}
+
+// Compare energy in the first 100 ms and a level-independent measure of
+// high-frequency content on isolated notes at the catalog's audition pitch.
+priv fn electric_response(t: ScoreTrack) -> (f64, f64, f64) {
+    let b = rack_electric(t, 47221)
+    assert b.all_finite()
+    let energy = 0.0f64
+    let edge = 0.0f64
+    let onset = 0.0f64
+    let late = 0.0f64
+    for i in 0..b.samples.len() {
+        let x = b.samples[i].to_f64()
+        if i < 226 || i >= b.samples.len() - 2 { assert x == 0.0; continue }
+        let diff = x - b.samples[i-2].to_f64()
+        energy += x*x
+        edge += diff*diff
+        if i < 9826 { onset += x*x }
+        if i >= 31426 { late += x*x }
+    }
+    assert energy > 0.0
+    (onset, edge / energy, late / energy)
+}
+
+test "Electric Rack: articulation changes the attack, brightness and damped length of every patch" {
+    for voice in score_bank() {
+        if voice.family < 11 { continue }
+        let t = ScoreTrack { instrument: voice.key.clone(), name: voice.name.clone(), dynamics: 0.65,
+            round_robin: true, notes: [ScoreNote { at: 113, frames: 26000, midi: voice.pitch.to_f32() }] }
+        let (base, brightness, held) = electric_response(t)
+        t.articulation = "accent"
+        let (hit, brilliant, _) = electric_response(t)
+        t.articulation = "soft"
+        let (soft, mellow, _) = electric_response(t)
+        t.articulation = "short"
+        let (short, _, late) = electric_response(t)
+        assert hit > base && base > soft && soft > 0.0
+        assert brilliant > brightness && brightness > mellow
+        assert short > 0.0 && held > 0.08 && late < 0.000001
+    }
+}
+
+test "Electric Rack: four reproducible strokes per voice and velocity layers beyond gain" {
+    for patch in electric_patches() {
+        let t = ScoreTrack { instrument: patch.voice.key.clone(), name: patch.voice.name.clone(),
+            round_robin: true, notes: [ScoreNote { at: 0, frames: 4096, velocity: 0.29 }] }
+        let takes = Vec.new<Vec<f32>>()
+        for i in 0..5 {
+            let b = audio.Buffer.silent(audio.SR, 5888)
+            electric_render(patch, t, t.notes[0], rack_pick(t, i), mut b)
+            if i == 4 { assert b.samples == takes[0]; break }
+            for earlier in takes { assert b.samples != earlier }
+            takes.push(move b.samples)
+        }
+        t.round_robin = false
+        let dry = rack_electric(t, 5888)
+        t.dynamics = 1.0
+        let gentle = rack_electric(t, 5888)
+        let dot = 0.0f64
+        for j in 0..dry.samples.len() { dot += dry.samples[j].to_f64() * gentle.samples[j].to_f64() }
+        assert dot * dot < 0.999999 * electric_energy(dry) * electric_energy(gentle)
+    }
+}

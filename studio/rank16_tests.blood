@@ -1,0 +1,104 @@
+namespace studio
+
+test "Rank16 a bed with an isolated burst loses to the same steady bed at any level" {
+    let x=Vec.filled<f32>(96000,0.02)
+    assert bed16_interruptions(x.view_of())==0.0
+    for i in 42000..43500 {x[i]=0.44}
+    let severe=bed16_interruptions(x.view_of())
+    assert severe>0.6
+    for v in mut x {v*=0.25}
+    assert (bed16_interruptions(x.view_of())-severe).abs()<0.0001
+}
+
+test "Rank16 restored unsupported cues and speech restrictions are never inferred as known tags" {
+    let role=Phrase10 {family:"weather",words:" rain ",first:0,end:48000}
+    let src=Vec.filled<f32>(96000,0.0)
+    let info=DirectionReport {action:"create",title:"",message:"",revision:41}
+    rank16_final(mut info,[role],src.view_of())
+    assert info.phases.is_empty()
+    assert !rank16_active(rank16_query(" no speech or motor "))
+    assert rank16_query(" wind through the air ").actions.is_empty()
+}
+
+test "Rank16 reproducible contact and texture heads agree with native signal geometry" {
+    assert rank16_center()==ear16_center() && rank16_scale()==ear16_scale()
+    assert rank16_groups().len()==43
+    for g in rank16_groups() {
+        let weights=rank16_row(g.split("|")[0])
+        assert weights.len()==56
+        for w in weights {assert w.is_finite()}
+    }
+    let short=Vec.filled<f32>(144,0.0)
+    assert rank16_hear(short.view_of(),rank16_query(" dog bark ")).note.is_empty()
+    assert !rank16_active(rank16_query(" no drops or keyboard "))
+    assert !rank16_active(rank16_query(" a bell instead of a dog "))
+    assert rank16_query(" rain on glass ").names==["rain"]
+    assert !rank16_query(" waves breaking on the shore ").names.contains("break")
+    assert rank16_query(" a drop of water into a cup ").actions.is_empty()
+    assert rank16_query(" heavy idling diesel truck ").actions.contains("idling")
+}
+
+test "Rank16 hearing on final stereo scene windows excludes rests, bad offsets, pins and fragments" {
+    provide {std.sys.Host} {
+        let rain=model7_sheet("foley.rain",41) ?? {assert false;return}
+        let wet=judge9_render(rain.cues[0]) ?? {assert false;return}
+        let n=wet.pcm.len()/2
+        let p=Phrase10 {words:" steady rain ",family:"weather",first:0,end:n}
+        let bad=p.clone()
+        bad.end=n+1
+        let pinned=p.clone()
+        pinned.library="foley.rain"
+        let silence=p.clone()
+        silence.family="rest"
+        let info=DirectionReport {action:"create",title:"",message:"",revision:41}
+        rank16_final(mut info,[p,bad,pinned,silence],wet.pcm.view_of())
+        assert info.phases.len()==1 && info.phases[0].contains("Final mix") && info.phases[0].contains("rain")
+    }
+}
+
+test "Rank16 learned ranking cannot buy through damaged audio or a missing attack" {
+    let a=Choice16 {score:1.7,mix:1.0,heard:true,report:EarReport {peak: -10.0},index:1}
+    let b=a.clone()
+    b.index=2
+    b.score=1.2
+    assert select16_better(a,b)
+    b.feature=1.0
+    assert !select16_better(a,b)
+    b.feature=0.0
+    b.report.clipped=1
+    assert !select16_better(a,b)
+    b.report.clipped=0
+    b.warnings=1
+    assert !select16_better(a,b)
+    b.warnings=0
+    b.misses=1
+    assert !select16_better(a,b)
+    b.misses=0
+    b.heard=false
+    assert !select16_better(a,b)
+}
+
+test "Rank16 a retry retains the same hygiene and hearing gates" {
+    let p=physics11_draft("a wooden door slams",[]) ?? {assert false;return}
+    let a=judge10_search(p.sheet,"a wooden door slams","impact",0,p.roles,[],41,true) ?? {assert false;return}
+    let b=a.clone()
+    assert select16_retry(a,b) && !a.tag_note.is_empty()
+    b.last.clicks+=1
+    assert !select16_retry(a,b)
+    b.last=a.last.clone()
+    b.tag_note=""
+    assert !select16_retry(a,b)
+}
+
+test "Rank16 distinguishes an audible roll from a lightning travel time" {
+    assert roll16_held(brief_words("a distant rumble of thunder that rolls on for six seconds"))
+    assert !roll16_held(brief_words("lightning and rolling thunder"))
+    assert !roll16_held(brief_words("rolling thunder 2 km away"))
+    assert !roll16_held(brief_words("a thunderclap after a pause"))
+    let ink="Make it sound like an old TV turning off"
+    assert local16_new(ink)
+    assert !local16_new("make it sound like my previous layer") && !local16_new("Make it sound like ref.wood.tap")
+    assert local16_description(ink,false)==meaning15_description(ink)
+    assert local16_description(ink,true)=="an old TV turning off"
+    assert local16_description("Make it sound like my previous layer",true).is_empty()
+}

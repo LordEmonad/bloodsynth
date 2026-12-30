@@ -1,0 +1,134 @@
+/// Run small, reversible counterfactuals in an empty session. No source
+/// audio, user state, learned preference or extra network call is needed.
+/// The planner can copy a measured edit or propose its own.
+namespace studio
+
+@derive(std.Json)
+priv struct Trial27 {
+    change:PilotStep
+    active_ms:u64
+    hit_count:u64
+    peak_db:f64
+    occupied:f64
+    start_balance_db:f64
+    end_balance_db:f64
+    @std.Json(omit_empty: true) measured_layer:Option<Layer27> = .None
+    brightness:f64
+    penalty:f64
+    faults:Vec<str>
+}
+
+priv fn tune27_test(c:PilotChoice,brief:str,s:PilotStep)->Option<Trial27> needs {std.sys.Fs} {
+    let plan=PilotPlan {note:"Check",listen:"cues",steps:[s.clone()]}
+    let trial=ears26_extend(c,plan) ?? return .None
+    let fresh=LoadedStudio {s:initial(),work:Workspace {}}
+    for step in trial.steps {if !pilot_scene_cues(mut fresh,step) {return .None}}
+    let pcm=pilot_audio(fresh,"cues") ?? return .None
+    let meter=ear_measure(pcm.view_of()) ?? return .None
+    if !audition25_eligible(c.after,meter) {return .None}
+    let a=ears26_review(brief,pcm.view_of()) ?? return .None
+    let t=a.track
+    let layer:Option<Layer27> = .None
+    if s.name=="gain" {
+        // Overall level cannot show whether a buried layer emerges.
+        let probe=PilotChoice {listen:c.listen.clone(),steps:trial.steps.clone(),note:"",after:meter}
+        let json=planner27_layers(probe,pcm.view_of()) ?? return .None
+        let measured=std.json.decode<Vec<Layer27>>(json) ?? return .None
+        if s.index>=measured.len() {return .None}
+        layer=.Some(measured[s.index].clone())
+    }
+    let left=ears26_round(0.5*(t.right_minus_left_db[0]+t.right_minus_left_db[1]))
+    let right=ears26_round(0.5*(t.right_minus_left_db[6]+t.right_minus_left_db[7]))
+    .Some(Trial27 {change:s.clone(),active_ms:(t.end-t.onset)/48,hit_count:t.hit_ms.len(),peak_db:t.peak_dbtp,
+        occupied:t.occupied,start_balance_db:left,end_balance_db:right,measured_layer:move layer,brightness:t.brightness,penalty:a.penalty,faults:a.faults.clone()})
+}
+
+// Restrict work on large plans. Pick a control with a relevant physical
+// interpretation. The pair varies that control alone at the original seed.
+priv fn tune27(c:PilotChoice,brief:str,a:Ears26,layers:str)->str needs {std.sys.Fs} {
+    let rows=std.json.decode<Vec<Layer27>>(layers) ?? return "[]"
+    if rows.is_empty() || rows.len()>16 {return "[]"}
+    let p=PilotOption {listen:c.listen.clone(),steps:c.steps.clone(),note:""}
+    if !audition25_validate(p) {return "[]"}
+    let fresh=LoadedStudio {s:initial(),work:Workspace {}}
+    let sum=0.0f64
+    for step in p.steps {
+        if step.values.len()==8 {sum+=step.values[1]}
+        if !pilot_scene_cues(mut fresh,step) {return "[]"}
+    }
+    if sum>768000.0 {return "[]"}
+    let desk=fresh.work.desks.session_cues ?? return "[]"
+    let cues=desk.sheet.cues
+    if cues.len()!=rows.len() {return "[]"}
+    let mode="color"
+    let slot=0u64
+    let prior=cues[0].color
+    let targets=[std.num.max(0.0,prior-0.16),std.num.min(1.0,prior+0.16)]
+    let top=0.0
+    for i in 0..rows.len() {
+        let v=rows[i]
+        let q=cues[i]
+        if v.silent || v.index!=i {continue}
+        let t=a.target
+        if t.at_ms>=0 && (a.track.onset.to_f64()/48.0-t.at_ms.to_f64()).abs()>12.0 && rows.len()==1 && q.sound!="Riser" {
+            let delta=t.at_ms.to_f64()*48.0-a.track.onset.to_f64()
+            mode="at"
+            prior=q.at.ticks.to_f64()
+            targets=[prior+delta,48.0*t.at_ms.to_f64()]
+            break
+        }
+        if t.decay_ms>0 && q.length>=t.decay_ms*24 && q.sound!="Riser" {
+            let current=(a.track.end-a.track.onset).to_f64()
+            let goal=t.decay_ms.to_f64()*48.0
+            let room=(desk.sheet.frames-q.at.ticks.to_u64()).to_f64()
+            mode="length"
+            slot=i
+            prior=q.length.to_f64()
+            targets=[std.num.clamp(std.f64.round(prior*goal/current),128.0,room),std.num.min(room,goal)]
+            break
+        }
+        if t.crossing && t.direction!=0 && rows.len()==1 && q.length*4>=desk.sheet.frames*3 {
+            let sign=t.direction.to_f64()
+            let d=a.track.right_minus_left_db
+            if sign*(d[0]+d[1])> -4.0 || sign*(d[6]+d[7])<4.0 {
+                // Aim to cover a few times the near distance in the time
+                // available. Test both speeds with the physical arrival model.
+                let speed=q.distance_m*48000.0/desk.sheet.frames.to_f64()
+                mode="pan_mps"
+                prior=0.0
+                targets=[sign*std.num.min(120.0,2.8*speed),sign*std.num.min(120.0,5.4*speed)]
+                break
+            }
+        }
+        if t.motor && (q.sound=="gesture.dc-motor" || q.sound=="gesture.fan-blades") {
+            mode="evolution"
+            slot=i
+            prior=q.evolution
+            targets=[0.32,0.82]
+            break
+        }
+        if (t.softer || t.harder) && t.count==rows.len() && i+1==rows.len() {
+            mode="gain"
+            slot=i
+            prior=q.gain_db
+            let sign=if t.softer {-1.0f64} else {1.0f64}
+            targets=[std.num.clamp(prior+3.0*sign,-60.0,0.0),std.num.clamp(prior+6.0*sign,-60.0,0.0)]
+            break
+        }
+        if v.masked_fraction>top && v.masked_fraction>0.12 {
+            top=v.masked_fraction
+            slot=i
+            mode="gain"
+            prior=q.gain_db
+            targets=[std.num.min(0.0,prior+4.0),std.num.min(0.0,prior+8.0)]
+        }
+    }
+    let out=Vec.new<Trial27>()
+    for x in targets {
+        if (x-prior).abs()<0.001 || !out.is_empty() && out[0].change.value==x {continue}
+        let change=PilotStep {op:"cue.set",index:slot,name:mode.clone(),value:x}
+        let result=tune27_test(c,brief,change) ?? continue
+        out.push(move result)
+    }
+    std.json.encode(out)
+}

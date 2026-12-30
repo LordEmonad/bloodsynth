@@ -1,0 +1,80 @@
+namespace studio
+
+test "Upgrade27 counted groups and decoupled liquid and cooking tags" {
+    for w in ["Two quiet taps, followed by a pause, then one hard knock", "2 knocks and 1 softer tap", "Three rapid knocks, then silence for 2 seconds"] {
+        assert ears26_intent(brief_words(w)).count==3
+    }
+    assert ears26_intent(brief_words("Four taps on glass then two softer hits")).count==6
+    assert ears26_intent(brief_words("Two loud bangs then a two second pause")).count==2
+    assert !ears26_heads(brief_words("Sparkling liquid fizzing")).contains("sizzle")
+    assert ears26_heads(brief_words("Frying oil sizzling")).contains("sizzle")
+}
+
+test "Upgrade27 one path across staggered layers, clean disable and reverse" {
+    let start= -22400i64
+    let c=SpotSound {id:"blade",sound:"gesture.dc-motor",at:session.Time {ticks:start,scale:48000},distance_m:1.7}
+    assert pass27_path(mut c,5.0,start,192000) && c.travel==1.0
+    let m=c.motion ?? {assert false;return}
+    assert m.offset_m== -10.0 && m.doppler
+    c.at.ticks+=72235
+    assert pass27_path(mut c,-5.0,start,192000) && c.travel== -1.0
+    let next=c.motion ?? {assert false;return}
+    let expect=sound.motion_advance(m,c.distance_m,72235) ?? {assert false;return}
+    assert next.offset_m==expect.offset_m
+    assert !pass27_path(mut c,125.0,start,192000)
+    assert pass27_path(mut c,0.0,start,192000) && c.motion.is_none() && c.travel==0.0
+}
+
+test "Upgrade27 local probes improve absolute alignment without mutating the saved draft" {
+    provide {std.sys.Host,Kit} {
+        let p=trial25_plan()
+        p.steps[0].input="gesture.panel-knock"
+        p.steps[0].values[1]=24000.0
+        let fresh=LoadedStudio {s:initial(),work:Workspace {}}
+        assert pilot_scene_cues(mut fresh,p.steps[0])
+        let pcm=pilot_audio(fresh,"cues") ?? {assert false;return}
+        let meter=ear_measure(pcm.view_of()) ?? {assert false;return}
+        let c=PilotChoice {listen:"cues",note:"",steps:p.steps.clone(),after:meter}
+        let rows=planner27_layers(c,pcm.view_of()) ?? {assert false;return}
+        let brief="A hollow knock at 0.3 seconds"
+        let a=ears26_review(brief,pcm.view_of()) ?? {assert false;return}
+        let trials=tune27(c,brief,a,rows)
+        let v=std.json.decode<Vec<Trial27>>(trials) ?? {assert false;return}
+        assert a.penalty>0.0 && !v.is_empty() && v.len()<=2 && v[0].penalty==0.0
+        assert v[0].change.name=="at" && c.steps[0].values[0]==3400.0
+        assert tune27(c,brief,a,"[]")=="[]"
+    }
+}
+
+test "Upgrade27 measured resonance lookup for two named materials" {
+    let keys=planner27_profiles(brief_words("hollow wood and steel"))
+    assert keys.len()==2 && keys[0]!=keys[1]
+    for key in keys {
+        assert audition25_voice(key) && (sound.modal7_lead(key) ?? 0.0)>0.0
+    }
+}
+
+test "Upgrade27 motion probes repair a stationary source moving in either direction" {
+    provide {std.sys.Host,Kit} {
+        let p=trial25_plan()
+        p.steps[0].input="gesture.fan-blades"
+        p.steps[0].values[0]=0.0
+        p.steps[0].values[1]=48000.0
+        let fresh=LoadedStudio {s:initial(),work:Workspace {}}
+        assert pilot_scene_cues(mut fresh,p.steps[0])
+        let pcm=pilot_audio(fresh,"cues") ?? {assert false;return}
+        let meter=ear_measure(pcm.view_of()) ?? {assert false;return}
+        let c=PilotChoice {listen:"cues",note:"",steps:p.steps.clone(),after:meter}
+        let rows=planner27_layers(c,pcm.view_of()) ?? {assert false;return}
+        for text in ["A fan from left to right","A fan from right to left"] {
+            let a=ears26_review(text,pcm.view_of()) ?? {assert false;return}
+            let opts=std.json.decode<Vec<Trial27>>(tune27(c,text,a,rows)) ?? {assert false;return}
+            assert a.penalty>0.0 && !opts.is_empty()
+            for v in opts {
+                let sign=a.target.direction.to_f64()
+                assert v.change.name=="pan_mps" && sign*v.change.value>0.0
+                assert v.start_balance_db*sign< -2.0 && v.end_balance_db*sign>2.0 && v.penalty==0.0
+            }
+        }
+    }
+}

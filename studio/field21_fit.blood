@@ -1,0 +1,44 @@
+/// Prefer the intended action to a related object in the background.
+/// Both the initial choice and later substitutions use these checks.
+namespace studio
+
+priv fn field21_conflict(title:str,head:str,query:str)->bool {
+    // Unrequested foreground actions in the *title* carry more evidence
+    // than automatically expanded tags such as "close" on "close mic".
+    let q=" ${query.replace("|"," ")} "
+    if brief_has(title,"keys|jangle|jangling") && !brief_has(q,"key|keys|keyring|jingle|jangling|chain|rattle") {return true}
+    if brief_has(title,"camera|shutter") && !brief_has(q,"camera|shutter|photo|lens") {return true}
+    if brief_has(title,"applause|crowd|laughter|crying|scream") && !brief_has(q,"crowd|applause|laughter|crying|scream|cheer") {return true}
+    if brief_has(title,"car|vehicle|auto|truck|motorcycle|mower") &&
+        !brief_has(q,"car|vehicle|auto|truck|motorcycle|motorbike|tire|tyre|engine|motor|traffic|road|highway|mower|horn|brake|brakes|diesel|garage") {return true}
+    if head=="door" && brief_has(title,"cupboard|locker|fridge|microwave|washer|dishwasher|cabinet|oven|elevator|toilet") &&
+        !brief_has(q,"cupboard|locker|fridge|microwave|washer|dishwasher|cabinet|oven|elevator|toilet") {return true}
+    if brief_has(q,"open") && brief_has(title,"closing|closed|shut|close|slam") && !brief_has(title,"open|opening") {return true}
+    if brief_has(q,"close|slam|shut") && brief_has(title,"opening|open") && !brief_has(title,"close|slam|shut|closing") {return true}
+    if brief_has(q,"walk") && brief_has(title,"run|running") || brief_has(q,"run") && brief_has(title,"walking|walk") {return true}
+    if brief_has(q,"starting|start") && brief_has(title,"idling|idle|stopping|revving") && !brief_has(title,"start|starting") {return true}
+    false
+}
+
+priv fn field21_bias(v:Stock9,head:str,query:str)->f64 {
+    if !query.contains(" ") && head==v.title.trim().split(" ")[0] {return 0.0}
+    let score:f64=if field21_conflict(v.title,head,query) {-65.0} else {0.0}
+    // Prefer an isolated close crack only for the close, dry thunder
+    // query. A peal in a recording of rainfall can't stand in for it.
+    if head=="thunder" && query.contains("!rain") {
+        if v.key=="field.x.thunder-loud-close-2689" {score+=65.0}
+        if v.key=="field.x.thunder-close-354023" {score+=46.0}
+        if v.profile.start>19200 {score-=21.0}
+        if brief_has(v.title,"distant|wind|rain|industrial|noise") {score-=23.0}
+    }
+    if head=="flap" && query.contains("bird") {
+        if v.caption.contains(" faint ") {score-=46.0}
+        if v.key=="field.a.short-pigeon-flap-414671" || v.key=="field.a.fly-flap-birds-240476" {score+=25.0}
+    }
+    if head=="rooster|chicken" && v.caption.contains(" crow ") {score+=22.0}
+    if head=="camera" && query.contains("shutter") {
+        if v.frames<=28800 && field_hit(v.caption,"shutter") {score+=31.0}
+        if v.profile.pulses>3 {score-=20.0}
+    }
+    score
+}

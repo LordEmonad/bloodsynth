@@ -1,0 +1,52 @@
+namespace cinema
+
+priv fn struck_probe(key: str, midi: f32, velocity: f32) -> audio.Buffer {
+    let t = ScoreTrack { name: "Probe", instrument: key.clone(),
+        notes: [ScoreNote { at: 241, frames: 42240, midi, velocity }] }
+    rack_struck(t, 49681)
+}
+
+test "rack struck: attack energy, dynamics, stereo, silent edges, deterministic reprint" {
+    let voices = rack_struck_list()
+    for i in 0..voices.len() {
+        let key = voices[i].key
+        assert (rack_struck_drum(key) > 0) == (i >= 20)
+        for midi in [42.0f32,69.0f32] {
+            let a = struck_probe(key,midi,0.8)
+            let b = struck_probe(key,midi,0.32)
+            let c = struck_probe(key,midi,0.8)
+            assert a.samples == c.samples
+            assert a.all_finite() && b.all_finite()
+            let peak = 0.0f32
+            let rms = 0.0f64
+            let soft = 0.0f64
+            let width = 0.0f64
+            for j in 0..a.samples.len() {
+                let v = a.samples[j]
+                if j < 484 || j >= a.samples.len()-2 { assert v == 0.0 }
+                peak = std.num.max(peak, v.abs())
+                rms += (v*v).to_f64()
+                soft += (b.samples[j]*b.samples[j]).to_f64()
+                if j%2 == 0 { width += (v-a.samples[j+1]).abs().to_f64() }
+            }
+            let level = std.f64.sqrt(rms / a.samples.len().to_f64())
+            assert level > 0.035 && level < 0.32
+            assert peak > 0.40 && peak < 0.91
+            assert width > 0.1 && rms > 2.0*soft
+        }
+    }
+}
+
+test "rack struck: low and high MIDI extremes and minimum score length" {
+    for voice in rack_struck_list() {
+        for midi in [16.0f32,114.0f32] {
+            let t = ScoreTrack { name: "Bounds", instrument: voice.key.clone(),
+                notes: [ScoreNote { at: 0, frames: 64, midi, velocity: 1.0 }],
+                tight: 0.0, bright: 1.0, grit: 1.0, punch: 1.0 }
+            let b = rack_struck(t,64)
+            assert b.frames() == 64 && b.all_finite()
+            assert b.samples[0] == 0.0 && b.samples[1] == 0.0
+            assert b.samples[126] == 0.0 && b.samples[127] == 0.0
+        }
+    }
+}

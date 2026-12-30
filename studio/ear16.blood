@@ -1,0 +1,64 @@
+/// Feed-forward inference for four independently trained audio taggers.
+/// Score only encoded stereo in the offline Director. No callback work,
+/// recording identity, network calls or project-dependent model changes.
+namespace studio
+
+priv fn ear16_query(words:str)->Vec<str> {
+    trait15_query(words)
+}
+
+// Three printable base-32 bytes per signed, fixed-point coefficient.
+// Only called on generated rows after checking the exact byte count.
+priv fn ear16_weight(row:str,i:u64)->f64 {
+    let j=i*3
+    let code=1024*row.byte(j).to_u64()+32*row.byte(j+1).to_u64()+row.byte(j+2).to_u64()
+    (code.to_f64()-67120.0)/2048.0
+}
+
+priv fn ear16_predict(features:Vec<f64>,tags:Vec<str>)->Option<f64> {
+    if tags.is_empty() || tags.len()>3 || features.len()!=28 {return .None}
+    let center=ear16_center()
+    let scale=ear16_scale()
+    let x=Vec.new<f64>()
+    for d in 0..28 {
+        if !features[d].is_finite() || features[d].abs()>1000.0 {return .None}
+        x.push(std.num.clamp((features[d]-center[d])*scale[d],-3.0,3.0))
+    }
+    let sums=Vec.filled<f64>(tags.len(),0.0)
+    let h=Vec.filled<f64>(96,0.0)
+    for i in 0..ear16_count() {
+        let enc=ear16_data(i,"")
+        if enc.len()!=3*96*29 {return .None}
+        for j in 0..96 {
+            let offset=j*29
+            let v=ear16_weight(enc,offset+28)
+            for d in 0..28 {v+=ear16_weight(enc,offset+d)*x[d]}
+            h[j]=if v<0.0 {0.1*v} else {v}
+        }
+        for k in 0..tags.len() {
+            let row=ear16_data(i,tags[k])
+            if row.len()!=3*97 {return .None}
+            let v=ear16_weight(row,96)
+            for j in 0..96 {v+=h[j]*ear16_weight(row,j)}
+            sums[k]+=v
+        }
+    }
+    let total=0.0f64
+    for v in sums {
+        let z=v/ear16_count().to_f64()
+        // Preserve the order of strong candidates without hard clipping.
+        total+=2.0*z/std.f64.sqrt(3.0+z*z)
+    }
+    .Some(total/tags.len().to_f64())
+}
+
+priv fn ear16_score(features:Vec<f64>,tags:Vec<str>)->f64 {
+    ear16_predict(features,tags).unwrap_or(0.0)
+}
+
+priv fn ear16_evaluate(samples:[f32],tags:Vec<str>)->TagReview15 {
+    if tags.is_empty() || tags.len()>3 {return TagReview15 {}}
+    let .Some(z)=ear16_predict(trait15_features(samples),tags) else {return TagReview15 {}}
+    let words=std.text.join(tags," + ")
+    TagReview15 {loss:(2.0-z)*0.13,note:"Learned sound traits · Bloodhound · $words · neural fit ${short_number(z)} (−2 to 2)"}
+}

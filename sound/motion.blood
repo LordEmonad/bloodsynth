@@ -10,6 +10,7 @@ pub struct Motion {
     pub speed_mps:f64
     pub offset_m:f64
     pub doppler:bool=true
+    @std.Json(omit_empty: true) pub speakers:Option<bool> = .None
     @std.Json(omit_empty: true) pub obstruction_end:Option<f64> = .None
 }
 
@@ -72,12 +73,25 @@ priv fn motion_pass(mut data:Vec<f32>,c:Cue,m:Motion,phase:u64) {
     let input=data.clone()
     let low=[0.0f64;2]
     let origin=motion_time(m,c.distance_m,phase.to_f64()/48000.0)
+    let speakers=m.speakers ?? false
     for i in 0..c.length {
         let t=motion_time(m,c.distance_m,(phase+i).to_f64()/48000.0)
         let x=m.offset_m+m.speed_mps*t
         let bearing=c.travel*x/std.f64.sqrt(x*x+c.distance_m*c.distance_m)
         let at=if m.doppler {(t-origin)*48000.0} else {i.to_f64()}
         let fade=world_curve(((c.length-1).to_f64()-at)/144.0)
+        if speakers {
+            // A common fractional read keeps dual mono in phase through
+            // the crossing. Preserve stereo power for a centered source.
+            let far_gain=1.0-0.62*bearing.abs()
+            let norm=std.f64.sqrt(2.0/(1.0+far_gain*far_gain))*fade
+            for k in 0..2 {
+                let away=if k==0 {bearing>0.0} else {bearing<0.0}
+                let gain=if away {far_gain} else {1.0}
+                data[2*i+k]=(motion_read(input.view_of(),at,k)*gain*norm).to_f32()
+            }
+            continue
+        }
         for k in 0..2 {
             let far=std.num.max(0.0,if k==0 {bearing} else {-bearing})
             let s=motion_read(input.view_of(),at-27.0*far,k)

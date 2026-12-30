@@ -1,0 +1,94 @@
+/// Reuse the bundled CC0-trained acoustic networks. Infer from the mix
+/// and from time windows. Keep semantic scores separate from hard faults.
+namespace studio
+
+priv fn ears26_heads(w:str)->Vec<str> {
+    let words=w.clone()
+    if brief_has(w,"boot|boots|heel|stomp|footfall|shoe") {words.push("footstep ")}
+    if brief_has(w,"shatters|shattered|smashes|splinters") {words.push("break ")}
+    if brief_has(w,"snap|snaps|snapped") {words.push("snap ")}
+    // A pressurised liquid has no matching learned class. Avoid rewarding cooking sounds.
+    ear16_query(words)
+}
+
+priv fn ears26_learn(pcm:[f32],w:str,mut a:Ears26) {
+    let query=rank16_query(w)
+    let tags=ears26_heads(w)
+    // Within-family ranking is useful even when no broad head is available.
+    let general=rank16_hear(pcm,query)
+    a.acoustic_note=general.note.clone()
+    if !general.note.is_empty() {a.fit=ears26_round(2.0-general.loss/0.13)}
+    if tags.is_empty() {return}
+    let base=trait15_features(pcm)
+    let descriptor=ear21_features(pcm,base)
+    let score=0.0f64
+    for tag in tags {
+        let code=ear21_predict(descriptor,[tag.clone()]) ?? continue
+        if !code.is_finite() {continue}
+        let v=0.55*code+0.45*ear20_score(base,[tag.clone()])
+        a.acoustic_tags.push(tag.clone())
+        a.learned_fit.push(ears26_round(v))
+        score+=v
+        if v< -0.6 {a.advice.push("Weak learned evidence for $tag. Check the material and excitation.")}
+    }
+    if !a.acoustic_tags.is_empty() {
+        let broad=score/a.acoustic_tags.len().to_f64()
+        a.fit=ears26_round(if general.note.is_empty() {broad} else {0.4*a.fit+0.6*broad})
+    }
+}
+
+priv fn ears26_review(brief:str,pcm:[f32])->Option<Ears26> {
+    if brief.len()>3000 || brief.trim().is_empty() || brief.contains("\0") {return .None}
+    let track=ears26_track(pcm) ?? return .None
+    let words=brief_words(brief)
+    let result=Ears26 {target:ears26_intent(words),track:move track}
+    ears26_rules(mut result)
+    ears26_learn(pcm,words,mut result)
+    .Some(move result)
+}
+
+pub fn ears26_json(brief:str,pcm:[f32])->Option<str> {
+    let review=ears26_review(brief,pcm) ?? return .None
+    .Some(std.json.encode_pretty(review))
+}
+
+// Standalone comparison allows different file lengths. Ask both ways so
+// an asymmetric safety veto cannot become a preference for the first input.
+pub fn ears26_compare_json(brief:str,left:[f32],right:[f32])->Option<str> {
+    let a=ears26_review(brief,left) ?? return .None
+    let b=ears26_review(brief,right) ?? return .None
+    let forward=ears26_vote(a,b)
+    let reverse=ears26_vote(b,a)
+    let winner=if forward=="neither" || reverse=="neither" {"neither"}
+        else if forward=="original" && reverse=="revision" {"A"}
+        else if forward=="revision" && reverse=="original" {"B"}
+        else {"tie"}
+    .Some(std.json.encode_pretty(Comparison26 {decision:winner,a:move a,b:move b}))
+}
+
+@derive(std.Json)
+priv struct Comparison26 {
+    decision:str
+    a:Ears26
+    b:Ears26
+}
+
+// No preference from a trivial loudness or score change. No new
+// structural faults may be traded for stronger classifier confidence.
+priv fn ears26_vote(a:Ears26,b:Ears26)->str {
+    if b.track.clipped!=0 || b.track.peak_dbtp> -1.0 || b.track.clicks>a.track.clicks {return "original"}
+    if a.penalty>0.0 && b.penalty>0.0 {return "neither"}
+    if b.penalty>a.penalty+0.06 {return "original"}
+    if a.penalty>b.penalty+0.06 {return "revision"}
+    if a.penalty>0.0 || b.penalty>0.0 {return "neither"}
+    if a.acoustic_tags!=b.acoustic_tags {return "tie"}
+    if b.fit>a.fit+0.1 {return "revision"}
+    if a.fit>b.fit+0.1 {return "original"}
+    "tie"
+}
+
+priv fn ears26_brief(r:Ears26)->str {
+    let findings=if r.faults.is_empty() {"No measured violation."} else {std.text.join(r.faults," ")}
+    let hints=if r.advice.is_empty() {""} else {" ${std.text.join(r.advice," ")}"}
+    "Local ears · ${r.track.onset/48}–${r.track.end/48} ms · ${r.track.hit_ms.len()} attacks · fit ${r.fit}. $findings$hints"
+}

@@ -1,0 +1,74 @@
+/// Rebuild only the validated synthetic instructions in an empty session.
+/// Never inspect the starting project or serialize the document. The caller
+/// supplies the actual generated mix from Preview.wav, after headroom trim.
+namespace studio
+
+@derive(std.Json)
+priv struct Layer27 {
+    index:u64
+    voice:str
+    onset:u64
+    end:u64
+    peak_at:u64
+    peak_db:f64
+    brightness:f64
+    weight:f64
+    margin_db:f64
+    masked_fraction:f64
+    silent:bool
+}
+
+priv fn planner27_layers(c:PilotChoice,mix:[f32])->Option<str> needs {std.sys.Fs} {
+    let p=PilotOption {listen:c.listen.clone(),note:"",steps:c.steps.clone()}
+    if !audition25_validate(p) {return .None}
+    let fresh=LoadedStudio {s:initial(),work:Workspace {}}
+    for step in p.steps {
+        if !pilot_scene_cues(mut fresh,step) {return .None}
+    }
+    let desk=fresh.work.desks.session_cues ?? return .None
+    if desk.sheet.frames*2!=mix.len {return .None}
+    let rows=Vec.new<Layer27>()
+    for i in 0..desk.sheet.cues.len() {
+        let cue=desk.sheet.cues[i]
+        let at=spot_first(cue) ?? return .None
+        if at<0 || !cue.body.is_empty() || !cue.edge.is_empty() {return .None}
+        let start=at.to_u64()
+        let n=cue.length
+        if start+n>desk.sheet.frames {return .None}
+        let pages=TimelinePages {}
+        let solo=timeline_segment(desk,start,n,.Some(i),mut pages) ?? return .None
+        let s=solo.view_of()
+        let m=ear_measure(s) ?? return .None
+        let r=hearing11_measure(mix[2*start..2*(start+n)],s,1.0f32,start)
+        let first=n
+        let end=0u64
+        let quiet=r.peak<=0.0001
+        if !quiet {
+            for j in 0..n {
+                let level=std.num.max(s[2*j].abs(),s[2*j+1].abs()).to_f64()
+                if level>=r.peak*0.001 {first=std.num.min(first,j)}
+                if level>=r.peak*0.004 {end=j+1}
+            }
+        } else {first=0}
+        rows.push(Layer27 {index:i,voice:cue.sound.clone(),onset:start+first,end:start+end,
+            peak_at:start+m.peak_frame,peak_db:ears26_round(m.peak),brightness:ears26_round(m.brightness),
+            weight:ears26_round(m.weight),margin_db:ears26_round(r.margin),masked_fraction:ears26_round(r.hidden),silent:quiet})
+    }
+    .Some(std.json.encode(rows))
+}
+
+// Retry only an invalid generated plan. Infrastructure failures, project
+// locks and provider errors never trigger a second model request. Send only
+// static diagnostic text and a step number, never echo a rejected payload.
+priv fn planner27_problem(answer:str,ticket:u64)->str needs {std.sys.Fs} {
+    let p=pilot_plan(answer,ticket) ?? return "Check JSON syntax and the integer ticket."
+    let option=PilotOption {listen:p.listen.clone(),note:p.note.clone(),steps:p.steps.clone()}
+    if !p.alternatives.is_empty() || !audition25_validate(option) {
+        return "Use one cue.new followed by valid cue.add or cue.set edits. Check generated voice names, complete eight-value arrays and total bounds."
+    }
+    let fresh=LoadedStudio {s:initial(),work:Workspace {}}
+    for i in 0..p.steps.len() {
+        if !pilot_scene_cues(mut fresh,p.steps[i]) {return "Check control range, timing or unique name at step ${i+1}."}
+    }
+    ""
+}

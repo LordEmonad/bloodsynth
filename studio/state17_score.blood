@@ -1,0 +1,110 @@
+namespace studio
+
+priv fn state17_needed(job:str)->Vec<str> {
+    match job {
+        "state-miss"=>["foley.motor","ref.switch.industrial"]
+        "state-ignite"=>["foley.car_start"]
+        "state-idle"|"state-stall"=>["foley.engine"]
+        "state-coast"=>["foley.engine_shutdown","gesture.engine-rundown"]
+        "state-wind"=>["Mechanism","foley.click"]
+        "state-rise"=>["foley.riser","gesture.motor-run"]
+        "state-online"=>["glorb.electricity.charge","glorb.electricity.hum"]
+        "state-cut"=>["glorb.electricity.hum","glorb.electricity.relay"]
+        "state-offline"=>["glorb.electricity.hum","foley.downlifter"]
+        _=>["glorb.electricity.hum"]
+    }
+}
+
+// The generic car_start voice always fires its cylinders after 18% of
+// its duration. A failed attempt must use a starter and solenoid instead.
+priv fn state17_starter(mut a:Score9,b:Vec<Stock9>,w:str,span:u64,success:bool) {
+    let n=std.num.clamp(compose9_count(w),1u64,12u64)
+    let step=if success {span/(n+1)} else {span/n}
+    let diesel=brief_has(w,"diesel|generator|truck|tractor|bus")
+    let live=Vec.new<bool>()
+    for i in 0..n {
+        let caught=success && i+1==n
+        let pitch=(if diesel {0.36} else {0.45})-0.012*i.to_f64()
+        // Use only the cranking lead-in. The engine catches later in
+        // the same recording. Cap playback rate to keep that outside.
+        let recorded= !caught && step>640 && a.key.is_empty() &&
+            scene13_recording(mut a,b,"strike","field.x.diesel-engine-start-423606",step*i+41,
+                std.num.min(710u64,step*7/10),-6.5,pitch,0.0,5,67)
+        live.push(recorded)
+        if recorded {
+            let j=a.sheet.cues.len()-1
+            a.sheet.cues[j].pitch=std.num.clamp(pitch-0.045,0.32,0.42)
+        } else {
+            part14(mut a,b,if caught {"foley.car_start"} else {"foley.motor"},step*i+41,if caught {step*2} else {step*7/10},if caught {-7.5} else {-16.0},pitch,0.0,"strike",8,if caught {67u64} else {24u64})
+        }
+    }
+    if success {
+        part14(mut a,b,if diesel {"gesture.diesel-idle"} else if brief_has(w,"motorcycle|motorbike") {"foley.motorbike_idle"} else {"foley.car_idle"},step*n,span-step*n,-11.0,0.48,0.04,"body",139,78)
+    }
+    for i in 0..n {
+        part14(mut a,b,"ref.switch.industrial",step*i+27,std.num.min(155u64,step/3),-12.0,0.42,-0.08,"solenoid",1,27)
+        if success && i+1==n {break}
+        if live[i] {continue}
+        let pulse=std.num.min(5u64,step/135)
+        for j in 0..pulse {
+            let at=step*i+74+step*j*3/(pulse*5)
+            part14(mut a,b,"foley.engine",at,step/(pulse*2),-8.0-0.6*j.to_f64(),0.33-0.016*j.to_f64(),0.08,"compression",13,48)
+        }
+    }
+    a.notes.push("Starter · $n attempts")
+}
+
+priv fn state17_score(mut a:Score9,b:Vec<Stock9>,cue:Action14,w:str,span:u64)->bool {
+    let prior=a.sheet.cues.len()
+    let job=cue.job
+    let cut=span*61/100
+    let rise=span/3
+    let pitch=if brief_has(w,"tiny|small|little|micro") {0.62} else if brief_has(w,"large|heavy|industrial|giant|diesel|deep|massive") {0.32} else {0.47}
+    match job {
+        "state-miss"|"state-ignite"=>state17_starter(mut a,b,w,span,job=="state-ignite")
+        "state-coast"=>{
+            part14(mut a,b,"foley.engine_shutdown",29,span,-7.0,pitch,0.0,"lead",4,171)
+            part14(mut a,b,"gesture.engine-rundown",span/5,span*4/5,-12.0,pitch,0.04,"tail",91,184)
+        }
+        "state-idle"|"state-stall"=>{
+            let stop=job=="state-stall"
+            let length=if stop {cut} else {span}
+            part14(mut a,b,"foley.engine",27,length,-8.0,pitch,0.0,"lead",26,if stop {8u64} else {77u64})
+            part14(mut a,b,if brief_has(w,"diesel|truck|generator|bus") {"gesture.diesel-idle"} else {"foley.car_idle"},34,length,-13.0,pitch,0.07,"body",16,10)
+            if stop {part14(mut a,b,"ref.switch.industrial",cut,81,-12.0,0.29,0.02,"stop",2,17)}
+        }
+        "state-wind"=>{
+            part14(mut a,b,"Mechanism",32,span*4/5,-8.0,pitch,-0.05,"spring",22,58)
+            for i in 0..9 {
+                let at=span*(i*17-i*i)/82
+                part14(mut a,b,"foley.click",at,76,-12.0,0.34+i.to_f64()*0.033,0.08,"tooth",1,20)
+            }
+        }
+        "state-rise"=>{
+            part14(mut a,b,"foley.riser",31,span*4/5,-9.0,pitch,0.0,"rise",rise,163)
+            part14(mut a,b,"gesture.motor-run",span/5,span,-9.5,pitch,0.05,"drive",rise,54)
+            part14(mut a,b,"glorb.electricity.charge",66,span*3/4,-14.0,pitch,-0.09,"charge",73,114)
+        }
+        "state-online"=>{
+            part14(mut a,b,"glorb.electricity.charge",41,span*3/5,-8.0,pitch,0.0,"charge",55,93)
+            part14(mut a,b,"glorb.electricity.hum",rise,span-rise,-9.0,pitch,0.0,"power",rise/2,69)
+            part14(mut a,b,"gesture.motor-run",rise,span-rise,-14.0,pitch,-0.06,"fan",rise/2,28)
+            part14(mut a,b,"glorb.electricity.relay",28,166,-11.0,pitch,-0.05,"relay",1,28)
+        }
+        "state-cut"|"state-offline"|"state-live"=>{
+            let sudden=job=="state-cut"
+            let live=job=="state-live"
+            let length=if live {span} else if sudden {cut} else {span*4/5}
+            part14(mut a,b,"glorb.electricity.hum",27,length,-8.0,pitch,0.0,"power",18,if sudden {4u64} else {rise})
+            part14(mut a,b,"gesture.motor-run",27,length,-14.0,pitch,-0.06,"fan",20,if sudden {5u64} else {rise/2})
+            if !live {
+                part14(mut a,b,"glorb.electricity.relay",if sudden {cut} else {span*4/5},if sudden {57u64} else {178u64},-12.0,pitch,0.04,"relay",1,12)
+                if !sudden {part14(mut a,b,"foley.downlifter",span/6,span*4/5,-8.5,pitch,-0.04,"discharge",113,199)}
+            }
+        }
+        _=>return false
+    }
+    if prior==a.sheet.cues.len() {return false}
+    a.notes.push("Offline machine phase · ${state17_end(job)} · ${a.sheet.cues.len()-prior} layers")
+    true
+}

@@ -1,0 +1,121 @@
+/// Development only. Learn ranking from labelled interventions on the
+/// energy envelopes of generated effects. All variants of one voice stay
+/// in one partition. No listener votes or private examples are synthesized.
+namespace studio
+
+priv struct Contrast17 {
+    head:u64
+    held:bool
+    delta:Vec<f64>
+}
+
+priv fn coach17_example(signal:Vec<Block15>,aim:Aim17,seed:u64,wrong:bool)->Vec<Block15> {
+    let units=if aim.head==0 {18+seed%45} else {144+seed%145}
+    let count=if aim.head!=0 {1u64} else if !wrong {aim.count}
+        else if aim.count>1 && seed%2==1 {aim.count-1} else {aim.count+1}
+    let population=Vec.new<Block15>()
+    let sign=if !wrong {aim.sign} else if seed%3==1 {0.0} else {-aim.sign}
+    let peak=0.0f64
+    for b in signal {peak=std.num.max(peak,listen15_total(b))}
+    let start=compose9_number(seed,106)*0.42
+    let depth=0.11+0.78*compose9_number(seed,45)
+    let gap=0.12+0.36*compose9_number(seed,176)
+    // The same unrelated texture underlies both performances. Vary
+    // masking, room decay and stereo bias independently of the label.
+    let floor=0.00001*std.f64.exp(8.0*compose9_number(seed,412))
+    let bias=0.68*(compose9_number(seed,218)-0.5)
+    let tail=0.044*compose9_number(seed,343)
+    let carry=0.0f64
+    for k in 0..count {
+        let value=0.09+compose9_number(seed,55+k)
+        for i in 0..units {
+            let u=i.to_f64()/units.to_f64()
+            let idx=(seed*7+i+k*19)%signal.len()
+            let source=listen15_total(signal[idx])/(peak+1e-10)
+            let pan=0.0f64
+            let envelope=0.012+0.988*source
+            if aim.head==0 {
+                let life=0.32+0.46*compose9_number(seed,k+9)
+                envelope=if u<life {value*envelope*std.f64.exp(-3.0*u/life)} else {0.00014*start}
+                carry=carry*0.81+tail*envelope
+                envelope+=carry
+            } else if aim.head==1 {
+                pan=std.num.clamp((2.0*u-1.0)*sign*depth+(start-0.21),-0.98,0.98)
+            } else if aim.head==2 {
+                envelope*=std.f64.exp((u-0.5)*sign*(0.25+3.2*depth))
+            } else if aim.head==4 {
+                // The same pre-roll and main event in each pair. Add a
+                // short incidental bump only to the inferior performance.
+                let hit=48+seed%34
+                let bump=hit-12-(seed/19)%32
+                if i<hit {
+                    envelope=if wrong && i>=bump && i<bump+5 {0.0002+(0.01+source)*depth*0.043} else {0.0}
+                } else {envelope*=std.f64.exp(-0.043*(i-hit).to_f64())}
+            } else if wrong && u>=start && u<start+gap {envelope*=0.00001}
+            let background=floor*(if aim.head==4 {0.018} else {1.0})*(0.3+listen15_total(signal[(seed+units*k+i)%signal.len()])/(peak+1e-10))
+            population.push(Block15 {left:envelope*(1.0-pan)+background*(1.0+bias),
+                right:envelope*(1.0+pan)+background*(1.0-bias)})
+        }
+    }
+    population
+}
+
+priv fn coach17_pairs()->Vec<Contrast17> {
+    let rows=Vec.new<Contrast17>()
+    let keys=sound.foley7_names()
+    for i in 0..keys.len() {
+        let s=model7_sheet(keys[i],41+i%13) ?? continue
+        if s.cues.is_empty() {continue}
+        let c=s.cues[0].clone()
+        c.length=std.num.min(c.length,144000u64)
+        let clip=sound.layer(spot_cue(c),[]) ?? continue
+        let bins=listen15_blocks(clip.samples.view_of())
+        if bins.len()<4 {continue}
+        for head in 0..5 {
+            for j in 0..96 {
+                let seed=41+2647*i+97*j+head*3
+                let aim=Aim17 {head,count:1+seed%12,sign:if (j+i)%2==0 {1.0} else {-1.0}}
+                let good=coach17_read(coach17_example(bins,aim,seed,false),aim)
+                let bad=coach17_read(coach17_example(bins,aim,seed,true),aim)
+                if good.len()!=8 || bad.len()!=8 {continue}
+                for d in 0..8 {good[d]-=bad[d]}
+                rows.push(Contrast17 {head,held:i%5==4,delta:move good})
+            }
+        }
+    }
+    rows
+}
+
+priv fn coach17_train()->u8 needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let rows=coach17_pairs()
+    let code="/// Generated in Blood with sound train-motion.\nnamespace studio\n\npriv fn coach17_weights(head:u64)->Vec<f64> {\n    match head {\n"
+    for head in 0..5 {
+        let w=Vec.filled<f64>(8,0.0)
+        for epoch in 0..7 {
+            let rate=0.06/(1.0+epoch.to_f64()*0.40)
+            for row in rows {
+                if row.held || row.head!=head {continue}
+                let z=coach17_value(row.delta,w)
+                let scale=1.0/(1.0+std.f64.exp(std.num.clamp(z,-20.0,20.0)))
+                for d in 0..8 {w[d]+=rate*(row.delta[d]*scale-0.02*w[d])}
+            }
+        }
+        let fit=0u64
+        let n=0u64
+        let correct=0u64
+        let tied=0u64
+        for row in rows {
+            if row.head!=head {continue}
+            if !row.held {fit+=1;continue}
+            n+=1
+            let diff=coach17_value(row.delta,w)
+            if diff>0.0 {correct+=1} else if diff==0.0 {tied+=1}
+        }
+        if n<50 || fit<100 {return 2}
+        std.sys.Stdio.eprintln("task=$head train=$fit test=$n correct=$correct tied=$tied")
+        code.push("        $head=>${std.json.encode(w)}\n")
+    }
+    code.push("        _=>[]\n    }\n}\n")
+    std.sys.Stdio.write_out(code)?
+    0
+}

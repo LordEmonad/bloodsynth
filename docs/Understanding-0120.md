@@ -1,5 +1,9 @@
 # Checking what Director made
 
+Build 35 separates more actions in ordinary sentences. Try “A meteor flies past from left to right, strikes the ocean, and after two seconds of silence a huge wave crashes.” Look for a moving pass, a water impact, a two-second gap and a separate wave. Change the direction or the gap and listen again. A convincing impact may need a different sense of scale or a different tail.
+
+In the original plan, a gesture estimate identifies the actual sources Director used to approximate a requested action. For instance, a bursting pipe can combine a sharp rupture and a spray. If a needed layer is missing, the event can show an unresolved gesture. Meter warnings concern the waveform. They cannot tell you whether the result sounds like a pipe.
+
 After creating a take in Director, open **Original plan** above the editor. Press **N** to visit the next event with an estimate or an unresolved detail. **G** switches between events and individual layers. Select a sound and press **S** to hear it alone. Compare the result with the full mix.
 
 | Plan note | What it tells you | What to check |
@@ -11,6 +15,12 @@ After creating a take in Director, open **Original plan** above the editor. Pres
 The totals count notes. They do not measure a percentage of the brief or predict how good the take sounds. A recording tag can describe something incidental. An unrecognized phrase may still influence the source search. Some phrasing, including metaphors and complex sentences, can escape these checks.
 
 ## Make a scene easier to check
+
+- **Listen for a change of action.** Try “A giant robot walks through the city and smashes a brick tower to bits.” Check for a motor stroke before each footfall, a separate impact, then falling fragments. Change “brick” to “wooden” and compare the break. Add “No traffic” to remove the extra street sound.
+- **Check the object as well as the count.** Try “A skateboard rolls. A toaster pops. A phone vibrates twice.” The last event should have two phone cues. Solo them to check the actual pulses.
+- **Check timing with a gap.** Try “Three knocks at the door. A second of silence. The door creaks open.” Check the empty interval separately from the number of knocks.
+
+Director searches a finite library and uses local rules for sources, actions and timing. An unfamiliar word may survive in a note, or a familiar action may use a substitute. For example, the engine can put a pitched vocal sound after a landing without knowing what your imaginary creature sounds like. A clean mix can still miss the action. The original plan describes the initial take, so check any later edits in the layer list too.
 
 - **Separate actions.** Try “A lift opens. Footsteps pass. It closes.” Check for three events and listen to the return of the lift. Use “while” for simultaneous events and “then” for order. Use a fresh sentence for each action if “and” gives the wrong timing.
 - **Give a background its own clock.** Try “Wind throughout. Rain starts at 1 second. At 3 seconds a bell rings. Rain stops at 6 seconds. Total duration 9 seconds.” Check that only the wind continues to the end beneath any remaining bell tail.

@@ -179,7 +179,7 @@ priv fn pilot_evaluate(raw: [u8], dir: str, r: PilotRequest, p: PilotOption, mut
     let before = pilot_sheet(doc)
     let masked = for action in p.steps { if action.op == "director.unmask" || action.op == "director.contrast" { break true } } else { false }
     let resolved = Vec.new<PilotStep>()
-    if pilot_mask_intent(r) && !pilot_mask_requested(doc,r,p.steps) {
+    if !r.audition && pilot_mask_intent(r) && !pilot_mask_requested(doc,r,p.steps) {
         return "Use director.unmask once on the selected bed with the footsteps as foreground. No other edits."
     }
     if r.only is .Some(index) {
@@ -267,7 +267,9 @@ priv fn pilot_evaluate(raw: [u8], dir: str, r: PilotRequest, p: PilotOption, mut
         if p.listen == "finish" { choice.observations.push("Long Finish preview is before loudness targeting. Full delivery includes any selected target.") }
         choice.observations.push("Preview from frame ${choice.preview_start} for $PILOT_WINDOW frames of ${c.sheet.frames}. Only this range was monitored.")
     }
-    if raw.len <= 67108864 && r.only.is_none() && !masked && !matched {
+    if r.audition {
+        if !audition25_meter(mut doc,mut pcm,mut choice) {return "The synthesized proposal failed level or replay checks."}
+    } else if raw.len <= 67108864 && r.only.is_none() && !masked && !matched {
         pilot_improve(mut doc,mut pcm,mut choice,r,before,locks,report.before,complex)
     }
     if pilot_generated(r) {
@@ -321,18 +323,20 @@ priv fn pilot_make(raw: [u8], dir: str, request: PilotRequest, mut report: Pilot
         r.reviews < 1 || r.reviews > 3 || r.reviews > 1 && (!director_provider(r.provider) || r.variants) ||
         r.passes > 3 || r.pending > 8 || r.learn && (!pilot_generated(r) || !r.provider.is_empty()) ||
         !r.model.is_empty() && !director_provider(r.provider) { return "Check the brief, provider and project input." }
+    if !r.audition && (r.ears || !r.ear_draft.is_empty() || !r.ear_revision.is_empty()) {return "Use --ears for local review."}
+    if r.audition && !audition25_options(r) { return "Use ChatGPT with local ears, a local draft with ears, or Audio with audition. Omit variants, history, library and layer restrictions." }
     for name in r.locks { if !pilot_track(name) { return "Unknown lock." } }
     let .Some(doc) = project_decode(raw,"$dir/Read") else { return "The input project did not validate." }
-    if pilot_pause_intent(r) {
+    if !r.audition && pilot_pause_intent(r) {
         if r.only.is_none() { r.only = pilot_rain_index(doc) }
         if r.only.is_none() { return "Choose the background layer first." }
         if r.focus == "gesture" { r.focus = "cues" }
     }
-    if pilot_mask_intent(r) {
+    if !r.audition && pilot_mask_intent(r) {
         let issue = pilot_mask_scope(doc,mut r)
         if !issue.is_empty() { return issue }
     }
-    if r.only.is_none() && pilot_auto_rain(r) {
+    if !r.audition && r.only.is_none() && pilot_auto_rain(r) {
         r.only = pilot_rain_index(doc)
         if r.only.is_none() { return "Select one rain layer with the arrows before revising." }
     }
@@ -342,10 +346,15 @@ priv fn pilot_make(raw: [u8], dir: str, request: PilotRequest, mut report: Pilot
         report.isolated = pilot_isolate(doc,r,index)
         if report.isolated.is_none() { return "Could not measure this layer. Check the media and range." }
     }
-    let .Some(pcm) = pilot_audio(doc,r.focus) else { return "Choose an available focus or create that sound first." }
+    let pcm = if pilot_audio(doc,r.focus) is .Some(signal) { move signal }
+        else if r.audition {
+            report.reviews.push("The selected signal was unavailable. The local before preview is silent.")
+            Vec.filled<f32>(48000,0.0)
+        } else { return "Choose an available focus or create that sound first." }
     report.before_start = pilot_offset(doc,r.focus)
     report.before = ear_measure(pcm.view_of()) ?? return "The current signal cannot be measured."
     if !dir_audio(dir,"Before.wav",pcm) { return "Cannot save comparison." }
+    if r.audition { return audition25_run(raw,dir,r,doc,mut report) }
     let answer = r.recipe.clone()
     let ticket = 0u64
     if !r.provider.is_empty() {

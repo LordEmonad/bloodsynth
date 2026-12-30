@@ -1,0 +1,82 @@
+/// A short local creation request can name the action by association or
+/// sound. Resolve one intent only. The original description stays intact
+/// for coverage, quantities, timing, environment, exclusions and history.
+namespace studio
+
+priv fn plan16_guess(w:str)->str {
+    if w.is_empty() || w.len()>250 {return ""}
+    let labels=plan16_labels()
+    let vote=plan16_score(w,plan16_weights(),labels.len())
+    if !plan16_accept(vote) {return ""}
+    labels[vote.label].clone()
+}
+
+priv fn plan16_single(w:str)->bool {
+    if meaning15_guard(w) || scene11_negation(w) || compose9_trigger(w) {return false}
+    !brief_has(w,"then|next|and|or|as|while|before|after|until|during|meanwhile|simultaneously|followed|because|rather|but|instead|plus|versus|neither|nor|except|minus|only|anything|zero|shouldnt|isnt|doesnt|wont|cant|play|undo|record|turn it|erase|load|read|compose|same|silence|silent|stops|stopping|breaks down|loop|like|which|who|where|when|did|what|tell|similar|sounds like|imitates|mimics|pretend|lyrics|vocals|song|music|synth|beat|notes|note")
+}
+
+// Only consume a learned two-word prefix when the original words still
+// predict it. This fallback runs after the explicit action router. Most
+// clauses need just two spaces and a label comparison to rule it out.
+priv fn plan16_action(w:str)->Action14 {
+    let extra=plan20_intent(w)
+    if !extra.job.is_empty() {return extra}
+    if w.len()<6 || w.len()>300 || !w.starts_with(" ") {return Action14 {}}
+    let i=w.find_from(" ",1) ?? return Action14 {}
+    let j=w.find_from(" ",i+1) ?? return Action14 {}
+    if j+1>=w.len() {return Action14 {}}
+    let name=w[1..j]
+    let voice=plan16_voice(name)
+    if voice.actor.is_empty() {return Action14 {}}
+    let rest=w[j..w.len()]
+    if !plan16_single(rest) || plan16_guess(rest)!=name {return Action14 {}}
+    let count=std.num.clamp(compose9_count(rest),1u64,16u64)
+    voice.ms=std.num.min(12000u64,voice.ms*count)
+    voice
+}
+
+// Prefer an explicit actor and its authored performance to an inferred
+// fallback. A known object with no routed action may acquire its own verb.
+priv fn plan16_resolve(w:str)->str {
+    if !plan16_single(w) || !action14_read(w).actor.is_empty() {return ""}
+    let label=plan16_guess(w)
+    if label.is_empty() || w.contains(" $label ") {return ""}
+    let expected=" $label "
+    let voice=plan16_voice(label)
+    let trained= !voice.actor.is_empty()
+    if trained && !library13_key(w).is_empty() {return ""}
+    let actor=phrase10_actor(w)
+    if !actor.is_empty() {
+        if actor!=phrase10_actor(expected) && actor!=voice.actor || !trained && action14_read(expected).actor.is_empty() {return ""}
+        if brief_has(w,"falls|drops|turns on|opens|closes|starts|shuts|hits|breaks|collides|knocking|bounces|locks|unlocks|swings|rattles|explodes|running|walking|shakes|struck|falls over|singing") {return ""}
+    }
+    let joined="$expected${w.trim()} "
+    if !compose9_ok(joined) || compose9_count(w)!=compose9_count(joined) {return ""}
+    let intended=if trained {voice.clone()} else {action14_read(expected)}
+    let actual=action14_read(joined)
+    if actual.actor!=intended.actor || actual.job!=intended.job {return ""}
+    label
+}
+
+priv fn plan16_description(raw:str)->str {
+    let previous=meaning15_description(raw)
+    if raw.is_empty() || raw.len()>230 || raw.contains("\u{0}") || meaning15_protected(raw.ascii_lower_str()) {return previous}
+    let body=if previous.is_empty() {raw.trim()} else {previous.clone()}
+    // A polite creation prefix may have failed solely because its object
+    // was unknown to the older router. Never strip arbitrary questions.
+    let lower=body.ascii_lower_str()
+    for prefix in ["can i get ","can you make ","could you make ","can i hear ","can u make ","i wanna hear ","i want to hear ","i need to hear ","give me the sound of ","give me ","gimme ","the sound of "] {
+        if !lower.starts_with(prefix) {continue}
+        let end=if body.ends_with("?") {body.len()-1} else {body.len()}
+        if end<=prefix.len() {return previous}
+        body=body[prefix.len()..end].trim()
+        break
+    }
+    if body.contains(". ") || body.contains(";") || body.contains("\n") || body.contains(",") {return previous}
+    let w=brief_words(body)
+    if brief_question(w,body) || w.starts_with(" it ") || w.starts_with(" me ") {return previous}
+    let label=plan16_resolve(w)
+    if label.is_empty() {return previous}
+    "$label $body"
+}

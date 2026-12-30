@@ -1,0 +1,127 @@
+namespace studio
+
+test "Syntax14 pass, strike, silence and wave keep four individual clocks" {
+    for text in [
+        "A meteor screams through the atmosphere from left to right, strikes the ocean, and after two seconds of silence an enormous wall of water crashes over us.",
+        "A meteor streaks from right to left and hits the ocean. After 2 s of absolute silence, a wave crashes over us.",
+        "A meteor whistles overhead then strikes the ocean then after 2000 ms of silence a wave crashes."
+    ] {
+        let r=scene11_read(text)
+        assert r.issue.is_empty() && r.events.len()==4
+        assert syntax14_projectile(r.events[0].words)=="meteor" && !r.events[0].words.contains(" ocean ")
+        assert syntax14_projectile(r.events[1].words)=="meteor" && r.events[1].words.contains(" ocean ")
+        assert !r.events[1].original.contains("meteor") && r.events[1].implied
+        assert r.events[2].span==96000 && !r.events[2].fixed_delay && !r.events[2].words.contains("crashes")
+        assert r.events[3].words.contains("crashes") && !r.events[3].words.contains("silence")
+        scene11_prepare(mut r,"",false)
+        assert r.issue.is_empty() && r.events[2].state=="silence"
+        assert r.events[2].first==r.events[1].end && r.events[3].first==r.events[2].end
+        assert r.events[3].first-r.events[1].end==96000
+    }
+    assert syntax14_projectile(" an incoming shell ")=="shell"
+    assert syntax14_projectile(" a sea shell ").is_empty()
+    assert syntax14_projectile(" a meteorologist ").is_empty()
+}
+
+test "Syntax14 gaps keep their own duration, independent of a leading total or onset delay" {
+    let r=scene11_fixture("Total duration 10 seconds. At 1 second a bell rings. At 4 seconds thunder strikes. At 7 seconds a dog barks twice. Silence everywhere else.")
+    assert r.issue.is_empty() && r.frames==480000 && r.events.len()==3
+    assert r.events[0].first==48000 && r.events[1].first==192000 && r.events[2].first==336000
+    assert r.events[0].end<r.events[1].first && r.events[2].end<r.frames && compose9_count(r.events[2].words)==2
+    let b=scene11_fixture("A bell rings and after half a second of silence a dog barks twice. Total duration 7 seconds.")
+    assert b.issue.is_empty() && b.events.len()==3 && b.events[2].first-b.events[0].end==24000
+    let c=scene11_fixture("After 750 milliseconds of complete silence, a door creaks open.")
+    assert c.issue.is_empty() && c.events.len()==2 && c.events[1].first==36000
+    let d=scene11_fixture("A bell rings then 2 seconds later a dog barks.")
+    assert d.issue.is_empty() && d.events.len()==2 && d.events[1].first==96000
+    assert !scene11_fixture("Total duration 3 seconds. A bell rings. Total duration 4 seconds.").issue.is_empty()
+    assert !scene11_fixture("Total duration 2 seconds. A bell rings and after 3 seconds of silence a dog barks.").issue.is_empty()
+}
+
+test "Syntax14 retain ordered comma actions, paired beats and the final verb" {
+    let a=scene11_read("Inside a sinking submarine, metal walls groan under increasing pressure, warning alarms pulse, a pipe bursts and water floods the compartment.")
+    assert a.issue.is_empty() && a.events.len()==4
+    assert a.events[0].words.contains("groan") && a.events[1].words.contains("alarms")
+    assert a.events[2].words.contains("pipe") && a.events[3].words.contains("floods")
+    let b=scene11_read("A cybernetic dragon unfolds its enormous metal wings, inhales deeply through hydraulic machinery and unleashes a roaring stream of fire.")
+    assert b.issue.is_empty() && b.events.len()==3
+    assert b.events[1].words.contains("inhales") && b.events[2].words.contains("fire")
+    let c=scene11_read("A massive organic spaceship wakes up, breathing through metallic lungs as its engines slowly accelerate into a deep, terrifying harmonic roar.")
+    assert c.issue.is_empty() && c.events.len()==3
+    assert c.events[2].relation=="as" && c.events[2].words.contains("deep terrifying")
+    let d=scene11_read("Electricity crackles around a circular portal, glass begins vibrating, reality tears open with a violent suction sound, then everything abruptly stops.")
+    assert d.issue.is_empty() && d.events.len()==4 && d.events[3].words.contains("silence")
+}
+
+test "Syntax14 the object travels across different targets without importing the last surface" {
+    let r=scene11_read("A bowling ball rolls down a wooden staircase, crashes through a glass table and lands in a swimming pool.")
+    assert r.issue.is_empty() && r.events.len()==3
+    for p in r.events {assert p.words.contains("bowling ball")}
+    assert r.events[0].words.contains("wooden") && !r.events[1].words.contains("wooden")
+    assert r.events[1].words.contains("glass") && !r.events[2].words.contains("glass")
+    assert r.events[2].words.contains("swimming pool")
+    let a=scene11_read("A thousand angry bees trapped inside a malfunctioning washing machine that suddenly transforms into a jet engine.")
+    assert a.issue.is_empty() && a.events.len()==3
+    assert a.events[1].relation=="while" && a.events[2].words.contains("jet engine")
+}
+
+test "Syntax14 counts survive a stop, turn and surface change before shutdown" {
+    let r=scene11_fixture("A small robot takes three steps on metal, stops, turns around and takes four steps on gravel before powering down.")
+    assert r.issue.is_empty() && r.events.len()==5
+    assert r.events[0].actor=="robot" && compose9_count(r.events[0].words)==3 && r.events[0].words.contains("metal")
+    assert r.events[1].family=="rest" && r.events[2].actor=="robot"
+    assert r.events[3].actor=="robot" && compose9_count(r.events[3].words)==4 && r.events[3].words.contains("gravel")
+    assert r.events[4].relation=="before" && r.events[4].first>=r.events[3].end
+    let lead=scene11_fixture("Before the bell rings, the dog barks twice.")
+    assert lead.issue.is_empty() && lead.events.len()==2 && lead.events[0].actor=="dog" && lead.events[1].actor=="bell"
+}
+
+test "Syntax14 broad storm labels defer to an explicit exclusion without admitting a conflicting event" {
+    let r=scene11_read("A violent thunderstorm with heavy rain hitting a tin roof and strong wind rattling windows. Absolutely no thunder, no animals and no footsteps.")
+    assert r.issue.is_empty() && r.events.len()==2
+    assert r.events[1].relation=="while" && r.events[1].words.contains("windows")
+    for p in r.events {
+        assert p.exclude.contains("thunder") && p.exclude.contains("animals") && p.exclude.contains("footsteps")
+        assert !p.words.contains("thunder")
+    }
+    assert !scene11_read("Heavy rain with a thunderclap. No thunder.").issue.is_empty()
+    assert !scene11_read("Thunder and rain without thunder.").issue.is_empty()
+}
+
+test "Syntax14 body, motion and contact survive a rest or intervening action" {
+    let knocks=scene11_read("Two soft knocks on a wooden door. One second of silence. Three much louder knocks. The door slowly creaks open.")
+    assert knocks.events.len()==4 && knocks.events[2].words.contains("wooden door")
+    assert compose9_count(knocks.events[2].words)==3 && !knocks.events[2].words.contains("soft")
+    let ice=scene11_read("The ice cracks slowly above it before violently exploding outward.")
+    assert ice.events.len()==2 && ice.events[1].words.contains("ice")
+    let glass=scene11_read("An enormous skeleton made entirely of wine glasses walks down a marble staircase, trips halfway down and shatters into thousands of pieces.")
+    assert glass.events.len()==3 && glass.events[2].words.contains("glass") && !glass.events[2].words.contains("marble")
+    let paving=scene11_read("A doll walks on glass then shatters.")
+    assert paving.events.len()==2 && !paving.events[1].words.contains("glass")
+    let machine=scene11_read("A vending machine becomes violently possessed, shaking, screaming through its electrical components and firing soda cans.")
+    assert machine.events.len()==4 && machine.events[1].words.contains("vending machine")
+    let creature=scene11_read("A mechanical dinosaur limps across town, dragging one metal leg. It stops, releases an electronic roar, charges forward and smashes through a skyscraper.")
+    assert creature.events.len()==6 && creature.events[2].words.contains("pause") && creature.events[4].words.contains("mechanical dinosaur")
+    assert !creature.events[5].words.contains("dinosaur") && creature.events[5].words.contains("skyscraper")
+}
+
+test "Syntax14 coordinated pet and vehicle actions keep the same performer" {
+    for text in ["A cat meowing and purring", "A cat meows twice and softly purrs", "A cat meowing, purring quietly"] {
+        let r=scene11_fixture(text)
+        assert r.issue.is_empty() && r.events.len()==2 && r.events[1].first>=r.events[0].end
+        assert r.events[0].actor=="cat" && r.events[1].actor=="cat"
+        assert r.events[0].words.contains("meow") && !r.events[0].words.contains("purr")
+        assert r.events[1].words.contains("purr") && !r.events[1].words.contains("meow")
+    }
+    for text in ["A car starts up and drives away", "A car starting up and driving away", "A car idles and pulls away", "A car revving and speeding off"] {
+        let r=scene11_fixture(text)
+        assert r.issue.is_empty() && r.events.len()==2 && r.events[1].first>=r.events[0].end
+        assert r.events[0].actor=="car" && r.events[1].actor=="car"
+    }
+    let mouse=scene11_read("A mouse squeaks and runs away.")
+    assert mouse.events.len()==2 && mouse.events[1].words.contains("mouse")
+    let separate=scene11_read("A cat meowing and a dog barking.")
+    assert separate.events.len()==2 && !separate.events[1].words.contains("cat")
+    let lift=scene11_read("An old elevator climbs slowly, cables straining overhead. It stops suddenly. A bell rings once.")
+    assert lift.events.len()==4 && lift.events[2].words.trim()=="elevator stops suddenly"
+}

@@ -42,6 +42,53 @@ Turn on **Variations** to request up to three choices. Every choice begins from 
 - **Recall** cycles through up to eight recent directions stored with the session. Accepted project history includes the brief, note, output, operations and loudness. Treat shared project files and recovery copies accordingly. A plan file includes the design note and editing operations.
 - **Share history** starts off. Turn it on to include up to four recent briefs, notes, outputs and loudness values. While continuing from a proposal these can include earlier rounds. You can still explicitly send a recalled brief through the text field.
 
+## Local ears
+
+In the development build, choose **Project Director** (⌘0) → **AI models** → **ChatGPT** and choose a connected model. Cycle **AI calls** past 3 to **Local ears**. Start **From project** with editable Cues and no layer selection. Describe one new effect, click **Send + review** and read the confirmation. Applying the proposal replaces Cues. You can preview or discard it first.
+
+This mode makes up to two text requests through the [selected account](Director-providers.md). The first includes the brief, control ranges and a shortlist of up to 28 generated voices. When the first plan passes validation, Bloodsynth renders a draft on this Mac. The second request adds the generated operations, acoustic report, individual layer measurements and results of up to two local trial renders. The model can keep the draft or suggest a revision. If the initial response fails the plan checks, the second request instead asks for one replacement with a fresh ticket. No third request is made. The app sends neither audio nor existing project data in this mode. Briefs are shared as typed. Provider usage limits and charges can apply. History, external files, variations, continuing from a proposal and automatic application are disabled.
+
+Use a new output directory for each run. Only the first command below needs a connected account.
+
+```sh
+target/bloodsynth director project run Start.bloodstudio Review --brief "Three taps, last softer" --provider chatgpt --ears
+target/bloodsynth director planner "Three taps, last softer"
+target/bloodsynth director ears "Three taps, last softer" Review/1/Preview.wav
+target/bloodsynth director ears "Three taps, last softer" A.wav B.wav
+target/bloodsynth director project run Start.bloodstudio Offline --brief "Three taps, last softer" --ears --ear-draft Draft.json --ear-revision Change.json
+```
+
+The `planner` command prints the first prompt with a test ticket of zero. For the offline test, supply a JSON plan with `listen` set to `cues`, a `note` and `steps`. Omit the ticket. Begin with `cue.new` whose value is the total length in frames. Use `cue.add` and `cue.set` to build a single generated scene of 0.25–6 seconds with at most 16 layers and 48 seconds of combined audio. Omit `--ear-revision` to inspect the draft first. The optional second file contains only incremental edits or empty steps for approval. Changes to `at` and `length` use absolute 48 kHz frames. They resolve into the creation steps before validation. A rejected revision keeps the draft.
+
+Every measured take has an `Ears.json` and a `Layers.json`. The latter describes generated layers rebuilt in an empty project. The strongest 30 ms of each layer are compared with the other sounds in that interval. A low margin or large masked fraction can point to a buried sound, including an intentionally quiet one. The initial draft also gets `Trials.json` when the revision pass is available. Every trial starts from the same draft and changes one control. An empty list indicates unavailable or ineligible measurements. See [Synthesis 27](Synthesis27.md) for motion, voices, test results and limits.
+ In `Result.json`, `approved` means the planner kept the draft. `original` or `revision` is a local preview preference. `tie` or `neither` leaves the preview on the draft with no winner. The standalone two-file check outputs `A`, `B`, `tie` or `neither` and both reports. It allows different lengths. Project revisions also have to retain duration and pass the existing render safety checks.
+
+The standalone analyzer accepts audible material of 40 ms–12 s on the internal stereo 48 kHz timebase. It compares the brief with the rendered samples. It estimates onset, active end, attack count and levels, gaps, stereo direction and spectral peaks. Times are frames except fields ending in `_ms`. The eight windows cover the active span. Positive channel differences indicate the right side. The spectral peak can jump between harmonics. It does not establish pitch or motor speed.
+
+The language rules cover common positive English requests. Negations can disable them. Dense hits can merge within 90 ms, a textured tail can create extra landmarks, and the active span includes the onset as well as the decay. The bundled Ear21, Ear20 and family models supply broad material and action evidence. `fit` is a relative score. A difference of 0.10 or less gives no preference when both pass. No score certifies realism. Compare both previews before applying.
+
+## Audition a new effect
+
+In the development build, open **Project Director** (⌘0), choose **AI models → Audio model**, and turn on **New effect**. Start from the project with Cues unfrozen and no layer selection. Enter a short action with timing and a material, then click **Send & audition**. Review the disclosure before sending. This needs a [configured audio endpoint](Director-model.md). Named text accounts have a separate workflow.
+
+```sh
+target/bloodsynth director project run Example.bloodstudio NewEffect \
+  --brief "Two metal catches click, pressure escapes and the door slides right." \
+  --provider audio --audition
+```
+
+One Send authorizes up to three potentially billable requests. This mode is for a new 0.25–6 second effect at 48 kHz with up to 16 generated layers and 48 seconds of combined layer time. It cannot edit one existing layer. It excludes variations, history, libraries, profile targets and additional review rounds.
+
+1. The provider gets the brief, the synthetic voice list and control instructions. Bloodsynth validates one plan, renders it on a private copy and checks level and true peak. A necessary gain reduction becomes replayable layer edits.
+2. The provider gets the generated draft, resolved controls, measurements and flags. It can keep the draft or propose changes. Existing contact times and the total duration stay fixed.
+3. If the revision passes the local comparison checks, the provider gets one level-matched pair in random order. Both excerpts cover the same interval with the greatest change, up to 2.875 seconds per take with a 250 ms gap. A vote includes an explanation. The provider may choose a tie or reject both. It cannot edit during the vote.
+
+Listen through each full take, especially the parts outside the comparison. With two proposals, **1** selects the draft and **2** selects the revision. This order stays fixed for you. The recommendation only sets the initial selection. Applying the selected take **replaces Cues**, including its prior timeline and routing. Save a copy if you need both arrangements. Close without applying to keep the current project.
+
+An unavailable or invalid first design triggers a labeled Local attempt within the same limits. If a local design depends on a recording or falls outside the limits, Director also tries its built-in scene planner. Local scenes use the plan's numeric seed range before rendering, so the saved plan can reproduce the result. A brief without a compatible take can still fail. If a later request fails, the first playable draft stays selected. Local is also available directly with no account or network. Local measurements catch specific technical faults. They cannot prove a convincing performance or intent match.
+
+For CLI results, open `Result.json`. The optional `audition` value is `local`, `draft`, `approved`, `original`, `revision`, `tie` or `neither`. The last two mean no winner. The zero-based `recommended` index still points to a preview. Read `reviews` and `rejected` for the decision, failure or excerpt position. Each numbered folder contains a preview, project and plan. Replay without contacting a model using `--plan NewEffect/2/Plan.json` with the same starting project and a fresh output directory.
+
 ## Local preferences and review
 
 In Local mode, turn on **Learn locally** to reuse some of this project’s accepted Forge, DNA and Finish controls. The CLI equivalent is `--learn` with a local brief. The most recent choices carry more weight. Director uses the final setting for each control in a round and ignores unaccepted parent proposals. It lists the controls it reused. Alternative designs can override them. Turning the switch off stops reuse. No separate preference file or shared profile is created. **Share history** is a separate choice.
@@ -54,7 +101,7 @@ Generated proposals can receive up to two extra local trials by default. The CLI
 
 ## Ask for a second opinion
 
-With a named text model selected, click **AI calls** to set the maximum number of requests per Send. One is the default. Two or three let the same provider review the locally rendered draft against the brief. Each review gets controls, measurements, flags and tool observations. It can approve, propose more edits, or correct an invalid plan. A rejected reply consumes a call. Variations and multi-call review are separate modes. The audio endpoint stays at one call.
+With a named text model selected, click **AI calls** to set the maximum number of requests per Send. One is the default. With ChatGPT, the separate [Local ears](#local-ears) option after 3 creates a new effect. Two or three let the same provider review the locally rendered draft against the brief. Each review gets controls, measurements, flags and tool observations. It can approve, propose more edits, or correct an invalid plan. A rejected reply consumes a call. Variations and multi-call review are separate modes. An ordinary audio edit uses one call. New effect has its own listening sequence.
 
 Every valid revision has its own preview. Director starts on the earliest proposal unless a revision improves the measured checks or an explicit width or brightness goal. You can choose another version. Use the CLI option `--rounds 2` or `--rounds 3` for the same workflow. In `Result.json`, `recommended` starts at zero. Add one for the corresponding directory. A provider can misinterpret instructions. Compare the changes before **Use edits**.
 
@@ -62,7 +109,7 @@ Every valid revision has its own preview. Director starts on the earliest propos
 
 ## What leaves the Mac
 
-Local processing, opening a plan and measuring do not contact a provider. Named accounts receive text including the brief, editing vocabulary, selected controls, locks and numerical measurements. They receive no waveform file. The optional audio endpoint also receives up to six seconds of the selected stereo signal near its peak, which may include recordings. The project file, linked media paths, project title and picture frames stay local. A brief or shared note can include details you type. Check these before sending. Provider software can maintain its own history.
+Local processing, opening a plan and measuring do not contact a provider. Named accounts receive text including the brief, editing vocabulary, selected controls, locks and numerical measurements. They receive no waveform file. For an ordinary project edit, the optional audio endpoint also receives up to six seconds of the selected stereo signal near its peak, which may include recordings. In **New effect**, the only audio sent is the new synthesis described above. The project file, linked media paths, project title and picture frames stay local. A brief or shared note can include details you type. Check these before sending. Provider software can maintain its own history.
 
 The model returns a typed proposal. Bloodsynth checks the request ticket, fields, ranges, locks, render and project restoration locally. A rejected choice cannot partly apply. The app never lets a plan select a file path, open a device, execute arbitrary code, approve recording rights or drive another app. Exports require your choice. The AU, VST3 and CLAP instruments are separate from this standalone project editor.
 
@@ -98,6 +145,6 @@ target/bloodsynth director project run target/Revised/1/Project.bloodstudio targ
 
 ## Current boundaries
 
-Offline briefs use a small English vocabulary for scenes, cue refinement, Forge, DNA and Finish. JSON plans expose more operations. Free-form cross-tool requests need a connected model. A plan can contain up to 96 steps with up to 16 expensive renders or transfers and has a 64 KiB limit. A model gets selected state, including details for up to 64 cues around the selection, brief entries for the remaining layers and 32 score track summaries. A project can hold more than the model sees. For very large projects the review screen refuses to apply when the current and proposed snapshots together exceed the undo budget of 192 MiB. The CLI can still produce a separate project within the file limits.
+Offline briefs use a small English vocabulary for scenes, cue refinement, Forge, DNA and Finish. JSON plans expose more operations. Free-form cross-tool requests need a connected model. A plan can contain up to 96 steps with up to 16 expensive renders or transfers and has a 64 KiB limit. For ordinary edits a model gets selected state, including details for up to 64 cues around the selection, brief entries for the remaining layers and 32 score track summaries. A project can hold more than the model sees. For very large projects the review screen refuses to apply when the current and proposed snapshots together exceed the undo budget of 192 MiB. The CLI can still produce a separate project within the file limits.
 
 The measured preview is stereo. Use the exported game package for spatial channels and Bloodshot for the film edit. Human listening, timing against the picture, physical MIDI, live AI accounts and the intended DAW still need separate review.

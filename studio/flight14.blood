@@ -1,0 +1,92 @@
+/// Decide what happened on this beat before assigning a material.
+/// The same body may be in flight, striking a surface or going under.
+namespace studio
+
+priv fn flight14_water(w:str)->str {
+    if !brief_has(w,"hits|hit|strike|strikes|slams|impacts|impact|dives|splashes|splash|crashes|lands|drops|plunges|plummets|falls|sinks|into") ||
+        brief_has(w,"beside|above|over the|near|next to|alongside|by the|over a|over an|overhead|bank|shore|deck|pool table|pool ball|ice|frozen") {return ""}
+    for noun in ["ocean","sea","pool","lake","river","pond","water","bay","reservoir"] {
+        if brief_has(w,noun) {return noun.clone()}
+    }
+    ""
+}
+
+priv fn flight14_kind(w:str)->str {
+    let projectile=syntax14_projectile(w)
+    let ball=brief_has(w,"ball|bowling ball|marble|sphere|boulder|cannonball|bowling balls")
+    if ball || !projectile.is_empty() {
+        if !flight14_water(w).is_empty() {return "entry"}
+        if brief_has(w,"glass|window|mirror|pane") &&
+            brief_has(w,"shatters|shattering|breaks|bursts through|crashes through|smashes|pierces|punches through") {return "break"}
+        if ball && brief_has(w,"rolls|rolling|bounces|bouncing|tumbles|bumping|bumping down|drops|falls") &&
+            brief_has(w,"stairs|stair|staircase|steps|stairway|flight of steps") && !brief_has(w,"walks|footsteps|walking") {return "stairs"}
+        if !projectile.is_empty() && !syntax14_strike(w) &&
+            brief_has(w,"screams|screaming|whistles|whistling|hurtling|hurtles|flies|flying|through|streaks|streaking|flyby|fly by|fly past|passing|passes|sails|zooms|dives|whips|whizzes|zips|whooshes|incoming|overhead|left to right|right to left|across|plummets|falls|falling|soars|shoots past|speeds past") {return "pass"}
+    }
+    if brief_has(w,"tsunami|wall of water|tidal wave|rogue wave") ||
+        brief_has(w,"wave|waves|breaker|breakers|surf") && (industrial_massive(w) || brief_has(w,"crashes|breaks|crashing|slams|engulfs|pounds|pounding|breaks over")) &&
+        !brief_has(w,"radio|shock|sine|sound|light|pressure|electric|sonic|hand|electromagnetic") {return "breaker"}
+    if brief_has(w,"glass|window|crystal|pane|goblet") &&
+        brief_has(w,"vibrates|vibrating|vibrate|resonates|resonating|hums|humming|thrums|shimmers") &&
+        !brief_has(w,"shatters|breaks|cracks|smashes|against|behind") {return "resonance"}
+    if brief_has(w,"portal|vortex|rift|reality|spacetime|space time|wormhole|dimension|void") {
+        if brief_has(w,"suction|tears|rips|sucks|sucking|sucked|vacuum|implodes|implosion|inward") {return "vacuum"}
+        if brief_has(w,"electricity|electric|electrical|sparks|crackles|crackling|arcs|charged|lightning|static") {return "arcs"}
+    }
+    ""
+}
+
+priv fn flight14_actor(w:str)->str {
+    match flight14_kind(w) {
+        "entry"=>flight14_water(w)
+        "pass"=>syntax14_projectile(w)
+        "stairs"=>if brief_has(w,"boulder") {"boulder"} else {"ball"}
+        "break"|"resonance"=>"glass"
+        "breaker"=>"wave"
+        "arcs"|"vacuum"=>"portal"
+        _=>""
+    }
+}
+
+priv fn flight14_family(w:str)->str {
+    match flight14_kind(w) {
+        "entry"|"stairs"|"break"=>"impact"
+        "pass"|"arcs"|"vacuum"|"resonance"=>"machine"
+        "breaker"=>"weather"
+        _=>""
+    }
+}
+
+priv fn flight14_light(w:str)->bool {brief_has(w,"dart|arrow|bullet|marble|tiny|small|little")}
+
+priv fn flight14_heavy(w:str)->bool {
+    !flight14_light(w) && (industrial_massive(w) || brief_has(w,"meteor|asteroid|comet|bolide|missile|rocket|fireball"))
+}
+
+priv fn flight14_duration(w:str)->u64 {
+    match flight14_kind(w) {
+        "pass"=>if flight14_light(w) {1140u64} else {3100u64}
+        "entry"=>if flight14_heavy(w) {2670u64} else if flight14_light(w) {1180u64} else {2050u64}
+        "breaker"=>4200
+        "stairs"=>3070
+        "break"=>1680
+        "arcs"=>2430
+        "resonance"=>1840
+        "vacuum"=>2470
+        _=>0
+    }
+}
+
+priv fn flight14_score(mut a:Score9,b:Vec<Stock9>,w:str,span:u64)->bool {
+    let kind=flight14_kind(w)
+    match kind {
+        "pass"=>flight14_pass(mut a,b,w,span)
+        "entry"=>flight14_entry(mut a,b,w,span)
+        "breaker"=>flight14_breaker(mut a,b,w,span)
+        "stairs"=>flight14_roll(mut a,b,w,span)
+        "break"=>flight14_shatter(mut a,b,span)
+        "vacuum"|"arcs"|"resonance"=>flight14_portal(mut a,b,w,kind,span)
+        _=>return false
+    }
+    true
+}

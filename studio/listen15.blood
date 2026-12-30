@@ -1,0 +1,203 @@
+/// Independent of cue labels and layer count. Check only audible attributes
+/// with an explicit target. A low loss does not identify an object or voice.
+/// Called by the offline search on at most one 12 s, 48 kHz stereo window.
+namespace studio
+
+priv struct Listen15 {
+    loss:f64=0.0
+    note:str=""
+}
+
+@derive(Copy)
+priv struct Block15 {
+    left:f64=0.0
+    right:f64=0.0
+}
+
+priv fn listen15_total(b:Block15)->f64 {b.left+b.right}
+
+// Aggregate 10 ms energies per channel. Retain a partial last block without
+// letting one very short tail sample outweigh a complete window.
+priv fn listen15_blocks(pcm:[f32])->Vec<Block15> {
+    let data=Vec.with_capacity<Block15>((pcm.len+959)/960)
+    let start=0u64
+    while start<pcm.len {
+        let stop=std.num.min(start+960,pcm.len)
+        let b=Block15 {}
+        let i=start
+        while i<stop {
+            let l=pcm[i].to_f64()
+            let r=pcm[i+1].to_f64()
+            b.left+=l*l
+            b.right+=r*r
+            i+=2
+        }
+        if !listen15_total(b).is_finite() {return []}
+        data.push(move b)
+        start=stop
+    }
+    data
+}
+
+// Only count a strong onset after at least 50 ms below the lower gate.
+// Refractory time groups the fingers of a clap and the body of one knock.
+// Ringing, echoes and masked transients are intrinsically ambiguous.
+priv fn listen15_attacks(bins:Vec<Block15>,peak:f64)->u64 {
+    let gap=6u64
+    let prior=0u64
+    let n=0u64
+    let ready=true
+    for i in 0..bins.len() {
+        let energy=listen15_total(bins[i])
+        if energy<peak*0.001 {
+            gap+=1
+            if gap>=5 {ready=true}
+        } else {
+            gap=0
+            if energy<peak*0.010 {continue}
+            if ready && (n==0 || i>=prior+10) {
+                n+=1
+                prior=i
+            }
+            ready=false
+        }
+    }
+    n
+}
+
+priv fn listen15_db(a:f64,b:f64)->f64 {
+    std.num.clamp(10.0*std.f64.log10((a+1e-14)/(b+1e-14)),-42.0,42.0)
+}
+
+// Estimate periodic structure from autocorrelation of 40 ms of the stronger
+// channel near the loudest moment. Compare equal-duration windows, remove DC,
+// and skip the first 0.9 ms of lags to avoid rewarding ordinary smoothness.
+priv fn listen15_period(pcm:[f32],at:u64,channel:u64)->f64 {
+    let start=std.num.min((at*480).saturating_sub(720),pcm.len/2-1920)
+    let frame=[0.0f64;480]
+    let mean=0.0
+    for i in 0..480 {
+        let p=(start+4*i)*2+channel
+        let a=pcm[p].to_f64()+pcm[p+2].to_f64()+pcm[p+4].to_f64()+pcm[p+6].to_f64()
+        mean+=a/480.0
+        frame[i]=a
+    }
+    let best=0.0
+    for lag in 11..145 {
+        let sum=0.0
+        let e=0.0
+        for i in 0..336 {
+            let x=frame[i]-mean
+            let y=frame[i+lag]-mean
+            sum+=x*y
+            e+=x*x+y*y
+        }
+        if e>1e-12 {best=std.num.max(best,2.0*sum/e)}
+    }
+    best
+}
+
+// Require an explicit total or a count directly attached to the gesture.
+// "Two men clapping" counts people. "Two seconds of clapping" measures time.
+priv fn listen15_target(w:str)->u64 {
+    let actions="knocks|knock|raps|taps|tap|beeps|beep|pings|clicks|click|claps|clap|snaps|shots|gunshots|barks|bark|yips|zaps|pops|ticks|stomps|steps|footsteps|footfalls|drips|drops|honks|hoots|whistles|blasts|thuds|thumps|slams"
+    if !brief_has(w,actions) && !brief_has(w,"pew pew|clapping|barking|knocking|beeping|clicking|firing|tapping|dripping") {return 0}
+    if brief_has(w,"echo|echoing|echoes|repeating|reverb|cave|cavern|cathedral|crowd|reverberant|burst|machine gun|thunder|lightning") {return 0}
+    if brief_has(w,"once|twice|thrice|times|pew pew") {return compose9_count(w)}
+    let words=w.trim().split(" ")
+    for i in 1..words.len() {
+        if !brief_has(" ${words[i]} ",actions) {continue}
+        let prev=words[i-1]
+        if prev=="single" {return 1}
+        let n=kinetic10_quantity(prev) ?? continue
+        if n>=1.0 && n<=12.0 && std.f64.round(n)==n {return n.to_u64()}
+    }
+    0
+}
+
+priv fn listen15(pcm:[f32],words:str)->Listen15 {
+    let r=Listen15 {}
+    if pcm.len<3840 || pcm.len%2!=0 || pcm.len>1152000 || words.len()>3200 {return r}
+    // A second event, negation or edit makes any global target unreliable.
+    if brief_has(words,"without|not|never|no|dont|remove|exclude|while|then|followed by|simultaneously|except|instead|layers|layer|behind music") {return r}
+    let target=listen15_target(words)
+    let right=brief_has(words,"left to right|left to the right|left toward the right|left towards the right")
+    let left=brief_has(words,"right to left|right to the left|right toward the left|right towards the left")
+    let rise=brief_has(words,"getting louder|gets louder|grows louder|fades in|fade in|swells up|crescendo|increasing in volume")
+    let fall=brief_has(words,"getting quieter|gets quieter|grows quieter|fades out|fade out|fades away|decrescendo|decreasing in volume")
+    let steady=(roll16_held(words) || brief_has(words,"continuous|constant|steady|sustained|uninterrupted|nonstop|continuous stream|without stopping")) &&
+        !brief_has(words,"pulses|pulse|rhythm|intermittent|knocks|beats|beeps|steps|footsteps|flashing|ticks|pauses|gaps|stops")
+    let pitch=brief_has(words,"pitched|tonal|sine wave|pure tone|train horn|locomotive horn|whistling|whistled|whistle|whistles|beeps|beep|baby crying|siren|meow|meows|humming") &&
+        !brief_has(words,"noise|noisy|distorted|distortion|static|hoarse|raspy|hiss|hissing|whispering")
+    let noise=brief_has(words,"white noise|static hiss|steam hiss|hissing steam|pure noise|pink noise")
+    if target==0 && right==left && rise==fall && !steady && pitch==noise {return r}
+    let bins=listen15_blocks(pcm)
+    if bins.is_empty() {return r}
+    let at=0u64
+    let peak=0.0
+    for i in 0..bins.len() {
+        let energy=listen15_total(bins[i])
+        if energy>peak {peak=energy;at=i}
+    }
+    if peak<0.00001 {return r}
+    let lines=Vec.new<str>()
+    if target>0 && target<=12 && bins.len()>=target*12 {
+        let count=listen15_attacks(bins,peak)
+        let missing=target.saturating_sub(count)
+        let extra=count.saturating_sub(target)
+        r.loss+=std.num.min(2.0,1.1*missing.to_f64()+0.54*extra.to_f64())
+        lines.push("$count isolated attacks estimated · requested $target")
+    }
+    let first=bins.len()
+    let end=0u64
+    let active=0u64
+    for i in 0..bins.len() {
+        if listen15_total(bins[i])<peak*0.0004 {continue}
+        first=std.num.min(first,i)
+        end=i+1
+        active+=1
+    }
+    if steady && bins.len()>=40 && target==0 && left==right && rise==fall {
+        let share=active.to_f64()/bins.len().to_f64()
+        r.loss+=2.0*std.num.max(0.0,0.69-share)
+        lines.push("${short_number(100.0*share)}% of blocks within 34 dB of peak energy")
+    }
+    if (right!=left || rise!=fall) && end>=first+24 && active>=12 {
+        let head=Block15 {}
+        let tail=Block15 {}
+        let size=(end-first)/3
+        for i in 0..size {
+            head.left+=bins[first+i].left
+            head.right+=bins[first+i].right
+            tail.left+=bins[end-1-i].left
+            tail.right+=bins[end-1-i].right
+        }
+        if right!=left {
+            let early=listen15_db(head.right,head.left)
+            let late=listen15_db(tail.right,tail.left)
+            let sign=if right {1.0} else {-1.0}
+            let missed=std.num.max(0.0,1.5+sign*early)+std.num.max(0.0,1.5-sign*late)
+            r.loss+=std.num.min(2.0,0.19*missed)
+            lines.push("right minus left ${short_number(early)} → ${short_number(late)} dB")
+        }
+        if rise!=fall {
+            let change=listen15_db(listen15_total(tail),listen15_total(head))
+            let directed=if rise {change} else {-change}
+            r.loss+=std.num.min(1.6,0.10*std.num.max(0.0,3.0-directed))
+            lines.push("early to late energy ${short_number(change)} dB")
+        }
+    }
+    if pitch!=noise && active>=10 {
+        let channel=if bins[at].left>bins[at].right {0u64} else {1u64}
+        let periodic=listen15_period(pcm,at,channel)
+        if pitch {r.loss+=1.9*std.num.max(0.0,0.49-periodic)}
+        else {r.loss+=1.6*std.num.max(0.0,periodic-0.48)}
+        lines.push("local periodicity ${short_number(periodic*100.0)}%")
+    }
+    if !lines.is_empty() {
+        r.note="Audible features · "
+        r.note.push(std.text.join(lines," · "))
+    }
+    r.loss=std.num.min(3.0,r.loss)
+    r
+}

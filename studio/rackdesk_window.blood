@@ -10,6 +10,12 @@ priv fn rackdesk_key(k: u16) -> u64 {
         11 => 12
         36 | 49 | 76 => 5
         37 => 6
+        35 => 17
+        0 => 76
+        15 => 48
+        2 => 49
+        33 => 18
+        30 => 19
         123 => 80
         124 => 81
         126 => 82
@@ -24,6 +30,7 @@ priv fn rackdesk_shortcut(k: u16, mods: u64, held: u64, repeated: bool) -> u64 {
     if history != 0 { return history }
     if held != 0 { return 0 }
     let chord = mods & 0x1c0000
+    if chord == 0x100000 && k == 3 && !repeated { return 15 }
     if chord != 0 && !(chord == 0x100000 && (k == 31 || k == 1 || k == 14)) { return 0 }
     let id = rackdesk_key(k)
     if repeated && id < 80 { 0 } else { id }
@@ -65,9 +72,12 @@ priv fn rackdesk_save(mut d: RackDesk, json: bool) needs { Kit } {
 
 priv fn rackdesk_arrow(mut d: RackDesk, id: u64) {
     if id >= 82 {
-        let count = if d.loaded { d.score.tracks.len() } else { 23u64 }
-        let current = if d.loaded { d.track } else { d.voice }
-        rackdesk_action(mut d, 20 + (current + (if id == 82 { count - 1 } else { 1u64 })) % count)
+        if d.loaded {
+            let count = d.score.tracks.len()
+            rackdesk_action(mut d, 20 + (d.track + (if id == 82 { count - 1 } else { 1u64 })) % count)
+        } else if rack_next(d.browser,d.voice,id == 82) is .Some(voice) {
+            rackdesk_choose(mut d, voice)
+        }
         return
     }
     if d.loaded { return }
@@ -129,11 +139,23 @@ priv fn rackdesk_resume_edits(mut nav: DeskNav,d: RackDesk) -> RackEdits {
     RackEdits { key }
 }
 
+priv fn rackdesk_find(root: Id, d: RackDesk) -> Id needs { Kit } {
+    let field = name_field(root)
+    Kit.placeholder(field, text_id("Search ${d.browser.bank.len()} instruments    ⌘F"))
+    Kit.set_text(field, text_id(d.browser.query))
+    Kit.set_font(field, Kit.font(Kit.font_class(), 13.0, 0.15))
+    Kit.accessible_label(field, text_id("Find a Rack instrument"))
+    Kit.accessible_help(field, text_id("Search by family or name. Down selects a result. Escape clears."))
+    field
+}
+
 priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackDesk,mut nav: DeskNav,linked: bool) -> bool
     needs { Kit, std.sys.Fs, device.Output }
 {
-    let panel = export_plane(Kit.content(win), "Rack. Up and down select instrument. Left and right change pitch. O opens a score. S saves JSON. E exports WAV. M exports MIDI. Space or Return plays or stops. L loops. Command Z undoes. Shift Command Z redoes. B toggles the bank. Command 3 opens Mix. Escape returns to ${desk_back(nav)}.")
+    let panel = export_plane(Kit.content(win), "Rack. Command F searches. Brackets browse families. Up and down select instrument. Left and right change pitch. P sets home pitch. A cycles articulation. R toggles round robin. D steps through dynamics. Drag a step vertically to adjust velocity. O opens a score. S saves JSON. E exports WAV. M exports MIDI. Space or Return plays or stops. L loops. Command Z undoes. Shift Command Z redoes. B toggles the bank. Command 3 opens Mix. Escape returns to ${desk_back(nav)}.")
     defer Kit.detach(panel)
+    let field = rackdesk_find(Kit.content(win),d)
+    defer Kit.detach(field)
     let watch = DeckWatch {}
     let clock = Kit.process(Kit.process_class())
     let transport = plane(Kit.content(win),"Preview transport")
@@ -145,8 +167,7 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
     let edits = rackdesk_resume_edits(mut nav,d)
     let draft = std.mem.replace(mut nav.rack_draft,Option<DeskDraft>.None) ?? desk_draft("Rack", "bloodstudio", edits.key)
     defer {
-        if d.held >= 50 && d.held < 56 { rackdesk_render(mut d) }
-        d.held = 0
+        rackdesk_finish_drag(mut d)
         rackdesk_commit(mut edits,d)
         edits.key = std.json.encode(project_rack(d))
         nav.rack_history = .Some(move edits)
@@ -170,8 +191,7 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
         let lost = focused && !active
         focused = active
         if lost || l.w != width || l.h != height {
-            if d.held >= 50 && d.held < 56 { rackdesk_render(mut d); dirty = true }
-            d.held = 0
+            if d.held != 0 { rackdesk_finish_drag(mut d); dirty = true }
         }
         if !rackdesk_recover(mut draft, mut edits, d, Kit.uptime(clock)) {
             d.message = "Could not save Rack recovery. Your session is intact."
@@ -204,6 +224,7 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
         let redraw = dirty || width != l.w || height != l.h
         if redraw {
             rackdesk_paint(panel,l,d,label,nav.monitor.label,if notice != 0.0 { nav.bounce_note.clone() } else { "" })
+            rackdesk_field(field,l,d)
         }
         if redraw || (owner != 0 && now >= paint_due) {
             monitor_paint(transport,l,nav,true,d.hover == 14)
@@ -218,6 +239,7 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
         let typ = Kit.event_type(e)
         if typ == 10 && (Kit.modifiers(e) & 0x100000) != 0 && (Kit.key(e) == 13 || Kit.key(e) == 12) { return false }
         if (Kit.event_window(e) ?? Id { raw: 0 }).raw != win.raw { Kit.dispatch(app, e); continue }
+        if rackdesk_edit(app,win,e,field,l,mut d) { dirty = true; continue }
         if desk_event(mut nav,win,e,d.held) { if nav.next != 0 { return true }; continue }
         let id = 0u64
         if typ == 10 {
@@ -245,10 +267,21 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
             if hit != d.hover { d.hover = hit; dirty = true }
             if typ == 5 { continue }
             if typ == 1 {
+                if hit == 15 { Kit.select_text(field,win); continue }
                 d.held = hit
+                if hit >= 60 && hit < 76 { rackdesk_press(mut d,pt.y) }
                 if hit == 0 { Kit.dispatch(app, e); continue }
             }
-            if d.held >= 50 && d.held < 56 {
+            if !d.loaded && d.held >= 60 && d.held < 76 && (typ == 6 || typ == 2) {
+                rackdesk_begin(mut edits,d)
+                rackdesk_drag_step(mut d,pt.y)
+                if d.adjusting_step {
+                    if typ == 2 { rackdesk_finish_drag(mut d) }
+                    dirty = true
+                    continue
+                }
+            }
+            if d.held >= 50 && d.held <= 56 {
                 rackdesk_begin(mut edits, d)
                 let b = rackdesk_box(l, d, d.held)
                 let k = d.held - 50
@@ -267,7 +300,31 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
         dirty = true
         if id == 12 {
             d.bank_hidden = !d.bank_hidden
+            if d.bank_hidden {
+                rack_filter(mut d.browser,"",d.voice)
+                Kit.set_text(field,text_id(""))
+            }
             workspace_save("RackBankHidden",d.bank_hidden)
+            continue
+        }
+        if id == 15 {
+            if d.loaded { d.message = "Switch to Sketch to search instruments"; continue }
+            if d.bank_hidden {
+                d.bank_hidden = false
+                workspace_save("RackBankHidden",false)
+                rackdesk_field(field,l,d)
+            }
+            Kit.select_text(field,win)
+            continue
+        }
+        if id == 16 {
+            rack_filter(mut d.browser,"",d.voice)
+            Kit.set_text(field,text_id(""))
+            continue
+        }
+        if id == 18 || id == 19 || id >= 100 {
+            if d.loaded || d.bank_hidden { continue }
+            d.browser.family = if id >= 100 { id - 100 } else { rack_next_family(d.browser,id == 18) }
             continue
         }
         if id == 13 { nav.next = 3; return true }
@@ -275,10 +332,14 @@ priv fn rackdesk_loop(app: Id, win: Id, mut deck: device.Transport, mut d: RackD
         if id == 90 || id == 91 {
             if !rackdesk_history(mut d, mut edits, id == 91) {
                 d.message = if id == 91 { "Nothing to redo" } else { "Nothing to undo" }
-            } else if d.playing { deck.repeat(d.looped) }
+            } else {
+                Kit.set_text(field,text_id(d.browser.query))
+                if d.playing { deck.repeat(d.looped) }
+            }
             continue
         }
-        if id == 2 || (id >= 6 && id <= 10) || (!d.loaded && id >= 20) { rackdesk_begin(mut edits, d) }
+        if id == 76 { id = 44 + (rackdesk_art(d)+1)%4 }
+        if id == 2 || (id >= 6 && id <= 10) || (id >= 44 && id <= 49) || (!d.loaded && (id == 17 || id >= 20)) { rackdesk_begin(mut edits, d) }
         if id == 6 {
             d.looped = !d.looped
             if d.playing { deck.repeat(d.looped) }

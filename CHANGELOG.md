@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.21.0 · Core Mac pre-alpha · Build 43
+
+**Director is experimental.** Offline mode can miss instructions, mistime events or pick the wrong sound. For complex briefs, try a [connected AI model](docs/Director-providers.md) to help plan and revise the layers. Listen before applying edits in either mode.
+
+- Compared with the public 0.12.0 source, the [Rack](docs/Score.md#browse-the-rack) expands from 23 to 113 instruments across 14 families. The original 23 retain their slots.
+- The generated gesture bank grows from 28 to 67 voices over the same period. The [latest nine](docs/Synthesis27.md) include a hollow panel, loose stones, glass fragments, a can tab, carbonation, a DC motor, a fan, a sliding bolt and a settling coin.
+- [Local ears](docs/Director-project.md#local-ears) can give a connected ChatGPT planner a shortlist of voices, individual layer measurements and results from up to two local trial renders. Audio stays on the Mac in this mode. The planner can use its second request to fix an invalid draft or review a valid one.
+- [Eight Core examples](docs/Showcase.md) now include four editable effects refined after listening. See [Build 43 verification](docs/Build-43.md) for tests and limits.
+
+## 0.20.0 · Local Mac pre-alpha · Build 42
+
+- Director checks whether a recording contains the action within the time available. It handles some implied actors, overlapping actions, material changes and listening positions.
+- Six [learned gesture voices](docs/Learn22.md) generate paper, typing, knocking and glass sounds. Three [contact voices](docs/Contact22.md) add impact and bursting options. Existing keys retain their renderers.
+- The [new comparison](docs/Build-42.md) includes failures to render, reserved requests and repeat seeds. The [Listening Room](tools/room20/README.md) uses its own ratings file.
+
+## 0.19.0 · Local Mac pre-alpha · Build 41
+
+- Director now chooses usable phrases within recordings and protects evidence of the requested object during later mix edits. New editable performances cover impacts, rolling, motors, friction and designed effects.
+- Bloodhound learns time-varying spectra and compares recordings within related groups. The [controlled listening comparison](docs/Acoustic21.md) found little benefit from changing this scorer alone. Core retains its earlier broad scorer.
+- The [Listening Room](tools/room20/README.md) starts with the request hidden. Press **P** to read it after writing down a guess. Versions have a separate reveal. The new room uses its own ratings file.
+- [Build 41](docs/Build-41.md) reports comparisons with Build 40 on familiar and reserved requests, including different seeds, wrong objects and incomplete scenes.
+
+## 0.18.0 · Local Mac pre-alpha · Build 40
+
+- Bloodhound adds 58 action categories and learns more timing phrases, including a delayed last hit and a pause before the first sound.
+- Director compares related sounds with boosted trees and 20 action-specific scorers. Car starts and typing have additional recorded performances when eligible.
+- The separate [Listening Room](tools/room20/README.md) saves a score or note per take on the Mac. It runs offline.
+- In [blind listening](docs/Build-40.md) both AI reviewers found improvements on familiar prompts. Neither found more clear matches on the fresh set. One bowling scene got worse.
+
+## 0.17.1 · Local Mac pre-alpha · Build 39
+
+- Bloodhound now checks for an unwanted bump before a single sound. Director can space repeated sounds progressively closer or farther apart and delay the final contact in a group.
+- Added performances for pressurized leaks, snorts, electrical charging, spring recoil and squeezing water. A failed starter and individually timed drops can use isolated portions of eligible recordings.
+- The [listening report](docs/Build-39.md) compares the result with Build 36. Complex scenes and unfamiliar descriptions remain unreliable.
+
+## 0.17.0 · Internal comparison · Build 38
+
+- [Bloodhound](docs/Bloodhound.md) adds trained models for machine actions, attack counts, stereo motion, dynamics and continuity. Offline auditions score the rendered waveform. Playback stays stopped until requested.
+- Repeated sounds can follow explicit intervals or leave a pause. Director checks final cue times, distinguishes a failed start from an engine running, and has more specific performances for handling objects.
+- See the [blind comparisons, known misses and build checks](docs/Build-38.md). Exact prompt matching remains an open problem.
+
+## 0.16.0 · Internal comparison · Build 37
+
+- Added an [event classifier](docs/Plan16.md), [neural acoustic taggers](docs/Ear16.md) and [alternate source auditions](docs/Takes16.md). The first blind set showed no overall improvement, so this build stayed in testing.
+
+## 0.15.0 · Local Mac pre-alpha · Build 36
+
+- An [offline listening model](docs/Offline-0150.md) trained in Blood scores relevant acoustic traits in candidate renders. Its weights ship with the app.
+- New local descriptions can include more casual wording, common spelling mistakes, adjacent repeated sound words and counted intervals. The original request stays intact.
+- Director can compare alternate performances when measurements disagree with the request. Related library sources are labeled as estimates. Timing, signal checks and edit locks remain independent.
+- See the [listening results and remaining limitations](docs/Build-36.md). This is a local standalone build.
+
+## 0.14.0 · Local Mac pre-alpha · Build 35
+
+- Offline Director understands more everyday requests, including polite introductions, repeated sounds, actions on the same object and pauses between events.
+- New local sound choices cover passing vehicles, fire, household objects, animal calls, short effects, flybys and water impacts. Core and Full can sound different.
+- The [build notes](docs/Build-35.md) separate listening judgments from automated measurements. The [original plan](docs/Understanding-0120.md) identifies more estimates and missing sounds.
+
+## 0.13.4 · Local Mac pre-alpha · Build 34
+
+- [Offline Director](docs/Understanding-0120.md) separates more actions performed by the same actor, tracks a destination across a pronoun and checks individual events against the generated layers.
+- Mechanical footfalls, articulated landings, structural breaks, falling contents and repeated library sounds have independent timing. The original plan identifies approximate or unsupported details.
+- The Mac app opens with live sound enabled. Playback, rolling history and MIDI input remain off until requested.
+- This build includes the concurrent Rack update. See the [local verification notes](docs/Build-34.md) for the tested editions and remaining limitations.
+
 ## 0.12.0 · Mac alpha candidate · Build 29
 
 - Start in [Describe a sound](docs/Welcome-0120.md) with eight editable examples. Compare a suggested revision, inspect the initial plan, move between uncertain details and export optional local feedback.

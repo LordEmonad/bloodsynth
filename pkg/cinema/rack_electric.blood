@@ -1,0 +1,141 @@
+namespace cinema
+
+// The oscillator, moving filters and saturation all run at 96 kHz. Split
+// the symmetric half-band FIR into one center tap and four odd pairs.
+priv struct ElectricChannel {
+    low: audio.CytomicSvf
+    dc: audio.CytomicSvf
+    odd: [f32; 8] = [0.0; 8]
+    even: [f32; 4] = [0.0; 4]
+}
+
+priv fn ElectricChannel.new() -> ElectricChannel {
+    ElectricChannel { low: audio.CytomicSvf.new_at_sr(1000.0, 0.7, 96000.0),
+        dc: audio.CytomicSvf.new(12.0, 0.707) }
+}
+
+priv fn ElectricChannel.process(mut c: ElectricChannel, x: f32, y: f32, drive: f32, i: u64) -> f32 {
+    let a = audio.tanh7(c.low.step(.LowPass, x) * drive)
+    let b = audio.tanh7(c.low.step(.LowPass, y) * drive)
+    let center = c.even[(i + 1) % 4]
+    c.even[i % 4] = a
+    c.odd[i % 8] = b
+    let sample = 0.5 * center
+        + 0.29858 * (c.odd[(i + 4) % 8] + c.odd[(i + 5) % 8])
+        - 0.05887 * (c.odd[(i + 3) % 8] + c.odd[(i + 6) % 8])
+        + 0.010956 * (c.odd[(i + 2) % 8] + c.odd[(i + 7) % 8])
+        - 0.000666 * (c.odd[(i + 1) % 8] + c.odd[i % 8])
+    c.dc.step(.HighPass, sample)
+}
+
+@inline
+priv fn electric_curve(t: f32) -> f32 {
+    let x = std.num.min(t, 1.0f32)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn electric_render(p: ElectricPatch, t: ScoreTrack, n: ScoreNote, pick: f32, mut out: audio.Buffer) {
+    let ratio: f32 = match p.source {
+        .Fifth => 1.5
+        .Snap => 7.036
+        .Quartz => 3.528
+        .Garden => 5.013
+        _ => 4.028
+    }
+    let stroke = if pick == 0.0 { n.at } else { (512.0f32 + 451.0 * pick).to_u64() }
+    let seed = 1 + stroke * 65537 + (n.midi * 128.0).to_u64()
+    let osc = ElectricOsc { ratio, random: seed, first: audio.CytomicSvf.new(600.0, 4.0),
+        second: audio.CytomicSvf.new(1200.0, 5.0) }
+    let touch = electric_touch(p, t, n, pick)
+    if pick != 0.0 {
+        // Cycle the side oscillator starts and upper partial. The center
+        // and sub phases stay locked when repeated bass notes overlap.
+        osc.left += 0.035 * pick
+        osc.right += 0.021 * pick
+        osc.partial = audio.wrap01(0.067 * pick)
+    }
+    let left = ElectricChannel.new()
+    let right = ElectricChannel.new()
+    let vel = n.velocity
+    let gate = touch.gate.to_f32()
+    let attack = touch.attack
+    let decay = touch.decay
+    let release = touch.release
+    let frames = std.num.min(out.frames() - n.at, touch.gate + release.to_u64())
+    let fade = std.num.min(1440u64, frames / 4).to_f32()
+    let slide = if n.glide_ms > 0.0 { n.slide_st.to_f32() } else { 0.0f32 }
+    let glide = std.num.max(1.0f32, 48.0 * n.glide_ms)
+    let tone = (t.bright - 0.6) * 1.97 + (vel - 0.8) * 1.23 - (t.warm - 0.5) * 0.54
+    let color = (0.43f32 + 0.72 * vel) * (0.49 + 0.85 * t.bright) * touch.color
+    let grit = 0.78f32 + t.grit * 1.1
+    let punch = (0.53f32 + t.punch * 0.94) * (0.52 + 0.6 * vel)
+    let level = p.gain * vel * (1.18 - 0.225 * vel) / std.f32.sqrt(grit) * touch.level
+    let bend_tau = if p.source == .Drop { 493.0f32 } else { 959.0f32 }
+    let drift = p.drift * 0.00057762
+    let tape = p.source == .Tape || p.source == .Haze
+    let damping = std.num.min(1.0f32, 330.0 / p.release)
+    let onset = 0.62f32 * attack + std.num.min(5100.0f32, 0.41 * decay)
+    let shape = touch.edge != 0.0 || touch.opening != 0.0 || touch.transient != 1.0
+    for i in 0..frames {
+        let sample = i.to_f32()
+        let time = sample / 48000.0
+        let edge = audio.fast_exp(-sample / decay)
+        let strike = audio.fast_exp(-sample / bend_tau)
+        let slow = electric_sine(0.119 * time + 0.073)
+        let wave = electric_sine(p.rate * time + 0.071 * slow + touch.motion)
+        let fast = electric_sine(5.19 * time + 0.062 * wave)
+        let vibrato = p.vibrato * fast * electric_curve(time * 3.18) * 0.01
+        let wow = if tape { 0.128 * wave + 0.044 * electric_sine(8.09 * time) } else { 0.0f32 }
+        let key = n.midi + slide * std.num.min(1.0f32, sample / glide)
+        let hz = audio.clamp_f32(audio.midi_to_hz(key + vibrato + wow + p.bend * punch * strike), 17.0, 8100.0)
+        let pressure = if shape { audio.fast_exp(-sample / onset) } else { 0.0f32 }
+        let m = ElectricMotion { hz, drift, edge, strike, color, slow, fast, wave,
+            emphasis: pressure * touch.edge }
+        let (mid_a, side_a) = electric_excite(mut osc, p.source, m)
+        let (mid_b, side_b) = electric_excite(mut osc, p.source, m)
+        let cut = p.cutoff * audio.fast_exp2((key - 57.0) * 0.047 + tone +
+            p.sweep * edge * punch + p.motion * wave + touch.cutoff + touch.opening * pressure)
+        let fc = audio.clamp_f32(cut, 1.22 * hz, 12700.0)
+        let pan = p.motion * slow * 0.098
+        left.low.set_params_at_sr(fc * (1.0 + pan), p.resonance, 96000.0)
+        right.low.set_params_at_sr(fc * (1.0 - pan), p.resonance, 96000.0)
+        let drive = p.drive * grit * (0.88 + 0.15 * vel) * (1.0 + (t.punch - 0.5) * strike) * touch.drive
+        let l = left.process(mid_a + side_a, mid_b + side_b, drive, i)
+        let r = right.process(mid_a - side_a, mid_b - side_b, drive, i)
+
+        // Release starts from the current envelope level. Short notes still
+        // reach a voiced attack. A shorter score boundary tapers to exact zero.
+        let body = audio.fast_exp(-std.num.max(0.0f32, sample - attack) / decay)
+        let tail = 1.0f32 - std.num.max(0.0f32, sample - gate) / release
+        let end = electric_curve((frames - 1 - i).to_f32() / fade)
+        let env = electric_curve(sample / attack) * (touch.sustain + (1.0 - touch.sustain) * body)
+        let scale = level * env * tail * tail * (1.0 - damping * (1.0 - tail)) * end
+            * (1.0 + (touch.transient - 1.0) * pressure)
+        let at = (n.at + i) * 2
+        out.samples[at] += l * scale
+        out.samples[at + 1] += r * scale
+    }
+}
+
+priv fn rack_electric(t: ScoreTrack, frames: u64) -> audio.Buffer {
+    let out = audio.Buffer.silent(audio.SR, frames)
+    for patch in electric_patches() {
+        if patch.voice.key == t.instrument {
+            for j in 0..t.notes.len() { electric_render(patch, t, t.notes[j], rack_pick(t, j), mut out) }
+            if patch.mix > 0.0 {
+                let chorus = audio.EnsembleChorus.new(patch.chorus, patch.mix)
+                chorus.process_buffer(mut out)
+                // A clipped score may end part way through the delay line.
+                let fade = std.num.min(frames / 4, 512u64)
+                for i in 0..fade {
+                    let j = (frames - 1 - i) * 2
+                    let weight = electric_curve(i.to_f32() / fade.to_f32())
+                    out.samples[j] *= weight
+                    out.samples[j + 1] *= weight
+                }
+            }
+            break
+        }
+    }
+    move out
+}

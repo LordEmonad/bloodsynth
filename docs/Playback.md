@@ -1,6 +1,6 @@
 # Preview and workspace switching
 
-The Mac app starts silent. Play uses the default stereo output even when the instrument is muted. Start at a comfortable listening level.
+The Mac app opens with live sound enabled and playback stopped. Play uses the default stereo output even when the instrument is muted. Start at a comfortable listening level.
 
 ## Try a loop
 

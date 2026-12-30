@@ -1,0 +1,49 @@
+/// Trained from CC0 parent recordings only. The new networks encode the
+/// time-varying spectrum. The prior hybrid supplies a second point of view
+/// on the same PCM. All work occurs on the offline Director worker.
+namespace studio
+
+priv const EAR21_INPUT:u64=172
+priv const EAR21_WIDTH:u64=160
+
+priv fn ear21_predict(features:Vec<f64>,tags:Vec<str>)->Option<f64> {
+    if tags.is_empty() || tags.len()>3 || features.len()!=EAR21_INPUT {return .None}
+    let center=ear21_center()
+    let scale=ear21_scale()
+    let x=Vec.new<f64>()
+    for d in 0..EAR21_INPUT {
+        if !features[d].is_finite() || features[d].abs()>1000.0 {return .None}
+        x.push(std.num.clamp((features[d]-center[d])*scale[d],-3.0,3.0))
+    }
+    let sums=Vec.filled<f64>(tags.len(),0.0)
+    let h=Vec.filled<f64>(EAR21_WIDTH,0.0)
+    for i in 0..ear21_count() {
+        let enc=ear21_data(i,"")
+        if enc.len()!=3*EAR21_WIDTH*(EAR21_INPUT+1) {return .None}
+        for j in 0..EAR21_WIDTH {
+            let offset=j*(EAR21_INPUT+1)
+            let v=ear16_weight(enc,offset+EAR21_INPUT)
+            for d in 0..EAR21_INPUT {v+=ear16_weight(enc,offset+d)*x[d]}
+            h[j]=if v<0.0 {0.1*v} else {v}
+        }
+        for k in 0..tags.len() {
+            let row=ear21_data(i,tags[k])
+            if row.len()!=3*(EAR21_WIDTH+1) {return .None}
+            let v=ear16_weight(row,EAR21_WIDTH)
+            for j in 0..EAR21_WIDTH {v+=h[j]*ear16_weight(row,j)}
+            sums[k]+=v
+        }
+    }
+    let total=0.0f64
+    for v in sums {
+        let z=v/ear21_count().to_f64()
+        total+=2.0*z/std.f64.sqrt(3.0+z*z)
+    }
+    .Some(total/tags.len().to_f64())
+}
+
+priv fn ear21_score(pcm:[f32],x:Vec<f64>,tags:Vec<str>)->f64 {
+    let base=ear20_score(x,tags)
+    let estimate=ear21_predict(ear21_features(pcm,x),tags) ?? return base
+    base+0.65*(estimate-base)
+}

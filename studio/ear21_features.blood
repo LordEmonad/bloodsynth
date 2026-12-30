@@ -1,0 +1,115 @@
+/// Short-time subband dynamics for offline Bloodhound auditions. The 28
+/// existing descriptors are followed by 24 bands x six shape measurements.
+namespace studio
+
+priv const EAR21_BANDS:u64=24
+priv const EAR21_N:u64=1024
+
+// One FFT of L + iR. Sum opposite bins to retain both channels' power
+// without downmix cancellation. Frame centers are 10 ms apart. Drop any
+// silent margins but keep every gap inside the event.
+priv fn ear21_frames(pcm:[f32])->Vec<Vec<f64>> {
+    if pcm.len<1920 || pcm.len>1152000 || pcm.len%2!=0 {return []}
+    let peak=0.0f64
+    for v in pcm {
+        if !v.is_finite() {return []}
+        peak=std.num.max(peak,v.to_f64().abs())
+    }
+    if peak<=0.0 {return []}
+    let first=pcm.len/2
+    let last=0u64
+    for i in 0..pcm.len/2 {
+        if std.num.max(pcm[i*2].to_f64().abs(),pcm[i*2+1].to_f64().abs())<peak*0.005 {continue}
+        first=std.num.min(first,i)
+        last=i
+    }
+    if first>last {return []}
+    let edges=[2u64,4,6,8,10,13,16,20,24,29,35,42,50,60,72,86,103,124,149,179,215,258,310,513]
+    let rows=Vec.new<Vec<f64>>()
+    let re=Vec.filled<f32>(EAR21_N,0.0)
+    let im=Vec.filled<f32>(EAR21_N,0.0)
+    let win=audio.hann_window(EAR21_N)
+    let highest=0.0f64
+    for t in 0..=((last-first+479)/480) {
+        let center=first+t*480
+        for j in 0..EAR21_N {
+            if center+j<EAR21_N/2 || center+j>=pcm.len/2+EAR21_N/2 {
+                re[j]=0.0
+                im[j]=0.0
+            } else {
+                let p=2*(center+j-EAR21_N/2)
+                let weight=win[j].to_f64()/peak
+                re[j]=(weight*pcm[p].to_f64()).to_f32()
+                im[j]=(weight*pcm[p+1].to_f64()).to_f32()
+            }
+        }
+        audio.fft_radix2_inplace(mut re,mut im,EAR21_N)
+        let row=Vec.filled<f64>(EAR21_BANDS,0.0)
+        let k=0u64
+        for j in 0..=EAR21_N/2 {
+            let bin=j
+            while bin>=edges[k] {k+=1}
+            let a=re[j].to_f64()
+            let b=im[j].to_f64()
+            row[k]+=a*a+b*b
+            if j>0 && j<EAR21_N/2 {
+                let c=re[EAR21_N-j].to_f64()
+                let d=im[EAR21_N-j].to_f64()
+                row[k]+=c*c+d*d
+            }
+            highest=std.num.max(highest,row[k])
+        }
+        rows.push(move row)
+    }
+    if highest<=0.0 {return []}
+    for r in mut rows {for x in mut r {x=std.f64.ln(0.000001+x/highest)}}
+    rows
+}
+
+priv fn ear21_features(pcm:[f32],base:Vec<f64>)->Vec<f64> {
+    if base.len()!=28 {return []}
+    let rows=ear21_frames(pcm)
+    if rows.is_empty() {return []}
+    let n=rows.len().to_f64()
+    let mean=Vec.filled<f64>(EAR21_BANDS,0.0)
+    let dev=Vec.filled<f64>(EAR21_BANDS,0.0)
+    let fast=Vec.filled<f64>(EAR21_BANDS,0.0)
+    let slow=Vec.filled<f64>(EAR21_BANDS,0.0)
+    let skew=Vec.filled<f64>(EAR21_BANDS,0.0)
+    let sync=Vec.filled<f64>(EAR21_BANDS,0.0)
+    for i in 0..rows.len() {
+        for k in 0..EAR21_BANDS {
+            let x=rows[i][k]
+            mean[k]+=x
+            dev[k]+=x*x
+            let age=(2.0*i.to_f64()+1.0)/n-1.0
+            skew[k]+=x*age
+            let j=if k<12 {k+1} else {k-9}
+            sync[k]+=x*rows[i][j]
+            if i>0 {
+                let d=x-rows[i-1][k]
+                fast[k]+=d*d
+            }
+            if i>=8 {
+                let d=x-rows[i-8][k]
+                slow[k]+=d*d
+            }
+        }
+    }
+    for k in 0..EAR21_BANDS {
+        mean[k]/=n
+        dev[k]=std.f64.sqrt(std.num.max(0.0,dev[k]/n-mean[k]*mean[k]))
+        skew[k]/=n
+        fast[k]=std.f64.sqrt(fast[k]/std.num.max(1.0,n-1.0))
+        slow[k]=std.f64.sqrt(slow[k]/std.num.max(1.0,n-8.0))
+    }
+    for k in 0..EAR21_BANDS {
+        let j=if k<12 {k+1} else {k-9}
+        sync[k]=(sync[k]/n-mean[k]*mean[j])/(dev[k]*dev[j]+0.01)
+    }
+    let out=base.clone()
+    for row in [move mean,move dev,move fast,move slow,move skew,move sync] {
+        for x in row {out.push(x)}
+    }
+    out
+}

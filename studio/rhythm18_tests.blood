@@ -1,0 +1,54 @@
+namespace studio
+
+test "Rhythm18 changing intervals fit the requested length and leave a tail" {
+    for n in 3..13 {
+        let fast=rhythm18_slots("accelerating",n,96000,288000)
+        let slow=rhythm18_slots("decelerating",n,96000,288000)
+        let late=rhythm18_slots("delayed last",n,96000,288000)
+        assert fast.len()==n && slow.len()==n && late.len()==n
+        assert fast[0]>=96000 && slow[n-1]<288000
+        for i in 2..n {
+            assert fast[i]-fast[i-1]<fast[i-1]-fast[i-2]
+            assert slow[i]-slow[i-1]>slow[i-1]-slow[i-2]
+        }
+        assert late[n-1]-late[n-2]>3*(late[1]-late[0])
+    }
+    assert rhythm18_slots("accelerating",1,100,0).is_empty()
+    assert rhythm18_shape(brief_words("An engine speeds up")).is_empty()
+    assert rhythm18_shape(brief_words("A drip going faster and slower")).is_empty()
+    let text=brief_words("Three beeps then one late train arrives")
+    assert rhythm18_join(text)==text
+}
+
+test "Rhythm18 grouping a late last hit keeps the total count" {
+    let r=scene11_read("Three knocks on the door, two quick then one late")
+    assert r.issue.is_empty() && r.events.len()==1
+    assert compose9_count(r.events[0].words)==3
+    assert rhythm18_shape(r.events[0].words)=="delayed last"
+    let s=scene11_read("Two quick knocks then one much later")
+    assert s.events.len()==1 && compose9_count(s.events[0].words)==3
+}
+
+test "Rhythm18 acceleration and delayed final contact survive the actual audition" {
+    provide {std.sys.Host} {
+        let fast=compose9_run("A dripping faucet that gradually speeds up","",41,2) ?? {assert false;return}
+        let onsets=Vec.new<u64>()
+        for c in fast.sheet.cues {
+            if c.id=="lead" || c.id.starts_with("drop-") {onsets.push(c.at.ticks.to_u64())}
+        }
+        assert onsets.len()>=3
+        assert clock17_explained(fast.info.scene[0]," speeds ")
+        for i in 2..onsets.len() {assert onsets[i]-onsets[i-1]<onsets[i-1]-onsets[i-2]}
+        let late=compose9_run("Three knocks on the door, two quick then one late","",41,2) ?? {assert false;return}
+        let hits=Vec.new<u64>()
+        for i in 0..late.sheet.cues.len() {
+            let c=late.sheet.cues[i]
+            if judge9_primary(i,c.id) {hits.push(c.at.ticks.to_u64())}
+        }
+        assert hits.len()==3
+        assert hits[2]-hits[1]>3*(hits[1]-hits[0])
+        assert clock17_explained(late.info.scene[0]," delayed ")
+        let slow=compose9_run("A tap dripping slower and slower","",41,2) ?? {assert false;return}
+        assert clock17_explained(slow.info.scene[0]," slower ")
+    }
+}

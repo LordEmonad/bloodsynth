@@ -1,0 +1,95 @@
+namespace cinema
+
+// Fixed positions in a four-stroke cycle. Renders never depend on a live cursor.
+priv fn rack_pick(t: ScoreTrack, i: u64) -> f32 {
+    if !t.round_robin { return 0.0 }
+    match i % 4 { 0 => -1.0f32, 1 => 0.35f32, 2 => 1.0f32, _ => -0.35f32 }
+}
+
+pub fn rack_articulation(name: str) -> bool {
+    name == "natural" || name == "short" || name == "accent" || name == "soft"
+}
+
+// One performance per lane. Merge the humanized grid before assigning strokes.
+// An equal-time chord retains the original file order, followed by grid cues.
+priv fn rack_order(mut t: ScoreTrack) {
+    if !t.round_robin && t.articulation != "short" { return }
+    for i in 1..t.notes.len() {
+        let n = t.notes[i]
+        let j = i
+        while j > 0 && n.at < t.notes[j-1].at {
+            t.notes[j] = t.notes[j-1]
+            j -= 1
+        }
+        if i != j { t.notes[j] = n }
+    }
+}
+
+@derive(Copy)
+priv struct RackStroke {
+    velocity: f32
+    gate: u64
+    color: f32 = 0.0
+    damp: f32 = 0.0
+    pick: f32 = 0.0
+    crest: f64
+    attack: f32 = 2.0
+    release: f32 = 18.0
+    sustain: f32 = 1.0
+}
+
+// Velocity stays a continuous performer control. Dynamics increases the slope
+// of the response around a mezzo-forte pivot, with a separate timbre contour.
+priv fn rack_stroke(t: ScoreTrack, i: u64) -> RackStroke {
+    let n = t.notes[i]
+    let x = RackStroke { velocity:n.velocity, gate:n.frames, crest:n.crest }
+    if !t.round_robin && t.dynamics == 0.0 && t.articulation == "natural" { return x }
+    let p = rack_pick(t,i)
+    let touch = t.dynamics * (n.velocity - 0.66f32)
+    let short = t.articulation == "short"
+    let accent = t.articulation == "accent"
+    let soft = t.articulation == "soft"
+    let edge = if accent { 0.245f32 } else if soft { -0.32f32 } else if short { 0.07f32 } else { 0.0f32 }
+    let gain = if accent { 1.105f32 } else if soft { 0.82f32 } else { 1.0f32 }
+    x.pick = p
+    x.velocity = std.num.min(1.0f32,n.velocity * gain * (1.0f32 + touch*0.45f32 + 0.027f32*p))
+    x.color = std.num.clamp(touch*0.69f32 + edge + 0.068f32*p,-0.58f32,0.46f32)
+    x.damp = if short { 0.39f32 } else { -0.22f32*x.color + 0.038f32*p }
+    x.crest = std.num.clamp(n.crest * (1.0 - x.color.to_f64()*1.46 + 0.046*p.to_f64()),0.01,0.97)
+    x.attack = std.num.max(0.6f32,2.0f32 - x.color*4.0f32 + (if soft { 9.0f32 } else { 0.0f32 }))
+    x.sustain = std.num.clamp(1.0f32 - x.color*0.49f32,0.68f32,1.0f32)
+    if short {
+        x.gate = std.num.min(n.frames,std.num.clamp(n.frames*31/100,960u64,7500u64))
+        x.release = 7.0
+        x.sustain = 0.52
+        x.crest = std.num.min(0.20,x.crest)
+    }
+    x
+}
+
+// The original single-shot drum and resonator voices have no note-off.
+// Give each lane a smooth choke after the striking transient. Open over
+// the last millisecond before a retrigger so the new hit keeps its attack.
+priv fn rack_choke(t: ScoreTrack, mut b: audio.Buffer) {
+    let hold = match t.instrument {
+        "hat" | "rim" => 760u64
+        "clap" | "open_hat" => 1680u64
+        "kick" | "membrane" => 2304u64
+        "wood" | "metal" | "bell" | "glass_hit" => 3024u64
+        _ => return
+    }
+    let release = hold + 1104
+    for j in 0..t.notes.len() {
+        let next = j+1<t.notes.len()
+        let end = if next { t.notes[j+1].at } else { b.frames() }
+        let start = t.notes[j].at+hold
+        if start >= end { continue }
+        for k in start..end {
+            let fade = std.num.min(1.0f32,(k-start).to_f32()/release.to_f32())
+            let x = if next { std.num.min(fade,(end-k).to_f32()/48.0f32) } else { fade }
+            let gain = 1.0f32-x*x*(3.0f32-2.0f32*x)
+            b.samples[2*k] *= gain
+            b.samples[2*k+1] *= gain
+        }
+    }
+}

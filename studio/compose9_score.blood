@@ -85,6 +85,12 @@ priv fn voice9(mut a:Score9,b:Vec<Stock9>,role:str,query:str,mode:str,ms:u64,spa
     if index==0 {a.lead=name.clone()}
     let capacity=if name.starts_with("gesture.") {sound.MAX_LENGTH} else {288000u64}
     frames=std.num.clamp(frames,384u64,std.num.min(capacity,a.end-at))
+    // Leave a short release margin when the last transient runs into
+    // the print boundary. Preserve hard starts and sustained beds.
+    if mode=="hit" && a.end==a.sheet.frames && at+frames+1152>a.end &&
+        at+2400<=a.end && brief_has(" $role ","step|strike|detail") {
+        frames=std.num.min(frames,a.end-at-1152)
+    }
     let bed=role=="bed" || role=="air" || mode=="texture" || mode=="performance"
     let u=at.to_f64()/a.sheet.frames.to_f64()
     let offset=a.move_by*(u*1.6-0.58)
@@ -151,6 +157,26 @@ priv fn compose9_count(phrase:str)->u64 {
 }
 
 priv fn compose9_impact(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
+    if industrial_failure(s) {industrial_collapse(mut a,b,s,span);return}
+    if a.key.is_empty() && brief_has(s,"tray|rack|crate|box") && brief_has(s,"glasses|glassware|wineglasses|wine glasses|bottles|jars") &&
+        brief_has(s,"drops|dropped|falls|smashes|shatters|crashes|spills|tips over") && compose9_count(s)<=1 {
+        scene13_scatter(mut a,b,s,span)
+        return
+    }
+    if a.key.is_empty() && brief_has(s,"tap|taps|tapping|raps") &&
+        brief_has(s,"desk|table|blackboard|chalkboard|whiteboard|board") && !brief_has(s,"hammer|breaks|glass|keys|bounces") {
+        let times=std.num.clamp(compose9_count(s),1u64,24u64)
+        let gap=std.num.min(356u64,span/(times+1))
+        for i in 0..times {
+            let tap=if brief_has(s,"pencil|pen|chalk") {"foley.pencil_tap"} else {"ref.tap.fingertip"}
+            industrial_voice(mut a,b,"strike",tap,84+i*gap,std.num.min(gap,173u64),-6.5,0.51,0.0,0.42)
+        }
+        for i in 0..times {
+            let surface=if brief_has(s,"metal|steel") {"Steel plate"} else {"gesture.oak-block"}
+            industrial_voice(mut a,b,"body",surface,88+i*gap,158,-14.0,0.47,0.02,0.3)
+        }
+        return
+    }
     let c=kinetic10_pair(s)
     if physics11_scatter(mut a,b,c,s,span) {return}
     if brief_has(s,"rope|ropes|cable|cord|mooring|net|rigging|hawser|hemp") &&
@@ -247,13 +273,28 @@ priv fn compose9_impact(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
         for i in 1..count {sequence.push(Pulse10 {at:at+i*gap,rate:sequence[0].rate})}
     }
     let budget=std.num.min(sequence.len(),a.limit.saturating_sub(a.sheet.cues.len()))
+    // FoleyKit's door pattern repeats after 184–216 ms. Keep just its
+    // first hit for each requested contact and let the panel ring out.
+    let knocking=n>0 && brief_has(s,"knock|knocks|knocking|raps") && brief_has(s,"door|gate|hatch") &&
+        !shatter && !bounce && a.key.is_empty() && (mat.is_empty() || mat=="wood" || mat=="metal")
+    if knocking && mat.is_empty() {primary="gesture.oak-block"}
     for i in 0..budget {
         let e=sequence[i]
         let ratio=e.rate/sequence[0].rate
         let db=level+8.68589*std.f64.ln(ratio)
         let pan=if bounce {0.043*i.to_f64()} else {0.04}
         let len=if i+1<budget {sequence[i+1].at-e.at} else if budget>1 {429u64} else {span}
-        voice9(mut a,b,"strike",q,mode,e.at,if bell {std.num.min(len,151u64)} else {len},db-if bell {8.0} else {0.0},pitch,pan,"Impact",c.color-0.12*(1.0-ratio))
+        if knocking {
+            if mat!="metal" && len>=133 && !b.is_empty() && brief_has(s,"door") && !brief_has(s,"glass|hammer|kick|kick down") {
+                let u=compose9_number(a.seed,718+i)
+                let key=if brief_has(s,"heavy|hard|loud|forcefully|angry|fist") {"field.r.knock-wood-door-193841"} else {"field.a.knock-door-wood-impact-144949"}
+                if scene13_recording(mut a,b,"strike",key,e.at,std.num.min(len,376u64),db-1.5*u,0.463+u*0.041,pan,0,44) {continue}
+            }
+            let source=if mat=="metal" {"foley.door_knock_metal"} else {"foley.door_knock"}
+            industrial_voice(mut a,b,"strike",source,e.at,std.num.min(len,156u64),db,pitch,pan,0.5)
+        } else {
+            voice9(mut a,b,"strike",q,mode,e.at,if bell {std.num.min(len,151u64)} else {len},db-if bell {8.0} else {0.0},pitch,pan,"Impact",c.color-0.12*(1.0-ratio))
+        }
         if a.limit.saturating_sub(a.sheet.cues.len())>=budget-i {
             let prior=a.sheet.cues.len()
             let compact=mat=="metal" && c.kg<0.19

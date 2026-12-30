@@ -3,13 +3,19 @@ namespace studio
 // Alternate load and release. Uphill and downhill weight shifts, changes
 // in gait, surface and distance happen inside one clock, not via looping.
 priv fn compose9_steps(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
+    if industrial_walker(s) {industrial_steps(mut a,b,s,span);return}
     let fast=brief_has(s,"sprint|sprinting|run|runs|running|runner|runners|fast|rapid|race|races|jogging|galloping|hurry|hurries|hurried|rush|rushing|quick|quickly")
     let slow=brief_has(s,"slow|slowly|carefully|careful|stalking|sneaking|heavy|cautious|hesitant|creeping|tiptoe")
-    let boot=if brief_has(s,"boot|boots|workboots|soldier|military") {"boots"}
+    let armor=brief_has(s,"armor|armour|armored|armoured|chainmail|chain mail|knight")
+    let boot=if armor || brief_has(s,"boot|boots|workboots|soldier|military") {"boots"}
         else if brief_has(s,"heels|heel|stiletto|stilettos|high heels") {"heels"}
         else if brief_has(s,"barefoot|bare feet") {"barefoot"} else {"shoes"}
     let gait=if fast {"run"} else {"walk"}
-    let mat=compose9_material(s)
+    let mat=if armor {
+        let surface=kinetic10_pair(s).floor
+        if surface.is_empty() {compose9_material(s.replace(" armor "," ").replace(" armour "," ").replace(" chain "," ").replace(" plate "," ").replace(" steel "," ").replace(" iron "," "))}
+        else {surface}
+    } else {compose9_material(s)}
     let wet=brief_has(s,"wet|water|stream|puddles|puddle|splashing|splash|rain|soggy|mud|muddy|slush|flooded|marsh")
     let steps=brief_has(s,"stairway|steps up|stairs|stairwell|staircase|ladder|stair|upstairs|downstairs|ramp|slope|hill")
     let hoof=brief_has(s,"deer|doe|stag|fawn|horse|pony|galloping|gallop|gallops|hooves|hoofbeats|donkey|mule|canter|canters")
@@ -103,6 +109,8 @@ priv fn compose9_steps(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
             voice9(mut a,b,"motion","scrape|skid $surface","gesture",at+57,gap*2/3,-11.0,0.43,0.23,"Friction")
         } else if floor_wet && !hoof && !paws && (i%2==0 || hits<4 || i==hits/2) {
             voice9(mut a,b,"detail","splash water footstep","hit",at+20,253,level-11.0,0.47,side*0.15,"Bubble plume")
+        } else if armor {
+            industrial_voice(mut a,b,"armor","plink.chainsRattle",at+29,std.num.min(gap,277u64),level-9.5,pitch,0.14*side,0.6)
         } else if !brush && (hoof || paws || boot!="shoes") {
             let key=if hoof {"gesture.hoof-clop"} else if paws {"gesture.paw-pad"} else if boot=="heels" {"gesture.heel-click"}
                 else if boot=="barefoot" {"gesture.bare-foot"} else {"gesture.work-boot"}
@@ -127,7 +135,7 @@ priv fn compose9_steps(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
             voice9(mut a,b,"detail",q2,"hit",at+toe,239,level-14.0,0.45,0.12*side,"Tap")
             kinetic10_surface(mut a,start,floor," ",1,if uphill {0.69} else {0.44},0.5)
         }
-        if i%3==0 && gear.starts_with("chain") && a.limit.saturating_sub(a.sheet.cues.len())>=hits-i {
+        if !armor && i%3==0 && gear.starts_with("chain") && a.limit.saturating_sub(a.sheet.cues.len())>=hits-i {
             voice9(mut a,b,"motion",gear,"gesture",at.saturating_sub(47),490,level-if gear.starts_with("chain") {8.0} else {16.5},0.51,0.19*side,"Fabric drag")
         }
     }
@@ -139,12 +147,18 @@ priv fn compose9_steps(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
 priv fn compose9_machine(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
     if brief_has(s,"horn|horns|honking|honks|honk") && !brief_has(s,"goose|geese|duck|bird|deer|antlers") {
         let n=std.num.max(1u64,compose9_count(s))
-        let gap=std.num.min(span/n,if brief_has(s,"long|sustained|holds|blaring") {1120u64} else {508u64})
+        let horn=if brief_has(s,"train|rail|railway|locomotive|freight train") {"ref.train.horn"}
+            else if brief_has(s,"ship|boat|ferry|foghorn") {"ref.ship_horn.blast"}
+            else if brief_has(s,"truck|lorry|bus") {"plink.hornTruck"} else {"plink.carHorn"}
+        let gap=std.num.min(span/n,if horn.starts_with("ref.") {1910u64} else if brief_has(s,"long|sustained|holds|blaring") {1120u64} else {508u64})
         for i in 0..n {
             let start=i*gap+std.num.min(84u64,gap/6)
             let duration=if brief_has(s,"short|brief|quick|sharp|toots") {gap/3} else {gap*3/4}
-            let pitch=if brief_has(s,"truck|lorry|ship|train|bus") {0.36} else {0.50}
-            voice9(mut a,b,"strike","","hit",start,duration,-9.0,pitch,0.0,"plink.carHorn")
+            if horn=="plink.carHorn" {
+                voice9(mut a,b,"strike","","hit",start,duration,-9.0,0.50,0.0,horn)
+            } else {
+                industrial_voice(mut a,b,"strike",horn,start,duration,-9.0,0.5,0.0,0.5)
+            }
         }
         a.notes.push("$n synthetic horn pulse(s)")
         return
@@ -201,10 +215,10 @@ priv fn compose9_machine(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
     let closing=brief_has(s,"slams|shuts|shut|closing|closes|closed|sealed|seals|locking|locks|slam|snaps")
     let shield=brief_has(s,"behind|through|under|beyond|outside|inside|closed door|closed window") &&
         brief_has(s,"fan|engine|vehicle|car|van|truck|motor|pump|machine|vacuum|generator|compressor|motorbike|motorcycle")
-    let hinge=brief_has(s,"door|doors|hatch|gate|hinge|locker|vault|cabinet|drawer|window|shutter|lid|airlock|chest|trapdoor|portcullis|turnstile|lock|padlock|latch") && !shield
+    let hinge=brief_has(s,"cupboard|door|doors|hatch|gate|hinge|locker|vault|cabinet|drawer|window|shutter|lid|airlock|chest|trapdoor|portcullis|turnstile|lock|padlock|latch") && !shield
     let driven=brief_has(s,"motor|motorized|hydraulic|powered|electric|automatic|robot|robotic|servo|compressor|piston|lift|steam|pneumatic|airlock|elevator|factory|winch|garage|crane|industrial")
     let engine=brief_has(s,"car|engine|jeep|vehicle|bike|motorbike|truck|train|tractor|van|diesel|petrol|motorcycle|boat|bus|scooter|ignition|starter")
-    let chain=brief_has(s,"chains|chain|winch|drawbridge|portcullis|hoist") || hinge && brief_has(s,"rust|rusty|rusted|medieval")
+    let chain=brief_has(s,"chains|chain|winch|drawbridge|portcullis|hoist")
     let hiss=brief_has(s,"hiss|hissing|hydraulic|steam|pressure|gas|compressed|piston|brakes|airlock|pneumatic|valve|vent")
     let spin=brief_has(s,"spinning|spin|winds up|revving|revs|accelerates|rising|whir|whirring|rpm|rev|spools|startup|wind up|spins|spins up|powers up")
     let stop=physics11_shutdown(s)

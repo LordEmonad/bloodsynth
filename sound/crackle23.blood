@@ -1,0 +1,84 @@
+/// Crackling textures. Independent, clock-addressed sources create dense
+/// micro-events, groups of releases, and much rarer high-energy transients.
+namespace sound
+
+priv fn boil23(mut g:Gesture,at:u64,h:u64,power:f64,size:f64,pan:f64) {
+    let hz=(5330.0+7930.0*unit23(h,5))*g.pitch/(0.81+0.42*size)
+    let ms=(1.26+2.45*size)*g.damp
+    let a=power*(0.6+0.44*g.color)
+    let f=std.num.clamp(hz,880.0,14700.0)
+    mode23(mut g,at,f,ms,a,pan)
+    mode23(mut g,at+3,0.675*f,ms*1.37,-0.37*a,pan)
+    grain23(mut g,at,h,ms*2.5,a*1.49,0.49,0.73+0.2*g.color,pan)
+}
+
+priv fn oil23(mut g:Gesture) {
+    let seed=g.seed
+    // Fine film breaking continuously. Busy regions follow the same slow
+    // field as the larger releases. Their local times are independent.
+    for k in g.start.saturating_sub(3400)/480..((g.end+479)/480) {
+        let h=std.rand.splitmix_word(seed^27849,k)
+        let t=k*480
+        let hot=0.82+0.18*gesture_noise(seed^78,k/8)+0.11*gesture_noise(seed^411,k/21)
+        let power=hot*(0.41+0.81*g.force)
+        let n=(hot*(13.0+21.0*g.force)).to_u64()
+        // A diffuse layer of smaller cavities sustains the sizzle through
+        // the troughs between distinct pops.
+        for m in 0..6 {
+            let v=std.rand.splitmix_word(h,m+996)
+            grain23(mut g,t+v%480,v,44.0,power*0.022,0.43,0.886,0.13*gesture_noise(v,37))
+        }
+        for j in 0..n {
+            let s=std.rand.splitmix_word(h,j+542)
+            let a=unit23(s,11)
+            let at=t+s%480
+            boil23(mut g,at,s,(0.004+0.022*a*a*a*a)*power,unit23(s,6),0.15*gesture_noise(s,4))
+        }
+        if unit23(h,12)<0.13+0.43*g.grit {
+            let at=t+h%480
+            let pan=0.22*gesture_noise(h,2)
+            let size=unit23(h,7)
+            let bright=0.023+0.053*size+0.49*std.f64.pow(size,16.0)*g.grit
+            let level=bright*power
+            boil23(mut g,at,h,level,0.55+size,pan)
+            for j in 0..(2+h%9) {
+                let s=std.rand.splitmix_word(h,327+j)
+                let u=unit23(s,3)
+                let off=6+(u*u*1050.0).to_u64()
+                boil23(mut g,at+off,s,level*(1.0-u)*0.32,unit23(s,2),pan)
+            }
+        }
+    }
+}
+
+// Snap-through of hooks under tension. The pull front first loads and
+// stalls, then frees groups of contacts together. Scrapes span the gaps.
+priv fn strap23(mut g:Gesture) {
+    let length=std.num.min(g.total,192000u64)
+    if g.start>length+5400 {return}
+    let stop=std.num.min(length,g.end)
+    for k in g.start.saturating_sub(5400)/340..((stop+339)/340) {
+        let h=std.rand.splitmix_word(g.seed^236,k)
+        let u=(k*340).to_f64()/length.to_f64()
+        let drag=0.63+0.25*std.f64.sin(17.1*u-2.9)+0.46*gesture_noise(g.seed^612,k/9)
+        let tension=world_curve((u-0.035)*4.1)*world_curve((0.86-u)*12.0)
+        let amp=tension*drag*(0.67+0.37*u)
+        let at=k*340+h%280
+        let pan=0.23*(u-0.45)+0.12*gesture_noise(h,3)
+        grain23(mut g,at,h,67.0,0.032*amp,0.086,0.48,pan)
+        if unit23(h,2)>0.34+0.32*drag {continue}
+        let level=(0.024+0.055*std.f64.pow(unit23(h,5),1.5))*amp
+        for j in 0..(5+h%13) {
+            let s=std.rand.splitmix_word(h,j+100)
+            let q=unit23(s,1)
+            let f=(3520.0+2200.0*unit23(s,2))*g.pitch
+            let a=level*(1.17-q)*(0.73+0.5*g.grit)
+            let i=at+(q*q*600.0).to_u64()
+            mode23(mut g,i,f,3.3*g.damp,a,pan)
+            mode23(mut g,i+5,0.56*f,4.6*g.damp,-0.65*a,pan)
+            mode23(mut g,i+11,0.29*f,5.1*g.damp,a*0.47,pan)
+            grain23(mut g,i,s,3.0,a*1.9,0.31,0.57+0.23*g.color,pan)
+        }
+    }
+    grain23(mut g,length*80/100,g.seed,138.0,0.42,0.028,0.27,0.09)
+}

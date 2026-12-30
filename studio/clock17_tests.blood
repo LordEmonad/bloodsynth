@@ -1,0 +1,82 @@
+namespace studio
+
+test "Clock17 derives counts on the half open clock and rejects contradictions" {
+    let a=scene11_read("A bell rings once every 1.25 seconds for 4 seconds")
+    assert a.issue.is_empty()
+    assert a.events[0].cadence==60000 && a.events[0].span==192000
+    assert compose9_count(a.events[0].words)==4
+    let b=scene11_read("At 1 second a dog barks every half a second until 3 seconds")
+    assert b.issue.is_empty()
+    assert b.events[0].first==48000 && b.events[0].stop==144000
+    assert compose9_count(b.events[0].words)==4
+    assert !scene11_read("Five clicks every second for two seconds").issue.is_empty()
+    assert !scene11_read("A click every 0 milliseconds for three seconds").issue.is_empty()
+}
+
+test "Clock17 repeated water contacts and camera shutters survive local search" {
+    provide {std.sys.Host} {
+        let t=compose9_run("A drop from a leaking faucet every second for five seconds","",41,2) ?? {assert false;return}
+        assert t.sheet.frames==240000 && t.info.scene[0].family=="weather"
+        let n=0u64
+        for c in t.sheet.cues {
+            if c.id!="lead" && !c.id.starts_with("drop-") {continue}
+            assert c.at.ticks==(48000*n).to_i64()
+            n+=1
+        }
+        assert n==5
+        assert clock17_explained(t.info.scene[0]," every ")
+        let clicks=compose9_run("Three camera clicks with a long pause in between","",81,2) ?? {assert false;return}
+        assert clicks.sheet.frames==216000
+        assert clock17_explained(clicks.info.scene[0]," pause ")
+        for i in 0..clicks.sheet.cues.len() {
+            let c=clicks.sheet.cues[i]
+            let at=c.at.ticks.to_u64()
+            assert at%96000+c.length<=24000
+            if judge9_primary(i,c.id) {assert at%96000==0}
+        }
+        let e=clicks.info.scene[0].clone()
+        e.coverage=[]
+        clicks.sheet.cues[0].at.ticks+=1
+        clock17_coverage(mut e,clicks.sheet)
+        assert !clock17_explained(e," pause ")
+    }
+}
+
+test "Clock17 diminishing bounce evidence requires decreasing gain and intervals in the final take" {
+    provide {std.sys.Host} {
+        let t=compose9_run("A basketball bounces four times, each bounce lower","",41,2) ?? {assert false;return}
+        let e=t.info.scene[0].clone()
+        assert e.actor=="basketball" && clock17_explained(e," lower ")
+        e.coverage=[]
+        t.sheet.cues[0].gain_db= -72.0
+        clock17_coverage(mut e,t.sheet)
+        assert !clock17_explained(e," lower ")
+    }
+}
+
+test "Clock17 submillisecond spacing and explicit gaps remain distinct" {
+    provide {std.sys.Host} {
+        let a=compose9_run("Four beeps 12001 samples apart","",41,1) ?? {assert false;return}
+        for i in 0..4 {assert a.sheet.cues[i].at.ticks==(12001*i).to_i64()}
+        let b=compose9_run("Two clicks of the camera with a 2 second pause between them","",41,1) ?? {assert false;return}
+        assert b.sheet.frames==144000
+        for i in 24000..120000 {assert b.samples[2*i]==0.0 && b.samples[2*i+1]==0.0}
+    }
+}
+
+test "Clock17 longer pulse trains span separate render windows without duplicate joins" {
+    provide {std.sys.Host} {
+        let t=compose9_run("A beep every 750 ms for 15 seconds","",41,0) ?? {assert false;return}
+        assert t.sheet.frames==720000 && t.sheet.cues.len()==20
+        for i in 0..20 {assert t.sheet.cues[i].at.ticks==(36000*i).to_i64()}
+    }
+}
+
+test "Clock17 directional endpoints share the same moving source" {
+    let a=scene11_read("An insect buzzes from my left ear to my right")
+    assert a.issue.is_empty() && a.events[0].words.contains(" left to right ")
+    let b=scene11_read("A car passes from the right side toward the left")
+    assert b.issue.is_empty() && b.events[0].words.contains(" right to left ")
+    let c=scene11_read("A dog barks on the left while a cat meows on the right")
+    assert c.issue.is_empty() && c.events.len()==2
+}

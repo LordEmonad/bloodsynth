@@ -1,0 +1,85 @@
+namespace studio
+
+priv fn takes16_row(tags:str)->Stock9 {
+    Stock9 {key:"field.a.example",title:" $tags ",caption:" $tags ",frames:48000,
+        profile:sound.Profile10 {width:44000,density:0.92,pulses:1}}
+}
+
+test "Takes16 requires the requested action and surface and refuses near misses" {
+    let job=Role10 {query:"door open wood !slam",mode:"whole",target:0,lo:0,hi:72000,span:72000,pinned:false}
+    let p=Phrase10 {family:"machine",words:" opening a wooden door slowly ",exclude:["bell"]}
+    let n=takes16_need(job,p," door open wood ")
+    assert takes16_fit(takes16_row("wood door opening creak"),n,job)>0.0
+    for caption in ["wood door closes","wood window opening","door opening metal","wood door open slam",
+        "wood door opening bell","wood door opening voices","wood door opening fast"] {
+        assert takes16_fit(takes16_row(caption),n,job)< -20.0
+    }
+}
+
+test "Takes16 rejects extra contacts, weak coverage and displaced transients" {
+    let job=Role10 {query:"tap metal",mode:"hit",target:9600,lo:0,hi:96000,span:48000,pinned:false}
+    let v=sound.Profile10 {start:1200,width:12000,pulses:1}
+    assert takes16_usable(v,job,8400,48000)
+    assert !takes16_usable(v,job,12800,48000)
+    v.pulses=2
+    assert !takes16_usable(v,job,8400,48000)
+    job.mode="performance"
+    assert !takes16_usable(v,job,9600,48000)
+    v.width=44000
+    assert takes16_usable(v,job,9600,48000)
+}
+
+test "Takes16 groups a performer atomically and respects pins and joins" {
+    let cue=SpotSound {id:"lead",sound:"field.a.example",at:session.Time {ticks:0,scale:48000}}
+    let job=Role10 {query:"knock wood",mode:"hit",target:0,lo:0,hi:96000,span:48000,pinned:false}
+    let sheet=FoleySheet {frames:96000,cues:[cue.clone(),cue.clone()]}
+    let a=Score9 {sheet:move sheet,seed:41,space:0,mass:0.0,air:0.0,far:1.0,move_by:0.0,muffled:0.0,
+        roles:[job.clone(),job.clone()]}
+    assert takes16_group(a)==[0u64,1u64]
+    a.roles[1].pinned=true
+    assert takes16_group(a).is_empty()
+    a.roles[1].pinned=false
+    a.roles[1].joined=0
+    assert takes16_group(a).is_empty()
+    a.roles[1].joined=16
+    a.roles[0].pinned=true
+    assert takes16_group(a).is_empty()
+}
+
+test "Takes16 checks both stereo channels for disruptive spikes in a bed" {
+    let pcm=Vec.filled<f32>(9600,0.01)
+    assert takes16_even(pcm.view_of())
+    pcm[391]=0.9
+    assert !takes16_even(pcm.view_of())
+    pcm[391]=0.01
+    pcm[3128]= -0.9
+    assert !takes16_even(pcm.view_of())
+    assert !takes16_even(Vec.filled<f32>(9600,0.0).view_of())
+}
+
+test "Takes16 searches the installed edition and preserves licenses, timing and direction" {
+    let p=Phrase10 {words:" steady rain on the left ",family:"weather",end:96000,exclude:["thunder"]}
+    let bank=compose9_stock(true,p.words,p.exclude)
+    let a=compose9_score(bank,[p.clone()],p.end,41,"",1.0,1.0) ?? {assert false;return}
+    let fresh=takes16_candidates(a,bank,p,true,2)
+    if sound.field12_size()==0 {assert fresh.is_empty();return}
+    if sound.field12_size()>=12587 {assert !fresh.is_empty()}
+    assert fresh.len()<=2 && takes16_candidates(a,bank,p,true,0).is_empty()
+    let names=Vec.new<str>()
+    for alt in fresh {
+        let lead=alt.sheet.cues[0]
+        let parent=review10_parent(lead.sound)
+        assert !names.contains(parent) && !a.used.contains(parent)
+        names.push(parent.clone())
+        assert alt.sheet.cues.len()==a.sheet.cues.len() && alt.sheet.frames==a.sheet.frames
+        assert lead.at.ticks==a.sheet.cues[0].at.ticks && lead.pan==a.sheet.cues[0].pan
+        assert alt.lead==lead.sound && scene11_check(alt.sheet,p,true)
+        assert sound.field10_attribution(parent).contains("CC0")
+        assert alt.roles[0].pinned && alt.roles[0].target==a.roles[0].target
+    }
+    a.roles[0].pinned=true
+    assert takes16_candidates(a,bank,p,true).is_empty()
+    a.roles[0].pinned=false
+    a.key=a.sheet.cues[0].sound.clone()
+    assert takes16_candidates(a,bank,p,true).is_empty()
+}

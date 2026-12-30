@@ -1,6 +1,6 @@
 # Bloodsynth for Mac
 
-This is an Apple silicon development build. It starts with audio output, rolling history and MIDI input off. There is no microphone prompt. Turn down your listening level before enabling audio. Preview, Play and Enable keys request the default output even when the main field is muted.
+This is an Apple silicon development build. Sound starts on with no automatic playback. Rolling history and MIDI input start off. There is no microphone prompt. Set a comfortable level before you play. Preview, Play and Enable keys request the default output even when the main field is muted.
 
 Open **Studio** with **⌘K** from the instrument. On narrow windows, click the four squares next to Bloodsynth. Select with arrows or Tab and press Return. Escape closes the menu. **⌘1–6** jumps to Cues, Rack, Mix, Inspect, Director or Arrange. **⌘T** opens Timeline. Inside these editors, **⌘P** returns to Shape.
 

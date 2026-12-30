@@ -1,0 +1,79 @@
+/// Bloodhound specialist for additional short sound actions. Keep all
+/// planning off the render callback and never rewrite the original brief.
+namespace studio
+
+priv struct Plan20Voice {
+    actor:str=""
+    family:str=""
+    ms:u64=0
+    key:str=""
+    body:str=""
+    offset:u64=0
+    anchor:str=""
+}
+
+priv fn plan20_intent(w:str)->Action14 {
+    if w.len()<5 || w.len()>225 || !w.starts_with(" ") || !w.ends_with(" ") {return Action14 {}}
+    if !plan20_candidate(w) || !plan16_single(w) ||
+        brief_has(w,"ref|field|foley|cut|plink|glorb|erase|shorten|extend|move|replay|transform|changing|delete|turn off the sound|sing|melody|radio show|music|soundtrack|narrator|speech|story|speaking|says|speak|whispering words|footsteps|crashes|driving|dropping onto|falls onto|throws|throwing|smashing|struck by|hits the ground|breaks apart|apart|explosion|shatters|imitating") {return Action14 {}}
+    let routes=plan20_routes()
+    let vote=plan16_score(w,plan20_weights(),routes.len())
+    if vote.label==0 || vote.score<3.45 || vote.margin<1.8 || vote.margin<vote.score*0.23 {return Action14 {}}
+    let v=routes[vote.label]
+    if !brief_has(w,v.anchor) {return Action14 {}}
+    // Named agents must carry an action where the noun is ambiguous.
+    if v.actor=="ghost" && !brief_has(w,"wail|wails|wailing|howls|howl|cry|crying|groan|groaning|moaning|moan|moans|whimper") ||
+        v.actor=="frost" && !brief_has(w,"magical|magic|mage|enchant|blast|storm|weapon|frostbolt|attack|cryogenic|power|ray|spell|beam|gun|cannon") ||
+        v.actor=="river" && !brief_has(w,"turbulent|rapids|whitewater|rushing|roar|roaring|raging|fast|white water") ||
+        v.actor=="fumble" && !brief_has(w,"fumbling|jingle|jingles|jingling|jangling|jangle|rattle|rattles|rattling|shaking|pocket|shaken|jiggling") ||
+        v.actor=="keys" && !brief_has(w,"dropping|dropped|drop|drops|fall|falls|fallen|falling|hit|hits|land|lands|floor|ground|table") ||
+        v.actor=="calculator" && brief_has(w,"typing|typing away|writing|keys|keyboard instrument|chords|piano|pianist") ||
+        v.actor=="missile" && !brief_has(w,"dart|arrow|blast|shooting|shoot|zap|bolt|projectile|shot|launch|launches|missile|fire|fires|firing|hurls|casting|cast") ||
+        v.actor=="firecracker" && brief_has(w,"space|engine|fire alarm|siren|vehicle|aircraft|ship|countdown|jets") ||
+        v.actor=="alarmclock" && brief_has(w,"building|station|evacuation|warning|fire|siren|car|truck|police") ||
+        v.actor=="fluorescent" && !brief_has(w,"hum|hums|humming|buzz|buzzes|buzzing|drone|droning|flickers|flickering|vibrating") ||
+        v.actor=="teleport" && brief_has(w,"flying|passing|car|truck|jumping|motor|speeding|footstep") ||
+        v.actor=="barrier" && brief_has(w,"shield hits|smash|drops|breaking|bashing|clang|metal|wooden|wood") {return Action14 {}}
+    let count=std.num.clamp(compose9_count(w),1u64,16u64)
+    job14(if v.actor=="plank" { "branch" } else { v.actor.clone() },"learned-${v.actor}",std.num.min(12000u64,v.ms*count),v.family)
+}
+
+priv fn plan20_play(mut a:Score9,b:Vec<Stock9>,task:Action14,w:str,span:u64)->bool {
+    let routes=plan20_routes()
+    let v=for r in routes {if "learned-${r.actor}"==task.job {break r.clone()}} else {return false}
+    if v.key.is_empty() || !sound.model_valid(v.key) {return false}
+    let prior=a.sheet.cues.len()
+    let count=std.num.clamp(compose9_count(w),1u64,16u64)
+    let period=span/count
+    if period<88 || a.limit.saturating_sub(prior)<count {return false}
+    let slow=brief_has(w,"heavy|huge|larger|slowly|large|deep|massive|angry|slow")
+    let fast=brief_has(w,"fast|quick|small|little|tiny|rapid|quickly|high")
+    let soft=brief_has(w,"soft|quiet|delicate|faint|gently|quietly|softly|subtle")
+    let pitch=if slow {0.412} else if fast {0.578} else {0.50}
+    let db=if soft {-12.0} else {-7.0}
+    let held=v.family=="weather" || v.actor=="fluorescent" || v.actor=="mower"
+    // Reserve each primary contact before adding a response. Short
+    // accompaniment stays inside that same contact's interval.
+    for i in 0..count {
+        let t=32+i*period
+        part14(mut a,b,v.key,t,period-39,db,pitch,0.0,"strike",if held {62u64} else {3u64},if held {137u64} else {70u64})
+    }
+    if a.sheet.cues.len()!=prior+count {return false}
+    if !v.body.is_empty() && sound.model_valid(v.body) && period>=v.offset+220 {
+        for i in 0..count {
+            let t=32+i*period+v.offset
+            part14(mut a,b,v.body,t,period-v.offset-40,db-7.5,pitch-0.034,0.05,"response",9,105)
+        }
+    }
+    a.notes.push("Bloodhound · inferred ${v.actor} · ${v.key} · $count gestures")
+    true
+}
+
+
+priv fn plan20_candidate(w:str)->bool {
+    let vocabulary=" spell arcane magic magical mage wizard sorcerer enchanted sorcery freeze freezes freezing frost frosty ice icy cryo cryogenic fireball fireballs fire flaming flame pyro hex cursed curse curses witch warlock dark necromancer evil dispel dispelling undoing breaking cleansing purify cancel banish nullify portal rift gateway doorway wormhole dimensional teleport teleports teleporting teleportation dematerialize beaming beamed warp vanishing shield shields barrier forcefield force treasure chest loot coffer lootbox powerup powerups level leveling levelling upgrade bonus power jewel gem crystal gems diamond ruby emerald diamonds experience xp orb orbs mana pounding heart heartbeat heartbeats cardiac heartbeating health hp life lives damage critical warning invalid denied deny access wrong rejected incorrect buzzer error failure failed sonar submarine sub echo sweep radar zombie undead ghoul zombies walker corpse ghost specter spectre spirit ghostly phantom ghosts haunting glitch glitches glitching glitched corrupted corruption digital distorting scanner scan scanning scans biometric retina iris holographic robotic radio television screen channel tv walkie transmission neon fluorescent flourescent fluroscent ballast bulb bulbs transformer fluorescents sabre saber sword blade katana swordsman scimitar sheath unsheathing unsheathe scabbard bow string bowstring arrow archer crossbow longbow reload reloads reloading magazine mag magazines firework fireworks firecracker skyrocket rocket pyrotechnics wick fuse dynamite detonator whip bullwhip whiplash lashing whipcrack clock wakeup alarm waking morning typewriter typewriters typing ribbon keyboard keycap keystroke keys keyring keychain pool billiards billiard snooker cueball cue dice die d20 diecast cards card deck poker slate clapper clapperboard film movie writing scribbling scribble pencil lead graphite sketching marker whiteboard sharpie felt bubblewrap bubble packaging wrap scissors snipping snip snips shears breeze leaves trees foliage wind branches canopy fountain fountains rapids river whitewater creek water mud muddy swamp bog tar snake rattlesnake rattler rattlesnakes dolphin dolphins porpoise echolocation cicada cicadas insects mower lawnmower lawn grass mowing trunk tailgate boot hatchback garbage trash dustbin bin dumpster hammer hammering nail nails carpenter anvil blacksmith forge smith drill drilling drills saw sawing handsaw hacksaw twig twigs branch stick sticks "
+    for token in w.trim().split(" ") {
+        if token.len()>=2 && vocabulary.contains(" $token ") {return true}
+    }
+    false
+}

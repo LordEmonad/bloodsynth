@@ -1,0 +1,59 @@
+/// Verify the final schedule after auditions. An assigned cue time does
+/// not establish where a listener will hear a transient in a recording.
+namespace studio
+
+priv fn clock17_coverage(mut e:SceneEvent,sheet:FoleySheet) {
+    let w=" ${e.words} "
+    let rebound=e.family=="impact" && brief_has(w,"bounces|bouncing|rebounds|rebounding")
+    let timed=for note in e.notes {if note.starts_with("Requested spacing · ") {break true}} else {false}
+    if !timed {rhythm18_coverage(mut e,sheet,w)}
+    if !timed && !rebound || e.count<2 {return}
+    let p=Phrase10 {words:w.clone(),family:e.family.clone()}
+    if timed && !spacing15(mut p).is_empty() {return}
+    let n=0u64
+    let last=0u64
+    let delta=std.u64.MAX
+    let db=100.0
+    let falling=true
+    let spaced=timed && p.cadence>0
+    for id in e.cues {
+        let i=hearing11_index(sheet,id) ?? return
+        let c=sheet.cues[i]
+        if c.at.ticks<0 || c.at.scale!=48000 || c.at.ticks.to_u64()<e.first {return}
+        let at=c.at.ticks.to_u64()-e.first
+        if spaced && p.quiet_gap>0 && at%p.cadence+c.length>p.cadence-p.quiet_gap {spaced=false}
+        if !hearing11_lead(i,id,false) && !id.starts_with("drop-") {continue}
+        if at!=n*p.cadence {spaced=false}
+        if n>0 {
+            if at<=last || at-last>=delta || c.gain_db>=db {falling=false}
+            delta=at.saturating_sub(last)
+        }
+        db=c.gain_db
+        last=at
+        n+=1
+    }
+    if n!=e.count {return}
+    if falling && rebound && n>=3 {
+        coverage12_add(mut e,"rebound","Diminishing bounces",.Mapped,"$n strikes with decreasing spacing and gain","Check the perceived loudness of each contact.")
+    }
+    if !spaced {return}
+    coverage12_add(mut e,"cadence","Repeated attacks",.Mapped,"$n cue starts ${p.cadence} samples apart","Check the attacks inside each recording.")
+    if p.quiet_gap>0 {
+        coverage12_add(mut e,"pause","Pause between contacts",.Mapped,"At least ${p.quiet_gap} samples clear on this action")
+    }
+    if e.family=="weather" && brief_has(w,"tap|faucet|pipe|spout") && brief_has(p.words,"drop|drops|drip|drips|dripping|droplet|droplets") {
+        coverage12_add(mut e,"leak","Dripping fixture",.Estimated,"Used water drops as an approximation","Check the surface and the size of each drop.")
+    }
+}
+
+priv fn clock17_explained(e:SceneEvent,s:str)->bool {
+    for item in e.coverage {
+        if item.kind=="leak" && brief_has(s,"leak|leaky|leaking|tap|spout|faucet|pipe|droplet|droplets|water") {return true}
+        if item.status!="mapped" {continue}
+        if item.kind=="rhythm" && brief_has(s,"quick|delayed|late|accelerating|accelerates|speeding|speeds|gradually|faster|quicker|slowing|slows|slower|decelerating|accelerando|ritardando") {return true}
+        if item.kind=="rebound" && brief_has(s,"bouncing|bounces|rebounds|rebounding|lower|decreasing|each|time|closer|softer") {return true}
+        if item.kind=="cadence" && brief_has(s,"every|spaced|apart|roughly|about|approximately") {return true}
+        if item.kind=="pause" && brief_has(s,"gap|gaps|pause|pauses|long|brief|short|wide|each") {return true}
+    }
+    false
+}

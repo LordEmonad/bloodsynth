@@ -1,0 +1,114 @@
+/// A machine must be the subject and the inferred phase must agree with
+/// evidence for a mechanical or electrical event. Resolve a single clause
+/// only. Edits, actor transfer and exclusions stay in the scene reader.
+namespace studio
+
+priv fn state17_actor(w:str)->str {
+    for actor in ["truck","car","motorcycle","van","bus","tractor","jeep","sedan","boat","vehicle","generator","robot","droid","computer","device","server","machine","motor","turbine","fan","engine","electronics","mechanism","reactor","console","drone"] {
+        if w.contains(" $actor ") {return actor.clone()}
+    }
+    if brief_has(w,"pickup|lorry|semi") {return "truck"}
+    if brief_has(w,"automobile|suv|hatchback|coupe") {return "car"}
+    if brief_has(w,"scooter|motorbike") {return "motorcycle"}
+    if brief_has(w,"engines|diesel|starter motor|starter engine|combustion") {return "engine"}
+    if brief_has(w,"android|mech|automaton") {return "robot"}
+    if brief_has(w,"laptop|pc|desktop|mainframe|workstation|servers|computers") {return "computer"}
+    if brief_has(w,"electronic device|electronic equipment|electronics|circuit|circuitry|amplifier|terminal|power supply|power grid|computer system|gadget|synthesizer|electrical system|electronic system|electronic hum|electrical hum|electricity|electronic buzz|electrical buzz|electronic whine|systems|capacitor") {return "electronics"}
+    if brief_has(w,"dynamos|dynamo|servo|compressor|pump|machinery|appliance|motors|turbines|rotor") {return "motor"}
+    if brief_has(w,"clockwork|windup toy|wind up toy|wind up box|mechanical toy|spring mechanism|winding the spring") {return "mechanism"}
+    ""
+}
+
+priv fn state17_fuel(w:str)->bool {
+    brief_has(w,"motorcycle|motorbike|car|truck|van|tractor|bus|boat|jeep|scooter|automobile|sedan|coupe|hatchback|pickup|vehicle|lorry|diesel|engine|engines|generator|starter|ignition|gasoline|petrol|combustion|suv") &&
+        !brief_has(w,"electric|electronic|robot|droid|turbine|jet|steam|spaceship|starship|rocket|plasma|warp|fusion|ion")
+}
+
+// A subject failing to ignite is a positive request for a failed attempt.
+// Never consume a negated command or remove an independent source ban.
+priv fn state17_outcome(w:str)->str {
+    if !brief_has(w,"never|not|without|wont|doesnt|cant|couldnt|cannot|wouldnt") || !state17_fuel(w) ||
+        brief_has(w,"dont|do not|must not|should not|shouldnt|avoid|omit|delete|remove|layer|mute|edit|track|instead|except") {return w.clone()}
+    let s=w.clone()
+    for neg in ["does not","will not","wont","doesnt","cant","cannot","couldnt","wouldnt","never","never quite","never actually"] {
+        if !s.contains(" $neg ") {continue}
+        for verb in ["start","starts","catch","catches","turn over","turns over","fire","fires","ignite","ignites","kick in","kicks in"] {
+            let pat=" $neg $verb "
+            if !s.contains(pat) {continue}
+            let prefix=s.split(pat)[0]
+            if !state17_fuel(" $prefix ") {continue}
+            s=s.replace(pat," fails to start ")
+        }
+    }
+    if brief_has(s,"cranks|cranking|tries|attempts|sputters|turns over|turning over") {
+        for verb in ["catching","starting","firing","ever catching","ever starting"] {s=s.replace(" without $verb "," fails to catch ")}
+    }
+    s
+}
+
+priv fn state17_read(w:str)->Action14 {
+    if w.len()<7 || w.len()>480 {return Action14 {}}
+    let actor=state17_actor(w)
+    if actor.is_empty() {return Action14 {}}
+    let text=state17_outcome(w)
+    if scene11_negation(text) || meaning15_guard(text) || industrial_walker(text) || sky10_match(text) ||
+        brief_has(text,"then|before|while|until|except|without|rather|or|nor|dont|shouldnt|wont|wouldnt|cant|doesnt|ref|foley|field|cut file|cc|play|hear my|horn|alarm|beep|beeps|beeping|doors|roof|tires|wheels|brakes|skids|driving|drives|walking|walks|passing|passes|flyby|flying|flies|takes off|screams|screaming|falls|drops|breaks|hits|blows up|explodes|crashes|crash|sings|sing|song|music|rhythm|light switch|starting line|at a stop|speeding|rpm|rain|wind blowing|bus stop") {return Action14 {}}
+    if brief_has(text,"door|window") && !brief_has(text,"behind|through|outside") {return Action14 {}}
+    if !plan16_action(text).job.is_empty() {return Action14 {}}
+    let phase=state17_phase(text)
+    if phase=="none" && state17_fuel(text) && brief_has(text,"fails|failed|refuses|tries|trying|struggles|cranks|cranking") {
+        for prep in [" in "," behind "," near "," under "," at "," outside "," through "] {
+            if !text.contains(prep) {continue}
+            let pred=text.split(prep)[0]
+            if state17_phase(pred)=="miss" {phase="miss";break}
+        }
+    }
+    if phase=="none" {return Action14 {}}
+    let fuel=state17_fuel(text)
+    let attempts=std.num.clamp(compose9_count(w),1u64,12u64)
+    if phase=="miss" {
+        if !fuel || !brief_has(text,"start|starts|starter|starting|catch|catching|ignition|startup|cranks|cranking|battery|turn over|fire") {return Action14 {}}
+        return job14(actor,"state-miss",1240*attempts+310)
+    }
+    if phase=="start" {
+        if !brief_has(text,"start|starts|starting|started|startup|restart|restarts|restarting|ignition|ignites|fires up|fire up|firing up|fires into|life|catch|catches|turns over|turning over|key turns|turn the key|turning the key|kicks in|kicking in|turns on|turning on|switching on|switch on|switches on|power up|powers up|powering up|powered up|powering on|power on|powers on|boots|boot|booting|wakes|waking|activate|activating|activates|activation|alive|online|comes on|lights up") || brief_has(text,"fails|failed|failing|failure|refuses|struggling|struggles|dead battery|starts to|starts moving|starts shaking|starts buzzing") {return Action14 {}}
+        if fuel {return job14(actor,"state-ignite",2200+attempts*864)}
+        return job14(actor,"state-online",2110)
+    }
+    if phase=="hold" {
+        if !brief_has(text,"running|runs|idle|idles|idling|ticking over|ticks over|hum|humming|buzz|drone") || brief_has(text,"runs over|runs away|running over|running away") {return Action14 {}}
+        // Preserve the learned car and motorcycle idle voices.
+        if brief_has(text,"car|motorcycle") && brief_has(text,"idles|idling|idle") && !brief_has(text,"engine|diesel|electric") {return Action14 {}}
+        return job14(actor,if fuel {"state-idle"} else {"state-live"},3640)
+    }
+    if phase=="rise" && brief_has(text,"windup|wind|winds|winding|spool|spools|spooling|spin|spins|spinning|ramps|ramping|ramp|charging|charges|charge|gathers speed|rises|rising|whines|whirs|whine|climbs|builds up|building up") {
+        return job14(actor,if actor=="mechanism" || brief_has(text,"clockwork|spring|ratchet") {"state-wind"} else {"state-rise"},2450)
+    }
+    if phase!="down" && phase!="cut" {return Action14 {}}
+    if !brief_has(text,"down|shutdown|shutoff|off|powerdown|deactivating|deactivation|deactivates|offline|dies|dying|loses power|losing power|runs out|slower|stop|stops|stopping|halt|cuts|cut|cutting|cutoff|unplugged|plug|stalls|stalling|seizes|dead|quiet|sleep|power suddenly fails") {return Action14 {}}
+    if fuel && !brief_has(text,"engine|motor|generator|diesel|ignition") && brief_has(text,"stop|stops|stopping|halt") {return Action14 {}}
+    if phase=="cut" {return job14(actor,if fuel {"state-stall"} else {"state-cut"},1690)}
+    job14(actor,if fuel {"state-coast"} else {"state-offline"},2210)
+}
+
+priv fn state17_end(job:str)->str {
+    match job {
+        "state-ignite"|"state-online"|"state-rise"=>"started"
+        "state-idle"|"state-live"=>"idle"
+        "state-miss"=>"failed"
+        "state-wind"=>"wound"
+        _=>"stopped"
+    }
+}
+
+priv fn state17_labels(job:str)->str {
+    match job {
+        "state-miss"=>"fails|failed|failing|tries|trying|attempts|cranking|cranks|starter|ignition|start|starting|catch"
+        "state-ignite"=>"starts|starting|start|startup|fires|catches|ignition|restarts|cranks"
+        "state-idle"|"state-live"=>"idles|idling|idle|running|runs|hum|humming"
+        "state-online"=>"powers|powering|turns|switches|starts|boots|booting|activates|activation|activating|wakes|startup"
+        "state-wind"|"state-rise"=>"charging|winds|winding|windup|spins|spools|spinning|whine|spooling|ramps"
+        "state-cut"|"state-stall"=>"cuts|dies|stalls|stops|abrupt|abruptly|sudden|suddenly|instantly|unplugged"
+        _=>"shuts|shutting|powers|powering|shutdown|switches|turning|turns|slows|winds|stops|dies"
+    }
+}

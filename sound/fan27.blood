@@ -1,0 +1,105 @@
+/// Small fan at the source. Airflow dominates. Blade and bearing tones use
+/// the same absolute shaft angle, independent of any external listener path.
+namespace sound
+
+// Each window warms the filters from a short, bounded stretch of the same
+// excitation. Crossfade the overlaps. No recursive state crosses a page.
+priv fn fan_air27(mut g:Gesture,rise:f64,off:f64,coast:f64) {
+    let step=960u64
+    let overlap=240u64
+    let warm=384u64
+    for k in g.start.saturating_sub(overlap)/step..((g.end+step-1)/step) {
+        let at=k*step
+        let center=std.num.min(g.total-1,at+(step+overlap)/2)
+        let (spin,_)=shaft27(center.to_f64(),rise,off,coast)
+        let size=std.f64.sqrt(g.pitch)
+        let drift=0.41+0.59*spin
+        let body=0.085*size*drift
+        let fine=0.31*size*drift
+        let edge=0.79*drift
+        let tone=0.28+0.82*g.color
+        let floor=0.0
+        let wind=0.0
+        let side=0.0
+        let stream=0.0
+        let air=0.0
+        let air2=0.0
+        let s=0.0
+        let a=0.0
+        let b=0.0
+        for j in 0..warm+step+overlap {
+            let h=at+j
+            let noise=gesture_noise(g.seed^784,h)
+            let width=gesture_noise(g.seed^9123,h)
+            a+=body*(noise-a)
+            b+=body*(a-b)
+            wind+=0.021*(b-wind)
+            floor+=0.0062*(wind-floor)
+            air+=fine*(noise-air)
+            air2+=fine*(air-air2)
+            stream+=edge*(noise-stream)
+            s+=fine*(width-s)
+            side+=0.048*(s-side)
+            if j<warm {continue}
+            let i=at+(j-warm)
+            if i<g.start || i>=g.end {continue}
+            let blend=if k==0 {1.0} else {world_curve((j-warm).to_f64()/overlap.to_f64())}
+            let level=blend*world_curve((step+overlap+warm-j).to_f64()/overlap.to_f64())
+            let broad=0.73*(b-wind)+0.63*(wind-floor)
+            let rush=tone*(0.155*(air2-b)+0.033*(stream-air2))
+            let spread=0.036*tone*(s-side)
+            let x=level*(broad+rush)
+            let idx=2*(i-g.start)
+            g.pcm[idx]+=(x+level*spread).to_f32()
+            g.pcm[idx+1]+=(x-level*spread).to_f32()
+        }
+    }
+}
+
+// Slow fluctuations in turbulent flow live on different time scales.
+priv fn fan_flow27(seed:u64,i:u64,period:u64)->f64 {
+    let u=world_curve((i%period).to_f64()/period.to_f64())
+    let k=i/period
+    gesture_noise(seed,k)*(1.0-u)+gesture_noise(seed,k+1)*u
+}
+
+priv fn fan27(c:Cue,start:u64,total:u64)->audio.Buffer {
+    let span=total.to_f64()
+    let ratio=std.f64.pow(2.0,1.21*(c.pitch-0.5)+0.78*(0.5-c.scale))
+    let speed=(20.0+7.6*c.force+0.89*gesture_noise(c.seed,98))*ratio
+    let rise=std.num.min(span*0.26,35600.0+24100.0*c.scale)
+    let coast=std.num.min(span*(0.17+0.31*c.evolution),40700.0+85200.0*c.evolution)
+    let off=span-coast
+    let g=Gesture {pcm:Vec.filled<f32>(2*c.length,0.0),id:0,start,end:start+c.length,total,seed:c.seed,
+        pitch:ratio,force:c.force,color:c.color,grit:c.roughness,damp:1.0-0.65*c.wetness}
+    fan_air27(mut g,rise,off,coast)
+    let theta=TAU*unit23(c.seed,713)
+    let gain=(0.44+0.93*c.force)*g.damp
+    for i in 0..c.length {
+        let t=start+i
+        let (spin,angle)=shaft27(t.to_f64(),rise,off,coast)
+        let slow=fan_flow27(c.seed^119,t,14983)
+        let eddy=fan_flow27(c.seed^524,t,3417)
+        let flutter=fan_flow27(c.seed^436,t,662)
+        let phase=TAU*speed*angle/48000.0+theta+0.19*slow+0.057*eddy
+        let tip=phase+0.023*std.f64.sin(phase+1.52)
+        let blade=std.f64.sin(5.0*tip)
+        let bearing=std.f64.sin(2.0*tip+0.23)
+        let level=spin*(0.56+0.44*spin)
+        let swell=1.0+0.076*slow+0.044*eddy+0.035*flutter
+        let pulse=1.0+(0.083+0.19*g.grit)*blade+(0.079+0.14*g.grit)*std.f64.sin(phase)
+        let hub=0.014*bearing+0.008*std.f64.sin(phase-0.21)
+        let hum=(0.037+0.024*g.grit)*blade+0.014*std.f64.sin(10.0*tip+0.62)+
+            0.009*std.f64.sin(15.0*tip+1.42)+0.0046*std.f64.sin(25.0*tip+0.42)
+        let rotor=std.f64.sqrt(spin)*(hub+hum*std.f64.sqrt(spin))*(1.0+0.12*eddy)
+        let fade=world_curve(t.to_f64()/std.num.min(440.0,span*0.16))*
+            world_curve((total-1-t).to_f64()/std.num.min(530.0,span*0.16))
+        for ch in 0..2 {
+            let ix=2*i+ch
+            let x=gain*(g.pcm[ix].to_f64()*swell*level*pulse+rotor)
+            g.pcm[ix]=(fade*x/std.f64.sqrt(1.0+x*x)).to_f32()
+        }
+    }
+    cinema.position(mut g.pcm[0..2*c.length],c.pan,1.0)
+    audio.Buffer {sample_rate:48000,samples:move g.pcm}
+}

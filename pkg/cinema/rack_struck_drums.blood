@@ -1,0 +1,253 @@
+namespace cinema
+
+// The head begins under excess tension. Pitch relaxes much faster than
+// the membrane loses energy. A shorter, second motion is the stick load.
+priv fn struck_head(mut s: Strike, hz: f64, level: f64, decay: f64, bend: f64, fall: f64) {
+    let phase = 0.0f64
+    let step = hz / 48000.0
+    let drop = step * bend * (0.45 + s.touch*0.68)
+    // Off-centre hits move less of the head, and the beater leaves sooner.
+    let mass = step * s.touch * 0.65 * (1.0-0.21*s.position)
+    let force = 1.0f64
+    let env = level
+    let a = std.f64.exp(-1.0 / (fall * 48000.0 * (1.0-0.11*s.position)))
+    let d = std.f64.exp(-1.0 / (decay * s.decay * 48000.0))
+    let count = std.num.min(s.frames,(decay * s.decay * 12.0 * 48000.0).to_u64())
+    for i in 0..count {
+        let v = audio.fast_sin01(phase.to_f32()) * (env * (1.0 - force)).to_f32()
+        s.samples[2*i] += v
+        s.samples[2*i+1] += v
+        phase += step + drop + mass
+        if phase >= 1.0 { phase -= 1.0 }
+        if drop > 0.000000001 { drop *= a }
+        if mass > 0.000000001 { mass *= 0.977 }
+        if force > 0.000001 { force *= 0.94 - 0.027*s.pressure }
+        env *= d
+    }
+}
+
+priv fn struck_shell(mut s: Strike, k: u64, scale: f64) {
+    let d = s.decay
+    let h = s.hard
+    if k == 20 {
+        let f = 54.0*scale
+        struck_head(mut s,f,1.37,0.133,2.9,0.013)
+        struck_mode(mut s,f*1.972,0.35,0.048*d,0.0011,0.0,0.25)
+        struck_mode(mut s,494.0*scale,0.32*h,0.008,0.00031,0.04,0.24)
+        struck_contact(mut s,3620.0,0.73,0.00014,0.0038,0.16)
+    } else if k == 21 {
+        struck_snare(mut s,scale)
+    } else if k == 22 {
+        let f = 97.0*scale
+        struck_head(mut s,f,0.94,0.196,0.42,0.019)
+        struck_mode(mut s,f*1.56,0.53,0.117*d,0.00081,-0.14,0.61)
+        struck_mode(mut s,f*2.07,0.32,0.098*d,0.0011,0.13,0.31)
+        struck_mode(mut s,f*2.46,0.26,0.042*d,0.00042,0.22,0.87)
+        struck_contact(mut s,1900.0,1.3,0.00026,0.014,0.06)
+    } else {
+        let f = 65.0*scale
+        struck_head(mut s,f,0.93,0.30,0.23,0.025)
+        struck_mode(mut s,f*1.432,0.53,0.26*d,0.0033,-0.22,1.79)
+        struck_mode(mut s,f*1.937,0.35,0.146*d,0.0018,0.23,2.41)
+        struck_mode(mut s,f*2.27,0.33,0.106*d,0.0029,0.3,0.18)
+        struck_mode(mut s,f*3.91,0.41,0.065*d,0.0011,-0.19,0.31)
+        struck_mode(mut s,f*6.31,0.31*h,0.024*d,0.0007,0.12,0.43)
+        struck_contact(mut s,670.0,1.82,0.0004,0.053,-0.25)
+        struck_contact(mut s,2060.0,1.36,0.0002,0.011,0.28)
+    }
+}
+
+priv fn struck_hand(mut s: Strike, k: u64, scale: f64) {
+    let d = s.decay
+    let h = s.hard
+    if k == 24 {
+        let f = 275.0*scale
+        struck_head(mut s,f,0.71,0.262,0.12,0.011)
+        struck_mode(mut s,f*1.997,0.53,0.179*d,0.00098,0.12,0.81)
+        struck_mode(mut s,f*3.011,0.37*h,0.16*d,0.00041,-0.18,2.3)
+        struck_mode(mut s,f*3.94,0.21*h,0.074*d,0.00051,0.15,0.03)
+        struck_mode(mut s,f*4.81,0.17*h,0.041*d,0.00034,-0.21,0.41)
+        struck_contact(mut s,3570.0,0.99,0.00011,0.009,-0.13)
+    } else if k == 25 {
+        let f = 162.0*scale
+        struck_head(mut s,f,0.79,0.085,0.44,0.018)
+        struck_mode(mut s,f*0.563,0.62,0.131*d,0.0041,0.0,0.67)
+        struck_mode(mut s,f*1.663,0.43,0.062*d,0.0012,-0.25,0.41)
+        struck_mode(mut s,f*2.115,0.32*h,0.048*d,0.00021,0.23,1.9)
+        struck_mode(mut s,f*2.49,0.28*h,0.074*d,0.00082,-0.11,1.1)
+        struck_contact(mut s,1010.0,1.74,0.00024,0.024,-0.17)
+        struck_contact(mut s,4410.0,0.81,0.00015,0.012,0.21)
+    } else {
+        let f = 207.0*scale
+        struck_head(mut s,f,0.89,0.15,0.29,0.017)
+        struck_mode(mut s,f*1.496,0.54,0.099*d,0.00079,-0.11,1.08)
+        struck_mode(mut s,f*1.883,0.19,0.053*d,0.0012,0.21,1.72)
+        struck_mode(mut s,f*2.54,0.26*h,0.044*d,0.00031,0.06,0.16)
+        struck_contact(mut s,1630.0,1.07,0.00043,0.015,0.02)
+    }
+}
+
+// Sparse, individually panned seed collisions in a pair of shell resonances.
+priv fn struck_shaker(mut s: Strike, scale: f64) {
+    let seed = s.seed
+    let l = audio.CytomicSvf.new((6790.0*scale*s.hard).to_f32(),1.08)
+    let r = audio.CytomicSvf.new((7290.0*scale*s.hard).to_f32(),1.19)
+    let length = (9400.0*s.decay).to_u64()
+    let count = std.num.min(s.frames,length)
+    for i in 0..count {
+        let t = i.to_f32()/length.to_f32()
+        let u = 1.0f32-t
+        let force = 10.0f32*t*u*u*u
+        let density = 0.53f32 + 0.14f32*s.pressure.to_f32() + 0.038f32*s.position.to_f32()
+        let hit = if audio.rng_u01(mut s.seed) < force*density { audio.rng_bipolar(mut s.seed) } else { 0.0f32 }
+        let pan = 0.4f32 * audio.rng_bipolar(mut s.seed)
+        s.samples[i*2] += l.step(.BandPass,hit*(1.0f32-pan))*force*1.44f32
+        s.samples[i*2+1] += r.step(.BandPass,hit*(1.0f32+pan))*force*1.44f32
+    }
+    if s.position != 0.0 { s.seed = audio.hash_event_seed(seed,2,0) }
+    struck_contact(mut s,2990.0,0.4,0.003,0.03,-0.11)
+}
+
+
+priv fn struck_drums(mut s: Strike, k: u64) {
+    // MIDI 57 is the neutral tuning used by the score grid.
+    let scale = std.num.clamp(std.f64.pow(s.hz/220.0,0.37),0.54,2.10)
+    s.release = 0.098
+    if k < 24 { struck_shell(mut s,k,scale) }
+    else if k < 27 { struck_hand(mut s,k,scale) }
+    else if k == 27 { struck_shaker(mut s,scale) }
+    else { struck_cymbal(mut s,k == 28,scale) }
+}
+// The diffuse part of a hit uses independently excited bands. Narrower
+// bands run on as broader upper bands damp. The lower head can drive the
+// snare wires, breaking steady hiss into many short, irregular contacts.
+priv fn struck_band(mut s: Strike, hz: f64, q: f64, level: f64, rise: f64,
+        tau: f64, pan: f64, wires: bool) {
+    let seed = s.seed
+    let filter = audio.CytomicSvf.new(hz.to_f32(),q.to_f32())
+    let tilt = std.num.min(hz/6500.0,1.0)
+    let emphasis = 1.0 + 0.32*s.pressure*tilt + 0.18*s.position*pan
+    let gain = (level * std.f64.sqrt(9900.0 / (hz*q)) * emphasis).to_f32()
+    let a = std.f64.exp(-1.0 / (48000.0 * rise * s.attack)).to_f32()
+    let d = std.f64.exp(-1.0 / (48000.0 * tau)).to_f32()
+    let env = gain
+    let attack = 1.0f32
+    let n = std.num.min(s.frames,(48000.0 * 10.0 * tau).to_u64())
+    let rattle = 0.0f32
+    for i in 0..n {
+        let noise = audio.rng_bipolar(mut s.seed)
+        let gate = 1.0f32
+        if wires {
+            let body = (s.samples[2*i]+s.samples[2*i+1])*0.5f32
+            let excitation = std.num.min(1.0f32,body.abs()*2.8f32)
+            rattle += 0.066f32*(excitation-rattle)
+            gate = 0.52f32 + 0.93f32*rattle
+        }
+        let y = filter.step(.BandPass,noise*gate) * env * (1.0f32-attack)
+        s.samples[2*i] += y * (1.0-pan).to_f32()
+        s.samples[2*i+1] += y * (1.0+pan).to_f32()
+        env *= d
+        if attack > 0.0000001f32 { attack *= a }
+    }
+    // A cropped last hit must excite the same later bands in the cycle.
+    if s.position != 0.0 { s.seed = audio.hash_event_seed(seed,3,0) }
+}
+
+// A few short, unequal paths between head, rim and shell microphones.
+// Reverse traversal leaves the source taps dry and the response finite.
+priv fn struck_paths(mut s: Strike, gain: f32) {
+    let i = s.frames
+    while i > 61 {
+        i -= 1
+        let l = s.samples[2*(i-61)]
+        let r = s.samples[2*(i-61)+1]
+        if i >= 173 {
+            l -= s.samples[2*(i-173)+1]*0.87f32
+            r -= s.samples[2*(i-139)]*0.89f32
+        }
+        if i >= 441 {
+            l += s.samples[2*(i-397)]*0.74f32
+            r += s.samples[2*(i-441)+1]*0.76f32
+        }
+        if i >= 849 {
+            l -= s.samples[2*(i-849)+1]*0.54f32
+            r += s.samples[2*(i-751)]*0.51f32
+        }
+        s.samples[2*i] += l*gain
+        s.samples[2*i+1] += r*gain
+    }
+}
+
+priv fn struck_snare(mut s: Strike, scale: f64) {
+    let f = 189.0*std.f64.pow(scale,0.66)
+    let d = s.decay
+    let h = 0.48 + 0.62*s.hard
+    // Stick, batter, sympathetic lower head, then shell and rim.
+    struck_head(mut s,f,0.95,0.074,0.19,0.012)
+    struck_mode(mut s,f*1.057,0.24,0.114*d,0.0037,-0.08,0.38)
+    struck_mode(mut s,f*1.52,0.47,0.077*d,0.00038,-0.14,0.84)
+    struck_mode(mut s,f*1.88,0.27,0.061*d,0.00032,0.08,1.39)
+    struck_mode(mut s,f*2.21,0.27,0.125*d,0.00069,0.12,1.92)
+    struck_mode(mut s,f*2.57,0.24,0.032*d,0.00024,-0.13,0.75)
+    struck_mode(mut s,f*3.83,0.11,0.072*d,0.00032,0.18,0.19)
+    struck_band(mut s,770.0,2.5,0.72,0.00024,0.019,0.06,false)
+    struck_band(mut s,2750.0*h,1.3,1.32,0.00012,0.009,-0.06,false)
+    struck_band(mut s,1510.0,2.1,0.53,0.0035,0.102*d,0.29,true)
+    struck_band(mut s,3560.0*h,1.4,0.59*h,0.0021,0.123*d,-0.26,true)
+    struck_band(mut s,6820.0*h,1.3,0.54*h,0.0035,0.151*d,0.39,true)
+    struck_band(mut s,10240.0*h,1.6,0.44*h,0.0053,0.177*d,-0.41,true)
+    struck_paths(mut s,0.24)
+    s.drive *= 0.78
+    s.release = 0.19
+}
+
+priv fn struck_cymbal(mut s: Strike, ride: bool, scale: f64) {
+    let d = s.decay
+    let pitch = std.f64.pow(scale,0.46)
+    let h = 0.52 + 0.54*s.hard
+    // Balance the bell and bow without retuning the cymbal itself.
+    let bow = (if ride { 0.69 } else { 1.16 }) * (1.0+0.096*s.position)
+    // The stick point and its first return are short. A ride excites
+    // the raised bell, a crash drives an early broad edge vibration.
+    if ride {
+        struck_band(mut s,1520.0*pitch,9.0,0.55,0.00016,0.033,0.04,false)
+        struck_band(mut s,3610.0*pitch,7.6,0.82,0.00011,0.014,-0.08,false)
+        struck_band(mut s,8320.0*h,2.3,1.12,0.00012,0.011,0.05,false)
+        struck_mode(mut s,1324.0*pitch,0.097,0.146*d,0.00027,-0.12,0.13)
+        struck_mode(mut s,1464.0*pitch,0.084,0.119*d,0.00025,0.19,1.32)
+        struck_mode(mut s,2637.0*pitch,0.093,0.097*d,0.00031,0.04,1.17)
+    } else {
+        struck_band(mut s,630.0*pitch,1.1,0.29,0.00044,0.031,0.13,false)
+        struck_band(mut s,2380.0*pitch,1.4,0.53,0.00019,0.077,-0.07,false)
+        struck_band(mut s,7850.0*h,1.7,0.76,0.00049,0.071,0.02,false)
+    }
+    // The wash builds from out-of-phase mode groups rather than holding
+    // a single note. A harder strike pushes energy out to the edge.
+    let count = if ride { 20u64 } else { 32u64 }
+    for i in 0..count {
+        let j = i.to_f64()
+        let detune = std.f64.sin(4.351*j + 0.195*j*j + 1.29)
+        let hz = if ride { 560.0 + 141.0*j + 73.0*detune } else { 500.0 + 109.0*j + 1.8*j*j + 93.0*detune }
+        let level = if ride { 0.044 / (1.0 + 0.042*j) } else { 0.025 }
+        let tau = if ride { 0.38 - 0.009*j } else { 0.45 - 0.008*j }
+        let start = if ride { 0.0011 } else { 0.013 }
+        struck_mode(mut s,hz*pitch,level*h,tau*d,start,0.37*std.f64.cos(j*2.16),3.1*audio.rng_bipolar(mut s.seed).to_f64())
+    }
+    let rise = if ride { 0.021 } else { 0.016 }
+    for i in 0..14 {
+        let j = i.to_f64()
+        let v = audio.rng_bipolar(mut s.seed).to_f64()
+        let hz = 620.0 * std.f64.pow(1.216,j) * pitch * (1.0+0.063*v)
+        let q = 15.0 + 12.0*std.f64.sin(j*2.19)
+        let level = bow * (0.036+0.013*j) * (1.0+0.12*v)
+        let tau = d * (0.68-0.029*j + 0.08*v)
+        let pan = 0.44 * std.f64.cos(j*2.41)
+        struck_band(mut s,hz,q,level,rise*(1.14-0.49*v),tau,pan,false)
+    }
+    let wash = bow*h*(if ride { 0.72 } else { 1.0 })
+    struck_band(mut s,4920.0*h,1.3,0.30*wash,0.017,0.44*d,0.39,false)
+    struck_band(mut s,8610.0*h,1.5,0.42*wash,0.013,0.37*d,-0.29,false)
+    struck_band(mut s,12500.0*h,1.7,0.51*wash,0.007,0.27*d,0.17,false)
+    struck_paths(mut s,0.16)
+    s.release = 0.31
+}

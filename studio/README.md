@@ -2,7 +2,7 @@
 
 See the [Shape and Arrange guide](../docs/Studio.md) for patch editing, electronic voices, controller learning, punch-ins, picture and delivery.
 
-A resizable percussion instrument for performing, recording and rendering gestures. Open the [local Mac bundle](../README.md#build-the-mac-app) and press **Return**. The Spiral example moves the contact point. Choose a different surface while it plays, then drag the playhead to find a particular position. Click **Enable sound** for live output. The app starts muted and never requests microphone input. Press **D** to damp the instrument and stop transport.
+A resizable percussion instrument for performing, recording and rendering gestures. Open the [local Mac bundle](../README.md#build-the-mac-app) and press **Return**. The Spiral example moves the contact point. Choose a different surface while it plays, then drag the playhead to find a particular position. Live sound starts on. You can mute it at any time. The app never requests microphone input. Press **D** to damp the instrument and stop transport.
 
 At rest, move over the field. The 16 rays around the cursor show how much a strike here would excite each resonance, from low to high clockwise. Click to strike, drag for friction, hold to damp locally and release for a free tail. Tension changes the pitches. Decay displays the time for the lowest mode to fall to 1/e of its starting amplitude. Impact changes the force of each attack.
 

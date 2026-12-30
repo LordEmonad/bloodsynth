@@ -1,0 +1,150 @@
+/// Offline multinomial regression for machine phases. Synthetic predicate
+/// fragments are deliberately independent of which machine performs them.
+/// From workspace root run blood run tools/state17_train.blood > studio/state17_weights.blood
+namespace state17_train
+
+priv fn captions()->Vec<str> {
+    [
+        "none|an old one|in the dark|at home|no signal|revs up|turns around|a mechanical noise|rattle|shakes|shaking|turns left|turn right|on the ground|off the road|crashes|backing up|beeps twice|sparks|screams|on fire|a fire|goes past|drives off|accelerates|comes to a stop|stops at a light|stops at an intersection|stop sign|cuts through the air|comes down the street|hums|turns its head|in a garage|drives up|the sound of|very loud|a big one|broke down|starting line|starts moving|starting to move|starts walking|starts to walk|starts beeping|starts buzzing|starts to rattle|starts shaking|begins to shake|running over|runs over|runs away|running down the road|opening up|out of sight|surge of power|warning light|winding road|lets out a scream|the power button|brakes|falling down|falls off|steps|reverse|speeds up|revving|a powerful one|goes by|passes by|flying off|driving in traffic|firing a gun|blowing up|steadily accelerating|the wind|electric noise|ground noise|on its own|with the power on|failed brakes|battery charging|hits a wall",
+        "miss|failed start|fails to start|failing to start|fails to turn over|failed ignition|failed startup|failing ignition|tries to start|trying to start|attempting to start|attempts to start|struggles to start|struggling to start|wont start|wont turn over|wont fire|wont catch|cant start|doesnt start|refuses to start|cranks but fails|cranking|starter cranks|chugs but fails|cranks twice|tries again|sputtering on startup|sputters but fails to catch|fails to catch|fails to fire|turns over but fails to start|cranks over but fails to fire|turning over without catching|a bad start|dead battery|starter struggling|starter turning over|unsuccessful ignition|unsuccessful start|tries to start and dies|turns over but doesnt catch|coughs and fails|tries to fire up|several failed attempts|starts but fails|start failure|ignition failure|trying to turn over|cranks but wont fire up|weak starter",
+        "start|start|starting|starts|startup|starting up|starts up|start up|restarts|restart|restarting|fires up|fire up|firing up|fires into life|roars to life|sputters to life|coughs to life|catches|catches and runs|cranks and catches|turns over and catches|tries to start and catches|tries twice and catches|finally catches|fires on the second try|kicks in|kicking in|kicks into life|comes to life|starting from cold|cold start|cold starting|turn the key|key turns|turning the key|ignition|ignition sequence|key in the ignition|ignites|ignition starts|turning over|turns over|successfully starts|starts and runs|starts idling|turning on|switches on|switch on|switched on|turns on|turned on|boots up|booting|boot sequence|booting up|boot up|boots|waking up|wakes up|wakes|activating|activates|activation|activate|powers up|power on|power up|powering on|powers on|powering up|powers itself on|powered up|comes alive|comes online|going online|comes on|switching on|lights up|getting started|springs to life",
+        "hold|steady running|running|runs|a steady idle|idling|purring at idle|idles|idle|steady hum|keeps running|already running|running smoothly|running rough|ticking over|ticks over|continuous hum|sustained buzz|humming steadily|humming continuously|constant drone|runs continuously|runs at idle|running in the background|continues running|still running|running quietly|running loudly|steady drone|continuous idle",
+        "down|powering down|power down|powers down|powered down|powers off|shuts down|shutting down|shut down|shutdown|power off|powering off|winds down|wind down|winding down|winding to a stop|whirs to a stop|slows to a stop|turns off|turn off|turning off|shut off|shutting off|shuts off|switches off|switched off|switching off|switch off|going offline|goes offline|powers itself down|deactivates|deactivating|deactivation|powerdown|dies|dying|dies away|slowly dies|loses power|losing power|runs out of power|fading out|winds to a halt|gets slower|spinning down|spins down|spools down|shuts itself off|goes to sleep|whines down|gradually stops|slows down|stopping slowly|stops|shutoff|stopping|runs down",
+        "cut|stops suddenly|abruptly stops|suddenly stops|stops abruptly|stopping abruptly|suddenly stopping|stopping suddenly|abrupt stop|sudden stop|instant stop|cuts out|cuts off|cut off|cutting out|a sudden power cut|suddenly dies|dies abruptly|dies suddenly|abruptly shuts down|shuts down instantly|instantly shuts off|shuts off suddenly|abruptly powers down|sudden shutdown|power suddenly fails|suddenly loses power|power is cut|unplugged|gets unplugged|yanks the plug|pulls the plug|goes dead|goes quiet instantly|abrupt cutoff|hard stop|abruptly cuts to silence|stalls|stalling|seizes|grinds to a halt|stops dead|dies instantly|instantly stops|stops short|suddenly falls silent",
+        "rise|windup|wind up|winds up|winding up|spool up|spooling up|spools up|spin up|spins up|spinning up|gathers speed|ramps up|ramping up|ramp up|whines higher|accelerating whine|whirs up|winding faster|spins faster|rising whine|charging up|charges up|charge up|builds up power|winding itself up|building up charge|winding it up|winding the spring|rises in pitch|pitch climbs|spooling to full speed|winds itself up|winding up to speed|winding into action|winds up and activates|spools up and starts"
+    ]
+}
+
+priv fn validation()->Vec<str> {
+    [
+        "none|hisses loudly|a boot on the floor|heading up the hill|wheels spin|rolling around|power supply|going down the steps|landing on a roof|switch clicks|starts to sing|a sudden bang|steps on metal",
+        "miss|an old scooter that wont start today|the jeep tries hard to start|cold motor failing to catch|starter cranks several times but fails to start|three unsuccessful attempts to start it|the diesel coughs but fails to fire",
+        "start|a rusty tractor firing up outdoors|a remote drone activates|the engine sputters and finally catches|a truck kicks in with a jolt|my computer is booting on the desk|ignition of a diesel pickup",
+        "hold|van quietly idling outside|a small motor already running on the bench|diesel ticking over in a barn|continuous hum from the server|still running in the cold|car idles in the alley",
+        "down|the unit is gradually powering down|a tired droid turns itself off|the motor is slowly shutting down|computers going offline in the distance|powers off with a little click|electric fan winds slowly down",
+        "cut|the running engine suddenly stops|old amplifier cuts out completely|console powers off abruptly|the shaft instantly stops rotating|an unexpected hard stop|the humming computer dies suddenly",
+        "rise|long turbine spool up in a hangar|a large electric fan winding up|wind up the old mechanism|the motor spins up to full speed|high tech device charging up|reactor ramps smoothly up"
+    ]
+}
+
+// shared state17
+priv fn state17_terms(w:str)->Vec<str> {
+    let terms=Vec.new<str>()
+    let prior=""
+    for word in w.trim().split(" ") {
+        if word.len()<2 || word.len()>40 || " an the to of is in from for with its my your very it itself slowly quickly gently loudly completely gradually quietly smoothly ".contains(" $word ") {continue}
+        if !prior.is_empty() {terms.push("$prior $word")}
+        if !terms.contains(word) {terms.push(word.clone())}
+        prior=word.clone()
+    }
+    terms
+}
+
+priv fn state17_phase(w:str,model:Map<str,str>)->str {
+    let labels=["none","miss","start","hold","down","cut","rise"]
+    let scores=Vec.filled<f64>(labels.len(),0.0)
+    for term in state17_terms(w) {
+        let .Some(row)=model.get_view(term) else {continue}
+        for k in 0..labels.len() {
+            let q=(row.byte(k*2).to_u64()-42)*50+(row.byte(k*2+1).to_u64()-42)
+            scores[k]+=(q.to_f64()-1250.0)/200.0
+        }
+    }
+    let best=0u64
+    let next=0.0f64
+    for k in 1..labels.len() {
+        if scores[k]>scores[best] {next=scores[best];best=k}
+        else {next=std.num.max(next,scores[k])}
+    }
+    if scores[best]<1.68 || scores[best]-next<0.68 {return "none"}
+    labels[best].clone()
+}
+// end state17
+
+priv struct Example {
+    label:u64
+    terms:Vec<str>
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let src=std.sys.Fs.read_text("tools/state17_train.blood") ?? return 2
+        let shared=src.split("// shared state17\n")[1].split("// end state17")[0]
+        let rows=Vec.new<Example>()
+        let seen=Set.new<str>()
+        let data=captions()
+        let n=data.len()
+        let weights=Map.new<str,Vec<f64>>()
+        for k in 0..n {
+            let cols=data[k].split("|")
+            for i in 1..cols.len() {
+                if seen.contains(cols[i]) {return 2}
+                seen.insert(cols[i].clone())
+                let terms=state17_terms(cols[i])
+                for term in terms {weights.insert(term.clone(),Vec.filled<f64>(n,0.0))}
+                rows.push(Example {label:k,terms:move terms})
+            }
+        }
+        let seed=193u64
+        for epoch in 0..62 {
+            let eta=0.55/(1.0+epoch.to_f64()*0.04)
+            for i in 1..rows.len() {
+                seed=seed*48271%2147483647
+                let j=seed%(i+1)
+                let tmp=rows[i].clone()
+                rows[i]=rows[j].clone()
+                rows[j]=move tmp
+            }
+            for row in rows {
+                let p=Vec.filled<f64>(n,0.0)
+                for term in row.terms {
+                    let .Some(v)=weights.get_view(term) else {return 2}
+                    for k in 0..n {p[k]+=v[k]}
+                }
+                let z=0.0f64
+                for k in 0..n {p[k]=std.f64.exp(p[k]);z+=p[k]}
+                for term in row.terms {
+                    let v=weights.get_cloned(term) ?? return 2
+                    for k in 0..n {
+                        let y=if row.label==k {1.0} else {0.0}
+                        v[k]=0.999*v[k]+eta*(y-p[k]/z)
+                    }
+                    weights.insert(term.clone(),move v)
+                }
+            }
+        }
+        let compact=Map.new<str,str>()
+        for term in weights.keys_view() {
+            let .Some(v)=weights.get_view(term) else {return 2}
+            let packed=std.bytes.Bytes.new()
+            for k in 0..n {
+                let x=v[k]
+                let q=std.num.clamp(x*200.0+1250.5,0.0,2499.0).to_u64()
+                packed.push_byte((42+q/50).to_u8())
+                packed.push_byte((42+q%50).to_u8())
+            }
+            compact.insert(term.clone(),packed.to_str() ?? return 2)
+        }
+        let cases=0u64
+        let right=0u64
+        for group in validation() {
+            let cols=group.split("|")
+            for i in 1..cols.len() {
+                if seen.contains(cols[i]) {return 2}
+                let prediction=state17_phase(cols[i],compact)
+                if prediction==cols[0] {right+=1}
+                else {std.sys.Stdio.eprintln("miss ${cols[i]} => $prediction vs ${cols[0]}")}
+                cases+=1
+            }
+        }
+        std.sys.Stdio.eprintln("synthetic predicates=${rows.len()} features=${weights.len()} holdout=$right/$cases")
+        let program="/// Generated by tools/state17_train.blood.\nnamespace studio\n\n$shared\npriv fn state17_weights(term:str)->str {\n    match term {\n"
+        for term in compact.keys_view() {
+            let .Some(v)=compact.get_view(term) else {return 2}
+            program.push("        \"$term\"=>\"$v\"\n")
+        }
+        program.push("        _=>\"\"\n    }\n}\n")
+        std.sys.Stdio.write_out(program.replace(",model:Map<str,str>","").replace("let .Some(row)=model.get_view(term) else {continue}","let row=state17_weights(term)\n        if row.is_empty() {continue}"))?
+        0
+    }
+}

@@ -1,0 +1,65 @@
+namespace studio
+
+test "Industrial13 count contacts, retain the power stroke and distinguish body scale" {
+    let .Some(big)=physics11_draft("A six ton steel walker takes three slow steps down the avenue",[]) else {assert false;return}
+    let .Some(small)=physics11_draft("A tiny toy robot takes three steps",[]) else {assert false;return}
+    assert big.sheet.cues.len()>=9 && small.sheet.cues.len()>=6
+    for i in 0..3 {
+        let c=big.sheet.cues[i]
+        assert c.sound=="Mechanism" && c.scale>small.sheet.cues[i].scale
+        assert big.roles[i].pinned && direction_primary(c)
+        if i>0 {assert c.at.ticks>big.sheet.cues[i-1].at.ticks+48000}
+    }
+    assert big.sheet.cues[3].sound=="gesture.winch-load" && big.sheet.cues[3].at.ticks<big.sheet.cues[0].at.ticks
+    for j in 3..big.sheet.cues.len() {assert !direction_primary(big.sheet.cues[j])}
+    for c in small.sheet.cues {assert c.sound!="Rumble"}
+    let .Some(tight)=physics11_draft("A giant mech takes twelve steps",[],12) else {assert false;return}
+    assert tight.sheet.cues.len()==12
+    for c in tight.sheet.cues {assert direction_primary(c)}
+    assert !industrial_walker(brief_words("Huge boots walk over steel stairs"))
+    assert !industrial_walker(brief_words("A robot engine running at 900 rpm"))
+}
+
+test "Industrial13 failure produces material-specific secondary contacts instead of a jar" {
+    let .Some(masonry)=physics11_draft("A concrete tower crumbles",[]) else {assert false;return}
+    assert masonry.sheet.cues[0].sound=="Demolition"
+    let fragments=0u64
+    for c in masonry.sheet.cues {
+        assert c.at.ticks>=0 && c.at.ticks.to_u64()+c.length<=masonry.sheet.frames
+        if c.sound=="Masonry" && c.at.ticks>masonry.sheet.cues[0].at.ticks {fragments+=1}
+    }
+    assert fragments>=3
+    let .Some(wood)=physics11_draft("A wooden bridge collapses",[]) else {assert false;return}
+    assert wood.sheet.cues[0].sound=="Wood knock"
+    let .Some(vehicle)=physics11_draft("A mechanical giant crushes a parked car",[]) else {assert false;return}
+    assert vehicle.sheet.cues[0].sound=="Steel plate"
+    assert !industrial_failure(brief_words("A glass bottle shatters on concrete"))
+}
+
+test "Industrial13 distinguish vehicle horns and trim door knocks before the second strike" {
+    let .Some(train)=physics11_draft("A distant train horn",[]) else {assert false;return}
+    let .Some(car)=physics11_draft("A car horn",[]) else {assert false;return}
+    assert train.sheet.cues[0].sound=="ref.train.horn" && car.sheet.cues[0].sound=="plink.carHorn"
+    let .Some(knocks)=physics11_draft("Three knocks at the door",[]) else {assert false;return}
+    let count=0u64
+    for c in knocks.sheet.cues {
+        if direction_primary(c) {
+            assert c.sound=="foley.door_knock" && c.length<184*48
+            count+=1
+        }
+        assert c.sound!="Concrete strike"
+    }
+    assert count==3
+}
+
+test "Industrial13 end-to-end mechanical impact, safety and reproducible recall" {
+    provide {std.sys.Host} {
+        let text="A giant robot walks in the city and he smashes a building to bits"
+        let .Some(t)=compose9_run(text,"",43,6) else {assert false;return}
+        assert t.info.scene.len()==2
+        assert t.info.scene[0].source=="Mechanism" && t.info.scene[1].source=="Demolition"
+        assert !t.samples.is_empty() && t.info.after.clipped==0 && t.info.after.true_peak<= -1.0
+        let .Some(replay)=director_mix(t.sheet,"",TimelineMix {}) else {assert false;return}
+        assert t.samples==replay
+    }
+}

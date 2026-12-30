@@ -1,0 +1,232 @@
+/// One impact on the cue clock. A new key is required because the
+/// pressure, moving resonances and local reflections all change recall.
+namespace sound
+
+// At liftoff the compressed ball regains its normal shape. The nearby
+// image moves away from the direct source at twice the normal speed.
+// Two slightly different arrival rates give a moving comb response.
+priv fn flight22(mut dry:Vec<f64>,off:u64,c:Cue,tune:f64,edge:f64) {
+    let bend=0.108*c.force
+    let separation=0.019*c.force
+    let pitch=tune*(1.0+0.002*gesture_noise(c.seed,74))
+    let modes=[968.0f64,1574.0,2108.0,2135.0,2642.0,2781.0]
+    let gain=[0.042f64,0.018,0.012,0.011,0.007,0.004]
+    for k in 0..modes.len() {
+        let step=TAU*modes[k]*pitch/48000.0
+        let phi=gesture_noise(c.seed,k+401)*std.f64.PI
+        let image=phi-step*21.0/tune
+        let amount=gain[k]*edge*(1.0+0.19*gesture_noise(c.seed,k+503))
+        let time=(32.0-3.1*k.to_f64())*(1.0-0.55*c.wetness)*(0.95+0.13*gesture_noise(c.seed,k+603))
+        let decay=std.f64.exp(-1.0/(48.0*time))
+        let restore=std.f64.exp(-1.0/(48.0*4.1))
+        let lift=1.0
+        let n=(48.0*6.9*time).to_u64()
+        for j in 0..n {
+            let level=amount*std.num.min(1.0,j.to_f64()/47.0)
+            dry[off+j]+=level*(std.f64.sin(phi)+0.57*std.f64.sin(image))
+            phi+=step*(1.0+lift*bend)
+            image+=step*(1.0+lift*bend-separation)
+            lift*=restore
+            amount*=decay
+        }
+    }
+}
+
+// A ball forcing air out of a shrinking gap gives a short pressure
+// stroke. A second, much shorter component comes from surface shear.
+priv fn bounce22(mut dry:Vec<f64>,c:Cue,tune:f64,large:bool) {
+    let wood=c.surface==1 || c.surface==15
+    let soft=c.surface==5 || c.surface==8 || c.surface==9 || c.surface==11
+    let edge=(if soft {0.36} else {1.0})*(0.26+0.91*c.color)*(0.28+0.89*c.force)
+    let duration=if large {531.0} else {164.0/std.f64.pow(0.32+1.28*c.force,0.28)}
+    let span=(duration*(if soft {1.48} else if wood {1.065} else {1.0})/tune).to_u64()
+    let at=13u64
+    let off=at+span
+    let skin=0.0
+    let body=0.0
+    for j in 0..span {
+        let u=j.to_f64()/span.to_f64()
+        let load=std.f64.sin(std.f64.PI*u)
+        let slope=std.f64.cos(std.f64.PI*u)
+        let pressure=if large {load*(2.08*slope+0.7-1.05*load*load)} else {1.82*slope*std.f64.sqrt(load)}
+        skin+=(0.17+0.27*edge)*(gesture_noise(c.seed,j+1632)-skin)
+        body+=0.12*(skin-body)
+        let shear=std.f64.exp(-17.0*u)+0.48*std.f64.exp(-20.0*(1.0-u))
+        dry[at+j]+=pressure+edge*(0.28+0.9*c.roughness)*shear*(skin-body)
+    }
+    let loss=1.0-0.66*c.wetness
+    if large {
+        let leak=0.0
+        let hiss=0.0
+        for j in 0..3412 {
+            let power=std.f64.exp(-j.to_f64()/541.0)
+            let x=gesture_noise(c.seed,41332+j)
+            leak+=0.15*(x-leak)
+            hiss+=0.053*(leak-hiss)
+            dry[at+j]+=1.22*edge*power*(1.0-power)*(leak-hiss)
+        }
+    }
+    // A small patch catches and slips before the last edge unpeels.
+    // Grip changes the accent and duration
+    // of each contact. Slip weakens as speed falls.
+    let grip=(0.61+0.39*gesture_noise(c.seed,621))*(if wood {1.17} else {0.93})
+    let level=grip*edge*c.force*c.force*(if large {0.173} else {0.13})
+    let n=(1104.0+1273.0*grip).to_u64()
+    let drift=0.0
+    let tone=(if large {1210.0} else {962.0})*(0.81+0.23*gesture_noise(c.seed,937))
+    let wave=0.0
+    for j in 0..n {
+        let x=j.to_f64()/n.to_f64()
+        let pressure=std.f64.sin(std.f64.PI*x)
+        drift+=0.056*(gesture_noise(c.seed,j+14071)-drift)
+        let rising=1.42-0.5*pressure+0.43*x+1.68*drift
+        wave+=TAU*std.f64.sqrt(tune)*tone*rising/48000.0
+        let whine=std.f64.sin(wave)+0.24*std.f64.sin(2.03*wave)
+        dry[off+j]+=level*pressure*pressure*(0.67+1.8*drift)*whine
+    }
+    let floor=if wood {1.37} else if soft {0.57} else {1.0}
+    let size=if large {1.0} else {1.89}
+    contact21_mode(mut dry,at+14,96.0*size,107.0*loss,0.13*floor)
+    contact21_mode(mut dry,at+33,159.0*size,64.0*loss,0.062*floor)
+    if wood {contact21_mode(mut dry,at+65,236.0,72.0*loss,-0.075)}
+    if large {
+        contact21_mode(mut dry,at+12,428.0*tune,26.0*loss,0.165*edge)
+        contact21_mode(mut dry,off,447.0*tune,33.0*loss,-0.081*edge)
+        flight22(mut dry,off,c,tune,edge)
+    }
+    // The patch shrinks as it detaches. A small solid ball rebounds
+    // with pronounced elastic oscillation, losing pitch as it relaxes.
+    let phase=0.0
+    let slip=0.0
+    let pitch=tune*(1.0+0.036*gesture_noise(c.seed,903))
+    let cycles=if large {1450u64} else {2450u64}
+    for j in 0..cycles {
+        let t=j.to_f64()/48.0
+        let a=std.f64.exp(-t*(if large {0.21} else {0.118})/loss)
+        slip+=0.33*(gesture_noise(c.seed,4304+j)-slip)
+        let hz=if large {1320.0+1140.0*a+550.0*slip} else {287.0+382.0*a+152.0*slip}
+        phase+=TAU*hz*pitch/48000.0
+        let level=if large {0.03} else {0.43}
+        dry[off+j]+=edge*a*(1.0-a)*(4.0*level*std.f64.sin(phase)+0.77*slip)
+    }
+}
+
+// A compact pressure pulse travels ahead of a pair of receding tears.
+// Short resonances at different points on each edge overlap in time.
+// A small turbulent wake follows the collapse of the latex.
+priv fn burst22(mut dry:Vec<f64>,c:Cue,tune:f64) {
+    let seed=c.seed
+    let at=16u64
+    let bright=(0.37+0.83*c.color)*(0.5+0.62*c.force)
+    let skin=std.f64.sqrt(tune)
+    let span=(64.0/tune).to_u64()
+    // After the initial tear a strip rapidly loses tension. Its
+    // flutter modulates the flow of escaping air.
+    let phase=0.0
+    let speed=0.0
+    let wind=0.0
+    let tilt=0.81+0.17*gesture_noise(seed,445)
+    for j in 0..3100 {
+        let decay=std.f64.exp(-j.to_f64()/524.0)
+        let x=gesture_noise(seed,j+11004)
+        speed+=0.015*(x-speed)
+        wind+=0.28*(x-wind)
+        phase+=TAU*(212.0+1452.0*decay+481.0*speed)*tilt*skin/48000.0
+        let ripple=std.f64.sin(phase)
+        let env=decay*(1.0-decay)
+        dry[at+span+j]+=bright*env*((1.12+0.79*ripple)*wind+0.34*ripple)
+    }
+    for j in 0..span {
+        let u=j.to_f64()/span.to_f64()
+        dry[at+j]+=2.14*std.f64.sin(TAU*u)*(1.34-0.68*u)
+    }
+    for k in 0..2 {
+        let initial=at+k*(span/3)
+        let chirp=(2920.0+370.0*gesture_noise(seed,k+33))*skin
+        for j in 0..27 {
+            let index=100*k+j
+            let u=(j.to_f64()+0.5+0.46*gesture_noise(seed,index+105))/27.0
+            let delay=(u*u*401.0/skin).to_u64()
+            let point=initial+delay
+            let frequency=chirp*(1.37-0.65*u+0.24*gesture_noise(seed,index+306))
+            let amp=0.54*bright*(1.0-0.69*u)*gesture_noise(seed,index+530)
+            contact21_mode(mut dry,point,frequency,5.7+4.9*u,amp)
+            contact21_mode(mut dry,point+2,frequency*0.46,6.1+3.5*u,-0.89*amp)
+        }
+    }
+    let air=0.0
+    let low=0.0
+    let flutter=0.0
+    for j in 0..3400 {
+        let t=j.to_f64()/48.0
+        let x=gesture_noise(seed,j+4761)
+        air+=(0.3+0.35*bright)*(x-air)
+        low+=0.16*(air-low)
+        flutter+=0.017*(x-flutter)
+        let front=std.f64.exp(-t*0.51)
+        let wake=(0.47+c.roughness*0.22)*std.f64.exp(-t*0.094)
+        dry[at+j]+=bright*((1.79*front+wake)*(air-low)+3.1*wake*flutter)
+    }
+}
+
+// Short local reflections. Keep low pressure in the direct path. The
+// scattered component is formed from the moving skin and high modes.
+// An explicit World room reduces this contribution.
+priv fn space22(dry:[f64],mut out:Vec<f32>,c:Cue,start:u64,limit:u64,id:u64) {
+    let end=std.num.min(limit,start+c.length)
+    let large=id==43
+    let pop=id==45
+    let gain=(if pop {0.84} else {0.95})*(0.33+0.87*c.force)
+    let local=c.environment>0 || c.room>0.1
+    let late=if local {0.27} else {1.0}
+    let near=Vec.filled<f64>(std.num.min(end,dry.len),0.0)
+    let scatter=Vec.filled<f64>(3456,0.0)
+    let dc=0.0
+    let bass=0.0
+    let wall=0.0
+    for i in 0..near.len() {
+        dc+=0.002*(dry[i]-dc)
+        near[i]=dry[i]-dc
+        if i<scatter.len() {
+            bass+=0.026*(near[i]-bass)
+            wall+=0.37*((near[i]-0.54*bass)-wall)
+            scatter[i]=wall*world_curve((scatter.len()-i).to_f64()/512.0)
+        }
+    }
+    let taper=std.num.min(1200.0,limit.to_f64()*0.17)
+    let rt=if large {1.17} else if pop {0.69} else {0.67}
+    let level=if large {0.066} else if pop {0.083} else {0.067}
+    for ch in 0..2 {
+        let field=Vec.filled<f64>(end,0.0)
+        let t=if pop {212u64} else if large {581u64} else {363u64}
+        while t<end {
+            let h=std.rand.splitmix_word(c.seed^(677+ch),t)
+            let amount=level*std.f64.exp(-6.9*t.to_f64()/(48000.0*rt))*gesture_noise(h,81)
+            for i in start.saturating_sub(t)..std.num.min(scatter.len(),end-t) {field[t+i]+=amount*scatter[i]}
+            t+=9+h%31
+        }
+        for i in start..end {
+            let x=if i<near.len() {near[i]} else {0.0}
+            let edge=world_curve(i.to_f64()/12.0)*world_curve((limit-1-i).to_f64()/taper)
+            let y=gain*(x+late*field[i])
+            out[2*(i-start)+ch]=(edge*y/std.f64.sqrt(1.0+y*y)).to_f32()
+        }
+    }
+}
+
+priv fn contact22(c:Cue,id:u64,start:u64,total:u64)->audio.Buffer {
+    let out=Vec.filled<f32>(2*c.length,0.0)
+    let limit=std.num.min(total,gesture_frames(id))
+    if start<limit {
+        let pitch=std.f64.pow(2.0,(c.pitch-0.5)*1.93+(0.5-c.scale)*1.38)
+        let tune=pitch*(1.0+gesture_noise(c.seed,911)*(if id==45 {0.072} else {0.003}))
+        // At minimum tuning, even a soft landing finishes compression
+        // within 2,500 frames and the longest moving mode uses <11,500.
+        let dry=Vec.filled<f64>(19456,0.0)
+        if id==45 {burst22(mut dry,c,tune)}
+        else {bounce22(mut dry,c,tune,id==43)}
+        space22(dry.view_of(),mut out,c,start,limit,id)
+        cinema.position(mut out[0..(2*c.length)],c.pan,1.0)
+    }
+    audio.Buffer {sample_rate:48000,samples:move out}
+}

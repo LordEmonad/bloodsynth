@@ -26,6 +26,10 @@ priv fn scene11_return(prior:Vec<SceneEvent>,p:Phrase10,restricted:bool)->str {
         if e.actor!=p.actor || e.family!=p.family {continue}
         if !e.source.starts_with("field.") && !e.source.starts_with("cut.") {continue}
         if !scene11_source_allowed(e.source,p.exclude,restricted) {continue}
+        // Re-plan bounded excerpts on return. A pin only stores the
+        // parent key and cannot preserve the reviewed stop time.
+        let excerpt=window22(e.source)
+        if !excerpt.label.is_empty() && excerpt.stop<6000 || !object22(p.words).job.is_empty() {continue}
         let last=scene11_articulation(" ${e.words} ")
         if gesture==last && (!gesture.is_empty() || brief_has(p.words,"same|again|return|returns")) {
             if p.family=="steps" && e.material!=compose9_material(p.words) {continue}
@@ -33,6 +37,16 @@ priv fn scene11_return(prior:Vec<SceneEvent>,p:Phrase10,restricted:bool)->str {
         }
     }
     ""
+}
+
+// The starter, idle and shutoff share a turning shaft. Skip the usual
+// pre-roll only at abutting phases of the same vehicle. A scripted pause,
+// a new engine or a stop followed by a restart keeps its own attack.
+priv fn scene13_motor_join(left:Phrase10,right:Phrase10)->bool {
+    left.family=="machine" && right.family=="machine" && left.actor==right.actor &&
+        left.end==right.first && (left.state=="started" || left.state=="idle") &&
+        (right.state=="idle" || right.state=="stopped") &&
+        brief_has(left.words,"truck|diesel|car|engine|lorry|motorcycle|tractor|motor|generator|bus|van")
 }
 
 // Repeated subjects share their original lead take, with a small pitch and
@@ -49,10 +63,26 @@ priv fn scene11_shape(mut score:Score9,p:Phrase10,plan:Vec<Phrase10>,index:u64,w
         }
     }
     if hold {score.roles[0].pinned=true}
+    let entering=window==0 && index>0 && scene13_motor_join(plan[index-1],p)
+    let continuing=window+1==windows && index+1<plan.len() && scene13_motor_join(p,plan[index+1])
     for i in 0..score.sheet.cues.len() {
         let c=score.sheet.cues[i].clone()
+        if (entering || continuing) && (i==0 || c.sound=="gesture.diesel-idle" || c.sound=="gesture.motor-run") {
+            let start=c.at.ticks.to_u64()
+            if entering && start<=2880 && start+c.length<=288000 {
+                c.at=session.Time {ticks:0,scale:48000}
+                c.length+=start
+                c.fade_in=std.num.min(c.fade_in,240u64)
+            }
+            if continuing && c.at.ticks.to_u64()+c.length+96>=score.sheet.frames {
+                c.fade_out=std.num.min(c.fade_out,240u64)
+            }
+        }
         if varied!=0.0 && (p.family=="creature" || p.family=="impact") {
-            c.pitch=std.num.clamp(c.pitch+varied,0.16,0.89)
+            let excerpt=window22(c.sound)
+            if excerpt.label.is_empty() || excerpt.stop==6000 {
+                c.pitch=std.num.clamp(c.pitch+varied,0.16,0.89)
+            }
             c.gain_db=std.num.clamp(c.gain_db-0.75*compose9_number(score.seed,i),-72.0,3.0)
         }
         if p.family=="creature" && !brief_has(p.words,"left|right") && second {c.pan=sign*0.33}

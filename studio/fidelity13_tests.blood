@@ -1,0 +1,144 @@
+namespace studio
+
+test "Fidelity13 live output is ready without playback, capture or a startup strike" {
+    let s=opening_field(false)
+    let mon=Monitor {}
+    let batch=transitions(mut mon,s,visible_gesture(s))
+    assert s.sound && !s.armed && !s.take.playing && !s.take.recording
+    assert batch.strikes.is_empty() && !batch.held
+    assert !opening_field(true).sound && !initial().sound
+}
+
+test "Fidelity13 review follows actual joint, contact, street and fracture layers" {
+    provide {std.sys.Host} {
+        let t=compose9_run("a giant robot walking in a city and he smashes a building to bits","",43,2) ?? {assert false;return}
+        let events=t.info.scene
+        assert events.len()==2 && events[0].end==events[1].first && events[1].end==t.sheet.frames
+        assert coverage12_has(events[0],"gait","mapped") && coverage12_has(events[0],"street","mapped")
+        assert coverage12_has(events[1],"destruction","mapped")
+        let steps=0u64
+        let joints=0u64
+        for c in t.sheet.cues {
+            assert !c.sound.contains("shoe") && !c.sound.contains("jar") && !c.sound.contains("cloth")
+            if c.sound=="Mechanism" {steps+=1}
+            if c.id.starts_with("actuator-") {joints+=1}
+            if c.id.starts_with("debris-") {assert c.at.ticks>=events[1].first.to_i64()}
+        }
+        assert steps>=3 && joints==steps
+        let quiet=scene11_fixture("A huge robot walks through a deserted city then destroys a tower. No traffic.")
+        assert quiet.events.len()==2 && !scene13_street(quiet.events[0])
+        let no=scene11_fixture("A robot walks downtown without traffic.")
+        assert no.events.len()==1 && !scene13_street(no.events[0])
+    }
+}
+
+test "Fidelity13 counted natural requests keep the object, exclusions and multiplicity" {
+    provide {std.sys.Host} {
+        let text="An elephant trumpets twice."
+        let sheet=spot_example()
+        let direction=Direction {sheet:sheet.clone(),brief:text.clone()}
+        assert request10_scene(direction,director_plan(sheet,0,text,41),brief_words(text))
+        let pair=compose9_run(text,"",41,0) ?? {assert false;return}
+        assert pair.sheet.cues.len()==2 && coverage12_has(pair.info.scene[0],"count","mapped")
+        for cue in pair.sheet.cues {assert cue.sound=="ref.elephant.trumpet"}
+        let test_run=compose9_run("A skateboard rolls. A toaster pops. A phone vibrates twice.","",42,1) ?? {assert false;return}
+        let scene=test_run.info.scene
+        assert scene.len()==3 && scene[0].source=="ref.skateboard.roll" && scene[1].source=="ref.toaster.pop"
+        assert scene[2].source=="ref.phone.vibrate" && coverage12_has(scene[2],"count","mapped")
+        let cat=compose9_run("A cat purrs. No meows.","",41,1) ?? {assert false;return}
+        let purr=cat.info.scene[0].source
+        assert purr.contains("purr") && purr.contains("cat")
+        for cue in cat.sheet.cues {assert !cue.sound.contains("meow")}
+        assert library13_key(" a moonwoven toaster scintillates ").is_empty()
+        assert library13_key(" delete the toaster ").is_empty()
+    }
+}
+
+test "Fidelity13 mechanical movement differs from an animal call" {
+    provide {std.sys.Host} {
+        let t=compose9_run("A mechanical spider takes four measured steps across a steel deck.","",42,1) ?? {assert false;return}
+        let e=t.info.scene[0]
+        assert e.family=="steps" && coverage12_has(e,"count","mapped") && coverage12_has(e,"gait","mapped")
+        for c in t.sheet.cues {assert !c.sound.contains("growl") && !c.sound.contains("dog")}
+        assert industrial_walker(" a little clockwork beetle scurries across a table ")
+        assert !industrial_walker(" a small mouse scurries across a table ")
+    }
+}
+
+test "Fidelity13 separate movement, destination and a dropped container" {
+    let gate=scene11_fixture("A troll stomps up to an oak gate and smashes it to splinters.")
+    assert gate.issue.is_empty() && gate.events.len()==2
+    assert gate.events[1].family=="impact" && gate.events[1].words.contains(" oak gate ")
+    let board=scene11_fixture("A student walks to the blackboard and she taps it twice.")
+    assert board.issue.is_empty() && board.events.len()==2
+    assert board.events[1].family=="impact" && board.events[1].actor=="blackboard"
+    let tray=scene11_fixture("A waiter in dress shoes walks by and drops a tray of glasses.")
+    assert tray.issue.is_empty() && tray.events.len()==2
+    assert tray.events[0].end==tray.events[1].first && tray.events[1].actor=="tray"
+}
+
+test "Fidelity13 air and friction precede water entry without a stray growl" {
+    provide {std.sys.Host} {
+        let t=compose9_run("A giant serpent hisses, then slithers into a lake with a loud splash.","",43,1) ?? {assert false;return}
+        assert t.info.scene.len()==2 && t.info.scene[0].source=="Vent"
+        assert coverage12_has(t.info.scene[1],"slide","mapped") && coverage12_has(t.info.scene[1],"splash","mapped")
+        for cue in t.sheet.cues {assert cue.sound!="Throat growl"}
+    }
+}
+
+test "Fidelity13 count starts and individual droplets independently of their tails" {
+    provide {std.sys.Host} {
+        let motor=compose9_run("A diesel generator tries to start twice and catches.","",41,1) ?? {assert false;return}
+        assert coverage12_has(motor.info.scene[0],"count","mapped")
+        assert motor.sheet.cues[2].sound=="gesture.diesel-idle"
+        let water=compose9_run("Rain on a skylight stops except for two last drops.","",41,1) ?? {assert false;return}
+        assert water.info.scene.len()==2 && coverage12_has(water.info.scene[1],"count","mapped")
+    }
+}
+
+test "Fidelity13 keep adjoining motor phases running through both joins" {
+    provide {std.sys.Host} {
+        let t=compose9_run("A truck engine starts, idles for three seconds, then shuts down.","",41,2) ?? {assert false;return}
+        assert t.info.scene.len()==3
+        for i in 1..3 {
+            let event=t.info.scene[i]
+            let .Some(index)=hearing11_index(t.sheet,event.cues[0]) else {assert false;return}
+            assert t.sheet.cues[index].at.ticks==event.first.to_i64()
+        }
+        let paused=scene11_fixture("A truck starts. A second of silence. The same truck idles.")
+        assert paused.events.len()==3 && !scene13_motor_join(paused.events[0],paused.events[2])
+    }
+}
+
+test "Fidelity13 retain an explicit pause and resume a performer after stopping" {
+    let ring=scene11_fixture("A brass bell rings twice, a second of silence, then a raven caws.")
+    assert ring.issue.is_empty() && ring.events.len()==3
+    assert ring.events[1].state=="silence" && ring.events[1].end-ring.events[1].first==48000
+    let toy=scene11_fixture("A small wind-up toy robot marches on a wooden table.")
+    assert toy.events[0].actor=="robot" && toy.events[0].family=="steps"
+    let walker=scene11_fixture("A little robot takes two steps on metal, stops, and takes three steps on concrete.")
+    assert walker.issue.is_empty() && walker.events.len()==3
+    assert walker.events[1].family=="rest" && walker.events[2].actor=="robot"
+    assert industrial_walker(walker.events[2].words) && compose9_count(walker.events[2].words)==3
+    let bike=scene11_fixture("A bicycle skids to a stop on loose gravel and its bell rings twice.")
+    assert bike.events.len()==2 && bike.events[0].end==bike.events[1].first && bike.events[1].actor=="bell"
+    let kitchen=scene11_fixture("A wooden cupboard creaks open. A ceramic bowl falls onto the tiles.")
+    assert kitchen.events.len()==2 && kitchen.events[0].actor=="cupboard" && kitchen.events[1].actor=="bowl"
+}
+
+test "Fidelity13 gravel motion can carry a whole event before a separate signal" {
+    provide {std.sys.Host} {
+        let t=compose9_run("A bicycle skids to a stop on loose gravel and its bell rings twice.","",41,2) ?? {assert false;return}
+        let skid="field.x.bike-brake-gravel-267903"
+        assert t.info.scene.len()==2
+        if sound.field8_meta(skid).id==0 {
+            assert t.info.scene[0].source=="gesture.gravel-crunch"
+        } else {
+            assert t.info.scene[0].source==skid
+            assert t.sheet.cues[0].sound==skid && t.sheet.cues[0].length>48000
+            assert t.sheet.cues[0].at.ticks.to_u64()+t.sheet.cues[0].length<=t.info.scene[1].first
+        }
+        assert t.info.scene[1].actor=="bell" && coverage12_has(t.info.scene[1],"count","mapped")
+        assert t.info.scene[1].first==t.info.scene[0].end
+    }
+}

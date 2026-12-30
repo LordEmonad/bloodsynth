@@ -1,0 +1,91 @@
+/// All auditions run on the offline worker and retain an editable sheet.
+/// The planner proposes alternatives. Only their audio and fixed metadata
+/// constraints can earn a better rank. No training occurs while composing.
+namespace studio
+
+priv struct Choice16 {
+    score:f64=1000000.0
+    mix:f64=1000000.0
+    model:f64=0.0
+    feature:f64=0.0
+    warnings:u64=0
+    report:EarReport=EarReport {}
+    index:u64=0
+    heard:bool=false
+    misses:u64=0
+}
+
+priv fn select16_grade(a:Score9,v:Judge9,i:u64)->Choice16 {
+    let quality=if a.used.is_empty() {0.0} else {a.quality/a.used.len().to_f64()}
+    let offset=if v.first.dc>0.006 {4.0+40.0*v.first.dc} else {0.0}
+    let mix=v.before-v.tag_loss+0.42*(1.0-quality)+0.45*a.misses.to_f64()+offset
+    let heard= !v.tag_note.is_empty()
+    // A solo provides evidence of source identity when the bed masks it.
+    // A strong solo never excuses an inaudible action in the full mix.
+    let learned=if v.solo_loss>=0.0 {0.28*v.solo_loss+0.72*v.tag_loss} else {v.tag_loss}
+    let total=if heard {mix+5.0*learned} else {mix}
+    Choice16 {score:total,mix,model:learned,feature:v.feature_loss,warnings:pilot_flags(v.first).len(),
+        report:v.first.clone(),index:i,heard,misses:a.misses}
+}
+
+priv fn select16_better(a:Choice16,b:Choice16)->bool {
+    if !b.score.is_finite() || b.report.clipped!=0 || b.report.peak< -96.0 {return false}
+    if a.index==0 {return true}
+    if b.report.clicks>a.report.clicks || !judge9_hygiene(a.report,b.report).is_empty() ||
+        b.warnings>a.warnings || b.misses>a.misses || a.heard && !b.heard {return false}
+    if b.feature>a.feature+0.08 || b.mix>a.mix+0.38 {return false}
+    if b.warnings<a.warnings && b.feature<=a.feature && b.mix<=a.mix+0.05 {return true}
+    b.score+0.001<a.score
+}
+
+priv fn select16_retry(a:Judge9,b:Judge9)->bool {
+    (a.tag_note.is_empty() || !b.tag_note.is_empty()) && b.last.clicks<=a.last.clicks &&
+        b.last.clipped==0 && judge9_hygiene(a.last,b.last).is_empty() &&
+        pilot_flags(b.last).len()<=pilot_flags(a.last).len()
+}
+
+// Offer contrasting balances when a different recording cannot be used.
+// Retain the cue clock, identity, pitch, automation, motion and room locks.
+priv fn select16_shade(mut a:Score9,variant:u64) {
+    if variant==0 || variant>2 || !a.key.is_empty() || a.roles.len()!=a.sheet.cues.len() {return}
+    let sign=if variant==1 {-1.0f64} else {1.0f64}
+    let changed=false
+    for i in 0..a.roles.len() {
+        if a.roles[i].joined<16 || a.roles[i].pinned {continue}
+        let c=a.sheet.cues[i].clone()
+        if c.printed_from.is_some() || c.motion.is_some() {continue}
+        let main=judge9_primary(i,c.id)
+        c.color=ear_unit(c.color+sign*if main {0.115} else {0.075})
+        if !main {c.gain_db=std.num.clamp(c.gain_db+sign*1.8,-96.0,6.0)}
+        a.sheet.cues[i]=move c
+        changed=true
+    }
+    if changed {a.notes.push(if variant==1 {"Audition · softer edges, closer lead"} else {"Audition · brighter edges, fuller response"})}
+}
+
+priv fn select16_log(a:Score9,g:Choice16)->str {
+    let learned=if g.heard {" · learned cost ${match8_value(g.model)}"} else {""}
+    "Take ${g.index} · ${a.sheet.cues[0].sound} · ${a.sheet.cues.len()} layers · score ${match8_value(g.score)}$learned"
+}
+
+// The first seed and the two challengers share the same local clock.
+// Single-event selection also uses the additional ordinary seed variants.
+priv fn select16_audition(a:Score9,p:Phrase10,bank:Vec<Stock9>,cc0:bool,limit:u64,
+    automatic:bool,mut decisions:Vec<str>,mut winner:Choice16,mut take:Option<Score9>)->bool {
+    let alternatives=if limit>0 {takes16_candidates(a,bank,p,cc0,limit)} else {Vec.new<Score9>()}
+    let options:Vec<Score9>=[a.clone()]
+    for other in alternatives {options.push(other.clone())}
+    let changed=false
+    for candidate in options {
+        let probe=judge10_search(candidate.sheet,p.words,p.family,0,candidate.roles,bank,candidate.seed,automatic) ?? continue
+        if !scene11_check(probe.sheet,p,cc0) || !scene11_check(probe.draft,p,cc0) {continue}
+        let g=select16_grade(candidate,probe,decisions.len()+1)
+        decisions.push(select16_log(candidate,g))
+        if select16_better(winner,g) {
+            winner=move g
+            take=.Some(candidate.clone())
+            changed=true
+        }
+    }
+    changed
+}

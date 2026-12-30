@@ -1,0 +1,50 @@
+/// Bloodhound's broad acoustic listener. Blend learned sparse partitions
+/// of physical descriptors with the original neural outputs. Called only
+/// during offline candidate selection, never in the audio callback.
+namespace studio
+
+// Every depth-4 tree has eight split bytes (feature, cut) followed by
+// sixteen signed leaves, three bytes per coefficient. Split coordinates
+// are decoded only for the requested tag. Training verifies every row.
+priv fn ear20_trees(bins:Vec<u64>,row:str,center:f64,scale:f64)->Option<f64> {
+    if row.len()!=4480 || bins.len()!=28 || !center.is_finite() || !scale.is_finite() || scale<=0.0 {return .None}
+    let sum=0.0f64
+    for t in 0..80 {
+        let p=t*56
+        let leaf=0u64
+        let step=1u64
+        for j in 0..4 {
+            let d=row.byte(p+2*j).to_u64()
+            let cut=row.byte(p+2*j+1).to_u64()
+            if d<48 || d>=76 || cut<48 || cut>=79 {return .None}
+            if bins[d-48]>cut-48 {leaf+=step}
+            step*=2
+        }
+        let at=p+8+3*leaf
+        let code=1024*row.byte(at).to_u64()+32*row.byte(at+1).to_u64()+row.byte(at+2).to_u64()
+        sum+=(code.to_f64()-67120.0)/2048.0
+    }
+    let z=(sum-center)*scale
+    .Some(2.0*z/std.f64.sqrt(3.0+z*z))
+}
+
+priv fn ear20_score(features:Vec<f64>,tags:Vec<str>)->f64 {
+    let .Some(base)=ear16_predict(features,tags) else {return 0.0}
+    let center=ear16_center()
+    let scale=ear16_scale()
+    let bins=Vec.new<u64>()
+    for d in 0..28 {
+        let v=(features[d]-center[d])*scale[d]
+        bins.push(std.num.clamp(v*6.0+16.0,0.0,31.0).to_u64())
+    }
+    let sum=0.0f64
+    for tag in tags {
+        for i in 0..3 {
+            let (row,mean,inv)=ear20_weights(i,tag)
+            let value=ear20_trees(bins,row,mean,inv) ?? return base
+            sum+=value
+        }
+    }
+    let score=sum/(tags.len().to_f64()*3.0)
+    base+0.55*(score-base)
+}

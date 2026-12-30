@@ -2,6 +2,7 @@ namespace studio
 
 // Scratch and imported scores have separate lifetimes. A session remembers both.
 priv struct RackDesk {
+    browser: RackBrowser
     bank_hidden: bool = false
     voice: u64 = 4
     pitch: u64 = 42
@@ -10,6 +11,12 @@ priv struct RackDesk {
     tempo: u64 = 112
     pan: f64 = 0.0
     room: f64 = 0.18
+    articulation: str = "natural"
+    round_robin: bool = true
+    dynamics: f32 = 0.65
+    drag_y: f64 = 0.0
+    drag_step: u64 = 0
+    adjusting_step: bool = false
     steps: Vec<u64>
     loaded: bool = false
     score: cinema.ScoreFile
@@ -31,35 +38,23 @@ priv struct RackDesk {
 priv fn rackdesk_model() -> RackDesk {
     let steps = Vec.filled(16, 0u64)
     steps[0] = 2
-    let d = RackDesk { steps, score: cinema.ScoreFile { schema: 1, frames: 0, tracks: [] } }
+    let d = RackDesk { browser: rack_browser(4), steps, score: cinema.ScoreFile { schema: 1, frames: 0, tracks: [] } }
     rackdesk_render(mut d)
     move d
-}
-
-priv fn rackdesk_names() -> Vec<str> {
-    ["Bowed strings", "Brass", "Choir", "Bowed bronze", "Cinema drum", "Kick", "Closed hat", "Open hat",
-        "Rim", "Clap", "Sub bass", "Reese", "FM glass", "Plucked string", "Wood", "Metal", "Bell",
-        "Membrane", "Glass strike", "Pulse", "Triangle", "Noise", "Metallic noise"]
-}
-
-priv fn rackdesk_index(s: str) -> u64 {
-    let names = cinema.score_instruments()
-    for j in 0..names.len() { if names[j] == s { return j } }
-    0
 }
 
 priv fn rackdesk_step(d: RackDesk,i: u64) -> u64 { (720000 * i + d.tempo / 2) / d.tempo }
 
 priv fn rackdesk_sketch(d: RackDesk) -> cinema.ScoreFile {
-    let name = rackdesk_names()[d.voice].clone()
-    let instrument = cinema.score_instruments()[d.voice].clone()
+    let name = d.browser.bank[d.voice].name.clone()
+    let instrument = d.browser.bank[d.voice].key.clone()
     let notes = Vec.new<cinema.ScoreNote>()
     let duration = d.length_ms * 48
     let end = 0u64
     for i in 0..16 {
         if d.steps[i] == 0 { continue }
         let at = rackdesk_step(d,i)
-        let velocity = d.intensity * (if d.steps[i] == 1 { 0.45 } else { 1.0 })
+        let velocity = d.intensity * rackdesk_strength(d.steps[i])
         notes.push(cinema.ScoreNote { at, frames: duration, velocity: velocity.to_f32(), midi: d.pitch.to_f32() })
         end = at + duration
     }
@@ -67,7 +62,8 @@ priv fn rackdesk_sketch(d: RackDesk) -> cinema.ScoreFile {
     let bar = rackdesk_step(d,16)
     let frames = if notes.len() > 1 || d.steps[0] == 0 { std.num.max(end, bar) } else { end }
     cinema.ScoreFile { schema: 1, frames, tail, bpm: d.tempo.to_f64(), tracks: [cinema.ScoreTrack {
-        name, instrument, notes: move notes, pan: d.pan.to_f32(), send: d.room.to_f32()
+        name, instrument, notes: move notes, pan: d.pan.to_f32(), send: d.room.to_f32(),
+        articulation: d.articulation.clone(), round_robin: d.round_robin, dynamics: d.dynamics
     }] }
 }
 
@@ -146,6 +142,7 @@ priv fn rackdesk_decode(path: str) -> Option<cinema.ScoreFile> needs { std.sys.F
 }
 
 priv fn rackdesk_fraction(d: RackDesk, k: u64) -> f64 {
+    if k == 6 { return if d.loaded { d.score.tracks[d.track].dynamics.to_f64() } else { d.dynamics.to_f64() } }
     if d.loaded {
         let t = d.score.tracks[d.track]
         return match k {
@@ -169,6 +166,10 @@ priv fn rackdesk_fraction(d: RackDesk, k: u64) -> f64 {
 
 priv fn rackdesk_change(mut d: RackDesk, k: u64, x: f64) {
     let v = std.num.clamp(x, 0.0, 1.0)
+    if k == 6 {
+        if d.loaded { d.score.tracks[d.track].dynamics = v.to_f32() } else { d.dynamics = v.to_f32() }
+        return
+    }
     if d.loaded {
         match k {
             0 => { d.score.tracks[d.track].level_db = (v * 108.0 - 96.0).to_f32() }
@@ -191,7 +192,9 @@ priv fn rackdesk_change(mut d: RackDesk, k: u64, x: f64) {
 }
 
 priv fn rackdesk_action(mut d: RackDesk, id: u64) {
-    if id == 7 || id == 8 {
+    if id >= 44 && id <= 49 {
+        rackdesk_expression(mut d,id)
+    } else if id == 7 || id == 8 {
         if id == 8 && d.score.tracks.is_empty() { d.message = "Open a score JSON first"; return }
         d.loaded = id == 8
     } else if id >= 20 && id < 44 {
@@ -199,15 +202,18 @@ priv fn rackdesk_action(mut d: RackDesk, id: u64) {
             if id - 20 < d.score.tracks.len() { d.track = id - 20; d.message = "" }
             return
         }
-        if id >= 43 { return }
-        d.voice = id - 20
+        let voice = d.browser.groups[d.browser.family].get(id - 20) ?? return
+        rackdesk_choose(mut d, voice)
+        return
+    } else if !d.loaded && id == 17 {
+        d.pitch = d.browser.bank[d.voice].pitch
     } else if d.loaded {
         if id == 9 { d.score.tracks[d.track].mute = !d.score.tracks[d.track].mute }
         else if id == 10 { d.score.tracks[d.track].solo = !d.score.tracks[d.track].solo }
         else { return }
     } else if id >= 60 && id < 76 {
         let j = id - 60
-        d.steps[j] = (d.steps[j] + 2) % 3
+        d.steps[j] = if d.steps[j] > 2 { 0u64 } else { (d.steps[j] + 2) % 3 }
     } else if id == 9 { d.steps = Vec.filled(16, 0u64) }
     else if id == 10 { d.steps = Vec.filled(16, 0u64); d.steps[0] = 2 }
     else { return }

@@ -1,0 +1,52 @@
+namespace studio
+
+test "Material23 unpinned prompts select the actual source and report the action" {
+    provide {std.sys.Host} {
+        let lines=["An egg sizzles in a skillet","A car turn signal ticking with the engine off","Pull open a Velcro fastener",
+            "A quarter falls onto floorboards","Someone walking past on gravel from right to left","A basketball rebounds three times on concrete"]
+        let keys=["gesture.pan-fry","gesture.dash-relay","gesture.hook-release","gesture.coin-wobble","gesture.gravel-step","gesture.ball-floor"]
+        for j in 0..lines.len() {
+            let take=compose9_run(lines[j],"",41,0) ?? {assert false;return}
+            let sheet=take.sheet
+            assert !sheet.cues.is_empty() && take.info.scene[0].source==keys[j]
+            for c in sheet.cues {assert c.sound==keys[j]}
+            if j==1 {
+                assert take.info.scene[0].actor=="indicator"
+                assert !take.info.scene[0].notes.contains("Designed action · state-coast")
+            }
+            if j==4 {
+                assert sheet.cues.len()>3 && sheet.cues[0].pan>0.5 && sheet.cues[sheet.cues.len()-1].pan< -0.5
+            }
+            if j==5 {
+                assert sheet.cues.len()==3
+                let a=sheet.cues[0]
+                let b=sheet.cues[1]
+                let c=sheet.cues[2]
+                assert a.force>b.force && b.force>c.force && a.scale==c.scale
+                assert b.at.ticks-a.at.ticks>c.at.ticks-b.at.ticks
+            }
+        }
+    }
+}
+
+test "Material23 rejects competing actions, exclusions and explicit recording requests" {
+    for line in ["Strike a frying pan with a spoon","An egg drops into a frying pan","A frying pan falls on concrete",
+        "A nickel spins on a desk","Several coins fall onto a wooden floor","Close the Velcro strap",
+        "No blinker","The engine starts","Use a field recording of an egg frying","A bicycle skids to a stop on gravel",
+        "The dog walks past on gravel","A car engine idling with its turn signal","A machine switches off"] {
+        assert request23(brief_words(line)).job.is_empty()
+    }
+}
+test "Material23 keeps a single fastener and continuous walking description together" {
+    provide {std.sys.Host} {
+        assert compose9_ok(brief_words("A hook-and-loop strap is pulled apart."))
+        let strap=compose9_run("The hook-and-loop strip is pulled apart.","",73,0) ?? {assert false;return}
+        assert strap.sheet.cues.len()==1 && strap.sheet.cues[0].sound=="gesture.hook-release"
+        let walk=compose9_run("A walker passes by on a gravel path, footsteps receding to the left.","",961,0) ?? {assert false;return}
+        assert walk.info.scene.len()==1 && walk.sheet.cues.len()>=3
+        for c in walk.sheet.cues {assert c.sound=="gesture.gravel-step"}
+        assert walk.sheet.cues[0].pan>0.5 && walk.sheet.cues[walk.sheet.cues.len()-1].pan< -0.5
+        let other=scene11_read("A walker passes by on gravel, then another person walks away.")
+        assert other.events.len()==2
+    }
+}

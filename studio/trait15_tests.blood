@@ -1,0 +1,48 @@
+namespace studio
+
+test "Trait15 fitted data and feature geometry agree with runtime" {
+    assert trait15_center().len()==28 && trait15_scale().len()==28
+    for value in trait15_scale() {assert value>0.0 && value.is_finite()}
+    assert trait15_groups().len()>=1
+    for group in trait15_groups() {
+        let key=group.split("|")[0].clone()
+        let w=trait15_row(key)
+        assert w.len()==56
+        for value in w {assert value.is_finite()}
+    }
+}
+
+test "Trait15 declines unsupported or prohibited words, silence and short samples" {
+    let blank=Vec.filled<f32>(12000,0.0)
+    assert trait15_evaluate(blank.view_of(),["rain"]).note.is_empty()
+    assert trait15_features(blank.slice(0,480)).is_empty()
+    assert trait15_query(brief_words("No rain, just quiet")).is_empty()
+    assert trait15_query(brief_words("a lyrebloom scintillates")).is_empty()
+    assert trait15_query(brief_words("a dog behind a door"))==["dog"]
+    assert trait15_query(brief_words("pouring water into a glass"))==["water","pour"]
+    assert trait15_query(brief_words("dogs barking"))==["dog"]
+}
+
+test "Trait15 measurements distinguish a held texture from a sharp contact without using its key" {
+    provide {std.sys.Host} {
+        let rain=model7_sheet("foley.rain",41) ?? {assert false;return}
+        let click=model7_sheet("foley.mouse_click",41) ?? {assert false;return}
+        let wet=judge9_render(rain.cues[0]) ?? {assert false;return}
+        let tap=judge9_render(click.cues[0]) ?? {assert false;return}
+        let left=trait15_evaluate(wet.pcm.view_of(),["rain"])
+        let right=trait15_evaluate(tap.pcm.view_of(),["rain"])
+        assert !left.note.is_empty() && !right.note.is_empty()
+        assert left.loss<right.loss
+        for v in mut wet.pcm {v*=0.5}
+        let quiet=trait15_evaluate(wet.pcm.view_of(),["rain"])
+        assert (quiet.loss-left.loss).abs()<0.001
+    }
+}
+
+test "Trait15 keeps deliberate pins and legacy mixes outside learned scoring" {
+    let p=physics11_draft("a wooden door slams",[]) ?? {assert false;return}
+    let dry=judge10_search(p.sheet,"A wooden door slams","impact",0,p.roles,[],41,false) ?? {assert false;return}
+    let heard=judge10_search(p.sheet,"A wooden door slams","impact",0,p.roles,[],41,true) ?? {assert false;return}
+    assert dry.samples==heard.samples && dry.tag_note.is_empty() && dry.tag_loss==0.0
+    assert !heard.tag_note.is_empty() && heard.tag_loss>=0.0 && heard.tag_loss<=0.52
+}

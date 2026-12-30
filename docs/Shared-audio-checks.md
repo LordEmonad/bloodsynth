@@ -1,3 +1,9 @@
+# Build 29 verification
+
+Bloodsynth 0.12.0 and the combined Mac Bloodshot host returned identical sound and model inventories. Both native soundtrack tests passed. The Cues renders for six saved projects and eight new welcome sheets matched byte for byte across hosts. The six saved projects also retained their build 28 renders.
+
+These checks cover the tested inputs and [recording edition](Edition-0120.md). Other banks can choose different sources for the same brief. See [shared audio setup](Shared-audio.md) and [build 29 limitations](Build-29.md) before replaying a project.
+
 # Build 28 verification
 
 Bloodsynth 0.11.0 and the isolated combined Mac Bloodshot client passed eight native integration tests. Both hosts returned identical legacy inventories and the same 43,629 model keys. The client rendered 204 cue sheets. The 200 regression prints and four longer or layered examples, including the five-minute Harbour study, matched Bloodsynth byte for byte.

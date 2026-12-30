@@ -1,0 +1,275 @@
+/// Sentence-level timing belongs to the scene. Relative descriptions of a
+/// particular gesture still travel with that gesture through the planner.
+namespace studio
+
+priv fn syntax14_projectile(w:str)->str {
+    let words=" ${w.trim()} "
+    for noun in words.trim().split(" ") {
+        if brief_has(" $noun ","meteor|meteorite|asteroid|comet|fireball|bolide|rocket|missile|projectile|dart|bullet|arrow|cannonball") {return noun.clone()}
+        if noun=="shell" && brief_has(words,"fires|fired|firing|gun|cannon|artillery|incoming|ballistic|flies|screams|whistles|streaks") {return noun.clone()}
+    }
+    ""
+}
+
+priv fn syntax14_strike(w:str)->bool {
+    brief_has(w,"hits|strikes|impacts|splashes|lands|plunges|slams|crashes|buries|smashes|collides|explodes|breaks through|skips off|dives|pierces|shatters")
+}
+
+// Exact "after N seconds of silence" gaps are separate beats. Keep the
+// following action, even when a speaker omits punctuation or a conjunction.
+priv fn syntax14_gaps(words:str)->str {
+    if !brief_has(words,"quiet|silence|pause") {return words.clone()}
+    let tokens=words.trim().split(" ")
+    let out=Vec.new<str>()
+    let i=0u64
+    while i<tokens.len() {
+        let after=tokens[i]=="after"
+        let n=if after {i+1} else {i}
+        if n+3<tokens.len() && story10_factor(tokens[n+1])>0.0 && tokens[n+2]=="of" &&
+            kinetic10_quantity(tokens[n]).is_some() {
+            let j=n+3
+            while j<tokens.len() && brief_has(" ${tokens[j]} ","absolute|complete|total|dead|perfect|pure") {j+=1}
+            if j<tokens.len() && brief_has(" ${tokens[j]} ","silence|quiet|pause") {
+                // Leave a directed mark such as "at 2 s, 1 s of silence"
+                // on the same phrase. Only the introductory 'after'
+                // consumes a link and establishes a sequential rest.
+                if after {
+                    while !out.is_empty() && brief_has(" ${out[out.len()-1]} ","then|and|phrasebreak|clausebreak") {let _=out.pop() ?? break}
+                    if !out.is_empty() {out.push("then")}
+                }
+                out.push(tokens[n].clone())
+                out.push(tokens[n+1].clone())
+                out.push("of")
+                out.push("silence")
+                i=j+1
+                if after {
+                    while i<tokens.len() && brief_has(" ${tokens[i]} ","then|and|phrasebreak|clausebreak") {i+=1}
+                    if i<tokens.len() && !brief_has(" ${tokens[i]} ","before|until|total|duration|followed|in|attribution") {out.push("then")}
+                }
+                continue
+            }
+        }
+        out.push(tokens[i].clone())
+        i+=1
+    }
+    " ${std.text.join(out," ")} "
+}
+
+priv fn syntax14_call(w:str)->bool {
+    brief_has(w,"meowing|meows|meow|mews|mewing|purrs|purring|purr|hissing|hisses|snarls|snarling|howls|howling|whines|whining|barking|barks|growls|growling|yelps|yelping|panting|pants|squeaking|squeaks|chirping|chirps|cawing|caws|hooting|hoots")
+}
+
+priv fn syntax14_drive(w:str)->bool {
+    brief_has(w,"drives|driving|drive|pulls away|pulling away|pulls off|pulling off|pulls out|speeds away|speeding away|speeds off|speeding off|rolls away|rolls out|revs|revving|accelerates|accelerating|idles|idling|brakes|braking|skids|skidding")
+}
+
+priv fn syntax14_depart(next:str)->bool {
+    let head=" ${next.trim().split(" ")[0]} "
+    syntax14_drive(head) || syntax14_drive(next) && brief_has(head,"pulls|pulling|speeds|speeding|rolls")
+}
+
+priv fn syntax14_predicate(w:str)->bool {
+    intent_predicate(w) || syntax14_call(w) || syntax14_drive(w) ||
+    brief_has(w,"screams|screaming|screeches|streaks|soars|hurtling|hurtles|rockets|whistles|whooshes|lands|impacts|erupts|exploding|plunges|dives|pierces|limps|drags|dragging|trips|stumbles|falls|rains|releases|charges|slows|skids|turns|knocks|climbs|crushing|shattering|straining|groans|groan|bursts|floods|flooding|pulse|pulses|dies|die|powers|wakes|shorts|crackles|vibrating|splits|tears|shaking|firing|breathing|inhales|exhales|unleashes|unfolds|sucking|expands|shrinks|collapsing|squeaks|creak|growls|echoes|accelerate|transforms|is cocked|becomes|rattling|strikes|smashes|breaking|retracts|extends")
+}
+
+priv fn syntax14_comma(left:str,right:str)->bool {
+    let first=" ${right.trim().split(" ")[0]} "
+    if scene11_negation(first) || scene11_negation(left) ||
+        brief_has(first,"and|or|then|next|until|while|when|as|after|before|because|over|under|behind|beneath|through|with|without|to|from|on|of|by|at|in|for|during|near|toward|towards|simultaneously|meanwhile|than|except") {return false}
+    if !syntax14_predicate(left) && !brief_has(left,"silence|pause|quiet") {return false}
+    if !syntax14_predicate(right) || brief_has(left,"cc 0 only") {return false}
+    // A terminal comma in an adjective list does not license a new beat.
+    if brief_has(first,"bright|dark|deep|terrifying|faint|loud|soft|slow|fast|angry|distant|ominous|harsh|thin|heavy") &&
+        phrase10_actor(right).is_empty() {return false}
+    true
+}
+
+priv fn syntax14_chain(left:str,right:str)->bool {
+    if scene11_negation(left) || scene11_negation(right) {return false}
+    if brief_has(left,"unlocks|unlocking|unlatches|unlatching|lock clicks|key turns") &&
+        brief_has(right,"opens|open|creaks|swings|slides|opening") {return true}
+    let next=intent_head(right)
+    let head=" ${next.trim().split(" ")[0]} "
+    if syntax14_call(left) && (syntax14_call(head) || intent_gait(head)) &&
+        (scene11_animal(phrase10_actor(left)) || syntax14_call(intent_head(left))) {return true}
+    if (syntax14_drive(left) || brief_has(left,"starts|starting|started|starts up|ignition|turns over|fires up|cranks")) &&
+        syntax14_depart(next) {return true}
+    if !syntax14_projectile(left).is_empty() && syntax14_strike(next) {return true}
+    if brief_has(left,"rolls|tumbles|bounces|smashes|crashes|strikes|hits|falls|trips|stumbles|crushing") &&
+        brief_has(next,"lands|splashes|drops|shatters|shattering|crashes through|explodes|sinks|rolls away|breaks apart|hits") {return true}
+    if brief_has(left,"turns|turning|stops|pauses|slows|halts|hesitates|pivots|stumbles|squeaks|squeals|barks|trips") &&
+        (intent_gait(next) || brief_has(next,"takes|taking|walk|starts|resumes|turns|stops|halts|powers|shuts|jumps|falls")) {return true}
+    if brief_has(left,"charges|limps|drags|runs|walks|climbs|steps|strides|gallops") &&
+        (intent_collision(next) || brief_has(next,"turns|pivots|stops|slows|trips|halts")) {return true}
+    if brief_has(left,"inhales|breathes|roars|screams|shaking|screaming|unfolds|opens|releases|fires|starts|becomes") &&
+        brief_has(next,"fires|firing|inhales|exhales|unleashes|emits|erupts|launches|charges|roars|screams|hisses|powers|turns|shuts") {return true}
+    if brief_has(left,"bursts|ruptures|cracks|splits|breaks|explodes|leaks") &&
+        brief_has(right,"floods|pours|rushes in|spills|flooding|sprays|gushes") {return true}
+    if brief_has(left,"creak|creaks|opens|open|shuts|closes|swings|is cocked|cocks|rains down") &&
+        brief_has(right,"something growls|gunshot|gunshots|fires|shot rings|dies|die|power down|shuts down") {return true}
+    false
+}
+
+// A material named as the body of the performer persists across a stumble.
+// Incidental surfaces ("walks across glass") never describe that body.
+priv fn syntax14_body(events:Vec<Phrase10>)->str {
+    for k in 0..events.len() {
+        let w=events[events.len()-1-k].words
+        if brief_has(w,"ice|glacier|icicle") && brief_has(w,"cracks|cracking|splits|fractures") {return "ice"}
+        for link in [" made of "," made entirely of "," made out of "," made entirely out of "," composed of "," built from "] {
+            if !w.contains(link) {continue}
+            let object=intent_head(" ${w.split(link)[1].trim()} ")
+            for material in ["glass","glasses","crystal","ice","porcelain","ceramic"] {
+                if brief_has(object,material) {return if material=="glasses" {"glass"} else {material.clone()}}
+            }
+        }
+        if !brief_has(w,"trips|stumbles|falls|slips|pause|silence") {break}
+    }
+    ""
+}
+
+priv fn syntax14_mover(events:Vec<Phrase10>)->str {
+    for k in 0..events.len() {
+        let source=events[events.len()-1-k].words
+        for name in ["mechanical dinosaur","mechanical dragon","vending machine","washing machine","robot","android","mech","droid","golem","knight","monster","dinosaur","dragon","skeleton","giant"] {
+            if source.contains(" $name ") {return name.clone()}
+        }
+        if !brief_has(source,"pause|silence|roar|roars|dragging|scraping|shaking|straining") {break}
+    }
+    ""
+}
+
+// Match the performer, not an incidental number, surface, direction or
+// count from its earlier movement. Leave the supplied clause on original.
+priv fn syntax14_carry(events:Vec<Phrase10>,mut p:Phrase10) {
+    let w=p.words.clone()
+    if brief_has(w,"everything stops|everything abruptly stops|everything suddenly stops|all sounds stop|all sound stops|cuts to silence|goes silent") {
+        p.words=" silence "
+        if p.span==0 && p.stop==0 {p.span=28800}
+        return
+    }
+    if events.is_empty() {return}
+    let previous=events[events.len()-1].words
+    if brief_has(w,"cuts out|cuts off|cut to silence|cuts to black|falls silent") &&
+        !brief_has(w,"cuts out a|cuts out the|cutting|scissors|knife|blade") {
+        p.words=" silence "
+        if p.span==0 && p.stop==0 {p.span=24000}
+        return
+    }
+    if brief_has(previous,"wind|rain|thunder|ocean|surf|storm") && brief_has(w,"calms down|calms back down|dies back down|dies down|gets quieter|eases off") {
+        for bed in ["wind","rain","thunder","ocean","surf","storm"] {
+            if brief_has(previous,bed) {
+                p.words=" $bed fades away "
+                p.implied=true
+                break
+            }
+        }
+    }
+    if brief_has(previous,"bee|wasp|hornet|bumblebee|honeybee") && brief_has(w,"flies away|flies off|buzzes off|flies out") &&
+        !brief_has(w,"bird|flock|plane|jet|bees|swarm") {
+        p.words=" bee flies away receding "
+        p.implied=true
+    }
+    if brief_has(previous,"unlocks|unlocking|unlatches|unlatching|lock clicks|key turns") &&
+        brief_has(w,"opens|open|creaks|swings|slides|opening") &&
+        !brief_has(w,"chest|trunk|door|window|drawer|gate|safe|case|box|lid|cabinet|hatch") {
+        for subject in ["chest","trunk","door","gate","safe","case","box","cabinet","hatch"] {
+            if brief_has(previous,subject) {p.words=" $subject $w";p.implied=true;break}
+        }
+    }
+    let next=intent_head(w)
+    let bare=w.replace(" it "," ").replace(" he "," ").replace(" she "," ").replace(" they "," ").trim()
+    if (bare=="stops" || bare=="halts" || bare=="stops suddenly" || bare=="comes to a stop") &&
+        (intent_gait(previous) || brief_has(previous,"limps|dragging|drags|stumbles")) &&
+        !scene11_vehicle(phrase10_actor(previous)) && !brief_has(previous,"elevator|lift") {
+        p.words=" brief pause "
+        if p.span==0 && p.stop==0 {p.span=24000}
+        return
+    }
+    let who=""
+    let head=" ${next.trim().split(" ")[0]} "
+    if brief_has(head,"stops|halts|brakes|stopping") {
+        let car=previous.clone()
+        if events.len()>1 && brief_has(car,"cables|cable|pulleys|counterweight|gears|chains|ropes") {
+            car=events[events.len()-2].words.clone()
+        }
+        if brief_has(car,"climbs|rises|descends|ascends|moves|falls|plummets|goes up|goes down") &&
+            brief_has(car,"lift|elevator") {who=if car.contains(" elevator ") {"elevator"} else {"lift"}}
+    }
+    // Explicit references, repetitions and ambiguous pronouns are resolved
+    // later by the cast, where all named performers are available.
+    let omitted= !brief_has(w,"it|he|she|they|its|her|his|their|again|former|latter|same|first|second|another|other|someone")
+    if omitted && syntax14_depart(next) {
+        let driver=phrase10_actor(previous)
+        if scene11_vehicle(driver) && previous.contains(" $driver ") && !brief_has(w,"car|van|truck|vehicle|bike|motorcycle|bus|train|boat") {who=driver.clone()}
+    }
+    if omitted && syntax14_call(previous) && (syntax14_call(head) || intent_gait(head)) {
+        let animal=phrase10_actor(previous)
+        if scene11_animal(animal) && previous.contains(" $animal ") && !scene11_animal(phrase10_actor(w)) {who=animal.clone()}
+    }
+    if brief_has(head,"shatters|shattering|breaks|breaking|explodes|exploding|splits|splitting|fractures|fracturing") &&
+        !brief_has(w,"a|an|the|glass|ice|crystal|porcelain|ceramic|wood|mirror|window|bottle|door") {
+        who=syntax14_body(events)
+    }
+    if brief_has(w,"knock|knocks|knocking") && !brief_has(w,"on|at|door|window|wall|metal|glass|wood|wooden|table|gate|floor|desk|over|down") {
+        for k in 0..events.len() {
+            let prior=events[events.len()-1-k].words
+            if brief_has(prior,"silence|pause") {continue}
+            if brief_has(prior,"knock|knocks|knocking") && brief_has(prior,"door") {
+                let door="door"
+                for material in ["wooden","metal","steel","wood","glass"] {
+                    if prior.contains(" $material door ") {door="$material door";break}
+                }
+                p.words="${w}on the $door "
+                p.implied=true
+                p.notes.push("Knocks on the same $door")
+                return
+            }
+            break
+        }
+    }
+    if who.is_empty() && syntax14_strike(head) && syntax14_projectile(w).is_empty() {
+        who=syntax14_projectile(previous)
+        if who.is_empty() && brief_has(previous,"bowling ball|basketball|football|tennis ball|golf ball|baseball|cannon ball") {
+            for ball in ["bowling ball","basketball","football","tennis ball","golf ball","baseball","cannon ball"] {
+                if previous.contains(" $ball ") {who=ball.clone();break}
+            }
+        }
+    }
+    if brief_has(head,"turns|turning|pivots|powers|powering|shuts|takes|taking|charges|trips|shaking|shakes") &&
+        !brief_has(w,"robot|dragon|dinosaur|machine|bell|car|van|truck|dog|horse|knife|gun|a person|another|someone") {
+        who=syntax14_mover(events)
+    }
+    if !who.is_empty() && !w.contains(" $who ") {
+        let action=if w.starts_with(" it ") {w[4..w.len()].trim()} else {w.trim()}
+        p.words=" $who $action "
+        p.implied=true
+        p.notes.push("Continued motion of $who")
+    }
+}
+
+// A described storm can still provide wind and precipitation when the
+// user explicitly rules out its thunder. An explicit thunderclap remains
+// a conflict, as does an otherwise underspecified storm.
+priv fn syntax14_weather(w:str,exclude:Vec<str>)->str {
+    if exclude.contains("thunder") && brief_has(w,"thunderstorm|thunderstorms") && brief_has(w,"rain|rainfall|raining|downpour|wind|gusts|hail") {
+        return w.replace(" thunderstorm "," rainstorm ").replace(" thunderstorms "," rainstorm ")
+    }
+    w.clone()
+}
+
+priv fn syntax14_transition(w:str)->str {
+    if !brief_has(w,"transforms into|changes into|morphs into|turns into") || scene11_negation(w) {return w.clone()}
+    let line=w.clone()
+    for link in [" trapped inside "," trapped in "," stuck inside "] {
+        if !line.contains(link) {continue}
+        let pair=line.split(link)
+        if pair.len()!=2 || phrase10_actor(" ${pair[0]} ").is_empty() || phrase10_actor(" ${pair[1]} ").is_empty() {continue}
+        line="${pair[0]} while ${pair[1]}"
+        break
+    }
+    line.replace(" that suddenly transforms into "," then transforms into ")
+        .replace(" that transforms into "," then transforms into ").replace(" that morphs into "," then morphs into ")
+        .replace(" that turns into "," then turns into ").replace(" that changes into "," then changes into ")
+}

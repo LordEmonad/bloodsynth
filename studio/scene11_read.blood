@@ -11,6 +11,8 @@ priv fn scene11_units(words:str)->str {
         .replace(" at the same instant "," simultaneously ").replace(" and simultaneously "," simultaneously ")
         .replace(" followed immediately by "," then ").replace(" afterwards "," then ").replace(" right after "," after ")
         .replace(" absolute quiet "," absolute silence ").replace(" dead silence "," silence ")
+        .replace(" a second of silence "," 1 second of silence ").replace(" a second of absolute silence "," 1 second of absolute silence ")
+        .replace(" for a second "," for 1 second ").replace(" after a second "," after 1 second ")
         .replace(" for the first "," for ").replace(" during the first "," for ")
         .replace(" from the start "," from 0 seconds ").replace(" from the beginning "," from 0 seconds ")
         .replace(" the entire time "," throughout ").replace(" the whole time "," throughout ")
@@ -19,11 +21,19 @@ priv fn scene11_units(words:str)->str {
         .replace(" rather than "," without ").replace(" instead of "," without ").replace(" neither "," without ")
         .replace(" but without "," without ").replace(" but no "," without ").replace(" except for any "," without ")
         .replace(" and no "," without ").replace(" and without "," without ")
-    let words2=s.trim().split(" ")
+    let words2=clock17_path(s).trim().split(" ")
     let out=" "
     let i=0u64
     while i<words2.len() {
         let w=words2[i]
+        // Take an anchor out of the count vocabulary before casting, even
+        // when the unit precedes the number ("at second five").
+        if i+2<words2.len() && brief_has(" $w ","at|from|until|to|by|after") &&
+            story10_factor(words2[i+1])>0.0 && kinetic10_quantity(words2[i+2]).is_some() {
+            out.push("$w ${words2[i+2]} ${words2[i+1]} ")
+            i+=3
+            continue
+        }
         if w=="zero" && i+1<words2.len() && scene11_aliases(words2[i+1])!=words2[i+1] {
             out.push("without ")
             i+=1
@@ -95,7 +105,7 @@ priv fn scene11_sentences(text:str)->str {
         } else if c==44 {bytes.push_str(" phrasebreak ")}
         else {bytes.push_byte(c)}
     }
-    let words=scene11_times(scene11_units(brief_words(bytes.to_str() ?? "")))
+    let words=syntax14_gaps(scene11_units(scene11_times(brief_words(bytes.to_str() ?? ""))))
     if compose9_trigger(words) {
         for prefix in [" compose "," combine "," build from recordings "] {
             if words.starts_with(prefix) {words=" ${words[prefix.len()..words.len()]}";break}
@@ -103,10 +113,17 @@ priv fn scene11_sentences(text:str)->str {
     }
     let out=" "
     for raw in words.split(" clausebreak ") {
-        let s=" ${raw.trim()} "
+        let s=material23_phrasing(intent22_frame(" ${raw.trim()} "))
         if s.trim().is_empty() {continue}
         let connect=out.len()>1 && !brief_has(" ${s.trim().split(" ")[0]} ","then|while|meanwhile|simultaneously|until|cc|duration|total|for|over|followed|next|after|and")
         if connect {out.push("then ")}
+        if s.starts_with(" before ") && s.contains(" phrasebreak ") {
+            let halves=s.split(" phrasebreak ")
+            let later=halves[0].trim()
+            if later.len()>7 {
+                s=" ${std.text.join(halves.slice(1,halves.len())," phrasebreak ").trim()} before ${later[7..later.len()]} "
+            }
+        }
         if s.starts_with(" when ") || s.starts_with(" as ") || s.starts_with(" while ") || s.starts_with(" after ") {
             let halves=s.split(" phrasebreak ")
             if halves.len()>1 {
@@ -121,18 +138,22 @@ priv fn scene11_sentences(text:str)->str {
         for part in s.split(" phrasebreak ") {
             let fragment=part.trim()
             if fragment.is_empty() {continue}
-            let ready= !previous.is_empty() && !phrase10_actor(" $previous ").is_empty()
+            let ready= !previous.is_empty() && (!phrase10_actor(" $previous ").is_empty() || syntax14_predicate(" $previous ") || brief_has(" $previous ","silence|pause"))
+            let gap=brief_has(" $fragment ","of silence|of absolute silence|of quiet|of complete silence") &&
+                !brief_has(" ${fragment.split(" ")[0]} ","while|then|after|before|for|without|until|no")
             let subject=fragment.starts_with("a ") || fragment.starts_with("an ") || fragment.starts_with("the ") || fragment.starts_with("another ")
             let start=fragment.starts_with("at ") && story10_time(" $fragment ").latest>0
             let named= !phrase10_actor(" $fragment ").is_empty()
             let action=named && scene11_own_beat(" $fragment ") && !brief_has(" ${fragment.split(" ")[0]} ","and|while|when|until|then|as|under|over|with|but|in|on|after|before|during|without|no")
             if ready && !out.ends_with(" then ") && !out.ends_with(" when ") && !out.ends_with(" while ") &&
-                (start || subject && named || action || fragment.starts_with("next ")) {out.push("then ")}
+                (gap || start || subject && named || action || intent_sequence(" $previous "," $fragment ") ||
+                    syntax14_comma(" $previous "," $fragment ") || fragment.starts_with("next ")) {out.push("then ")}
             out.push("$fragment ")
             previous=fragment.clone()
         }
     }
     out.replace(" and then "," then ").replace(" after that "," then ").replace(" followed by "," then ")
+        .replace(" then and then "," then ").replace(" then and "," then ")
         .replace(" and meanwhile "," meanwhile ").replace(" and at "," then at ").replace(" and while "," while ")
         .replace(" then when "," when ").replace(" then as "," as ").replace(" then meanwhile "," meanwhile ")
         .replace(" simultaneously with "," while ").replace(" at the same time as "," while ")
@@ -148,11 +169,13 @@ priv fn scene11_negation(s:str)->bool {
 
 priv fn scene11_negative(mut p:Phrase10)->str {
     let words=p.words.replace(" cc 0 only "," ").replace(" cc0 only "," ").replace(" no attribution "," ").replace(" without attribution "," ").replace(" never stops "," continues ")
+        .replace(" absolutely no "," no ").replace(" absolutely without "," without ")
         .replace(" dont include "," without ").replace(" do not include "," without ").replace(" do not add "," without ")
         .replace(" dont add "," without ").replace(" no sound "," silence ").replace(" room tone "," ambience ")
         .replace(" background noise "," ambience ").replace(" background sounds "," ambience ").replace(" background noises "," ambience ")
         .replace(" room echo "," echo ").replace(" added reverb "," reverb ").replace(" any reverb "," reverb ")
         .replace(" no more "," without ").replace(" in place of "," without ")
+    words=state17_outcome(words)
     if !scene11_negation(words) {p.words=words.clone();return ""}
     let tokens=words.trim().split(" ")
     let keep=" "
@@ -182,6 +205,7 @@ priv fn scene11_negative(mut p:Phrase10)->str {
         previous=true
     }
     if skip {return "Name the sound to exclude."}
+    keep=syntax14_weather(keep,p.exclude)
     for term in p.exclude {
         if brief_has(keep,scene11_aliases(term)) {return "“$term” is both requested and excluded in the same action. Separate the actions."}
     }
@@ -190,6 +214,8 @@ priv fn scene11_negative(mut p:Phrase10)->str {
 }
 
 priv fn scene11_clock(mut reading:SceneReading,mut p:Phrase10,multi:bool)->str {
+    let spacing=spacing15(mut p)
+    if !spacing.is_empty() {return spacing}
     let tokens=p.words.trim().split(" ")
     let keep=" "
     let i=0u64
@@ -223,7 +249,7 @@ priv fn scene11_clock(mut reading:SceneReading,mut p:Phrase10,multi:bool)->str {
         } else if t=="until" || t=="by" || t=="to" {
             if frame==0 || p.stop!=0 || p.span!=0 {return "Give each action one stop time or one duration."}
             p.stop=frame
-        } else if multi && (t=="for" || t=="lasting" || t=="lasts" || next=="of" && n+3<tokens.len() &&
+        } else if (multi || p.cadence>0) && (t=="for" || t=="lasting" || t=="lasts" || next=="of" && n+3<tokens.len() &&
             (tokens[n+3]=="silence" || tokens[n+3]=="quiet" || tokens[n+3]=="absolute" && n+4<tokens.len() && tokens[n+4]=="silence")) {
             if p.span!=0 || p.stop!=0 || frame==0 {return "Give each action one positive duration."}
             p.span=frame
@@ -236,7 +262,7 @@ priv fn scene11_clock(mut reading:SceneReading,mut p:Phrase10,multi:bool)->str {
         if delay && (next=="later" || next=="afterward" || next=="afterwards") {i+=1}
     }
     p.words=keep.replace(" total duration "," ").replace(" total "," ").replace(" in all "," ")
-    ""
+    clock17_resolve(mut p,reading,multi)
 }
 
 // A named bed with its own duration or intensity must not inherit the
@@ -267,7 +293,7 @@ priv fn scene11_bed_clause(line:str)->str {
 }
 
 priv fn scene11_clauses(words:str)->Vec<str> {
-    let w=words.replace(" as soon as "," when ").replace(" at the same time "," simultaneously ")
+    let w=syntax14_transition(words).replace(" as soon as "," when ").replace(" at the same time "," simultaneously ")
     // "Except for" can introduce the last few audible contacts of an
     // otherwise stopped source. Keep ordinary exclusions negative.
     if w.contains(" except for ") && brief_has(w,"stops|ends|dies|falls silent|ceases|fades") &&
@@ -298,11 +324,14 @@ priv fn scene11_clauses(words:str)->Vec<str> {
     }
     let result=Vec.new<str>()
     for line in story10_parts(w) {
-        let pieces=" ${line.trim()} ".split(" and ")
+        let pieces=intent_conjunctions(" ${line.trim()} ").split(" and ")
         let current=pieces[0].clone()
         for i in 1..pieces.len() {
             let next=" ${pieces[i].trim()} "
-            let join=scene11_join(" ${current.trim()} ",next)
+            let lead=" ${current.trim()} "
+            let wind=brief_has(lead,"rain|rainfall|hail|downpour|drizzle") && brief_has(next,"wind|gusts") &&
+                brief_has(next,"rattling|rattles|shaking|shakes|howling|blowing|whistling") && !scene11_negation(next)
+            let join=if wind {"while"} else if syntax14_chain(lead,next) {"then"} else {scene11_join(lead,next)}
             let appliance=brief_has(" $current ","machine|dispenser|hopper|chute|loader|press|robot|conveyor|ejector|compartment")
             if appliance && brief_has(next,"releases|dispenses|ejects|spits out|drops") &&
                 brief_has(next,"can|coffee|bottle|box|bag|packet|coin|cup|crate|package|carton|parcel|container|barrel") {
@@ -357,15 +386,18 @@ priv fn scene11_pairs(mut r:SceneReading) {
 }
 
 priv fn scene11_read(text:str)->SceneReading {
-    let words=scene11_sentences(text)
+    let words=rhythm18_join(sequence20_late(sequence20_links(intent22_layers(scene11_sentences(text)))))
     let parts=scene11_clauses(words)
     let r=SceneReading {cc0:find10_cc0(words)}
     if brief_has(words,"invalidclock") {r.issue="Use minutes and seconds, for example at 1:23.5, or a duration in seconds.";return r}
     let global=Vec.new<str>()
+    let sparse=brief_has(words,"silence everywhere else|otherwise silent|silence otherwise|silence in between|silence between events|silent everywhere else")
     for i in 0..parts.len() {
         let raw=parts[i].trim()
         if raw=="no attribution" || raw=="without attribution" || raw=="cc 0 only" || raw=="cc 0" {continue}
+        if sparse && brief_has(" $raw ","silence everywhere else|otherwise silent|silence otherwise|silence in between|silence between events|silent everywhere else") && !syntax14_predicate(" $raw ") {continue}
         let p=Phrase10 {words:" $raw ",original:raw.clone(),family:"",relation:if r.events.is_empty() {"start"} else {"then"}}
+        if parts.len()>1 {p.words=sequence20_clause(p.words)}
         for marker in ["while","as","when","during","meanwhile","simultaneously","until","after","before","because"] {
             if !p.words.starts_with(" $marker ") {continue}
             let rest=p.words[marker.len()+2..p.words.len()].trim()
@@ -376,6 +408,7 @@ priv fn scene11_read(text:str)->SceneReading {
         }
         r.issue=scene11_negative(mut p)
         if !r.issue.is_empty() {return r}
+        let timed=r.total
         r.issue=scene11_clock(mut r,mut p,parts.len()>1)
         if !r.issue.is_empty() {return r}
         // A final total can accompany an exclusion-only sentence. Remove
@@ -385,9 +418,17 @@ priv fn scene11_read(text:str)->SceneReading {
             continue
         }
         if p.words.trim().is_empty() {
+            if !timed && r.total && brief_has(" $raw ","duration|total") {continue}
             r.issue="Describe action ${i+1}. Say what should make the sound."
             return r
         }
+        if sparse {p.notes.push("Silence outside the requested actions")}
+        let query=intent22_words(p.words)
+        if query!=p.words {
+            p.notes.push("Performance query · ${query.trim()}")
+            p.words=move query
+        }
+        syntax14_carry(r.events,mut p)
         r.issue=physics11_issue(p.words)
         if !r.issue.is_empty() {return r}
         if (p.relation=="after" || p.relation=="because") && !r.events.is_empty() {
@@ -405,6 +446,7 @@ priv fn scene11_read(text:str)->SceneReading {
         } else {r.events.push(move p)}
     }
     for i in 0..r.events.len() {
+        if !global.is_empty() {r.events[i].words=syntax14_weather(r.events[i].words,global)}
         for term in global {
             if brief_has(r.events[i].words,scene11_aliases(term)) {
                 r.issue="Action ${i+1} asks for “$term”, which is excluded from the scene."
@@ -415,6 +457,7 @@ priv fn scene11_read(text:str)->SceneReading {
     }
     scene11_endpoints(mut r)
     scene11_pairs(mut r)
+    clock17_batches(mut r)
     r
 }
 

@@ -1,0 +1,78 @@
+namespace studio
+
+test "Flight14 distinguish an overflight from a plunge, a break and a quiet beach" {
+    assert flight14_kind(brief_words("An arrow whistles over a lake"))=="pass"
+    assert flight14_kind(brief_words("A meteor flies over the ocean"))=="pass"
+    assert flight14_kind(brief_words("A cannonball plunges into the river"))=="entry"
+    assert flight14_kind(brief_words("A rocket hits a wall beside the ocean")).is_empty()
+    assert flight14_kind(brief_words("Small waves lap against the shore")).is_empty()
+    assert flight14_kind(brief_words("An enormous wave breaks offshore"))=="breaker"
+    assert flight14_kind(brief_words("A glass bottle shatters on a pool table")).is_empty()
+    assert flight14_kind(brief_words("A woman walks down marble stairs")).is_empty()
+    assert flight14_kind(brief_words("Glass vibrates in the wind"))=="resonance"
+    assert flight14_kind(brief_words("Electric sparks encircle a wormhole"))=="arcs"
+    assert flight14_kind(brief_words("A rift opens with a suction sound"))=="vacuum"
+}
+
+test "Flight14 stereo energy follows a Doppler path both ways" {
+    provide {std.sys.Host} {
+        for reverse in [false,true] {
+            let direction=if reverse {"right to left"} else {"left to right"}
+            let .Some(t)=physics11_draft("A missile whistles from $direction",[]) else {assert false;return}
+            for c in t.sheet.cues {
+                let .Some(m)=c.motion else {assert false;return}
+                assert m.doppler && m.speed_mps>0.0 && (c.travel<0.0)==reverse
+            }
+            let .Some(v)=director_mix(t.sheet,"",TimelineMix {}) else {assert false;return}
+            let n=t.sheet.frames
+            for late in [false,true] {
+                let first=if late {n*6/10} else {0u64}
+                let l=0.0f64
+                let r=0.0f64
+                for i in first..(first+n*4/10) {
+                    l+=v[2*i].to_f64().abs()
+                    r+=v[2*i+1].to_f64().abs()
+                }
+                if late==reverse {assert l>1.25*r} else {assert r>1.25*l}
+            }
+        }
+    }
+}
+
+test "Flight14 accelerating stair contacts and scale-dependent water entry" {
+    let .Some(roll)=physics11_draft("A bowling ball rolls down a metal staircase",[]) else {assert false;return}
+    assert roll.sheet.cues[0].sound=="foley.rolling"
+    let count=0u64
+    let previous=0i64
+    let interval=999999i64
+    for c in roll.sheet.cues {
+        if !c.id.starts_with("tread-") {continue}
+        assert c.sound=="Steel plate"
+        if count>0 {
+            assert c.at.ticks>previous && c.at.ticks-previous<interval
+            interval=c.at.ticks-previous
+        }
+        previous=c.at.ticks
+        count+=1
+    }
+    assert count>4
+    let .Some(glass)=physics11_draft("A heavy ball crashes through a glass table",[]) else {assert false;return}
+    assert glass.sheet.cues[0].sound=="Shatter" && glass.sheet.cues[0].surface==3
+    let .Some(pool)=physics11_draft("A ball drops into the pool",[]) else {assert false;return}
+    let .Some(sea)=physics11_draft("A comet strikes the sea",[]) else {assert false;return}
+    assert pool.sheet.cues[0].sound=="foley.splash" && sea.sheet.cues[0].sound=="foley.big_splash"
+    assert pool.sheet.cues[0].scale<sea.sheet.cues[0].scale
+}
+
+test "Flight14 preserve silence before a breaking wave" {
+    provide {std.sys.Host} {
+        let prompt="A meteor screams through the atmosphere from left to right, strikes the ocean, and after two seconds of silence an enormous wall of water crashes over us."
+        let .Some(t)=compose9_run(prompt,"",41,6) else {assert false;return}
+        assert t.info.scene.len()==4
+        let gap=t.info.scene[2]
+        assert gap.family=="rest" && gap.end-gap.first==96000
+        assert t.info.scene[0].source=="foley.wind_gust" && t.info.scene[1].source=="foley.big_splash" && t.info.scene[3].source=="foley.wave_crash"
+        for i in gap.first..gap.end {assert t.samples[i*2]==0.0 && t.samples[i*2+1]==0.0}
+        assert t.info.after.clipped==0 && t.info.after.true_peak<= -1.0
+    }
+}

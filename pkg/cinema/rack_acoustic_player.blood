@@ -1,0 +1,272 @@
+namespace cinema
+
+@inline
+priv fn acoustic_bump(f: f64, center: f64, width: f64) -> f64 {
+    let d = (f - center) / width
+    1.0 / (1.0 + d * d)
+}
+
+@inline
+priv fn acoustic_ease(x: f64) -> f64 {
+    let u = std.num.clamp(x, 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+// Compact parallel band-pass resonator for jet noise, rosin and pick contact.
+// The normalized peak stays bounded when the center or width changes.
+@derive(Copy)
+priv struct AcousticBand {
+    a: f64
+    b: f64
+    c: f64
+    z1: f64 = 0.0
+    z2: f64 = 0.0
+}
+
+priv fn acoustic_filter(hz: f64, q: f64) -> AcousticBand {
+    let w = std.f64.TAU * hz / 48000.0
+    let alpha = std.f64.sin(w) / (2.0 * q)
+    AcousticBand { a: alpha / (1.0 + alpha), b: 2.0 * std.f64.cos(w) / (1.0 + alpha),
+        c: (alpha - 1.0) / (1.0 + alpha) }
+}
+
+@inline
+priv fn acoustic_tick(mut r: AcousticBand, input: f64) -> f64 {
+    let drive = input * r.a
+    let out = drive + r.z1
+    r.z1 = r.b * out + r.z2
+    r.z2 = r.c * out - drive
+    out
+}
+
+// Same deterministic phase profile for each dynamic, so opening the
+// embouchure never cancels the fundamental. The analytic spectrum only
+// needs positive bins. Normalize from partial energy, never rendered peaks.
+priv fn acoustic_wave(p: AcousticPlayer, hz: f64, limit: f64, color: f64, opened: bool) -> Vec<f32> {
+    let size = 1024u64
+    let re = Vec.filled(size, 0.0f32)
+    let im = Vec.filled(size, 0.0f32)
+    let energy = 0.0
+    let edge = match p.source {
+        .Lip => 1.13
+        .Bow => 0.66
+        .Throat => 0.24
+        .Reed => 0.57
+        .Jet => 0.91
+    }
+    let tilt = p.roll + edge * (0.56 - color)
+    let top = p.cutoff * (0.38 + 1.00 * color)
+    for j in 1..=96 {
+        let h = j.to_f64()
+        let f = hz * h
+        if h * limit > 20300.0 && j > 1 { break }
+        let gain = p.floor
+        let phase = 0.0
+        for k in 0..3 {
+            let center = if opened { p.target[k] } else { p.centers[k] }
+            gain += p.gains[k] * acoustic_bump(f, center, p.widths[k])
+            phase += 1.3 * (0.5 - acoustic_ease(0.5 + 0.23 * (f - p.centers[k]) / p.widths[k]))
+        }
+        if j % 2 == 0 { gain *= p.even }
+        // The sympathetic plate diffuses the phases of higher bow modes.
+        // A pulsed brass source stays closer to phase alignment.
+        if p.source == .Bow {
+            gain *= (0.46 + 0.54 * std.f64.sin(h * (0.41 - color * 0.14)).abs())
+            gain *= 1.0 + color * 1.28 * acoustic_bump(f, 3230.0, 1450.0)
+            phase += 2.8 * std.f64.sin(2.47 * h + 0.88 * h * h)
+            phase += color * std.num.min(3.2, 0.32 * h) * std.f64.cos(2.22 * h)
+        } else if p.source == .Lip {
+            phase += 0.043 * h * h
+        } else if p.source == .Jet {
+            phase += 0.41 * h * h
+        } else if p.source == .Reed {
+            phase += 0.19 * h * h
+        } else {
+            phase += 1.35 * std.f64.sin(h * 1.09)
+        }
+        let ratio = f / top
+        let amp = gain * std.f64.pow(h, -tilt) / (1.0 + ratio * ratio)
+        energy += amp * amp
+        re[j] = (amp * std.f64.sin(phase)).to_f32()
+        im[j] = (-amp * std.f64.cos(phase)).to_f32()
+    }
+    audio.ifft_radix2_inplace(mut re, mut im, size)
+    let scale = (size.to_f64() * std.f64.sqrt(2.0 / std.num.max(0.000000000001, energy))).to_f32()
+    for i in 0..size { re[i] *= scale }
+    let first = re[0]
+    re.push(first)
+    move re
+}
+
+@inline
+priv fn acoustic_sample(wave: [f32], i: u64, frac: f64) -> f64 {
+    wave[i].to_f64() + frac * (wave[i + 1] - wave[i]).to_f64()
+}
+
+// A short side reflection, not a baked-in room. It disappears on mono
+// fold-down and follows the same release as the direct pressure.
+priv struct AcousticSide {
+    line: [f64; 512] = [0.0; 512]
+    pos: u64 = 0
+}
+
+@inline
+priv fn acoustic_side(mut tap: AcousticSide, x: f64) -> f64 {
+    let pos = tap.pos
+    let side = tap.line[(pos + 481) % 512] * 0.067 - tap.line[(pos + 405) % 512] * 0.052
+        + tap.line[(pos + 149) % 512] * 0.095 - tap.line[(pos + 39) % 512] * 0.075
+    tap.line[pos] = x
+    tap.pos = (pos + 1) % 512
+    side
+}
+
+priv fn acoustic_hold(p: AcousticPlayer, t: ScoreTrack, n: ScoreNote, touch: AcousticTouch, mut b: audio.Buffer) {
+    let hz = audio.midi_to_hz(n.midi).to_f64()
+    let v = n.velocity.to_f64()
+    let seed = audio.hash_event_seed(touch.seed, (n.midi * 128.0).to_u32(), 73)
+    let random = audio.rng_bipolar(mut seed).to_f64()
+    let held = acoustic_held(n, touch, 0.091 + p.attack * 0.55)
+    let seconds = held.to_f64() / 48000.0
+    let fast = p.source == .Jet || p.source == .Reed
+    let attack_ratio = (1.0 - 0.51 * touch.edge) * (1.0 - touch.damp * 0.43)
+    let attack = std.num.min(0.66 * seconds, p.attack * (1.45 - 0.51 * v - 0.22 * t.punch.to_f64()) * (1.0 + random * 0.09) * attack_ratio)
+    let release = p.release * (1.41 - 0.89 * t.tight.to_f64())
+        * (1.0 - touch.damp * 0.78 - 0.11 * touch.accent + 0.045 * touch.pick)
+    let count = std.num.min(b.frames() - n.at, held + (release * 48000.0).to_u64())
+    let fade = std.num.min(912.0, count.to_f64() * 0.46)
+    let slide = std.num.min(18400.0 / hz, std.f64.pow(2.0, n.slide_st / 12.0))
+    let glide = if n.glide_ms == 0.0 { n.frames.to_f64() / 48000.0 } else { n.glide_ms.to_f64() * 0.001 }
+    let max_hz = hz * 1.09 * std.num.max(1.0, slide)
+    let base_color = 0.38 * t.bright.to_f64() + 0.53 * v + 0.16 * (1.0 - t.warm.to_f64()) + 0.09 * t.grit.to_f64()
+    let color = std.num.clamp(base_color + 0.18 * touch.force + 0.22 * touch.edge - 0.12 * touch.damp, 0.0, 1.16)
+    let soft = acoustic_wave(p, hz, max_hz, 0.43 * color, false)
+    let firm = acoustic_wave(p, hz, max_hz, color, p.source == .Throat)
+    let vibrato = acoustic_osc(1.82 * random, std.f64.TAU * p.rate * (1.0 + 0.051 * random) / 48000.0)
+    let drift = acoustic_osc(0.4 + random, std.f64.TAU * (1.27 + 0.3 * random) / 48000.0)
+    let air = acoustic_filter(p.air_hz * (1.0 + 0.13 * touch.edge + 0.07 * touch.pick), 1.03)
+    let bore = acoustic_filter(std.num.clamp(hz * 2.0, 150.0, 4220.0), 2.23)
+    let bridge = acoustic_filter(p.centers[2] * 1.08, 17.0)
+    let plate = acoustic_filter(p.centers[1] * 1.03, 12.5)
+    let edge = acoustic_filter(std.num.clamp(hz * 4.0, 730.0, 6750.0) * (1.0 - 0.088 * touch.pick), 3.1)
+    let width = AcousticSide {}
+    let guide = acoustic_guide(p)
+    // A firm stroke works nearer the bridge. Preserve the sum of the two
+    // waveguide lengths, so changes in contact position do not detune it.
+    guide.position *= 1.0 - 0.17 * touch.edge + 0.055 * touch.pick
+    let vibration = 0.0
+    let grit = t.grit.to_f64()
+    let pressure = 0.0
+    let phase = 0.0
+    let flick = 1.0
+    let decay = std.f64.exp(-1.0 / (48000.0 * attack * 0.48))
+    let hiss = p.air * (0.65 + 1.65 * grit) * std.f64.sqrt(48000.0 / p.air_hz)
+        * (1.0 + 0.17 * touch.edge - 0.12 * touch.force)
+    let breath_time = std.num.min(0.53, seconds * 0.65) * (1.0 - 0.57 * touch.edge + 0.11 * touch.pick)
+    let start = 1.0
+    let settle = std.f64.exp(-1.0 / (48000.0 * (0.031 + p.attack * 0.71)))
+    let projection = 1.0 + 0.061 * touch.accent + 0.047 * touch.force
+        + 0.092 * std.num.min(0.0, touch.accent)
+    // Light strokes transmit less high frequency energy through the
+    // bridge. Reduce air hiss more gently so quiet winds still speak.
+    let absorb = std.num.clamp(-0.84 * touch.accent - 0.23 * touch.force, 0.0, 0.92)
+        * (if p.source == .Bow { 1.0 } else if fast { 0.64 } else { 0.37 })
+    let cutoff = std.num.max(2.9 * hz, p.centers[2] * 0.73)
+    let follow = 1.0 - std.f64.exp(-std.f64.TAU * cutoff / 48000.0)
+    let low = 0.0
+    let level = match p.source {
+        .Jet => 0.33
+        .Lip => 0.282
+        .Bow => 0.302
+        _ => 0.316
+    }
+    for i in 0..count {
+        let now = i.to_f64() / 48000.0
+        let end = (count - 1 - i).to_f64()
+        let bow = acoustic_ease(now / attack)
+        let lift = acoustic_ease((now - seconds) / release)
+        let white = audio.rng_bipolar(mut seed).to_f64()
+        pressure += 0.0018 * (white - pressure)
+        let pulse = vibrato.s * (1.0 + 0.18 * drift.s) + 0.18 * vibrato.c * vibrato.s
+        let onset = acoustic_ease((now - 0.4 * attack) / (0.19 + 0.38 * attack))
+        let cents = pulse * onset * p.vibrato + drift.s * 2.5 + pressure * (75.0 + grit * 164.0)
+            + p.scoop * flick - (if fast { 17.0 } else { 6.0 }) * lift
+        if p.source == .Bow {
+            cents += pressure * 103.0 + 4.2 * drift.c + 0.41 * pulse * onset * p.vibrato
+                + (9.0 * vibrato.c * drift.s + 3.0 * drift.c) * onset
+        }
+        let bend = 1.0 + (slide - 1.0) * acoustic_ease(now / glide)
+        let u = phase * 1024.0
+        let k = u.to_u64()
+        let mix = u - k.to_f64()
+        let a = acoustic_sample(soft, k, mix)
+        let z = acoustic_sample(firm, k, mix)
+        let crest = acoustic_ease(now / (seconds * n.crest)) * (1.0 - acoustic_ease((now / seconds - n.crest) / (1.0 - n.crest)))
+        let shape = match p.source {
+            .Throat => acoustic_ease(now / breath_time) * (0.93 + 0.12 * touch.edge)
+            .Lip => 0.18 + bow * (0.40 + 0.36 * crest) + 0.29 * flick + 0.38 * touch.edge * start
+            .Bow => 0.43 + 0.32 * crest + 0.69 * flick + 0.19 * vibrato.c + 2.8 * pressure
+            .Reed => 0.49 + 0.17 * crest + 0.35 * flick + 0.29 * touch.edge * start
+            .Jet => 0.48 + 0.38 * crest + 0.16 * pulse + 0.19 * touch.edge * start
+        }
+        let timbre = std.num.clamp(shape + 0.06 * drift.c + pressure * 1.79 - 0.37 * lift, 0.0, 1.0)
+        let tone = a + (z - a) * timbre
+        let breath = acoustic_tick(mut air, white) + 0.68 * acoustic_tick(mut bore, white)
+        let accent = if fast { 3.1 } else { 1.79 }
+        let noise = hiss * breath * (0.87 + 0.24 * tone + flick * accent) * acoustic_ease(now / (attack * 0.34))
+        let swell = 0.78 + 0.19 * crest + pulse * onset * (if fast { 0.067 } else { 0.038 }) + 0.78 * pressure
+        let sound = tone * bow * swell + noise
+        // A bow excites the body on both sides of the bridge. The modes
+        // stay put as the string wanders in and out of resonance. The
+        // start of a jet or reed note carries a brief turbulent overtone.
+        if p.source == .Bow {
+            let pitch = hz * bend * (1.0 + cents * 0.00057762)
+            let speed = (0.151 + 0.084 * crest + 0.022 * drift.c + 0.047 * pressure)
+                * acoustic_ease(now / (attack * 0.61)) * (1.0 - 0.74 * lift)
+                * (1.0 + 0.12 * touch.force + 0.22 * touch.edge * start)
+            let load = std.num.clamp(color + 0.13 * pulse + 0.09 * drift.s + pressure * 2.4, 0.0, 1.0)
+            let wire = acoustic_stroke(mut guide, pitch, speed, load, white)
+            // Compensate for the narrow resonant peaks of the box without
+            // clipping the attack or amplifying the quiet note release.
+            vibration += 0.0016 * (wire * wire - vibration)
+            let gain = 1.86 / std.f64.sqrt(1.0 + 5.2 * vibration)
+            let friction = (1.0 + 0.61 * tone) * white * (0.32 + grit + 2.32 * flick) * acoustic_ease(now / (attack * 0.18))
+            let top = acoustic_tick(mut bridge, sound + friction)
+            let wood = acoustic_tick(mut plate, sound + friction * 3.0)
+            let body = sound * 0.91 + top * 0.72 + wood * 0.42 + noise * (0.35 + 0.25 * pulse)
+            let resonance = 1.0 - acoustic_ease((pitch - 900.0) / 1700.0)
+            sound = body * (1.0 - 0.34 * resonance) + resonance * (wire * gain + noise * 0.61)
+        } else if fast {
+            let chiff = acoustic_tick(mut edge, white) * (0.23 + 0.39 * v)
+                * (1.0 + 0.46 * touch.edge + 0.19 * touch.pick)
+            sound += chiff * acoustic_ease(now / (attack * 0.2)) * (2.8 * flick + 0.05 + 0.32 * lift)
+        }
+        if absorb > 0.0 {
+            low += follow * (sound - low)
+            sound += absorb * (low - sound)
+        }
+        let side = acoustic_side(mut width, sound)
+        let gain = v * level * (1.0 - lift) * acoustic_ease(end / fade)
+            * projection * (1.0 + 0.22 * touch.edge * start)
+        let idx = (n.at + i) * 2
+        b.samples[idx] += ((sound + side) * gain).to_f32()
+        b.samples[idx+1] += ((sound - side) * gain).to_f32()
+        phase += hz / 48000.0 * bend * (1.0 + cents * 0.00057762)
+        if phase >= 1.0 { phase -= 1.0 }
+        acoustic_advance(mut vibrato)
+        acoustic_advance(mut drift)
+        if flick > 0.00000001 { flick *= decay }
+        if start > 0.00000001 { start *= settle }
+    }
+}
+
+@inline
+priv fn acoustic_osc(phase: f64, step: f64) -> Phasor {
+    Phasor { c: std.f64.cos(phase), s: std.f64.sin(phase), dc: std.f64.cos(step), ds: std.f64.sin(step) }
+}
+
+@inline
+priv fn acoustic_advance(mut p: Phasor) {
+    let c = p.c * p.dc - p.s * p.ds
+    p.s = p.s * p.dc + p.c * p.ds
+    p.c = c
+}

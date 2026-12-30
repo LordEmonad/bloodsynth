@@ -1,0 +1,44 @@
+namespace cinema
+
+// Positive pressure uses faster, harder contact. A light touch keeps the
+// fundamental while losing the rapidly damped upper modes. The envelope
+// still starts on the written sample. Defaults retain the original print.
+priv fn struck_prepare(mut s: Strike, t: ScoreTrack, index: u64, k: u64) {
+    let n = t.notes[index]
+    let position = rack_pick(t,index).to_f64()
+    s.position = position
+    if t.round_robin {
+        // The same four surfaces repeat even with irregular note spacing.
+        // Rotor and tremolo phase stay on the score clock.
+        s.seed = 0xC0935D + 357239*(index%4) + 6829*k + n.midi.to_u64()
+    }
+    let v = n.velocity.to_f64()
+    let impact = match t.articulation {
+        "soft" => -0.70
+        "accent" => 0.52
+        "short" => 0.08
+        _ => 0.0
+    }
+    let response = (v-0.62)*(1.04 + 0.62*v)
+    let pressure = std.num.clamp(response*t.dynamics.to_f64() + impact, -1.0, 0.88)
+    s.pressure = pressure
+    let contact = pressure + 0.11*position
+    s.hard = std.num.min(1.46,s.hard*std.f64.exp2(0.69*contact))
+    s.touch *= 1.0 + 0.46*contact
+    s.drive *= 1.0 + 0.13*pressure
+    s.attack = std.f64.exp2(-0.91*contact)
+    s.noise = 1.0 + 0.35*contact
+    s.decay *= 1.0 + 0.09*pressure - 0.026*position
+
+    if t.articulation == "short" {
+        // A key lifts, a hand stops the head or a cymbal gets choked.
+        // Start damping sooner on very short events and leave room for
+        // the front of a slow pipe or reed attack on longer events.
+        let until = if k >= 28 { 5300u64 }
+            else if k >= 20 { 2700u64 }
+            else if k >= 7 && k <= 9 { 6700u64 }
+            else { 4610u64 }
+        s.lift = std.num.min(until, n.frames*2/5)
+        s.decay *= if k == 27 { 0.37 } else if k >= 20 { 0.48 } else { 0.64 }
+    }
+}

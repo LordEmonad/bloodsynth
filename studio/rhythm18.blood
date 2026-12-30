@@ -1,0 +1,99 @@
+/// Relative accelerations are performance instructions for a sequence
+/// of contacts. A machine spooling up is a different physical event.
+namespace studio
+
+priv fn rhythm18_contact(w:str)->bool {
+    brief_has(w,"knock|knocks|knocking|hits|taps|tapping|pounding|drip|drips|dripping|droplets|water drops|drops of water|clicks|clicking|ticks|ticking|beeps|beeping|pips|claps|handclaps|clapping|snaps|barks|barking|flashes|pulses|chimes|dings|hammering|shots|shutters")
+}
+
+// A trailing timing phrase has no second actor. Only merge an unambiguous
+// suffix, leaving "then one late train arrives" as a distinct event.
+priv fn rhythm18_join(w:str)->str {
+    if !w.contains(" then ") || !rhythm18_contact(w) {return w.clone()}
+    let clauses=w.trim().split(" then ")
+    if clauses.len()!=2 {return w.clone()}
+    let lead=" ${clauses[0]} "
+    if !rhythm18_contact(lead) || scene11_negation(lead) {return w.clone()}
+    let rest=clauses[1].trim()
+    let late=match rest {
+        "one late"|"one delayed"|"one later"|"one much later"|"one slow"|"the last one late"|"a late one"|"a delayed one"=>true
+        _=>false
+    }
+    if !late {
+        match rest {
+            "faster"|"faster and faster"|"speeding up"|"getting faster"|"speeds up"=>return "${lead}accelerating "
+            "slower"|"slower and slower"|"slowing down"|"getting slower"|"slows down"=>return "${lead}decelerating "
+            _=>return w.clone()
+        }
+    }
+    let count=compose9_count(lead)
+    if count<2 || count>12 {return w.clone()}
+    // A leading total can be followed by a description of the first
+    // group. With no stated total, include the delayed contact.
+    let words=lead.trim().split(" ")
+    let numbers=0u64
+    for word in words {if kinetic10_quantity(word).is_some() {numbers+=1}}
+    if numbers==1 && count>=12 && !rest.starts_with("the last") {return w.clone()}
+    let total=if numbers==1 && !rest.starts_with("the last") {count+1} else {count}
+    "${lead}$total times delayed last "
+}
+
+priv fn rhythm18_shape(w:str)->str {
+    if !rhythm18_contact(w) || scene11_negation(w) || brief_has(w,"bpm|beats per minute|evenly|steady pace|even intervals") {return ""}
+    if brief_has(w,"delayed last|last one late|last one delayed|last one later|final one late|last hit late|last knock late|delay the last|delay the final|last comes late|last one comes late|last is late|last delayed|longer gap before the last|pause before the last") {return "delayed last"}
+    let up=brief_has(w,"accelerating|accelerates|accelerate|speeding up|speeds up|speed up|faster|quicker|closer together|shorter intervals|picks up speed|picking up speed|picks up the pace|increasing tempo|accelerando")
+    let down=brief_has(w,"decelerating|decelerates|decelerate|slowing down|slows down|slow down|slower|further apart|farther apart|longer intervals|loses speed|losing speed|decreasing tempo|ritardando")
+    if up && down {""} else if up {"accelerating"} else if down {"decelerating"} else {sequence20_rate(w)}
+}
+
+// Reserve a short pickup and final decay, then normalize linear interval
+// weights to fit the user's duration on the integer frame clock.
+priv fn rhythm18_slots(shape:str,n:u64,start:u64,end:u64)->Vec<u64> {
+    if n<3 || n>12 || end<=start || end-start<n*1152 {return []}
+    let span=end-start
+    let pickup=std.num.min(2400u64,span/24)
+    let tail=std.num.min(24000u64,span/n)
+    let usable=span-pickup-tail
+    let out=Vec.new<u64>()
+    let sum=0u64
+    out.push(0)
+    for i in 0..n-1 {
+        let weight=if shape=="delayed last" {if i==n-2 {6u64} else {1u64}}
+            else if shape=="accelerating" {(n-2)+3*(n-2-i)}
+            else {(n-2)+3*i}
+        sum+=weight
+        out.push(sum)
+    }
+    for i in 0..n {
+        out[i]=start+pickup+usable*out[i]/sum
+        if i>0 && out[i]<out[i-1]+1152 {return []}
+    }
+    out
+}
+
+// Re-read cue times after all source substitutions and balancing edits.
+// A later onset inside a recording can still change perceived spacing.
+priv fn rhythm18_coverage(mut e:SceneEvent,sheet:FoleySheet,w:str) {
+    let shape=rhythm18_shape(w)
+    if shape.is_empty() {return}
+    let times=Vec.new<u64>()
+    for id in e.cues {
+        let i=hearing11_index(sheet,id) ?? return
+        let at=sheet.cues[i].at
+        if at.ticks<0 || at.scale!=48000 {return}
+        if hearing11_lead(i,id,false) || id.starts_with("drop-") {times.push(at.ticks.to_u64())}
+    }
+    let n=times.len()
+    if n<3 || e.count>0 && n!=e.count {return}
+    let gap=0u64
+    let widest=0u64
+    for i in 1..n {
+        if times[i]<=times[i-1] {return}
+        let delta=times[i]-times[i-1]
+        if i>1 && (shape=="accelerating" && delta>=gap || shape=="decelerating" && delta<=gap) {return}
+        if i==n-1 && shape=="delayed last" && delta/2<=widest {return}
+        widest=std.num.max(widest,delta)
+        gap=delta
+    }
+    coverage12_add(mut e,"rhythm","Changing intervals",.Mapped,"$n cue starts · $shape","Check the actual attacks within each recording.")
+}

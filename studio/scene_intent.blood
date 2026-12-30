@@ -1,0 +1,112 @@
+/// A second predicate changes what must be heard. Keep a coordinated noun,
+/// surface or direction on its own action instead of making it a new beat.
+namespace studio
+
+priv fn intent_structure(w:str)->str {
+    for name in w.trim().split(" ") {
+        if brief_has(" $name ","gate|barricade|cabin|building|buildings|house|houses|skyscraper|skyscrapers|tower|towers|highrise|wall|walls|warehouse|bridge|structure|factory|castle|dam|apartment|apartments|facade|fortress|monument|barn|ceiling|roof|rooftop|stadium|pillar|cathedral|hangar|shed|overpass|tunnel|bunker") {return name.clone()}
+    }
+    ""
+}
+
+priv fn intent_gait(w:str)->bool {
+    brief_has(w,"scurries|scuttles|walks|walk|walking|runs|running|jogs|sprints|stomps|stomping|marches|marching|steps|stepping|footsteps|footfalls|trudges|strides|striding|paces|trots|approaches|charges|gallops|climbs|rushes|lumbers|lumbering|tramples|pads|patters|patter|canters|trotting|cantering|scampers|dashes|sprinting|bounds")
+}
+
+priv fn intent_collision(w:str)->bool {
+    brief_has(w,"smash|smashes|smashing|shatters|shattering|shatter|breaks|break|cracks|crushes|crushing|crush|slams|slamming|punches|punching|kicks|kicking|rams|ramming|hits|strikes|tears down|knocks down|destroys|destroying|demolishes|demolishing|crashes|crashing|collides|bursts through|topples|splinters|flattens|stomps on")
+}
+
+priv fn intent_predicate(w:str)->bool {
+    scene11_active(w) || intent_gait(w) || intent_collision(w) ||
+        brief_has(w,"collapses|crumbles|flaps|flapping|takes off|blasts off|starts up|spins|turns|flies|buzzes|powers up|fires up|beeps|raises|lowers|growling|snarls|flutters|howling|barking|creaking|snaps|rushes|lets out|screeches|emits")
+}
+
+// Leading adverbs and pronouns can introduce an action without repeating
+// the performer. "A bell and a dog" still describes overlapping sources.
+priv fn intent_head(w:str)->str {
+    let words=w.trim().split(" ")
+    for k in 0..words.len() {
+        if brief_has(" ${words[k]} ","he|she|they|it|suddenly|abruptly|immediately|eventually|finally|slowly|quickly|loudly|softly|quietly|also|then|again|now|forcefully|violently|hard|gently|rapidly|is|are") {continue}
+        let next=if k+1<words.len() {"${words[k+1]} "} else {""}
+        return " ${words[k]} $next"
+    }
+    ""
+}
+
+priv fn intent_sequence(left:str,right:str)->bool {
+    if scene11_negation(left) || right.trim().is_empty() || !intent_predicate(left) {return false}
+    let first=" ${right.trim().split(" ")[0]} "
+    if scene11_negation(first) || brief_has(first,"and|or|without|as|with|while|during|when|then|but|until|before|after|at|on|in|over|behind|through|under|from|to|of|for|into|simultaneously|meanwhile") {return false}
+    // Keep a failure and its resulting fragments together unless the
+    // second clause supplies its own independent source.
+    let head=intent_head(right)
+    if brief_has(left,"skids|brakes|stops|slows") && brief_has(right,"its bell|its horn") {return true}
+    if brief_has(left,"hisses|hissing|slithers|slithering") && brief_has(head,"hisses|slithers|splashes|dives|strikes") {return true}
+    if intent_collision(left) && brief_has(right,"collapses|crumbles|falls apart|disintegrates|falls down") {
+        return !intent_structure(right).is_empty()
+    }
+    if intent_gait(left) && (intent_collision(head) || industrial_failure(right)) {
+        let subject=phrase10_actor(left)
+        if !subject.is_empty() && (right.starts_with(" the $subject ") || right.starts_with(" $subject ") || right.starts_with(" the same $subject ")) {return true}
+    }
+    if brief_has(first,"a|an|the|another") {return false}
+    if intent_gait(left) && (intent_collision(head) || brief_has(head,"drops|throws|tosses|spills|taps|opens|knocks|hops|stops|leaps|barks|barking|howls|meows|purrs|hisses|growls|snarls|neighs|whinnies|roars|calls|yelps|takes off|jumps|lands|releases|pushes")) {return true}
+    if brief_has(left,"flies|flying|flaps|flapping|lands|landing|landed|soars|swoops|takes off") &&
+        brief_has(head,"lands|landing|takes off|flies|lets out|growls|growling|roars|roaring|calls|caws|snarls|hisses|dives|screeches") {return true}
+    if brief_has(left,"starts|turns on|powers up|fires up|idles|accelerates|sputters|revs|stalls|drives|rumbles|approaches|brakes|runs|hovers") &&
+        brief_has(head,"idles|starts|accelerates|revs|stops|stalls|shuts down|turns off|dies|cuts out|brakes|fires|departs|takes off|blasts off|crashes|rams") {return true}
+    if brief_has(left,"opens|slides|creaks|swings|unlocks|closes|shuts|latches") &&
+        brief_has(head,"closes|opens|shuts|locks|latches|slams|clicks") {return true}
+    if brief_has(left,"barks|growls|snarls|whines|meows|purrs|roars|howls|chirps|caws|snorts|gallops|whinnies") &&
+        (intent_gait(head) || brief_has(head,"barks|howls|snarls|growls|whines|hisses|meows|purrs|roars|lunges|snorts|whinnies|flies|flaps")) {return true}
+    brief_has(first,"he|she|they|it") && intent_predicate(head) && !brief_has(left,"rain|wind|waves|storm|thunder|fire")
+}
+
+// Resolve a pronoun in object position only if the preceding motion named
+// a destination. Never interpret the setting alone as a target.
+priv fn intent_destination(previous:str,w:str)->str {
+    if intent_gait(previous) && brief_has(w,"it|them") && brief_has(w,"taps|knocks|raps|hits|strikes") {
+        for link in [" toward "," towards "," approaches "," up to "," to "," at "," next to "] {
+            if !previous.contains(link) {continue}
+            let target=" ${previous.split(link)[1].trim()} "
+            for noun in ["blackboard","chalkboard","whiteboard","board","desk","table","window","door","gate","wall"] {
+                if !target.contains(" $noun ") {continue}
+                for material in ["steel","metal","wooden","wood","glass","plastic","stone","oak"] {
+                    if target.contains(" $material $noun ") {return "$material $noun"}
+                }
+                return noun.clone()
+            }
+        }
+    }
+    if !intent_gait(previous) || !intent_collision(w) || !brief_has(w,"it|them") || !intent_structure(w).is_empty() {return ""}
+    let before=" ${w.replace(" them "," it ").split(" it ")[0].trim()} "
+    if !intent_collision(before) {return ""}
+    for link in [" toward "," towards "," approaches "," up to "," to "," at "," next to "] {
+        if !previous.contains(link) {continue}
+        let target=" ${previous.split(link)[1].trim()} "
+        let noun=intent_structure(target)
+        if noun.is_empty() {continue}
+        if !industrial_failure(" $w $noun ") {return ""}
+        for material in ["stone","brick","concrete","wooden","oak","pine","wood","steel","metal","glass","timber"] {
+            if target.contains(" $material $noun ") {return "$material $noun"}
+        }
+        return noun.clone()
+    }
+    ""
+}
+
+// "A walker approaches, smashing ..." also occurs without the comma.
+// Insert a boundary only before a transitive second movement with a target.
+priv fn intent_conjunctions(w:str)->str {
+    if !intent_gait(w) || w.contains(" and ") || scene11_negation(w) {return w.clone()}
+    for verb in ["smashing","crushing","demolishing","destroying","punching","ramming","kicking","slamming"] {
+        if !w.contains(" $verb ") {continue}
+        let parts=w.split(" $verb ")
+        if parts.len()!=2 || !intent_gait(" ${parts[0]} ") {continue}
+        let target=" ${parts[1]} "
+        if phrase10_actor(target).is_empty() && intent_structure(target).is_empty() {continue}
+        return "${parts[0]} and $verb ${parts[1]}"
+    }
+    w.clone()
+}

@@ -1,0 +1,79 @@
+namespace studio
+
+priv const RACK_TOUCH: [str; 4] = ["natural","short","accent","soft"]
+
+priv fn rackdesk_art(d: RackDesk) -> u64 {
+    let a = if d.loaded { d.score.tracks[d.track].articulation } else { d.articulation }
+    for i in 0..RACK_TOUCH.len { if a == RACK_TOUCH[i] { return i } }
+    0
+}
+
+priv fn rackdesk_cycle(d: RackDesk) -> bool {
+    if d.loaded { d.score.tracks[d.track].round_robin } else { d.round_robin }
+}
+
+priv fn rackdesk_expression(mut d: RackDesk,id: u64) {
+    if id == 49 {
+        let level = rackdesk_fraction(d,6)
+        let x = if level < 0.34 { 0.35 } else if level < 0.64 { 0.65 } else if level < 0.99 { 1.0 } else { 0.0 }
+        rackdesk_change(mut d,6,x)
+    } else if id == 48 {
+        let on = !rackdesk_cycle(d)
+        if d.loaded { d.score.tracks[d.track].round_robin = on } else { d.round_robin = on }
+    } else {
+        let name = RACK_TOUCH[id-44].clone()
+        if d.loaded { d.score.tracks[d.track].articulation = move name } else { d.articulation = move name }
+    }
+}
+
+// Keep the three established step codes. A dragged step stores percent + 2.
+// Separating the individual stroke from Intensity preserves relative dynamics.
+priv fn rackdesk_strength(value: u64) -> f64 {
+    match value { 0 => 0.0, 1 => 0.45, 2 => 1.0, _ => (value-2).to_f64()/100.0 }
+}
+
+priv fn rackdesk_press(mut d: RackDesk, y: f64) {
+    d.drag_y = y
+    d.drag_step = d.steps[d.held-60]
+    d.adjusting_step = false
+}
+
+priv fn rackdesk_drag_step(mut d: RackDesk, y: f64) {
+    let delta = y-d.drag_y
+    if !d.adjusting_step && delta.abs() < 3.0 { return }
+    d.adjusting_step = true
+    let start = if d.drag_step == 0 { 45.0 } else { rackdesk_strength(d.drag_step)*100.0 }
+    let velocity = std.num.clamp(start+delta,1.0,100.0).round().to_u64()
+    d.steps[d.held-60] = velocity+2
+}
+
+priv fn rackdesk_finish_drag(mut d: RackDesk) {
+    if d.adjusting_step || (d.held >= 50 && d.held <= 56) { rackdesk_render(mut d) }
+    d.adjusting_step = false
+    d.held = 0
+}
+
+priv fn rackdesk_art_hint(id: u64) -> str {
+    match id {
+        44 => "A    Natural follows the instrument’s usual attack and release."
+        45 => "A    Short damps the note early for separated strokes."
+        46 => "A    Accent brings out the front of each note."
+        _ => "A    Soft mellows the attack and upper harmonics."
+    }
+}
+
+priv fn rackdesk_draw_touch(c: Id,l: Layout,d: RackDesk) needs { Kit } {
+    let labels = ["Natural", "Short", "Accent", "Soft"]
+    let selected = rackdesk_art(d)
+    for i in 0..4 {
+        let b = rackdesk_box(l,d,44+i)
+        let fill = if i == selected { 0x48291f } else if d.hover == 44+i { 0x383840 } else { 0x232329 }
+        tile(c,b,5.0,fill)
+        words(labels[i],middle(b).x,middle(b).y,12.0,if i == selected { 0.34 } else { 0.13 },if i == selected { WARM } else { PAPER },false,1)
+    }
+    let rr = rackdesk_box(l,d,48)
+    let on = rackdesk_cycle(d)
+    let ink = if on { MINT } else { SUB }
+    tile(c,rr,6.0,if on { 0x203534 } else if d.hover == 48 { 0x383840 } else { 0x26262c })
+    words(if on { "Round robin  ×4" } else { "Round robin  off" },middle(rr).x,middle(rr).y,12.0,0.23,ink,false,1)
+}

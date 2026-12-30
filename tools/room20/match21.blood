@@ -1,0 +1,92 @@
+/// Offline, file-only packer for a blind listening session. Build with
+/// room20.blood in a private Core workspace instead of the window entry.
+/// Rows are tab separated: group/id, seed, prompt, criterion, old dir,
+/// new dir. Each directory has a Take.wav. A dash denotes a missing take.
+namespace studio
+
+priv struct Play21 {
+    pcm:Vec<f32>=[]
+    level:f64=0.0
+    ceiling:f64=0.0
+}
+
+priv fn match21_read(path:str)->Option<Play21> needs {std.sys.Fs} {
+    if path=="-" {return .Some(Play21 {})}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow("$path/Take.wav",24000000) ?? return .None
+    let buf=audio.decode_wav(bytes.view_of()) ?? return .None
+    if buf.sample_rate!=48000 || buf.samples.is_empty() {return .None}
+    let m=ear_measure(buf.samples.view_of()) ?? return .None
+    if m.lufs< -70.0 || !m.lufs.is_finite() || !m.true_peak.is_finite() || m.clipped>0 {return .None}
+    .Some(Play21 {pcm:move buf.samples,level:m.lufs,ceiling:m.true_peak})
+}
+
+priv fn match21_pack(list:str,dir:str,seed:u64)->bool needs {std.sys.Fs} {
+    if (std.sys.Fs.exists(dir) ?? true) {return false}
+    let rows=std.sys.Fs.read_text(list) ?? return false
+    let folder="$dir/Audio"
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() {return false}
+    let room=RoomLog {session:"Bloodhound 0.20.0 · Full · blind 42",trials:[]}
+    let key="pair\tsource\tseed\tside\tfile\tbuild\tLUFS\tgainDb\tdirectory\n"
+    let reveal=""
+    let blind=Vec.new<str>()
+    let order=Vec.new<u64>()
+    let lines=rows.trim().lines()
+    for i in 0..lines.len() {order.push(i)}
+    order.sort_by {x,y=>std.rand.splitmix_word(seed,x).cmp(std.rand.splitmix_word(seed,y))}
+    for i in order {
+        let r=lines[i].split("\t")
+        if r.len()!=6 {return false}
+        let old=match21_read(r[4]) ?? return false
+        let fresh=match21_read(r[5]) ?? return false
+        if old.pcm.is_empty() && fresh.pcm.is_empty() {return false}
+        let same=old.pcm==fresh.pcm
+        let flip=std.rand.splitmix_word(seed,i+10000)%2
+        let trial=RoomPair {prompt:r[2].clone(),listen:r[3].clone(),clips:[]}
+        let pair=room.trials.len()+1
+        let aim= -20.0f64
+        let sources=[move old,move fresh]
+        for source in sources {
+            if !source.pcm.is_empty() {aim=std.num.min(aim,source.level-2.0-source.ceiling)}
+        }
+        for j in 0..2 {
+            let k=(j+flip)%2
+            let item=sources[k]
+            let side=if j==0 {"A"} else {"B"}
+            let version=if same {"Both versions"} else if k==0 {"0.19.0"} else {"0.20.0"}
+            let token=std.rand.splitmix_word(seed,20000+i*2+j)%90000000+10000000
+            let clip=RoomItem {file:"",version:version.clone()}
+            let trim=aim-item.level
+            if !(same && j==1) && !item.pcm.is_empty() {
+                let name="X$token.wav"
+                if (std.sys.Fs.exists("$folder/$name") ?? true) {return false}
+                let factor=std.f64.pow(10.0,trim/20.0)
+                let out=item.pcm.clone()
+                for x in mut out {x=(x.to_f64()*factor).to_f32()}
+                let m=ear_measure(out.view_of()) ?? return false
+                if (m.lufs-aim).abs()>0.16 || m.true_peak> -1.95 || m.clipped>0 {return false}
+                let wav=audio.encode_wav_f32(audio.Buffer {sample_rate:48000,samples:move out}) ?? return false
+                if (try std.sys.Fs.write("$folder/$name",wav)).is_err() {return false}
+                clip.file=name.clone()
+                blind.push(name.clone())
+                reveal.push("$name\t${r[2]}\t${r[3]}\n")
+            }
+            key.push("$pair\t${r[0]}\t${r[1]}\t$side\t${clip.file}\t$version\t${item.level}\t$trim\t${r[4+k]}\n")
+            trial.clips.push(move clip)
+        }
+        room.trials.push(move trial)
+    }
+    if !room20_valid(room) {return false}
+    blind.sort()
+    (try std.sys.write_text("$dir/Key.tsv",key)).is_ok() &&
+        (try std.sys.write_text("$dir/Blind.txt","${std.text.join(blind,"\n")}\n")).is_ok() &&
+        (try std.sys.write_text("$dir/Reveal.tsv",reveal)).is_ok() &&
+        (try std.sys.write_text("$dir/Session.json",std.json.encode(room))).is_ok()
+}
+
+pub fn main()->u8 {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=3 {return 2}
+        if match21_pack(args[0],args[1],std.num.parse_u64(args[2]) ?? return 2) {0} else {1}
+    }
+}

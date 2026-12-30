@@ -27,6 +27,32 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if !policy.contains(model) || !policy.contains(r#""effect":"deny""#) { return 15u8 }
         let body = std.sys.Stdio.read_all_bytes(262144)?
         let prompt = body.to_str() ?? return 16u8
+        if prompt.contains("TEST-EARS26") {
+            for hidden in ["input_audio","base64","unshared-note","ignored-account-label","Before.wav","private-take.wav","fixture-secret","Project at 48000","do-not-echo"] {
+                if prompt.contains(hidden) { return 42u8 }
+            }
+            let parts=prompt.split("Ticket ")
+            if parts.len()!=2 || !prompt.contains("Generated voice shortlist") || !prompt.contains("gesture.gravel-step") {return 43u8}
+            let ticket=parts[1].split(". ")[0]
+            let plan=r#"{"ticket":TOKEN,"listen":"cues","note":"design","steps":[{"op":"cue.new","name":"sole","input":"gesture.gravel-step","value":48000,"values":[3400,36000,-8,0,0.5,0.5,0.7,41]}]}"#
+            if prompt.contains("TEST-REPAIR") {
+                if prompt.contains("Local acoustic review") {return 45u8}
+                if !prompt.contains("Draft repair.") {
+                    plan=r#"{"ticket":TOKEN,"listen":"cues","note":"do-not-echo","steps":[{"op":"source.load","input":"forbidden"}]}"#
+                }
+            } else if prompt.contains("Local acoustic review") {
+                for expected in ["First sound misses the cue","No audio is attached","Generated operations","sole","ridge_hz","learned_fit","Isolated generated layers","margin_db","masked_fraction","peak_at"] {
+                    if !prompt.contains(expected) { return 44u8 }
+                }
+                plan=r#"{"ticket":TOKEN,"listen":"cues","note":"align","steps":[{"op":"cue.set","index":0,"name":"at","value":12000}]}"#
+            }
+            if prompt.contains("TEST-KEEP") && prompt.contains("Local acoustic review") {
+                plan=r#"{"ticket":TOKEN,"listen":"cues","note":"approve","steps":[]}"#
+            }
+            let text=std.json.encode(plan.replace("TOKEN",ticket))
+            std.sys.Stdio.write_out("{\"type\":\"text\",\"part\":{\"text\":$text}}\n{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}\n")?
+            return 0u8
+        }
         for required in ["Current request","Project at 48000","Measurements only","forge.preset","TEST-COBALT"] {
             if !prompt.contains(required) { return 17u8 }
         }
@@ -114,6 +140,33 @@ test "Director project calls only the isolated OpenCode fixture and validates th
             assert candidate.work.pilot.len() == 2 && doc.work.pilot.len() == 1
             let .Some(original) = project_bytes(doc.s,doc.work,doc.audio) else { assert false; return }
             assert raw == original
+            let fx="$dir/local-ears"
+            std.sys.Fs.make_dir_all(fx)?
+            let er=PilotRequest {brief:"TEST-EARS26 A footstep at 0.25 seconds",provider:"chatgpt",model:"openai/gpt-test",audition:true,ears:true}
+            let pair=PilotReport {}
+            let problem=pilot_make(raw.view_of(),fx,er,mut pair)
+            if !problem.is_empty() {std.sys.Stdio.eprintln(problem)}
+            assert problem.is_empty() && pair.rejected.is_empty() && pair.choices.len()==2
+            assert pair.choices[1].note=="align" && pair.recommended==1 && pair.audition==.Some("revision")
+            assert std.sys.Fs.exists("$fx/2/Ears.json")?
+            for kind in ["TEST-REPAIR","TEST-KEEP"] {
+                let spot="$dir/$kind"
+                std.sys.Fs.make_dir_all(spot)?
+                let single=PilotReport {}
+                er.brief="TEST-EARS26 $kind A footstep at 0.25 seconds"
+                assert pilot_make(raw.view_of(),spot,er,mut single).is_empty()
+                assert single.choices.len()==1 && single.audition==.Some("draft")
+                assert single.recommended==0 && single.choices[0].note=="design"
+                let rows=std.sys.Fs.read_text("$spot/1/Layers.json")?
+                let layers=std.json.decode<Vec<Layer27>>(rows) ?? {assert false;return}
+                assert layers.len()==1 && layers[0].voice=="gesture.gravel-step" && !layers[0].silent
+                let review=std.text.join(single.reviews," ")
+                if kind=="TEST-REPAIR" {
+                    assert single.rejected.len()==1 && review.contains("second request to repair")
+                } else {
+                    assert single.rejected.is_empty() && review.contains("unresolved measured faults")
+                }
+            }
             let follow = "$dir/review"
             std.sys.Fs.make_dir_all(follow)?
             let second = PilotReport {}

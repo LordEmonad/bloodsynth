@@ -1,0 +1,95 @@
+/// Score IDs are also saved in studio projects by ordinal. Keep the first
+/// 23 slots exactly as shipped, and append new banks in a stable order.
+namespace cinema
+
+pub const SCORE_FAMILIES: [str; 14] = [
+    "Ensemble", "Beat kit", "Synth", "Resonators", "Chip", "Keys", "Mallets",
+    "Percussion", "Strings", "Winds", "Brass & Vox", "Bass", "Leads", "Pads"
+]
+
+@derive(Copy, Eq)
+priv enum RackSource { Original, Struck, Acoustic, Electric }
+
+pub struct RackVoice {
+    pub key: str
+    pub name: str
+    pub family: u64 = 0
+    pub pitch: u64 = 57
+    source: RackSource = .Original
+}
+
+priv fn rack_register(mut bank: Vec<RackVoice>, move voices: Vec<RackVoice>, base: u64, source: RackSource) {
+    for i in 0..voices.len() {
+        let v = voices[i]
+        let family = base + i / 10
+        let pitch: u64 = match v.key {
+            "celesta" | "glockenspiel" | "kalimba" | "recorder" | "concert_flute" | "soprano" => 72
+            "double_bass" | "tuba" | "bass_chant" => 38
+            "cello" | "bassoon" | "bass_clarinet" | "trombone" | "tenor" | "cathedral_bell" => 48
+            "violin" | "oboe" | "trumpet" | "cup_mute" | "mandolin" | "pan_pipes" | "alto_flute" => 67
+            _ => match family { 7 => 57, 11 => 36, 12 => 64, _ => 60 }
+        }
+        bank.push(RackVoice { key: v.key.clone(), name: v.name.clone(), family, pitch, source })
+    }
+}
+
+pub fn score_bank() -> Vec<RackVoice> {
+    let bank: Vec<RackVoice> = [
+        RackVoice { key: "bowed", name: "Bowed strings" },
+        RackVoice { key: "brass", name: "Brass", pitch: 48 },
+        RackVoice { key: "choir", name: "Choir" },
+        RackVoice { key: "bronze", name: "Bowed bronze", pitch: 48 },
+        RackVoice { key: "drum", name: "Cinema drum", pitch: 42 },
+        RackVoice { key: "kick", name: "Kick", family: 1 },
+        RackVoice { key: "hat", name: "Closed hat", family: 1 },
+        RackVoice { key: "open_hat", name: "Open hat", family: 1 },
+        RackVoice { key: "rim", name: "Rim", family: 1 },
+        RackVoice { key: "clap", name: "Clap", family: 1 },
+        RackVoice { key: "bass", name: "Sub bass", family: 2, pitch: 36 },
+        RackVoice { key: "reese", name: "Reese", family: 2, pitch: 36 },
+        RackVoice { key: "glass", name: "FM glass", family: 2, pitch: 64 },
+        RackVoice { key: "pluck", name: "Plucked string", family: 2 },
+        RackVoice { key: "wood", name: "Wood", family: 3 },
+        RackVoice { key: "metal", name: "Metal", family: 3 },
+        RackVoice { key: "bell", name: "Bell", family: 3 },
+        RackVoice { key: "membrane", name: "Membrane", family: 3 },
+        RackVoice { key: "glass_hit", name: "Glass strike", family: 3 },
+        RackVoice { key: "pulse", name: "Pulse", family: 4 },
+        RackVoice { key: "triangle", name: "Triangle", family: 4 },
+        RackVoice { key: "noise", name: "Noise", family: 4 },
+        RackVoice { key: "metallic_noise", name: "Metallic noise", family: 4 }
+    ]
+    rack_register(mut bank, rack_struck_list(), 5, .Struck)
+    rack_register(mut bank, rack_acoustic_list(), 8, .Acoustic)
+    rack_register(mut bank, rack_electric_list(), 11, .Electric)
+    move bank
+}
+
+pub fn score_instruments() -> Vec<str> {
+    let keys = Vec.new<str>()
+    for v in score_bank() { keys.push(v.key.clone()) }
+    move keys
+}
+
+// Grid eligibility and MIDI channel 10 use exactly the same drum map.
+pub fn score_drum(key: str) -> u8 {
+    match key { "kick" => 36, "hat" => 42, "open_hat" => 46, "rim" => 37, "clap" => 39, _ => rack_struck_drum(key) }
+}
+
+priv fn rack_source(bank: Vec<RackVoice>, key: str) -> RackSource fails { ScoreFault } {
+    for v in bank { if v.key == key { return v.source } }
+    fail .Instrument
+}
+
+// The grid shares the same seeded groove and note-on times as MIDI export.
+// Explicit hits can coexist with the grid. Never extend the score to fit a decay.
+priv fn rack_grid(g: audio.Groove, mut t: ScoreTrack, lane: u64, frames: u64) {
+    for j in 0..t.grid.len() * t.repeats {
+        let c = t.grid.byte(j % t.grid.len())
+        if c == 46 { continue }
+        let at = audio.ns_to_frame(score_grid_time(g, t, lane, j), audio.SR)
+        let velocity = if c == 120 { 0.8f32 } else { (c - 48u8).to_f32() / 9.0f32 }
+        t.notes.push(ScoreNote { at, velocity, frames: std.num.min(42240u64, frames - at) })
+    }
+    t.grid = ""
+}

@@ -3,6 +3,10 @@
 namespace studio
 
 priv struct Judge9 {
+    solo_loss:f64= -1.0
+    feature_loss:f64=0.0
+    tag_loss:f64=0.0
+    tag_note:str=""
     draft:FoleySheet
     sheet:FoleySheet
     original:Vec<f32>
@@ -32,6 +36,13 @@ priv fn judge9_goal(words:str,family:str)->EarGoal {
     }
     if brief_has(words,"small|tiny|light|fine|little|delicate") {g.weight=0.16;g.brightness=0.38}
     if brief_has(words,"metal|steel|iron|glass|sharp|clink|bell|chains|bright|crisp|sparkling") {g.brightness=0.43}
+    if family=="steps" && industrial_walker(words) && industrial_massive(words) ||
+        family=="impact" && industrial_failure(words) {
+        g.weight=0.61
+        g.brightness=if brief_has(words,"metal|steel|iron") {0.33} else {0.26}
+        g.punch=0.54
+        g.width=if family=="steps" {0.19} else {0.28}
+    }
     if brief_has(words,"cave|cavern|hall|tunnel|hangar|cathedral|valley|wide|echo|echoing|reverberant") {g.width=0.25;g.tail=0.64}
     if brief_has(words,"dry|close|near|nearby|closeup") {g.width=0.07}
     if brief_has(words,"muffled|dark|underwater|through a wall|behind a door") {g.brightness=0.13}
@@ -214,7 +225,8 @@ priv fn judge9_search(sheet:FoleySheet,brief:str,family:str,passes:u64)->Option<
     judge10_search(sheet,brief,family,passes,[],[],41)
 }
 
-priv fn judge10_search(sheet:FoleySheet,brief:str,family:str,passes:u64,roles:Vec<Role10>,stock:Vec<Stock9>,seed:u64)->Option<Judge9> {
+priv fn judge10_search(sheet:FoleySheet,brief:str,family:str,passes:u64,roles:Vec<Role10>,stock:Vec<Stock9>,seed:u64,
+    auto_listen:bool=true)->Option<Judge9> {
     if sheet.cues.is_empty() || sheet.cues.len()>16 || sheet.frames>576000 ||
         passes>96 || brief.len()>3000 || !spot_valid(sheet) {return .None}
     let work=0u64
@@ -225,7 +237,8 @@ priv fn judge10_search(sheet:FoleySheet,brief:str,family:str,passes:u64,roles:Ve
     if work>9216000 {return .None}
     let bank=Vec.with_capacity<Judge9Layer>(sheet.cues.len())
     for c in sheet.cues {bank.push(judge9_render(c) ?? return .None)}
-    let goal=judge9_goal(brief_words(brief),family)
+    let words=brief_words(brief)
+    let goal=judge9_goal(words,family)
     let draft=sheet.clone()
     join10_balance(mut draft,bank,roles)
     let original=judge9_mix(draft,bank) ?? return .None
@@ -242,14 +255,25 @@ priv fn judge10_search(sheet:FoleySheet,brief:str,family:str,passes:u64,roles:Ve
     let initial=review10_measure(draft,bank,roles)
     let heard=initial.clone()
     let tried=Vec.new<str>()
-    let before=judge9_loss(fit,first,goal,edge)+initial.loss
+    // Legacy mix-only requests lack a performance plan. The caller also
+    // excludes user-pinned leads and fragments of long events. A pinned
+    // supporting layer within a new design is still part of its sound.
+    let review=auto_listen && !roles.is_empty() && roles.len()==sheet.cues.len()
+    let intent=if review {local17_listen(original.view_of(),words)} else {Listen15 {}}
+    let tags=if review {rank16_query(words)} else {Aim16 {}}
+    let learned=rank16_hear(original.view_of(),tags)
+    let before=judge9_loss(fit,first,goal,edge)+initial.loss+intent.loss+learned.loss
     let v=Judge9 {draft:draft.clone(),sheet:move draft,samples:original.clone(),original:move original,
         last:first.clone(),first:move first,goal,before,after:before,protection_db:guard}
+    if passes==0 && bank.len()>1 && !learned.note.is_empty() {
+        let solo=rank16_hear(bank[0].pcm.view_of(),tags)
+        if !solo.note.is_empty() {v.solo_loss=solo.loss}
+    }
     let misses=0u64
     for phase in 0..passes {
         let next=v.sheet.clone()
         let rebuild=if phase==1 || phase==4 || phase==8 || phase==13 {
-            review10_swap(mut next,roles,stock,heard,fit,mut tried,seed+phase*1097)
+            review10_swap(mut next,roles,stock,heard,fit,mut tried,seed+phase*1097,words)
         } else {Option<Judge9Move>.None}
         let edit=rebuild ?? judge9_step(mut next,v.draft,fit,v.last,goal,phase)
         if !spot_valid(next) {return .None}
@@ -284,10 +308,15 @@ priv fn judge10_search(sheet:FoleySheet,brief:str,family:str,passes:u64,roles:Ve
         let trial=judge9_fit(next,bank,v.draft)
         let boundary=judge9_boundary(samples.view_of())
         let evidence=review10_measure(next,bank,roles)
-        let score=judge9_loss(trial,report,goal,boundary)+evidence.loss
+        let check=if review {local17_listen(samples.view_of(),words)} else {Listen15 {}}
+        let prediction=rank16_hear(samples.view_of(),tags)
+        let score=judge9_loss(trial,report,goal,boundary)+evidence.loss+check.loss+prediction.loss
         let reason=judge9_gate(v.last,report,goal,boundary,edge,fit,trial,v.after,score)
         if reason.is_empty() && evidence.late>heard.late {reason="Introduced a mistimed contact"}
         if reason.is_empty() && evidence.loss>heard.loss+0.09 {reason="Weaker reference agreement"}
+        if reason.is_empty() && check.loss>intent.loss+0.18 {reason="Weaker agreement with requested sound features"}
+        if reason.is_empty() && !learned.note.is_empty() && prediction.note.is_empty() {reason="Missing acoustic evidence"}
+        if reason.is_empty() && prediction.loss>learned.loss+0.12 {reason="Weaker match to learned sound traits"}
         let ok=reason.is_empty()
         v.trials.push(EarTrial {action:edit.label.clone(),score,lufs:report.lufs,true_peak:report.true_peak,
             accepted:ok,reason:move reason,distance:trial.loss})
@@ -300,6 +329,8 @@ priv fn judge10_search(sheet:FoleySheet,brief:str,family:str,passes:u64,roles:Ve
             edge=boundary
             fit=move trial
             heard=move evidence
+            intent=move check
+            learned=move prediction
             misses=0
         } else {
             if previous is .Some(old) {bank[edit.render]=old.clone()}
@@ -308,6 +339,9 @@ priv fn judge10_search(sheet:FoleySheet,brief:str,family:str,passes:u64,roles:Ve
         }
     }
     v.attempts=v.trials.len()
+    v.feature_loss=intent.loss
+    v.tag_loss=learned.loss
+    v.tag_note=learned.note.clone()
     v.hearing=review10_note(initial,heard)
     let level=if guard<0.0 {" · Initial safety trim ${short_number(guard)} dB"} else {""}
     let advice=if fit.dynamics>2.0 {"Check the contact sequence"} else if fit.masking>1.0 {"Check overlapping layers"} else if fit.timing>0.5 {"Check response timing"}

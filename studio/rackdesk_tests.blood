@@ -3,10 +3,10 @@ namespace studio
 test "Rack keeps Play and Loop across sound, pitch, pattern and slider edits while idle stays silent" {
     let d = rackdesk_model()
     d.looped = true
-    rackdesk_action(mut d, 25)
+    rackdesk_choose(mut d, 5)
     assert !d.replace_pending && !d.playing && d.looped
     d.playing = true
-    rackdesk_action(mut d, 26)
+    rackdesk_choose(mut d, 6)
     assert d.voice == 6 && d.playing && d.looped && d.replace_pending && !rackdesk_retrigger(d)
     let .Some(pcm) = rackdesk_monitor(d) else { assert false }
     assert pcm.len() == d.frames * 2
@@ -37,7 +37,7 @@ test "Rack keeps Play and Loop across sound, pitch, pattern and slider edits whi
 priv fn desk_check_hits(d: RackDesk) {
     for w in [960.0f64, 1320.0, 1920.0] {
         let l = layout(w, w * 2.0 / 3.0, false)
-        for id in 1..76 {
+        for id in 1..100+cinema.SCORE_FAMILIES.len {
             let b = rackdesk_box(l, d, id)
             if b.w == 0.0 { continue }
             assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= l.w && b.y + b.h <= l.h
@@ -105,10 +105,10 @@ test "rackdesk: save and reload JSON, preserve scratch, adjust loaded stem and r
     }
 }
 
-test "rackdesk: all 23 voice choices route to their own instrument and accepted bounded controls" {
+test "rackdesk: all voice choices route to their own instrument and accepted bounded controls" {
     let d = rackdesk_model()
     let instruments = cinema.score_instruments()
-    for k in 0..23 {
+    for k in 0..instruments.len() {
         d.voice = k
         for v in [0.0f64, 0.5, 1.0] {
             for i in 0..6 {
@@ -119,5 +119,85 @@ test "rackdesk: all 23 voice choices route to their own instrument and accepted 
             let plan = f.validate()?
             assert plan.cues == 1 && f.tracks[0].instrument == instruments[k]
         }
+    }
+}
+
+test "Rack browser: all families, no sound on filtering, wrap, exact controls and restoration" {
+    let d = rackdesk_model()
+    let before = project_rack(d)
+    let first = d.wav.clone()
+    assert rackdesk_shortcut(3,0x100000,0,false) == 15
+    assert rackdesk_shortcut(33,0,0,false) == 18 && rackdesk_shortcut(30,0,0,false) == 19
+    let total = d.browser.bank.len()
+    let seen = 0u64
+    for i in 0..d.browser.groups.len() {
+        d.browser.family = i
+        let n = d.browser.groups[i].len()
+        assert n > 0 && n <= 10
+        desk_check_hits(d)
+        for j in 0..n {
+            let slot = d.browser.groups[i][j]
+            assert slot == seen && d.browser.bank[slot].family == i
+            assert rackdesk_box(layout(MIN_W,MIN_H,false),d,20+j).w > 0.0
+            assert rack_next(d.browser,slot,false) == .Some((slot+1)%total)
+            assert rack_next(d.browser,slot,true) == .Some((slot+total-1)%total)
+            seen += 1
+        }
+    }
+    assert seen == total
+    rack_filter(mut d.browser,"bad-query",d.voice)
+    assert d.browser.count == 0
+    rackdesk_arrow(mut d,83)
+    assert d.wav == first && !d.playing
+    rack_filter(mut d.browser,"  PiAnO  felt ",d.voice)
+    assert d.browser.count == 1 && d.wav == first && std.json.encode(project_rack(d)) == std.json.encode(before)
+    desk_check_hits(d)
+    rackdesk_arrow(mut d,83)
+    assert d.browser.bank[d.voice].key == "felt_piano" && d.pitch == before.pitch
+    rackdesk_action(mut d,17)
+    assert d.pitch == 60 && d.steps == before.steps
+    rack_filter(mut d.browser,"",d.voice)
+    rackdesk_choose(mut d,total-1)
+    assert d.wav != first && !d.playing
+    let last = d.wav.clone()
+    let saved = project_rack(d)
+    let .Some(restored) = project_unrack(saved) else { assert false; return }
+    assert restored.voice == total-1 && restored.wav == last && !restored.playing
+    assert restored.browser.family == d.browser.family && restored.browser.query.is_empty()
+    saved.voice = total
+    assert project_unrack(saved).is_none()
+    rackdesk_arrow(mut d,83)
+    assert d.voice == 0
+    rackdesk_arrow(mut d,82)
+    assert d.voice == total-1 && d.wav == last
+}
+
+test "Rack browser: undo, recovery and MIDI keep new voices separate from the loaded score" {
+    provide { std.sys.Host } {
+        let d = rackdesk_model()
+        let edits = RackEdits {key: std.json.encode(project_rack(d))}
+        rackdesk_begin(mut edits,d)
+        rack_filter(mut d.browser,"wire snare",d.voice)
+        rackdesk_action(mut d,20)
+        assert smf_drum(d.browser.bank[d.voice].key) == 38
+        assert rack_midi(d).is_some()
+        d.score = rackdesk_sketch(d)
+        rackdesk_commit(mut edits,d)
+        rackdesk_begin(mut edits,d)
+        rack_filter(mut d.browser,"tape haze",d.voice)
+        rackdesk_action(mut d,20)
+        rackdesk_commit(mut edits,d)
+        let pad = d.wav.clone()
+        assert rackdesk_history(mut d,mut edits,false) && d.wav != pad
+        assert rackdesk_history(mut d,mut edits,true) && d.wav == pad
+        rackdesk_action(mut d,8)
+        let snare = d.wav.clone()
+        assert snare != pad && rack_midi(d).is_some()
+        let .Some(raw) = rackdesk_checkpoint(d) else { assert false; return }
+        let .Some(doc) = project_decode(raw.view_of(),"") else { assert false; return }
+        let .Some(r) = doc.work.desks.rack_state else { assert false; return }
+        assert r.loaded && r.wav == snare && r.score.tracks[0].instrument == "wire_snare"
+        rackdesk_action(mut r,7)
+        assert !r.loaded && r.wav == pad && rack_midi(r).is_some()
     }
 }

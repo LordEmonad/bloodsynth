@@ -1,0 +1,103 @@
+/// Disambiguation for the offline composer. Use the original event text
+/// in the inspector. Only its performance query is expanded.
+namespace studio
+
+priv fn intent22_open(w:str)->bool {
+    w.len()<=680 && !scene11_negation(w) && !sky10_match(w) &&
+        !brief_has(w,"ref|field recording|model|preset|foley|glorb|plink|library|selected|delete|replace|remove|layer|edit|instead|change|silence|magic|enchanted|cartoon|robotic|synthetic|spaceship")
+}
+
+// Split an implied second performance only with positive evidence for
+// an action on BOTH sides. "wind with rain" has no silent-by-default
+// connector. In contrast, "a door with a brass handle" has one actor.
+priv fn intent22_predicate(w:str)->bool {
+    scene11_active(w) || brief_has(w,"rains|raining|dripping|whistles|whistling|whirring|rattling|flapping|banging|type|types|typing|snores|snoring|purring|purrs|chirping|laughing|clapping|rustles|rustling|clinks|clinking|pattering|patters|sizzling|sizzles|breathes|breathing|whines|buzzing|buzzes|playing|playing in the background|gurgles|crackles|crackling|scratches|chops|chopping|washing|rumbles|clatters|falls|strikes|crashes|flutters|whips|splashes|vibrates|snaps|blaring|creaking|rings|ringing|knocking|snipping|clicking|hissing|ticking|pouring|tapping|drumming|drone|drones|droning|rattles|humming|crying|clucks|yells|screams|chattering|screeching|clatters|pops|whooshes|whirrs|revving|walking|sprinting|trotting|cheering|meowing")
+}
+
+priv fn intent22_actor(w:str)->bool {
+    !phrase10_actor(w).is_empty() || brief_has(w,"someone|somebody|person|woman|man|animal|baby|child|fan|motor|wheels|breeze|engine|keyboard|typing|thunder|siren|street|whistle|doorbell|tap|water|traffic|wipers|speakers|radio|buzz|cough|horn|rain|birds|birdsong|fire|fireplace|clock|surf|insects|leaves|train|phone|phonecall|shouts|shouting|music|laughter|applause|cheering")
+}
+
+priv fn intent22_layer(left:str,right:str)->bool {
+    if !intent22_open(left) || !intent22_open(right) || !intent22_actor(left) || !intent22_actor(right) {return false}
+    if brief_has(left,"combined|synchronized|repeatedly|except|between") || brief_has(right,"each|of them|every|out of|later|in total|apart") {return false}
+    let bed=brief_has(left,"rain|thunder|wind|street|waves|music|birds|birdsong|traffic|footsteps|crickets|fireplace|surf|chatter")
+    let back=brief_has(right,"background|nearby|outside|distance|distant|behind|beneath|overhead|far away|far off")
+    (intent22_predicate(left) || bed) && (intent22_predicate(right) || back && !brief_has(right,"handle|same|surface|side|wall|floor|roof|ground"))
+}
+
+// An adverb between an actor and its verb does not advance the clock.
+// A terminal state can be part of one continuous physical gesture.
+priv fn intent22_frame(w:str)->str {
+    if !intent22_open(w) {return w.clone()}
+    let s=w.clone()
+    for lead in ["the sound you hear when","what it sounds like when","the sound of","that moment when","the moment when","the noise of"] {
+        let mark=" $lead "
+        if s.starts_with(mark) {s=" ${s[mark.len()..s.len()].trim()} ";break}
+    }
+    if s.contains(" finally ") && !s.contains(" and finally ") && !s.starts_with(" finally ") {
+        let halves=s.split(" finally ")
+        if halves.len()==2 && !intent22_predicate(" ${halves[0]} ") {s=s.replace(" finally "," ")}
+    }
+    if brief_has(s,"braking|brakes|skids|rolls|rolling|skidding|spinning|spins|coasts|coasting|bounces|bouncing") {
+        s=s.replace(" until it stops "," to a stop ").replace(" until it comes to a stop "," to a stop ")
+    }
+    s
+}
+
+priv fn intent22_layers(w:str)->str {
+    if !intent22_open(w) || brief_has(w,"until|meanwhile|after|before|during|then|while|when|simultaneously|as|at the same time") {return w.clone()}
+    for join in [" with "," against a background of "," accompanied by "," over the sound of "," under the sound of "," alongside "," plus "] {
+        if !w.contains(join) {continue}
+        let halves=w.split(join)
+        if halves.len()!=2 {continue}
+        let left=" ${halves[0].trim()} "
+        let right=" ${halves[1].trim()} "
+        if intent22_layer(left,right) {return "${left}while${right}"}
+    }
+    w.clone()
+}
+
+priv fn intent22_words(w:str)->str {
+    if !intent22_open(w) {return w.clone()}
+    let s=w.clone()
+    // A camera or microphone used as a listener's position cannot
+    // supply the foreground shutter or switch.
+    for loc in ["beside","by","behind","in front of","near","next to","close to","at","toward","towards","past","away from"] {
+        for listener in ["camera","mic","microphone","recorder"] {
+            let anchor=" $loc the $listener "
+            if s.contains(anchor) && !brief_has(s,"shutter|photograph|taking a picture|flash|viewfinder|zoom|lens|focus ring|feedback|microphone switch|click the button") {
+                s=s.replace(anchor," $loc me ")
+            }
+        }
+    }
+    if brief_has(s,"photo|photograph|camera|dslr|slr|snapshot") && brief_has(s,"shot|shots|fires|snap|snapshot|picture|take a photo|take a photograph|photographing") &&
+        !brief_has(s,"gun|rifle|gunshot|pistol|cannon|shootout|shatters|crash|zoom|movie|video|projector|camera bag|smoke|burning|flame|explodes|footage") {
+        s=s.replace(" film camera "," camera ").replace(" fire "," take ").replace(" firing "," taking ").replace(" fires "," takes ")
+            .replace(" shot "," photo ").replace(" shots "," photos ")
+        if !brief_has(s,"shutter") {s.push("camera shutter ")}
+    }
+    if brief_has(s,"fan|ventilator|extractor|air conditioner|air conditioning") &&
+        brief_has(s,"whirs|drones|drone|whir|spins|hums|whirrs|whirring|humming|blowing|steady|spinning|droning|whirr|constant|running") &&
+        !brief_has(s,"slows|stopping|shutting|rattle|struggles|grind|grinds|squeal|squeaks|audience|crowd") {
+        if !brief_has(s,"fan") {s.push("fan ")}
+        s.push("humming ")
+    }
+    if brief_has(s,"microwave|microwaves|oven") && brief_has(s,"start|starting|runs|run|heat|heating|turn on|switch on|cooking|cook|starts") &&
+        !brief_has(s,"door|button|beeps|beep|click|open|shut|stop|close|alarm|stops|finish|timer") {s.push("running ")}
+    if brief_has(s,"types|typing|keystrokes") && !brief_has(s,"keyboard|typewriter|phone|tablet|keypad|keys|calculator|laptop|machine|piano|cash register") {
+        s.push("computer keyboard ")
+    }
+    if brief_has(s,"stir|swirl|swirls|swirling|mix|mixes|mixed|round and round|around inside|around the inside|clinking around|circles|circling") &&
+        brief_has(s,"cup|teacup|mug|tea|coffee|cocoa") && brief_has(s,"spoon|teaspoon|stirrer|stirring") &&
+        !brief_has(s,"dropped|drops|drop|breaks|soup|falls|spills|crack|single tap") {s.push("spoon stirring ")}
+    if brief_has(s,"sneaker|shoe|shoe sole|trainers|boots|boot|feet|step|footstep|footsteps") &&
+        brief_has(s,"muddy|mud|sludge|muck|squelch|squelches|squelching|slushy|boggy") && !brief_has(s,"falls|fall|slide|skid|sneakers squeak|trips") {
+        if !brief_has(s,"mud") {s.push("mud ")}
+    }
+    if brief_has(s,"creaky|squeaky|groans|groaning|screeching|squeaks") && brief_has(s,"door|hinge|gate") &&
+        !brief_has(s,"knock|bell|lock|doorbell|rattle|slams|car|truck|carriage|elevator|train") {s.push("creaking ")}
+    if brief_has(s,"doesnt want to start|wont catch|refuses to start|struggles to start|fails to catch|barely turns over") &&
+        brief_has(s,"car|motor|engine|truck|diesel|van|pickup") {s=s.replace(" doesnt want to start "," wont start ").replace(" refuses to start "," wont start ")}
+    s
+}
