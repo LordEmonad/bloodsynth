@@ -2,7 +2,9 @@
 
 A fresh launch opens **Describe a sound**. Type a description or choose one of the eight examples. The first row covers impacts, footsteps, machines, weather and creatures. The second row combines actions into a scene. Selecting an example fills the text field so you can edit it.
 
-**Return** or **Create sound** makes a take on this Mac. The app starts silent. Wait for the waveform, then press **Space** to hear it. Press **Space** again to stop.
+**Create sound uses offline Director.** It’s still in early development. Bugs can cause missing actions, incorrect timing or an unexpected sound. Try one action first. If a detailed brief keeps missing the mark, choose **AI models** in Director and try a [connected model](Director-providers.md). It can help interpret the instructions. Check what will be shared before pressing **Send**.
+
+**Return** or **Create sound** makes a take on this Mac. Sound is enabled on launch. Creating a take leaves playback stopped. Wait for the waveform, then press **Space** to hear it. Press **Space** again to stop.
 
 ## Move one bark
 

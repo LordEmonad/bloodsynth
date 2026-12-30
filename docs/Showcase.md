@@ -1,6 +1,6 @@
-# Four sounds from Core
+# Eight sounds from Core
 
-Start with a [Core build](../README.md#build-the-mac-app). The examples use built-in synthesis. You can listen without a recording bank, a provider or a microphone. Use a comfortable playback volume. The levels vary.
+Start with a [Core build](https://github.com/LordEmonad/bloodsynth#build-the-mac-app). The examples use built-in synthesis. You can listen without a recording bank, a provider or a microphone. Use a comfortable playback volume. The levels vary.
 
 | Cue sheet | Duration | Listen for |
 | --- | --- | --- |
@@ -8,6 +8,12 @@ Start with a [Core build](../README.md#build-the-mac-app). The examples use buil
 | [Cavern](../fixtures/Showcase/02-Cavern.json) | 4 s | A synthetic creature growl opening into a long room tail |
 | [Behind the door](../fixtures/Showcase/03-Behind-the-door.json) | 8 s | Two close barks in steady rain |
 | [Second bark](../fixtures/Showcase/04-Second-bark.json) | 8 s | A longer wait between the barks |
+| [Hollow door](../fixtures/Showcase/05-Hollow-door.json) | 2 s | Three quick knocks with a much softer finish |
+| [Motor pass](../fixtures/Showcase/06-Motor-pass.json) | 4 s | A motor spins up on the left and coasts down on the right |
+| [Iron latch](../fixtures/Showcase/07-Iron-latch.json) | 2 s | The bolt releases, slides and comes to a heavy stop |
+| [Spinning coin](../fixtures/Showcase/08-Spinning-coin.json) | 2.43 s | The rim bounces, wobbles faster and falls flat |
+
+The final four are selected sound designs from the [synthesis study](Synthesis27.md). They were refined after listening. Only their generated cue sheets are included. For a quick experiment, copy the motor sheet, reverse the sign of `travel` and render the copy under a new name. Listen for the opposite direction.
 
 ## Hear the saved layers
 
@@ -21,6 +27,8 @@ for sheet in fixtures/Showcase/*.json; do
 done
 afplay target/Showcase/03-Behind-the-door.wav
 afplay target/Showcase/04-Second-bark.wav
+afplay target/Showcase/06-Motor-pass.wav
+afplay target/Showcase/08-Spinning-coin.wav
 ```
 
 ## Recreate the comparison in Director

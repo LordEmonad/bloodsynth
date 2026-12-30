@@ -62,7 +62,7 @@ target/bloodsynth director listen target/Steel/Take.wav --provider fortytwo
 
 Use `chatgpt`, `claude` or `fortytwo` with `--provider`. If you omit `--model-id`, the first listed model for the account is used. The cue commands `new`, `edit`, `refine` and `listen` support one model take per request. Even for `listen` with a WAV, a named account gets only text and measurements.
 
-For [project edits](Director-project.md), use `director project run PROJECT OUT --brief TEXT --provider NAME`. Add `--variants` to request up to three independent proposals. Add `--history` only if you want to share up to four recent briefs, notes, outputs and loudness values. The command submits one request. A saved JSON plan runs locally with `--plan FILE`. Omit both `--provider` and `--model` for local cue work.
+For [project edits](Director-project.md), use `director project run PROJECT OUT --brief TEXT --provider NAME`. Add `--variants` to request up to three independent proposals. Add `--history` only if you want to share up to four recent briefs, notes, outputs and loudness values. By default the command submits one request. With ChatGPT, [Local ears](Director-project.md#local-ears) uses up to two text requests to design and revise a new effect. The brief, synthetic controls and local measurements can leave this Mac. Generated audio stays local. A saved JSON plan runs locally with `--plan FILE`. Omit both `--provider` and `--model` for local cue work.
 
 ## Verification scope
 

@@ -1,0 +1,58 @@
+# Bloodsynth 0.20.0 · Build 42
+
+**Bloodhound still gets most unfamiliar requests wrong.** Three AI listeners rated 8 of 52 unfamiliar requests convincing, up from 7 on Build 41. A further 24 independent requests yielded one convincing match on each version. The clearest gains occurred when Director could select a whole action from a known recording. These results do not establish a broad improvement in realism.
+
+[Blind Listening Room](../tools/room20/README.md) · [Build 41](Build-41.md) · [Original human ratings](Build-40.md#human-listening-follow-up) · [Research](Build-41.md#research-and-training) · [Model inventory](Bloodhound.md)
+
+The rest of this page contains answers. In the room, write down what you hear before pressing P. Rate the object, action and plausibility together. A natural recording of the wrong object is a miss.
+
+## What changed
+
+The original human session contains 68 ratings and 57 notes across 81 files. The 50 ratings covering Build 40, including identical pairs, averaged 1.96. All 81 were auditioned in the work leading to [Build 41](Build-41.md). The team used these errors for diagnosis. The user’s notes and scores remain local. Neither evaluation uses fitted personal preferences. Nine directly rated, nonidentical pairs with five floor ties provide little evidence for such a model.
+
+- [Source selection](Archive22.md) considers a complete performance, including the available attack and release, tags, exclusions, timing, repetition, and evidence from 90 individually annotated recordings. A further 14 were marked to skip on this route. Reviewed excerpts can stop before a second unrelated action. A caller can still choose a different route or fail to describe an event with words in the inventory.
+- [Scene interpretation](../studio/intent22.blood) distinguishes the listener’s position from an active camera, a continuous gesture from a separate stop and some actions joined with “with” from an attribute of a single actor. [Object rules](../studio/objects22.blood) and [performance choices](../studio/performance22.blood) bind tools to motions and surfaces. A recorded action can occupy one editable cue. Separately audible stages can use their own cues. Automatic selection respects named models, the filtered recording bank and reviewed exclusion labels. Several older routes still compete for the same requests.
+- [Six learned Foley voices](Learn22.md) use 5,608 overlapping acoustic observations from 48 CC0 sources, 192 states, phase distributions and learned transitions. Fitting twice reproduced the parameters. The renderer generates new spectra, envelopes and resonant tails. The comparison against six additional recordings exposed hard clicks in typing, a pitched knock and bright chimes in breaking glass. An early version allowed learned paper performances to compete with suitable recordings. Listening led us to reserve those voices for uncovered cases and explicit selection. A falling training loss provides no evidence of blind recognition.
+- [Three new physical models](Contact22.md) add impacts and latex rupture. The shrunken rubber model sounded plasticky in development. The small-ball route retains its earlier default. The nine new gesture keys follow the 37 existing ones. Earlier renderers, the 113-instrument Rack, Director cues and the recording edition remain available. The [Build 41 acoustic networks](Acoustic21.md) still score Full and Essential. More fitting of the same broad tags would do little for an omitted actor.
+
+The lead auditioned reference recordings, the learned voices at four seeds, the 48 development takes, changed revisions, all final new takes and every different baseline take in the three studies. Identical waveforms were heard once. These prompt-aware 24 kHz mono checks cannot establish stereo realism. In the pilot a bicycle braked twice, a bathtub filled and a cork rang like a glass. The revised takes had a single brake, a drain and a short pop. The panel still rejected the brake. The old shutter error on a shaking dog became a burst resembling automatic fire.
+
+## Independent listening
+
+The main comparison fixed 36 requests and a further 16 everyday requests with an independent author before the final renderer was frozen. The lead kept their wording sealed until the freeze. They include familiar object classes in new wording, ordinary single sounds, indirect descriptions and scenes. Twelve of the first 36 recur at seed 7805. The 48 development cases include the 32 independent failures from the previous round, now seen, plus 16 earlier cases. The raw takes use Full Director with six passes and the same seed on each side. Files and hashes sit outside the repository.
+
+Two separate diagnostics followed the freeze. The first author received no examples and wrote another 24 single-event requests. After this exposed a weak result, a different author received only the 90 reviewed labels. That author described entries 2, 5, 8 and so on through 89, one in every three. All 30 were retained. This last test intentionally selects material with known coverage and short descriptions. It measures retrieval for that subset. It cannot be pooled with open-ended requests to claim generalization. The engine remained unchanged during all three studies.
+
+Each study had its own three independent AI listeners. Each listened to the shuffled, level-matched files with names and prompts hidden, recorded a first guess and naturalness, then saw the requested action and scored fit and realism together. Versions stayed hidden. Two used 24 kHz mono, one used 24 kHz stereo. Agents can share biases and infer repetitions. No new human rating has been collected. The [packer](../tools/room20/match21.blood) uses a common gain target of −20 LUFS or lower to preserve peak headroom, checks within 0.16 LU and requires a true peak of at most −1.95 dBTP. Original 48 kHz stereo files, cue sheets and review data are preserved.
+
+The table counts a convincing result when at least two listeners scored joint fit and realism 4 or 5. A 3 can still be artificial. Scores 1–2 and failures to render are misses. Means summarize the per-clip median on playable cases only. Win and loss counts omit identical audio, ties and pairs where both scores were 1–2. The last column counts failures of both versions. All success rates use the full number attempted.
+
+| Set | Runs | Mean 41 → 42 | Convincing 41 → 42 | Misses 41 → 42 | Wins / losses | Both missing |
+|---|---:|---:|---:|---:|---:|---:|
+| Familiar D | 48 | 2.27 → 2.69 | 12 → 16 | 33 → 24 | 9 / 0 | 0 |
+| Reserved H | 36 | 2.32 → 2.41 | 5 → 6 | 23 → 22 | 2 / 0 | 2 |
+| Everyday V | 16 | 2.00 → 2.07 | 2 → 2 | 13 → 13 | 1 / 0 | 2 |
+| Repeat seeds S | 12 | 2.55 → 2.64 | 2 → 3 | 7 → 7 | 1 / 0 | 1 |
+| Additional independent | 24 | 1.71 → 1.81 | 1 → 1 | 21 → 20 | 1 / 0 | 3 |
+| Known coverage | 30 | 2.30 → 2.50 | 5 → 8 | 18 → 15 | 8 / 5 | 0 |
+
+The room contains the first four rows. Of 112 attempted runs, 107 produced audio on both sides. Five produced none on either side. Those five remain in the denominator and the private missing list. Of the 107 playable comparisons, 76 yielded identical samples and 31 changed, giving 138 files. Only seven first-seed outputs changed on H and V combined. Repeated seeds do not increase the number of unique requests.
+
+The [paired analysis](../tools/room20/identity22.blood) asks whether the same two or more listeners gave both high naturalness and a high final score. On H and V, 38 of 48 playable new takes sounded natural to a majority before reveal. For 23 of those takes at least two listeners each gave high naturalness and a final score of 1 or 2. Eight had paired scores of 4 or better, and only four had paired 5s. Among the additional 24 requests, 14 of 21 playable takes sounded natural and only one passed both tests. This is a large gap between plausible audio and the intended action. An exact identification rate would require independently coding the written guesses.
+
+## What people should listen for
+
+- A car door, an engine struggling to start, opening a noisy bag and hand sawing crossed the threshold on the familiar set. In the reserved car sequence the door and starter became clearer at both seeds. The change of space and short departure remain audible. The twig sounded closer to a snap. The pages improved even though the previous take already passed.
+- The kettle described indirectly sounded like water drops. A turn signal became an idling engine. A coin landed like a padded punch. A vibrating phone lost the pickup and return. A wiper stroke and a distant pool whistle went missing. A wet dog, a horse blowing through its nostrils and a single raindrop in a bucket all failed the extra independent test.
+- With known coverage, scissors, the car door, latch, ratchet, pig and muddy boots crossed the threshold. The light switch and falling coin regressed from 4 to 1. The hammer fell from 4 to 3. A frying egg became a chime despite the existence of a suitable recording. A whole recording can still be the wrong choice. Scores from different panels can disagree on the same render.
+- Before further training, trace which requested actions never enter a candidate, which are bypassed by another route and which are lost during rendering. Distinguish source coverage from the ability to describe an existing sound in unfamiliar words. All three lists are now development material.
+
+## Verification
+
+The pinned Blood toolchain ran offline. Core check passed. Lint reported 42 existing advisories. Native release checks passed 150 selected Core studio and sound tests, four Core bundle tests, 161 selected Full tests and the full 82-test Full sound package. Selections overlap. The isolated Core sound run had eight recording-dependent failures also present on the baseline. A separate Core CC0 test requires a BY recording to exclude. That test passed in Full. The gravel skid regression originally expected the Core generator in every edition. After comparing actual audio, the test now requires the specific gravel recording when available and the earlier synthesis otherwise. It also checks duration, separation and bell count. These are focused checks outside the full sound suite. No overnight session, plug-in host or physical MIDI qualification was performed.
+
+All six linker maps and the direct dependency audit passed. The Studio smoke, Director worker, preview, cancel, apply and undo, window, picture and workspace checks passed. The Rack exercised 113 edits and 113 trips through Mix. Forge printed 1,000 distinct WAVs with no rejections. The listening fixture matched byte for byte. The packaged app reproduced all 107 new cue sheets and WAVs and reprinted all 107 comparison sheets plus 118 earlier pairs from Builds 40 and 41 byte for byte. The 343 older sheet checks include overlapping material.
+
+Both apps are ad hoc signed arm64 local builds. The room decoded 107 trials, verified all 138 audio hashes and passed scratch checks of both play buttons, prompt hiding, navigation, UTF-8 notes, toggle and reload. Tests did not write user feedback. Launch Services resolved both names and bundle identifiers to the stable Applications paths. Spotlight returned no exact matches or file metadata and reported a read-only index. Search visibility remains unverified. No indexing settings changed.
+
+The previous two pairs of apps remain under `~/Applications/Bloodsynth.rollback.noindex/`. All 81 Build 40 files and 207 Build 41 files matched their manifests. The original feedback digest remained unchanged. The current log uses `Bloodhound-42.json`. No publication was made.

@@ -1,6 +1,6 @@
 # Bloodsynth workflows
 
-[Start here](README.md) · [Reproduce the four Core examples](docs/Showcase.md) · [Studio controls](studio/README.md) · [Build and verify](README.md#build-the-mac-app)
+[Start here](README.md) · [Reproduce the eight Core examples](docs/Showcase.md) · [Studio controls](studio/README.md) · [Build and verify](README.md#build-the-mac-app)
 
 These are independent exercises. Start from the instrument with **Esc** on the welcome screen. Some exercises use a separate recording bank or an optional provider. Check the [edition guide](docs/Edition-0120.md) before comparing results.
 
@@ -36,7 +36,7 @@ Use **⌘0** in Crossing and ask “Make the footsteps clearer.” Director can 
 
 ## Explore the workspace
 
-Open [Rack](docs/Workspace-030.md) with **⌘2**, press **L** and **Space**, then use the arrow keys to change sounds. Press **⌘3** to compare the master. The transport shows which print is playing. **Esc** brings you back to the selected instrument. **B** gives the waveform more room and the app remembers your choice.
+Open [Rack](docs/Workspace-030.md) with **⌘2**. In Sketch, use **⌘F** to search [113 instruments across 14 families](docs/Score.md#browse-the-rack). Try `kalimba` and press **P** for the suggested pitch. Press **L** and **Space**, then use the arrow keys to change sounds. Press **⌘3** to compare the master. The transport shows which print is playing. **Esc** brings you back to the selected instrument. **B** gives the waveform more room and the app remembers your choice.
 
 ![Forge editing the scan curve of Moonlit Glass Pulse](docs/screens/Forge.png)
 
@@ -86,6 +86,8 @@ Press **⌘0** to open [Project Director](docs/Director-project.md). Choose **Op
 The [141 operations](docs/Director-operations.md) cover gestures, recordings, synthesis, Rack, expressive MIDI, spatial paths, arrangement, mixing and finishing. Use **⌘5** for [layer-by-layer direction](docs/Director.md), solo, locks and reference matching. **⌘K** opens the [Studio menu](docs/Studio.md).
 
 ### Optional models
+
+Offline Director is experimental. If a complex direction misses an action or gets the timing wrong, try a [connected model](docs/Director-providers.md). [Local ears](docs/Director-project.md#local-ears) is an optional short-effect workflow with a connected ChatGPT account. It sends text and measurements and leaves the audio on the Mac.
 
 Local briefs use a [limited English vocabulary](docs/Director-language.md). For open-ended requests, choose **AI models** in either Director editor. [ChatGPT, Claude and Fortytwo](docs/Director-providers.md) use external account tools and receive text, controls and measurements. The separate [audio endpoint](docs/Director-model.md) also receives up to six seconds of the selected signal. Sharing recent project directions is optional and starts off. Send authorizes one call by default. Named text models offer up to three calls for measured review.
 

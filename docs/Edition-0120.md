@@ -4,11 +4,13 @@ The source tree includes the synthesizer, learned models, selection metadata, cr
 
 | Build | Recordings | Derived cuts | All library entries | Recording coefficients |
 | --- | ---: | ---: | ---: | ---: |
-| Core | 0 | 0 | 2,781 | 0 B |
-| Essential | 238 | 548 | 3,567 | 22,247,051 B |
-| Full | 12,587 | 28,264 | 43,632 | 1,218,505,515 B |
+| Core | 0 | 0 | 2,820 | 0 B |
+| Essential | 238 | 548 | 3,606 | 22,247,051 B |
+| Full | 12,587 | 28,264 | 43,671 | 1,218,505,515 B |
 
-All three include the 28 generated gestures, including new rain, gravel and canine voices. The library counts exclude Director's additional stock sounds. Core uses synthesis when an eligible recording is unavailable. Listen for substitutions, particularly with creatures and specific materials. The plan can mark estimates. Some choices can still be wrong without a warning.
+The current Core catalog includes 67 generated gestures, including the [latest nine](Synthesis27.md). The totals for Essential and Full are projections from Core plus the listed recordings and cuts. Only Core was verified for this update. The library counts exclude Director’s 82 additional stock sounds.
+
+Core uses synthesis when an eligible recording is unavailable. Listen for substitutions, particularly with creatures and specific materials. The plan can mark estimates. Some choices can still be wrong without a warning.
 
 ## Build one edition
 

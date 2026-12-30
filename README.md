@@ -1,14 +1,27 @@
 # Bloodsynth
 
-**Sound design, Foley and scoring for Apple silicon Macs** · 0.12.0 · Build 29 · Pre-alpha · macOS 15+
+**Sound design, Foley and scoring for Apple silicon Macs** · 0.21.0 · Build 43 · Pre-alpha · macOS 15+
+
+**[113 Rack instruments](docs/Score.md#browse-the-rack) · [67 generated gestures](docs/Synthesis27.md) · [8 playable examples](docs/Showcase.md)**
 
 > Rain on a copper roof while a dog barks twice behind a closed door. Total duration 8 seconds.
 
 Bloodsynth turns a brief into sound you can edit. Ask Director to move the second bark half a second later. Play both takes, solo the rain, then open the individual layers and see exactly what moved. The local workflow runs offline without an account.
 
-[First sound](docs/Welcome-0120.md) · [Four listening examples](docs/Showcase.md) · [Build Core](#build-the-mac-app) · [Ten-minute test](docs/Alpha.md) · [What changed](CHANGELOG.md)
+> [!WARNING]
+> **Offline Director is in early development. Expect bugs and inconsistent results.** It can miss actions, get the timing wrong or choose a sound that doesn’t fit. For best results offline, start with one action and make one change at a time.
+>
+> **For complex requests, we recommend trying a [connected AI model](docs/Director-providers.md).** It can help Director interpret several instructions together and revise individual layers. Bloodsynth still renders the sound on your Mac. Results vary in both modes, so preview the take before applying it.
+
+[First sound](docs/Welcome-0120.md) · [Listening examples](docs/Showcase.md) · [Build Core](#build-the-mac-app) · [Ten-minute test](docs/Alpha.md) · [What changed](CHANGELOG.md)
 
 ![Bloodsynth Core opens with a text field and eight editable examples](docs/screens/Welcome.png)
+
+## New in this update
+
+- **Play the Rack.** Press **⌘2** and search with **⌘F** in Sketch. The 90 additions include felt piano, kalimba, bass clarinet, synth leads and pads. Existing projects keep the original 23 instrument slots.
+- **Shape a sound effect.** The gesture bank has grown by 39 voices since 0.12.0. Try the [door knocks, motor pass, iron latch and spinning coin](docs/Showcase.md) with editable timing and layers.
+- **Review a short effect with [Local ears](docs/Director-project.md#local-ears).** With a connected ChatGPT account, Director can share a brief and measurements, try local changes and ask the model for a revision. In this mode the audio stays on your Mac. You choose what to apply.
 
 ## Try a first scene
 
@@ -39,16 +52,16 @@ The standalone Mac app is the focus of this pre-alpha. The app, engine, tests an
 > [!IMPORTANT]
 > Use copies of important projects. This build has local signing only. AU, VST3 and CLAP are experimental. DAW recall, physical MIDI latency, independent listening and long sessions still need hands-on testing.
 
-[Build 29 evidence](docs/Build-29.md) · [Report a bug](CONTRIBUTING.md#report-a-bug) · [License and recording notices](docs/Distribution-0120.md)
+[Build 43 verification](docs/Build-43.md) · [Earlier build](docs/Build-29.md) · [Report a bug](CONTRIBUTING.md#report-a-bug) · [License and recording notices](docs/Distribution-0120.md)
 
 <details>
 <summary>Engine capabilities and tested limits</summary>
 
 
-| Area | Mac alpha candidate · 0.12.0 |
+| Area | Mac pre-alpha · 0.21.0 |
 | --- | --- |
 | [Local Director](docs/Scene-0110.md) | Long-scene pilot up to 48 actions and 300 seconds in one request of up to 3,000 UTF-8 bytes. Five families cover impacts, footsteps, machines, weather and creatures. |
-| [Library](docs/Edition-0120.md) | Core has 2,781 models. Essential adds 238 recordings and 548 cuts. The private Full build has 43,632 entries including 12,587 recordings and 28,264 cuts. Director also exposes 82 built-in sounds. |
+| [Library](docs/Edition-0120.md) | Core has 2,820 models, including 67 generated gestures. Optional private recording packs add Field performances and cuts. Director also exposes 82 built-in sounds. |
 | [Timeline](docs/Timeline.md) | 48 kHz sample clock, up to 2 hours per sheet and 512 layers totaling up to 24 hours of clips. Each layer supports four inserts, gain and pan automation and up to 16 overlapping spectral masks. |
 | [Synthesis](docs/Voices.md) | 24 stereo voices, two oscillators and four modulation operators per voice. Subtractive, wavetable, additive and FM/PM modes. [Forge](docs/Forge.md) has 1,000 factory patches. |
 | [Project Director](docs/Director-operations.md) | 141 operations and 12 signals. A 64 KiB plan can contain up to 96 steps including up to 16 expensive renders or transfers. Locks and selection can restrict the available operations. |
@@ -125,11 +138,15 @@ The local developer bundle has no distribution signing or notarization. The igno
 
 ## Verify the build
 
-Run these checks on any edition. The [Mac Core workflow](.github/workflows/mac-core.yml) also prints a gesture, reproduces the two Director takes and audits the packaged app. It has no recording packs or account credentials.
+Run these checks on any edition. The [Mac Core workflow](.github/workflows/mac-core.yml) also tests the Rack and local reviews, renders all eight examples, reproduces the two Director takes and audits the packaged app. It has no recording packs or account credentials.
 
 ```sh
 blood check
 blood lint
+blood test cinema --engine native --release -k Rack -k rack
+blood test bundle --engine native --release
+blood test sound --engine native --release -k Contacts27 -k Machine27 -k Fan27 -k Coin27 -k Bolt27 -k Motion
+blood test studio --engine native --release -k Planner27 -k Upgrade27 -k Ears26 -k Audition25 -k Physics11
 blood test sound --engine native --release -k Edition12 -k 'Gesture keys expose' -k 'Gesture engine runs'
 blood test studio --engine native --release -k Edition12 -k Feedback12 -k 'Welcome ' -k 'Guide follows' -k Coverage12
 target/bloodsynth director new "A glass pane shatters in three seconds" target/FirstGlass --seed 41 --passes 6
