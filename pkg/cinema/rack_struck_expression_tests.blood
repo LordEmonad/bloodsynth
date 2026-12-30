@@ -1,0 +1,85 @@
+namespace cinema
+
+priv fn struck_audition(key: str, articulation: str, dynamics: f32, velocity: f32) -> audio.Buffer {
+    let t = ScoreTrack { name: "Expression", instrument: key.clone(), articulation: articulation.clone(),
+        dynamics, notes: [ScoreNote { at: 96, frames: 13520, midi: 57.0, velocity }] }
+    rack_struck(t,16800)
+}
+
+priv fn struck_energy(a: audio.Buffer, start: u64, end: u64) -> f64 {
+    let sum = 0.0f64
+    for i in 2*start..2*end {
+        let x = a.samples[i].to_f64()
+        sum += x*x
+    }
+    sum
+}
+
+// Energy left after a best-fit gain. Pure level changes vanish.
+priv fn struck_distance(a: audio.Buffer, b: audio.Buffer, start: u64, other: u64, frames: u64) -> f64 {
+    let aa = 0.0f64
+    let ab = 0.0f64
+    let bb = 0.0f64
+    for i in 0..2*frames {
+        let x = a.samples[2*start+i].to_f64()
+        let y = b.samples[2*other+i].to_f64()
+        aa += x*x
+        ab += x*y
+        bb += y*y
+    }
+    1.0 - ab*ab/(aa*bb)
+}
+
+test "rack struck expression: damped tails, projected accents, velocity-dependent spectra" {
+    for voice in rack_struck_list() {
+        let key = voice.key
+        let plain = struck_audition(key,"natural",0.65,0.68)
+        let clip = struck_audition(key,"short",0.65,0.68)
+        let hit = struck_audition(key,"accent",0.65,0.68)
+        let hush = struck_audition(key,"soft",0.65,0.68)
+        let light = struck_audition(key,"natural",1.0,0.28)
+        let original = struck_audition(key,"natural",0.0,0.28)
+        assert struck_energy(clip,6900,16799) < 0.12*struck_energy(plain,6900,16799)
+        assert struck_energy(hit,96,4800) > struck_energy(hush,96,4800)
+        assert struck_distance(hit,hush,96,96,4800) > 0.001
+        for a in [move hit,move hush,move clip] {
+            assert a.all_finite() && struck_energy(a,0,97) == 0.0
+            assert struck_energy(a,97,406) > 0.000001
+            assert struck_energy(a,16799,16800) == 0.0
+        }
+        assert struck_distance(original,light,96,96,4800) > 0.0001
+        assert struck_energy(plain,96,4800) > 0.001
+    }
+}
+
+test "rack struck expression: four repeatable physical contacts, including irregular spacing" {
+    for voice in rack_struck_list() {
+        let t = ScoreTrack { name: "Four", instrument: voice.key.clone(), round_robin: true }
+        let offsets = [37u64,53641u64,107821u64,164921u64,219283u64]
+        for at in offsets { t.notes.push(ScoreNote { at, frames: 4200, midi: 57.0, velocity: 0.66 }) }
+        let a = rack_struck(t,225460)
+        assert a.all_finite()
+        for i in 0..4 {
+            for j in i+1..4 {
+                assert struck_distance(a,a,offsets[i],offsets[j],3950) > 0.00001
+            }
+        }
+        // The rotary speaker and the tremolo motors keep turning in rests.
+        let rotating: Vec<str> = ["tonewheel","tine_piano","reed_piano","harmonium","vibraphone"]
+        if !rotating.contains(voice.key) {
+            for i in 0..7900 {
+                assert a.samples[2*offsets[0]+i] == a.samples[2*offsets[4]+i]
+            }
+        }
+    }
+}
+
+test "rack struck expression: tremolo leaves headroom for full-velocity accents" {
+    for key in ["tonewheel","tine_piano","vibraphone"] {
+        let t = ScoreTrack { name: "Full", instrument: key.clone(), articulation: "accent",
+            dynamics: 1.0, round_robin: true, tight: 0.0, warm: 0.0, bright: 1.0, grit: 1.0, punch: 1.0,
+            notes: [ScoreNote { at: 0, frames: 28000, midi: 57.0, velocity: 1.0 }] }
+        let a = rack_struck(t,36000)
+        for x in a.samples { assert x.abs() < 1.0 }
+    }
+}

@@ -1,0 +1,62 @@
+/// Signal and timing invariants. Perceptual assessment is a separate task.
+namespace sound
+
+test "Material23 seeded sources render at the cue clock and page exactly" {
+    let keys=gesture_keys()
+    for k in 46..52 {
+        for v in [0.0f64,1.0] {
+            let c=Cue {sound:keys[k].clone(),length:98304,seed:182,force:v,color:v,roughness:v,scale:1.0-v,
+                pitch:v,evolution:v,wetness:v,surface:if v==0.0 {5u64} else {1u64}}
+            let .Some(full)=texture(c,[]) else {assert false;return}
+            assert full.all_finite() && field_energy(full,0,8100)>0.000001
+            assert full.samples[0]==0.0f32 && full.samples[2*c.length-1]==0.0f32
+            for start in [0u64,121,2751,7003,15682,36880,70882,96303] {
+                let p=c.clone()
+                p.length=2001
+                let .Some(page)=texture(p,[],false,start,c.length) else {assert false;return}
+                for i in 0..2*p.length {assert full.samples[start*2+i]==page.samples[i]}
+            }
+            // The world motion filter has separate history. For a static
+            // layer the original base seed must survive all page splits.
+            c.evolution=0.0
+            let .Some(dry)=layer(c,[]) else {assert false;return}
+            let slice=c.clone()
+            slice.length=3589
+            slice.seed=1639
+            let .Some(b)=layer(slice,[],6070,c.seed,c.length) else {assert false;return}
+            for i in 0..2*slice.length {assert dry.samples[12140+i]==b.samples[i]}
+            c.length=128
+            let .Some(last)=layer(c,[],999999999872,c.seed,1000000000000) else {assert false;return}
+            assert last.all_finite() && last.samples.len()==256
+        }
+    }
+}
+
+test "Material23 continuous cooking and alternating relay keep different envelopes" {
+    for seed in [41u64,847,6121] {
+        let c=Cue {sound:"gesture.oil-sizzle",length:219200,seed}
+        let .Some(oil)=layer(c,[]) else {assert false;return}
+        for j in 0..44 {assert field_energy(oil,2400+j*4800,7200+j*4800)>0.01}
+        c.sound="gesture.indicator"
+        let .Some(clicks)=layer(c,[]) else {assert false;return}
+        for j in 0..12 {
+            let at=j*16428+610+(if j%2==0 {0u64} else {366u64})
+            assert field_energy(clicks,at,at+1920)>0.03
+            assert field_energy(clicks,at+7600,at+14800)==0.0
+        }
+    }
+}
+
+test "Material23 objects end, respond to controls and have no recording dependencies" {
+    let names=gesture_keys()
+    for k in 46..52 {
+        let key=names[k]
+        assert reference_takes(key)==0 && field8_meta(key).id==0
+        let c=Cue {sound:key.clone(),length:144000}
+        let .Some(a)=layer(c,[]) else {assert false;return}
+        c.pitch=0.38
+        let .Some(b)=layer(c,[]) else {assert false;return}
+        assert a.samples!=b.samples
+        if k>=49 {assert field_energy(a,126000,144000)==0.0}
+    }
+}

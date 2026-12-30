@@ -1,0 +1,97 @@
+/// Source decisions for unpinned events. Keep named actors, excluded
+/// sounds and explicit recordings in the standard scene planner.
+namespace studio
+
+// A compound fastener is one object. A participial phrase that extends
+// the walker's motion need not schedule another walker after the comma.
+priv fn material23_phrasing(input:str)->str {
+    let line=input.replace(" hook and loop "," hook fastener ")
+    if !brief_has(line,"walker|person|someone|somebody|walking|walks") ||
+        !brief_has(line,"passes by|passes me|walking past|walks past|walks by") {return line}
+    for word in ["receding","fading","approaching"] {
+        line=line.replace(" phrasebreak footsteps $word "," footsteps $word ")
+    }
+    line
+}
+
+priv fn action23(raw:str)->str {
+    let w=if raw.contains(" hook and loop ") {material23_phrasing(raw)} else {raw.clone()}
+    if !intent22_open(w) || brief_has(w,"recorded|recording|archive|field|instead|rather than|while|then|repeatedly changing|every|loop") {return ""}
+    if brief_has(w,"turn signal|turn signals|turn indicator|indicator relay|blinker|blinkers|indicator ticking|indicator clicking|hazard lights") && compose9_count(w)==0 &&
+        !brief_has(w,"idles|idling|accelerating|honks|motor running|engine running|starts|starting|brakes|turn off the|cancel|cancels|stalk") {return "indicator"}
+    if brief_has(w,"egg|eggs|oil|skillet|food|steak|onions|butter|vegetables") &&
+        brief_has(w,"fry|fries|frying|sizzle|sizzles|sizzling|spitting|sputtering") &&
+        !brief_has(w,"drop|drops|dropped|fall|falls|falling|hit|hits|struck|bang|clang|strike|crack open|cracks|break|breaking|pour|pours|pouring|scrape|stir|stirring|flips|smashes") {return "oil-sizzle"}
+    if brief_has(w,"velcro|hook fastener|hook fasteners") && brief_has(w,"rip|rips|ripping|open|opens|opening|peel|peels|peeling|tear|tears|tearing|pull|pulls|pulling|pulled|separating|separated|peeled|ripped") &&
+        !brief_has(w,"close|closing|fasten|metal|snaps") && compose9_count(w)<=1 {return "strap-peel"}
+    if brief_has(w,"coin|quarter|nickel|penny") && brief_has(w,"drop|drops|dropping|dropped|falls|falling|lands|landing") &&
+        brief_has(w,"wood|wooden|woodwork|floorboards|hardwood|desk|tabletop") &&
+        !brief_has(w,"glass|cup|coins|splash|water|slot|bowl|several|handful|multiple") && compose9_count(w)<=1 {return "coin-wobble"}
+    if brief_has(w,"gravel|loose pebbles|loose stones") && brief_has(w,"walker|walking|walks|walk|steps|footsteps|footfall|footfalls") &&
+        brief_has(w,"left to right|right to left|walks past|walking past|passes by") &&
+        !brief_has(w,"dog|paws|horse|robot|skids|wheels|car|drives|boots running|hooves|bicycle|bike") && !industrial_walker(w) {return "loose-stones"}
+    ""
+}
+
+priv fn voice24(role:str)->str {
+    match role {
+        "oil-sizzle"=>"gesture.pan-fry"
+        "indicator"=>"gesture.dash-relay"
+        "strap-peel"=>"gesture.hook-release"
+        "loose-stones"=>"gesture.gravel-step"
+        _=>"gesture.$role"
+    }
+}
+
+priv fn request23(w:str)->Action14 {
+    let role=action23(w)
+    if role.is_empty() {return Action14 {}}
+    let key=voice24(role)
+    match role {
+        "indicator"=>job14("indicator",key,3180)
+        "oil-sizzle"=>job14("oil",key,4230,"impact")
+        "strap-peel"=>job14("strap",key,if brief_has(w,"quick|quickly|fast") {1150u64} else {2120u64},"impact")
+        "coin-wobble"=>job14("coin",key,1860,"impact")
+        _=>job14("footsteps",key,if compose9_count(w)==0 {4500u64} else {span10_steps(w)},"steps")
+    }
+}
+
+priv fn perform23(mut a:Score9,b:Vec<Stock9>,w:str,span:u64)->bool {
+    if span<230 || !a.key.is_empty() {return false}
+    let role=action23(w)
+    if role.is_empty() {return false}
+    let key=voice24(role)
+    let p=a.sheet.cues.len()
+    let slow=brief_has(w,"slow|slowly|gently|gradual|carefully")
+    let fast=brief_has(w,"fast|rapid|rapidly|quick|quickly|swiftly")
+    if role=="loose-stones" {
+        let tempo=physics11_period(w)
+        let period=if tempo>0 {tempo} else if slow {704u64} else if fast {398u64} else {542u64}
+        let count=compose9_count(w)
+        let n=if count>0 {count} else {std.num.clamp(1+span.saturating_sub(420)/period,2u64,10u64)}
+        if n>12 || n>a.limit.saturating_sub(p) || span<n*153 {return false}
+        let gait=kinetic10_gait(a.seed,n,span.saturating_sub(355),period.to_f64(),0.0,false,false)
+        for j in 0..n {
+            let side=if j%2==0 {-1.0} else {1.0}
+            let u=if n<=1 {0.0} else {2.0*j.to_f64()/(n-1).to_f64()-1.0}
+            let turn=if brief_has(w,"right to left|to the left|toward the left|from the right") {-1.0} else {1.0}
+            let index=a.sheet.cues.len()
+            part14(mut a,b,key,gait[j].at,521,-5.0-7.8*u*u,0.45+0.019*side,0.0,"step",0,52)
+            if a.sheet.cues.len()>index {
+                a.sheet.cues[index].pan=0.76*u*turn
+                a.sheet.cues[index].force=0.72+0.039*side
+            }
+        }
+    } else {
+        let pull=role=="strap-peel"
+        let bed=role=="oil-sizzle"
+        let length=if pull {if slow {1880u64} else if fast {723u64} else {1270u64}} else if role=="coin-wobble" {1640u64} else {span}
+        part14(mut a,b,key,if bed {27u64} else {72u64},length,-4.0,if pull {0.455} else {0.5},0.0,if bed {"bed"} else {"strike"},0,if bed {186u64} else {32u64})
+        if a.sheet.cues.len()>p {
+            a.sheet.cues[p].scale=0.5
+            if role=="indicator" && fast {a.sheet.cues[p].evolution=0.82}
+            if bed {a.sheet.cues[p].fade_in=std.num.min(6440u64,a.sheet.cues[p].length/6)}
+        }
+    }
+    a.sheet.cues.len()>p
+}

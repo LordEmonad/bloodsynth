@@ -32,17 +32,30 @@ priv fn compose9_weather(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
         let period=span.saturating_sub(delay+64)/n
         let pitch:f64=if metal {0.57} else if glass {0.62} else if soft {0.55} else {0.46}
         let size=std.num.clamp(1.2*std.f64.ln(height/0.19),-2.0,2.0)
+        let isolated=a.key.is_empty() && !metal && !glass && (requested>0 ||
+            brief_has(s,"tap|faucet|pipe|spout|leak|leaky|leaking"))
+        let singles=["field.x.drip-drop-water-46267","field.x.drip-drop-water-46268","field.x.drip-drop-water-46269"]
         for i in 0..n {
             let noise=compose9_number(a.seed,i*23+604)
             let start=delay+i*period+(noise*period.to_f64()*0.21).to_u64()
             let pan=0.09+noise*0.07
+            // A recording with a second splash can audibly double the
+            // requested count. Prefer isolated takes on the same clock.
+            if isolated {
+                let id=singles[(a.seed+i)%singles.len()]
+                let len=std.num.min(period+8,427u64)
+                if !scene13_recording(mut a,b,"drop",id,start,len,-8.5+size-noise,pitch+0.04*noise,pan,1,56) {
+                    part14(mut a,b,"ref.water.plop",start,len,-8.5+size-noise,pitch+0.04*noise,pan,"drop",1,56)
+                }
+                continue
+            }
             let query="drip water plop !ringing !sink !gurgling !pour !toilet !tap"
             voice9(mut a,b,"drop",query,"hit",start,std.num.min(period+82,594u64),-9.0+size-noise*2.0,pitch+0.055*noise,pan,"Bubble plume")
             if a.limit.saturating_sub(a.sheet.cues.len())<n-i {continue}
             let ring=if metal {"gesture.steel-shell"} else if glass {"gesture.glass-rim"} else {"Bubble plume"}
             voice9(mut a,b,"body","","hit",start+5,368,-30.0+size-noise*3.0,0.52+0.06*noise,pan,ring)
         }
-        a.notes.push("$n falling drops · $delay ms flight · surface response +5 ms")
+        a.notes.push(if isolated {"$n isolated drops"} else {"$n falling drops · $delay ms flight · surface response +5 ms"})
         return
     }
     let lead=if fire {"fire crackle burning !lighter !match"} else if tide {"waves surf ocean sea"}
@@ -63,7 +76,10 @@ priv fn compose9_weather(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
     let up=if fast {span/12} else if soft {span/4} else {span/5}
     let peak=if fast {span/4} else if soft {span*3/5} else {span*2/5}
     let bare=thunder && !rain && !wind && !flow && !tide && !fire
-    let shock=if radius>0.0 {arrival10(radius)} else if distant {peak} else {span/12}
+    // An audible roll is already in progress. A measured source distance
+    // or an explicit flash still determines the acoustic arrival time.
+    let rolling=bare && roll16_held(s)
+    let shock=if radius>0.0 {arrival10(radius)} else if rolling {std.num.min(65u64,span/12)} else if distant {peak} else {span/12}
     let start=if bare {shock} else {0u64}
     if start+16>=span {return}
     let full=if drips && !rain && !flow && !wind {span/3} else {span}
@@ -97,8 +113,22 @@ priv fn compose9_weather(mut a:Score9,b:Vec<Stock9>,s:str,span:u64) {
             let k=if bare {0u64} else {a.sheet.cues.len()-1}
             a.sheet.cues[k].color=std.num.clamp(0.70-0.00014*radius,0.42,0.70)
         }
-        if !distant {voice9(mut a,b,"strike","","hit",at,740,-11.0,0.36,0.05,"Lightning")}
-        voice9(mut a,b,"tail","","texture",at+147,span-at,if distant {-17.0} else {-11.5},0.35,-0.19,"Rumble")
+        let recorded=for c in a.sheet.cues {
+            if c.at.ticks==(a.anchor+at*48).to_i64() && c.sound.starts_with("field.") && c.sound.contains("thunder") {break true}
+        } else {false}
+        if !recorded && !distant && !rolling {voice9(mut a,b,"strike","","hit",at,740,-11.0,0.36,0.05,"Lightning")}
+        let level=if recorded {-21.0} else if rolling {-11.5} else if distant {-17.0} else {-11.5}
+        voice9(mut a,b,"tail","","texture",at+147,span-at,level,0.35,-0.19,"Rumble")
+        if rolling && span>at+2940 {
+            let crest=at+(span-at)*4/9
+            let prior=a.sheet.cues.len()
+            voice9(mut a,b,"roll","","texture",crest,span-crest,-14.0,0.27,0.22,"Rumble")
+            if a.sheet.cues.len()>prior {
+                let frames=a.sheet.cues[prior].length
+                a.sheet.cues[prior].fade_in=frames/4
+                a.sheet.cues[prior].fade_out=frames/5
+            }
+        }
     }
     if tide {
         voice9(mut a,b,"motion","waves water surf splash","whole",up,span*3/4,-10.0,0.48,0.31,"River")

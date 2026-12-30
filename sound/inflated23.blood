@@ -1,0 +1,69 @@
+/// Pneumatic contact. Keep the compression front, wall deformation and
+/// motion of the air volume inside the ball on separate clocks.
+namespace sound
+
+priv fn inflated23(mut g:Gesture,surface:u64) {
+    if g.start>43200 {return}
+    let soft=surface==5 || surface==8 || surface==9 || surface==11
+    let hard=if soft {0.41} else {1.0}
+    let q=g.pitch
+    let span=(554.0*(1.09-0.125*g.force)*(if soft {1.27} else {1.0})/q).to_u64()
+    let at=28u64
+    let off=at+span
+    let edge=hard*(0.35+0.87*g.color)*(0.41+0.81*g.force)
+    for j in 0..span {
+        let t=j.to_f64()/span.to_f64()
+        let env=world_curve(19.0*t)*world_curve(17.0*(1.0-t))
+        let x= -0.48*env*std.f64.cos(TAU*t)
+        if at+j>=g.start && at+j<g.end {gesture_put(mut g,at+j,x,0.0)}
+    }
+    // The floor radiates a short wide pulse. Avoid a sustained tuned bass.
+    grain23(mut g,at,g.seed^832,11.6,edge*0.57,0.043,0.59,0.0)
+    grain23(mut g,at+31,g.seed^65,46.0,edge*1.03,0.013,0.18,0.0)
+    grain23(mut g,off-75,g.seed^732,9.6,edge*0.38,0.12,0.56,0.0)
+    let wall=[427.0f64,474.0,564.0,616.0]
+    for j in 0..4 {
+        let level=edge*(0.039+0.018*gesture_noise(g.seed,51+j))
+        mode23(mut g,at+j*7,wall[j]*q,38.0*g.damp,level,0.0)
+        mode23(mut g,off+j*5,wall[j]*q,42.0*g.damp,-0.6*level,0.0)
+    }
+    let air=[971.0f64,1573.0,2109.0,2150.0,2640.0,2783.0,3400.0,3965.0]
+    let w=[0.047f64,0.019,0.014,0.009,0.02,0.019,0.012,0.01]
+    for j in 0..8 {
+        let h=std.rand.splitmix_word(g.seed^442,j)
+        let f=q*air[j]*(1.0+0.002*gesture_noise(h,33))
+        let life=(175.0-14.0*j.to_f64())*g.damp
+        let amp=w[j]*edge*(1.0+0.31*gesture_noise(h,6))
+        let start=off+h%23
+        mode23(mut g,at+5+j,1.048*f,25.0,amp*0.79,0.0)
+        mode23(mut g,start,f*(1.0+0.008*g.force),life,amp,0.012)
+        mode23(mut g,start+(35.0/q).to_u64(),f*(1.0-0.013*g.force),life,amp*0.81,-0.012)
+    }
+    grain23(mut g,off-205,g.seed^151,126.0,edge*1.32,0.011,0.065,0.0)
+    mode23(mut g,at+42,126.0,58.0,0.098,0.0)
+    // Short sliding contact as the textured skin leaves the floor.
+    let skid=0.5+0.5*gesture_noise(g.seed,41)
+    let angle=0.0
+    let grit=0.0
+    for j in 0..1830 {
+        let u=j.to_f64()/1830.0
+        grit+=0.17*(gesture_noise(g.seed^19,j)-grit)
+        angle+=TAU*q*(931.0+761.0*u+560.0*grit+220.0*skid)/48000.0
+        let power=std.f64.sin(std.f64.PI*u)
+        let v=edge*(0.063+0.108*skid)*power*power*(0.35+0.98*grit)*std.f64.sin(angle)
+        if off+j>=g.start && off+j<g.end {gesture_put(mut g,off+j,v,0.0)}
+    }
+    if surface==1 || surface==15 {mode23(mut g,at+11,179.0,86.0,0.062,0.0)}
+    // Sparse, decaying wall reflections of the impact, without a repeated
+    // sub-bass oscillator. Render cost depends on the contact, not span.
+    for j in 0..113 {
+        let h=std.rand.splitmix_word(g.seed^613,j)
+        let t=690+j*178+h%175
+        let d=std.f64.exp(-t.to_f64()/4950.0)
+        let p=0.66*gesture_noise(h,4)
+        let a=d*gesture_noise(h,3)*edge
+        grain23(mut g,t,h,51.0,0.169*a,0.023,0.32,p)
+        mode23(mut g,t+216,q*971.0,83.0,0.007*a,p)
+        mode23(mut g,t+90,q*433.0,66.0,0.01*a,p)
+    }
+}

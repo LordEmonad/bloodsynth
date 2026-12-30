@@ -1,0 +1,248 @@
+/// Bloodsynth offline event decoder. Run outside workspace with Blood 0.0.23.
+/// See docs/Bands24.md for the split, units, input preparation and limits.
+namespace bands24
+priv fn read(name:str)->Option<Vec<f64>> needs {std.sys.Fs} {
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(name,20000000) ?? return .None
+    let b=raw.view_of()
+    let offset=if name.ends_with(".wav") {44u64} else {0u64}
+    if b.len()<offset+480 || (b.len()-offset)%8!=0 {return .None}
+    if offset>0 && (std.bytes.load_u16_le(b,20)!=3 || std.bytes.load_u32_le(b,24)!=48000 ||
+        std.bytes.load_u16_le(b,22)!=2 || std.bytes.load_u32_le(b,40).to_u64()+44!=b.len()) {return .None}
+    let n=(b.len()-offset)/8
+    let x=Vec.new<f64>()
+    for i in 0..n {
+        let v=std.f32.from_bits(std.bytes.load_u32_le(b,offset+8*i)).to_f64()
+        if !v.is_finite() || v.abs()>12.0 {return .None}
+        x.push(v)
+    }
+    .Some(move x)
+}
+
+// Each row is one aligned millisecond. Store log levels relative to
+// the peak 1 ms RMS of this contact. Bin 44 measures broadband pressure.
+priv struct Group {
+    n:u64
+    count:u64
+    target:Vec<f64>
+}
+
+priv fn group(n:u64)->Group {Group {n,count:0,target:Vec.filled<f64>(45*n,0.0)}}
+
+priv fn collect(mut g:Group,x:Vec<f64>,at:u64) {
+    if at<4 || (at-4+g.n)*48>x.len() {return}
+    let base=(at-4)*48
+    let size=g.n*48
+    let power=0.0
+    for i in at*48..at*48+48 {power+=x[i]*x[i]}
+    if power<1e-12 {return}
+    let y=Vec.filled<f64>(size,0.0)
+    for k in 0..45 {
+        if k<44 {
+            let hz=49.0*std.f64.pow(2.0,k.to_f64()/5.0)
+            let w=6.283185307179586*hz/48000.0
+            let a=0.081*w
+            let b=a/(1.0+a)
+            let c=2.0*std.f64.cos(w)/(1.0+a)
+            let d=(1.0-a)/(1.0+a)
+            // Forward/backward band-pass, centered at the measured onset.
+            for pass in 0..2 {
+                let u=0.0
+                let v=0.0
+                for j in 0..size {
+                    let i=if pass==0 {j} else {size-1-j}
+                    let dry=b*(if pass==0 {x[base+i]} else {y[i]})
+                    let out=dry+u
+                    u=c*out+v
+                    v= -dry-d*out
+                    y[i]=out
+                }
+            }
+        }
+        for t in 0..g.n {
+            let e=0.0
+            for i in t*48..t*48+48 {
+                let s=if k==44 {x[base+i]} else {y[i]}
+                e+=s*s
+            }
+            let db=std.num.clamp(4.342944819*std.f64.ln(1e-10+e/power),-88.0,0.0)
+            g.target[t*45+k]+=db
+        }
+    }
+    g.count+=1
+}
+
+// Texture sources are split into short, non-overlapping local maxima.
+// Do not include the initial cookware, switch actuator or egg crack.
+priv fn peaks(mut g:Group,x:Vec<f64>,start:u64,end:u64) {
+    let n=g.n*2
+    for k in 0..(end-start)/n {
+        let first=start+k*n
+        let pos=first
+        let best=0.0
+        for j in first..first+n {
+            let e=0.0
+            for i in j*48..j*48+48 {e+=x[i]*x[i]}
+            if e>best {best=e;pos=j}
+        }
+        if pos>=first+4 && pos+g.n-4<=first+n {collect(mut g,x,pos)}
+    }
+}
+priv fn sources(mut g:Group,dir:str,f:u64,held:bool)->bool needs {std.sys.Fs} {
+    if f==0 {
+        let name=if held {"94227.wav"} else {"114306.f32"}
+        let x=read("$dir/$name") ?? return false
+        if held && x.len()>=192000 {peaks(mut g,x,150,3900)}
+        else if !held && x.len()>=480000 {peaks(mut g,x,3210,10000)}
+    } else if f==1 || f==2 {
+        let name=if held {"629304.f32"} else {"195994.f32"}
+        let x=read("$dir/$name") ?? return false
+        let hits=if held {[832u64,1190,1557,1947,2332,2690,3069,3448,3832,4190,4559,4970,5328,5708]}
+            else {[710u64,1050,1385,1729,2064,2404,2745,3081,3422,3760,4101,4440,4780,5119]}
+        for i in 0..7 {collect(mut g,x,hits[i*2+f-1])}
+    } else if f==3 {
+        let name=if held {"267713.wav"} else {"402600.wav"}
+        let x=read("$dir/$name") ?? return false
+        if held && x.len()>=62400 {peaks(mut g,x,215,1230)}
+        else if !held && x.len()>=211200 {peaks(mut g,x,700,2840);peaks(mut g,x,3460,4390)}
+    } else if f==4 {
+        if held {
+            let x=read("$dir/235481.wav") ?? return false
+            for j in [51u64,306] {collect(mut g,x,j)}
+        } else {
+            let x=read("$dir/119831.wav") ?? return false
+            for j in [52u64,208,320,2215] {collect(mut g,x,j)}
+            let y=read("$dir/91482.wav") ?? return false
+            for j in [85u64,366,486,600] {collect(mut g,y,j)}
+        }
+    } else if f==5 {
+        let name=if held {"342413.wav"} else {"645451.wav"}
+        let x=read("$dir/$name") ?? return false
+        if x.len()>=230400 {peaks(mut g,x,80,4700)}
+    } else {
+        let name=if held {"319760.f32"} else {"396308.f32"}
+        let x=read("$dir/$name") ?? return false
+        if held {collect(mut g,x,64)}
+        else {for j in [171u64,736,1144,1621,2055,2612,3117,3520,3935] {collect(mut g,x,j)}}
+    }
+    if g.count==0 {return false}
+    for z in mut g.target {z/=g.count.to_f64()}
+    true
+}
+// Time encoding has dense resolution near contact, sparse in the tail.
+// The same 16 hidden units drive all band levels and the pressure head.
+priv fn features(t:u64,n:u64)->[f64;12] {
+    let x=[0.0f64;12]
+    x[0]=1.0
+    x[1]=2.0*t.to_f64()/n.to_f64()-1.0
+    for j in 0..10 {
+        let w=[1.45f64,0.78,0.56,0.78,1.3,2.1,4.2,8.0,18.0,42.0][j]
+        let d=(t.to_f64()-[1.0f64,3.0,4.0,5.0,7.0,10.0,16.0,29.0,55.0,107.0][j])/w
+        x[2+j]=1.0/(1.0+d*d)
+    }
+    x
+}
+
+priv fn epoch(g:Group,w:Vec<f64>,mut grad:Vec<f64>,mut db:Vec<f64>) {
+    for t in 0..g.n {
+        let x=features(t,g.n)
+        let h=[0.0f64;17]
+        h[16]=1.0
+        for j in 0..16 {
+            let v=0.0
+            for i in 0..12 {v+=x[i]*w[j*12+i]}
+            h[j]=v/(1.0+v.abs())
+        }
+        let dh=[0.0f64;16]
+        for k in 0..45 {
+            let base=192+k*17
+            let y=0.0
+            for j in 0..17 {y+=h[j]*w[base+j]}
+            let r=45*t+k
+            db[r]=20.0*y-40.0
+            let error=(db[r]-g.target[r])*(if k==44 {0.16} else {0.05})
+            for j in 0..17 {
+                grad[base+j]+=h[j]*error
+                if j<16 {dh[j]+=w[base+j]*error}
+            }
+        }
+        for j in 0..16 {
+            let z=1.0-h[j].abs()
+            for i in 0..12 {grad[j*12+i]+=dh[j]*z*z*x[i]}
+        }
+    }
+}
+
+priv fn train(g:Group)->Vec<f64> {
+    let w=Vec.new<f64>()
+    for i in 0..957 {w.push((std.rand.splitmix_word(824,i)%10000).to_f64()*0.00005-0.25)}
+    let m=Vec.filled<f64>(957,0.0)
+    let v=Vec.filled<f64>(957,0.0)
+    let grad=Vec.filled<f64>(957,0.0)
+    let db=Vec.filled<f64>(g.target.len(),0.0)
+    for it in 0..641 {
+        for a in mut grad {a=0.0}
+        epoch(g,w,mut grad,mut db)
+        let rate=if it<310 {0.01} else if it<540 {0.004} else {0.001}
+        for i in 0..957 {
+            let d=grad[i]/g.n.to_f64()
+            m[i]=0.9*m[i]+0.1*d
+            v[i]=0.999*v[i]+0.001*d*d
+            w[i]-=rate*m[i]/(std.f64.sqrt(v[i])+1e-8)
+        }
+    }
+    for y in mut db {y=std.num.clamp(std.f64.round(y),-88.0,0.0)}
+    move db
+}
+
+// Baseline has a fixed spectral shape and an independent level per ms.
+// Evaluate on the mean log envelope of events in a different recording.
+priv fn score(f:u64,g:Group,hold:Group,db:Vec<f64>) needs {std.sys.Stdio} {
+    let train=0.0
+    let neural=0.0
+    let fixed=0.0
+    let center=[0.0f64;44]
+    let level=Vec.filled<f64>(g.n,0.0)
+    for t in 0..g.n {
+        for k in 0..44 {level[t]+=g.target[t*45+k]/44.0}
+        for k in 0..44 {center[k]+=(g.target[t*45+k]-level[t])/g.n.to_f64()}
+    }
+    for t in 0..g.n {
+        for k in 0..44 {
+            let i=t*45+k
+            train+=(g.target[i]-db[i]).abs()
+            neural+=(hold.target[i]-db[i]).abs()
+            fixed+=(hold.target[i]-level[t]-center[k]).abs()
+        }
+    }
+    let n=(44*g.n).to_f64()
+    std.sys.Stdio.eprintln("$f\t${g.count}\t${hold.count}\t${train/n}\t${fixed/n}\t${neural/n}")
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=2 || std.sys.Fs.exists(args[1])? {return 2}
+        let out="/// Generated by tools/bands24_train.blood. Quantized neural outputs in dB.\nnamespace sound\n\npriv fn levels24(f:u64)->str {\n    match f {\n"
+        std.sys.Stdio.eprintln("class\tfit_n\ttest_n\tfit_db\tfixed_test_db\tnetwork_test_db")
+        for f in 0..7 {
+            let n=[21u64,84,84,20,96,37,225][f]
+            let g=group(n)
+            let hold=group(n)
+            if !sources(mut g,args[0],f,false) || !sources(mut hold,args[0],f,true) {return 3}
+            let db=train(g)
+            score(f,g,hold,db)
+            let buf=std.bytes.Bytes.new()
+            for y in db {
+                if !y.is_finite() {return 4}
+                let b=(88.0+y).to_u64()+37
+                buf.push_byte((if b>=92 {b+1} else {b}).to_u8())
+            }
+            let s=buf.to_str() ?? return 5
+            let key=if f==6 {"_"} else {"$f"}
+            out.push("        $key=>\"$s\"\n")
+        }
+        out.push("    }\n}\n")
+        std.sys.write_text(args[1],out)?
+        0
+    }
+}

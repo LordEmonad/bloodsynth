@@ -178,7 +178,41 @@ priv fn story10_render(plan:Vec<Phrase10>,seed:u64,passes:u64,key:str,room:f64,d
             let local=compose9_score(bank,[part.clone()],part.end,scene11_seed(p,seed,k),pin,room,detail,catalog && i==0,slots) ?? return .None
             if !pin.is_empty() {local.roles[0].pinned=true}
             scene11_shape(mut local,p,plan,i,k,windows,at)
-            let best=judge10_search(local.sheet,p.words,p.family,tries,local.roles,bank,local.seed) ?? return .None
+            let automatic=pin.is_empty() && windows==1
+            if automatic && !catalog && passes>=4 && count<=6 && length<=288000 && p.repeat==0 &&
+                opening==0 && rank16_active(rank16_query(p.words)) {
+                let choices=Vec.new<str>()
+                let pick=Option<Score9>.None
+                let rank=Choice16 {}
+                if select16_audition(local,part,bank,restricted,2,true,mut choices,mut rank,mut pick) {
+                    if choices.len()>1 {
+                        local=pick ?? return .None
+                        info.phases.push("$label · offline audition · selected ${rank.index} of ${choices.len()}")
+                        for row in choices {info.phases.push("$label · $row")}
+                    }
+                }
+            }
+            let best=judge10_search(local.sheet,p.words,p.family,tries,local.roles,bank,local.seed,automatic) ?? return .None
+            // Retry one uncertain event in a short scene. Hold its absolute
+            // window, layer budget and surrounding actors fixed. Never
+            // manufacture a second attempt for a user-selected source.
+            if automatic && !catalog && passes>=4 && count<=6 && length<=288000 &&
+                (best.feature_loss>0.3 || best.tag_loss>0.284) {
+                if compose9_score(bank,[part.clone()],part.end,scene11_seed(p,seed,k)+104729,"",room,detail,false,slots) is .Some(next) {
+                    scene11_shape(mut next,p,plan,i,k,windows,at)
+                    if judge10_search(next.sheet,p.words,p.family,tries,next.roles,bank,next.seed,true) is .Some(other) {
+                        if select16_retry(best,other) &&
+                            other.after+0.08<best.after && other.feature_loss<=best.feature_loss+0.01 &&
+                            other.tag_loss<=best.tag_loss+0.01 && next.misses<=local.misses &&
+                            scene11_check(other.draft,p,restricted) && scene11_check(other.sheet,p,restricted) {
+                            best=move other
+                            local=move next
+                            info.phases.push("$label · retained alternate performance")
+                        } else {info.phases.push("$label · retained first performance after comparison")}
+                    }
+                }
+            }
+            if automatic && !best.tag_note.is_empty() {info.phases.push("$label · isolated audition · ${best.tag_note}")}
             if !scene11_check(best.draft,p,restricted) || !scene11_check(best.sheet,p,restricted) {return .None}
             offset=scene11_level(mut best,p,k,windows,offset)
             if p.bed && count>1 {
@@ -234,7 +268,9 @@ priv fn story10_render(plan:Vec<Phrase10>,seed:u64,passes:u64,key:str,room:f64,d
     let distance=info.match_after
     director_judge(mut info,samples.view_of(),.Some(sheet.clone()),.None)
     info.match_after=distance
-    hearing11_review(mut info,mut sheet,mut samples,passes)
+    let learned=key.is_empty() && !catalog
+    hearing11_review(mut info,mut sheet,mut samples,passes,learned)
+    if learned {rank16_final(mut info,plan,samples.view_of())}
     coverage12_report(mut info,sheet)
     if restricted {info.phases.push("Field recordings restricted to CC0")}
     for note in credits10_lines(draft,sheet) {info.phases.push(note.clone())}

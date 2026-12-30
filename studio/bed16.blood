@@ -1,0 +1,76 @@
+/// Audition the transition to a second recording while the source choice
+/// is still open. A pinned join is never altered after scheduling.
+namespace studio
+
+priv fn bed16_query(kind:str)->Aim16 {
+    match kind {
+        "rain"=>rank16_query(" rain ")
+        "wind"=>rank16_query(" wind ")
+        "fire"=>rank16_query(" fire ")
+        "water"=>rank16_query(" flowing river ")
+        "sea"=>rank16_query(" waves on the ocean ")
+        "insect"=>rank16_query(" insects ")
+        _=>Aim16 {}
+    }
+}
+
+// Localized handling noise, loud knocks and long holes can all hide in a
+// well-labelled bed. Compare 50 ms blocks after the short rise and fall.
+priv fn bed16_interruptions(pcm:[f32])->f64 {
+    let sizes=Vec.new<f64>()
+    let bins=listen15_blocks(pcm)
+    if bins.len()<55 {return 0.0}
+    let i=5u64
+    while i+10<=bins.len() {
+        let v=0.0f64
+        for k in i..i+5 {v+=listen15_total(bins[k])}
+        sizes.push(v)
+        i+=5
+    }
+    sizes.sort()
+    let n=sizes.len()
+    let middle=sizes[n/2]
+    let high=listen15_db(sizes[n-1],middle)
+    let low=listen15_db(middle,sizes[n/8])
+    std.num.min(1.5,std.num.max(0.0,high-8.0)*0.10+std.num.max(0.0,low-12.0)*0.04)
+}
+
+priv fn bed16_cost(base:SpotSound,pick:Pick9,span:u64,q:Aim16,steady:bool)->Option<f64> {
+    let c=base.clone()
+    c.sound=pick.key.clone()
+    let speed=std.f64.pow(2.0,2.0*(c.pitch-0.5))
+    c.length=std.num.min(span,(pick.size.to_f64()/speed).to_u64())
+    if c.length<28800 || c.length>STORY10_WINDOW {return .None}
+    c.fade_in=960
+    c.fade_out=1440
+    let solo=sound.layer(spot_cue(c),[]) ?? return .None
+    let score=rank16_hear(solo.samples.view_of(),q)
+    let uneven=if steady {bed16_interruptions(solo.samples.view_of())} else {0.0}
+    .Some(uneven+score.loss*2.5)
+}
+
+priv fn bed16_pick(a:Score9,base:SpotSound,first:Pick9,pool:Vec<Stock9>,kind:str,span:u64,job:Role10,
+    seed:u64)->Pick9 {
+    let q=bed16_query(kind)
+    if !rank16_active(q) || first.fragment || pool.len()<2 || span<36000 ||
+        base.motion.is_some() || !a.key.is_empty() {return first.clone()}
+    let steady=kind=="rain" || kind=="water"
+    let cost=bed16_cost(base,first,span,q,steady) ?? return first.clone()
+    let selected=first.clone()
+    let subset=Vec.new<Stock9>()
+    for row in pool {
+        if row.key!=first.parent && !a.used.contains(row.key) {subset.push(row.clone())}
+    }
+    for _ in 0..3 {
+        let pick=compose9_find(subset,a.used,a.pieces,job.query,std.num.min(192000u64,span),seed,"performance") ?? break
+        let at=for i in 0..subset.len() {if subset[i].key==pick.parent {break i}} else {break}
+        let _=subset.remove(at) ?? break
+        if pick.fragment || pick.rank+28.0<first.rank || pick.size<std.num.min(span,first.size) {continue}
+        let value=bed16_cost(base,pick,span,q,steady) ?? continue
+        if value+0.04<cost {
+            selected=pick.clone()
+            cost=value
+        }
+    }
+    selected
+}

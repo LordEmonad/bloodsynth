@@ -1,0 +1,74 @@
+namespace studio
+
+test "Rack expression: custom step velocity drag commits once, saved sound survives recovery and MIDI" {
+    provide { std.sys.Host } {
+        let d = rackdesk_model()
+        rackdesk_choose(mut d,23)
+        rackdesk_action(mut d,17)
+        assert d.round_robin && d.dynamics==0.65f32 && d.articulation=="natural"
+        let edits = RackEdits {key:std.json.encode(project_rack(d))}
+        let .Some(midi) = rack_midi(d) else { assert false; return }
+        let original = d.wav.clone()
+        d.held = 60
+        rackdesk_press(mut d,125.0)
+        rackdesk_begin(mut edits,d)
+        rackdesk_drag_step(mut d,124.0)
+        assert !d.adjusting_step && d.steps[0]==2
+        rackdesk_drag_step(mut d,97.0)
+        rackdesk_drag_step(mut d,64.0)
+        assert d.adjusting_step && d.wav==original
+        rackdesk_commit(mut edits,d)
+        assert edits.undo.is_empty()
+        rackdesk_finish_drag(mut d)
+        rackdesk_commit(mut edits,d)
+        assert edits.undo.len()==1 && d.steps[0]==41 && !d.playing
+        let hit = rackdesk_sketch(d).tracks[0].notes[0]
+        assert (hit.velocity-0.312f32).abs()<0.00001f32
+        let .Some(changed) = rack_midi(d) else { assert false; return }
+        assert changed!=midi && d.wav!=original
+        assert rackdesk_history(mut d,mut edits,false) && d.wav==original
+        assert rackdesk_history(mut d,mut edits,true) && d.steps[0]==41
+        rackdesk_action(mut d,46)
+        rackdesk_action(mut d,48)
+        rackdesk_change(mut d,6,0.87)
+        rackdesk_render(mut d)
+        let .Some(raw) = rackdesk_checkpoint(d) else { assert false; return }
+        let .Some(doc) = project_decode(raw.view_of(),"") else { assert false; return }
+        let .Some(r) = doc.work.desks.rack_state else { assert false; return }
+        assert r.articulation=="accent" && !r.round_robin && r.dynamics==0.87f32
+        assert r.steps==d.steps && r.wav==d.wav
+        rackdesk_action(mut d,60)
+        assert d.steps[0]==0
+    }
+}
+
+test "Rack expression: track isolation, keyboard, sketch recall and projects predating expression" {
+    let d = rackdesk_model()
+    let original = d.wav.clone()
+    assert rackdesk_shortcut(0,0,0,false)==76 && rackdesk_shortcut(15,0,0,false)==48
+    assert rackdesk_shortcut(2,0,0,false)==49 && rackdesk_shortcut(0,0x100000,0,false)==0
+    let first = rackdesk_sketch(d)
+    d.score = std.json.decode<cinema.ScoreFile>(rackdesk_data(d))?
+    let other = first.tracks[0].clone()
+    other.name = "Piano"
+    other.instrument = "grand_piano"
+    d.score.tracks.push(move other)
+    rackdesk_action(mut d,8)
+    rackdesk_action(mut d,21)
+    desk_check_hits(d)
+    d.bank_hidden = true
+    desk_check_hits(d)
+    rackdesk_action(mut d,45)
+    rackdesk_action(mut d,48)
+    rackdesk_action(mut d,49)
+    assert d.score.tracks[1].articulation=="short" && !d.score.tracks[1].round_robin
+    assert d.score.tracks[1].dynamics==1.0f32 && std.json.encode(d.score.tracks[0])==std.json.encode(first.tracks[0])
+    rackdesk_action(mut d,7)
+    assert d.wav==original && d.articulation=="natural" && d.round_robin
+    let old = r#"{"voice":4,"pitch":42,"intensity":0.8,"length_ms":880,"tempo":112,"pan":0,"room":0.18,"steps":[2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"loaded":false,"score":"","track":0,"looped":false}"#
+    let prior = std.json.decode<ProjectRack>(old)?
+    let .Some(legacy) = project_unrack(prior) else { assert false; return }
+    assert legacy.dynamics==0.0 && !legacy.round_robin && legacy.articulation=="natural"
+    prior.steps[0]=103
+    assert project_unrack(prior).is_none()
+}

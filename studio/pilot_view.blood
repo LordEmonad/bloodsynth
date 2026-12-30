@@ -179,7 +179,7 @@ priv fn pilot_wave(c: Id, l: Layout, d: DirectorRoom, v: PilotReview) needs { Ki
     let b = row(29.0,261.0,edge-57.0,l.h-485.0)
     let choice = v.report.choices[v.selected]
     let a = if v.difference is .Some(delta) { delta.clone() } else if d.comparing { v.report.before.clone() } else { choice.after.clone() }
-    let name = if v.difference.is_some() { "B − A    /    Difference" } else if d.comparing { "A    /    ${v.before}" } else { "B    /    ${choice.listen}" }
+    let name = if audition25_two(v) { if v.selected==0 {"A    /    Draft"} else {"B    /    Revision"} } else if v.difference.is_some() { "B − A    /    Difference" } else if d.comparing { "A    /    ${v.before}" } else { "B    /    ${choice.listen}" }
     title(name,28.0,l.h-198.0,21.0,PAPER)
     mono("${short_number(a.frames.to_f64()/48000.0)} s   ·   ${short_number(a.lufs)} LUFS   ·   ${short_number(a.true_peak)} dBTP",edge-28.0,l.h-198.0,11.0,SUB,2)
     for i in 0..25 { box(c,row(b.x+b.w*i.to_f64()/24.0,b.y,0.8,b.h),if i%4==0 { EDGE } else { 0x19191e }) }
@@ -220,7 +220,9 @@ priv fn pilot_paint(panel: Id, l: Layout, d: DirectorRoom, mut v: PilotReview, s
         pilot_button(c,l,d,2,"Use edits")
         pilot_button(c,l,d,3,"Use + bounce")
     }
-    let info = if d.remote { "FOCUS    /    Send shares brief + controls + levels${if d.picker.active == "audio" { " + up to 6s of selected audio" } else { "" }}${if v.share { " + history" } else { "" }}${if d.taste.share { " + targets" } else { "" }}" }
+    let creating = ears26_creating(v,d)
+    let ears=ears26_active(v,d)
+    let info = if ears { "NEW EFFECT    /    Local ears    ·    2 ChatGPT calls max    ·    Audio stays here" } else if creating { "NEW EFFECT    /    Brief + generated audio only    ·    Up to 3 calls    ·    Focus stays local" } else if d.remote { "FOCUS    /    Send shares brief + controls + levels${if d.picker.active == "audio" { " + up to 6s of selected audio" } else { "" }}${if v.share { " + history" } else { "" }}${if d.taste.share { " + targets" } else { "" }}" }
         else { "FOCUS    /    Select the signal to measure before editing" }
     mono(info,28.0,l.h-86.0,10.5,if d.remote { WARM } else { DIM },0)
     mono("${v.frozen.len()} FROZEN",l.w-28.0,l.h-86.0,10.5,SUB,2)
@@ -240,8 +242,13 @@ priv fn pilot_paint(panel: Id, l: Layout, d: DirectorRoom, mut v: PilotReview, s
         pilot_wave(c,l,d,v)
         let n = v.report.choices.len()
         pilot_button(c,l,d,11,if d.playing { "Stop" } else { "▶    Play" })
-        pilot_button(c,l,d,12,"A   Before",d.comparing)
-        pilot_button(c,l,d,13,"B   After",!d.comparing && v.difference.is_none())
+        if audition25_two(v) {
+            pilot_button(c,l,d,12,"A   Draft",v.selected==0)
+            pilot_button(c,l,d,13,"B   Revision",v.selected==1)
+        } else {
+            pilot_button(c,l,d,12,"A   Before",d.comparing)
+            pilot_button(c,l,d,13,"B   After",!d.comparing && v.difference.is_none())
+        }
         if pilot_aligned(v) { pilot_button(c,l,d,45,"Difference",v.difference.is_some()) }
         pilot_button(c,l,d,14,"Loop",d.looping)
         pilot_button(c,l,d,15,"Proposal   ${v.selected+1} / $n   ›")
@@ -273,7 +280,7 @@ priv fn pilot_paint(panel: Id, l: Layout, d: DirectorRoom, mut v: PilotReview, s
         for i in 0..lines.len() { type_in(lines[i],x,l.h-251.0-i.to_f64()*20.0,13.0,SUB) }
     }
     tile(c,row(28.0,75.0,l.w-218.0,42.0),8.0,SIDE)
-    let action = if d.busy { "Cancel" } else if d.picker.active == "audio" { "Send audio · ${PILOT_TRACKS[v.focus]}" } else if d.remote { "Send to ${account_label(d.picker.active)}" } else { "Propose" }
+    let action = if d.busy { "Cancel" } else if ears { "Send + review" } else if creating { "Send & audition" } else if d.picker.active == "audio" { "Send audio · ${PILOT_TRACKS[v.focus]}" } else if d.remote { "Send to ${account_label(d.picker.active)}" } else { "Propose" }
     pilot_button(c,l,d,18,action)
     pilot_button(c,l,d,5,"Open plan…")
     pilot_button(c,l,d,6,"Variations",v.variations)
@@ -281,17 +288,22 @@ priv fn pilot_paint(panel: Id, l: Layout, d: DirectorRoom, mut v: PilotReview, s
     pilot_button(c,l,d,7,if frozen { "Unfreeze focus" } else { "Freeze focus" },frozen)
     if ready && !stale { pilot_button(c,l,d,8,if v.chain { "From proposal" } else { "From project" },v.chain) }
     if ready && stale { pilot_button(c,l,d,8,"Review only") }
-    pilot_button(c,l,d,9,"Share history",v.share)
+    pilot_button(c,l,d,9,"Share history",v.share && !creating)
     pilot_button(c,l,d,10,"Recall")
     if !d.remote { pilot_button(c,l,d,23,"Learn locally",v.learn) }
+    else if d.picker.active=="audio" { pilot_button(c,l,d,23,"New effect",creating) }
+    else if ears { pilot_button(c,l,d,23,"Local ears",true) }
     else if director_provider(d.picker.active) { pilot_button(c,l,d,23,"AI calls · ${v.reviews}",v.reviews > 1) }
-    pilot_button(c,l,d,26,"Library",v.library)
+    pilot_button(c,l,d,26,"Library",v.library && !creating)
     pilot_button(c,l,d,21,"Measure locally")
     let hint = if d.busy { d.waiting.clone() }
         else if d.hover == 46 { "T    Open Profile to select local taste targets or include them in one connected Send." }
         else if !d.status.is_empty() { d.status.clone() }
         else if stale { "Project changed. Compare or save this plan. New requests use the current project." }
         else if !conflict.is_empty() { conflict.clone() }
+        else if ears { "ChatGPT designs. Bloodsynth measures both takes on this Mac. Compare before applying." }
+        else if d.remote && d.picker.active=="chatgpt" && d.hover==23 { "Cycle between 1, 2 or 3 calls and Local ears for a new effect." }
+        else if creating { "Design a new effect from a brief. Director reviews the generated sound and compares any revision before you choose." }
         else if d.remote { "Send shares the brief, controls and measurements${if d.picker.active == "audio" { " + up to 6s audio" } else { "" }}${if v.share { " + recent briefs" } else { "" }}${if d.taste.share { " + effective profile targets" } else { "" }}." }
         else if ready { "Space   Play    ·    1 / 2   Compare    ·    3   Difference    ·    [ ]   Proposals    ·    ↑ ↓   Review    ·    ⌘ Return   Apply" }
         else { "Local processing    ·    Tab to type    ·    Return to propose    ·    Esc to go back" }

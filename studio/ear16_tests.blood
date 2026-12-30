@@ -1,0 +1,76 @@
+namespace studio
+
+test "Ear16 all frozen heads fit the shared encoder and fixed-point codec" {
+    assert ear16_count()==4
+    assert ear16_center()==trait15_center()
+    assert ear16_scale()==trait15_scale()
+    assert ear16_weight("000",0)==-8.0
+    assert ear16_weight("@00",0)==0.0
+    assert ear16_weight("OOO",0)==8.0-1.0/2048.0
+    for i in 0..ear16_count() {
+        let enc=ear16_data(i,"")
+        assert enc.len()==3*29*96
+        for c in enc.chars() {assert c>=48 && c<80}
+        for group in trait15_groups() {
+            let row=ear16_data(i,group.split("|")[0])
+            assert row.len()==3*97
+            for c in row.chars() {assert c>=48 && c<80}
+        }
+    }
+}
+
+test "Ear16 declines invalid, silent, unrecognized and negated inputs" {
+    let blank=Vec.filled<f32>(12000,0.0)
+    assert ear16_evaluate(blank.view_of(),["rain"]).note.is_empty()
+    assert ear16_query(brief_words("No rain, only quiet")).is_empty()
+    assert ear16_query(brief_words("a dog behind a door"))==["dog"]
+    assert ear16_score([],["rain"])==0.0
+    assert ear16_score(ear16_center(),[])==0.0
+    assert ear16_score(ear16_center(),["rain","untrained"])==0.0
+    assert ear16_score(ear16_center(),["rain","wind","water","dog"])==0.0
+    let bad=ear16_center()
+    bad[3]=1001.0
+    assert ear16_score(bad,["dog"])==0.0
+}
+
+test "Ear16 stereo features rank a held rain texture above a mouse click with no source identity" {
+    provide {std.sys.Host} {
+        let rain=model7_sheet("foley.rain",41) ?? {assert false;return}
+        let click=model7_sheet("foley.mouse_click",41) ?? {assert false;return}
+        let wet=judge9_render(rain.cues[0]) ?? {assert false;return}
+        let tap=judge9_render(click.cues[0]) ?? {assert false;return}
+        let left=ear16_evaluate(wet.pcm.view_of(),["rain"])
+        let right=ear16_evaluate(tap.pcm.view_of(),["rain"])
+        assert !left.note.is_empty() && !right.note.is_empty()
+        assert left.loss<right.loss
+        assert left.loss>=0.0 && right.loss<=0.52
+        let x=trait15_features(wet.pcm.view_of())
+        let fit=ear16_score(x,["rain"])
+        assert ((2.0-fit)*0.13-left.loss).abs()<1e-8
+        let pair=ear16_score(x,["rain","metal"])
+        assert ((fit+ear16_score(x,["metal"]))*0.5-pair).abs()<1e-8
+        for v in mut wet.pcm {v*=0.5}
+        let quiet=ear16_evaluate(wet.pcm.view_of(),["rain"])
+        assert (quiet.loss-left.loss).abs()<0.001
+    }
+}
+
+test "Ear16 all packed outputs reproduce the trainer's synthetic parity probe" {
+    // No recording. The same alternating half-standard-deviation input is
+    // evaluated by tools/ear16.blood before its held-out report.
+    let x=ear16_center()
+    let scale=ear16_scale()
+    for d in 0..28 {
+        let v=if d%2==0 {0.5f64} else {-0.5f64}
+        x[d]+=v/scale[d]
+    }
+    let tags=trait15_groups()
+    let total=0.0f64
+    for k in 0..tags.len() {
+        let key=tags[k].split("|")[0].clone()
+        let score=ear16_score(x,[move key])
+        assert score.is_finite() && score>=-2.0 && score<=2.0
+        total+=score*(k+1).to_f64()
+    }
+    assert (total-869.7622429564983).abs()<1e-7
+}

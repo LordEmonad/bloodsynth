@@ -1,0 +1,373 @@
+/// Train a specialist for short one-action descriptions. All example
+/// phrases are authored and then combined with compatible paraphrases.
+/// This executable only reads training source. Keep the output separate
+/// from the production file until checks of its predictions are complete.
+namespace plan20_train
+
+// Shared wire format and numerical helpers from tools/plan16_train.blood.
+// Production decodes both models with the original plan16_score function.
+
+// begin plan16 shared
+@derive(Copy)
+priv struct Plan16Term {
+    key:u64
+    scale:f64
+}
+
+@derive(Copy)
+priv struct Plan16Vote {
+    label:u64
+    score:f64
+    margin:f64
+}
+
+priv fn plan16_key(s:str)->u64 {
+    let key=713u64
+    for i in 0..s.len() {key=(key*257+s.byte(i).to_u64())%6249997}
+    key
+}
+
+// Whole tokens, adjacent pairs and subwords capture inflection and spelling.
+priv fn plan16_terms(text:str)->Vec<Plan16Term> {
+    let out=Vec.new<Plan16Term>()
+    let prior=""
+    let seen=Set.new<u64>()
+    for word in text.trim().split(" ") {
+        if word.len()<2 || word.len()>40 {continue}
+        if " a an the to of in on me for at by is my some it from this that into somebody someone something being through loud soft low deep old high little nearby distant quickly away small fast steady ".contains(" $word ") {continue}
+        let ok=for i in 0..word.len() {if word.byte(i)<97 || word.byte(i)>122 {break false}} else {true}
+        if !ok {continue}
+        let whole=plan16_key("w$word")
+        if !prior.is_empty() {
+            let pair=plan16_key("p$prior $word")
+            if !seen.contains(pair) {
+                seen.insert(pair)
+                out.push(Plan16Term {key:pair,scale:0.75})
+            }
+        }
+        prior=word.clone()
+        if seen.contains(whole) {continue}
+        seen.insert(whole)
+        out.push(Plan16Term {key:whole,scale:1.5})
+        let pad="^$word!"
+        for n in 3..=4 {
+            let scale=0.91/std.f64.sqrt((pad.len()-n+1).to_f64())
+            for i in 0..=pad.len()-n {
+                let part=plan16_key(pad[i..i+n])
+                if seen.contains(part) {continue}
+                seen.insert(part)
+                out.push(Plan16Term {key:part,scale})
+            }
+        }
+    }
+    move out
+}
+
+priv fn plan16_unpack(data:str,i:u64,n:u64)->u64 {
+    let v=0u64
+    for j in i..i+n {v=v*50+data.byte(j).to_u64()-42}
+    v
+}
+
+priv fn plan16_score(text:str,data:str,count:u64)->Plan16Vote {
+    let values=Vec.filled<f64>(count,0.0)
+    let terms=plan16_terms(text)
+    for term in terms {
+        let lo=0u64
+        let hi=data.len()/8
+        while lo<hi {
+            let mid=(lo+hi)/2
+            if plan16_unpack(data,mid*8,4)<term.key {lo=mid+1} else {hi=mid}
+        }
+        let i=lo*8
+        while i<data.len() && plan16_unpack(data,i,4)==term.key {
+            let label=plan16_unpack(data,i+4,2)
+            let weight=(plan16_unpack(data,i+6,2).to_f64()-1250.0)/300.0
+            values[label]+=weight*term.scale
+            i+=8
+        }
+    }
+    let first=0u64
+    let second=0.0f64
+    for k in 1..count {
+        if values[k]>values[first] {second=values[first];first=k}
+        else if values[k]>second {second=values[k]}
+    }
+    let score=values[first]
+    let margin=score-std.num.max(second,0.0)
+    Plan16Vote {label:first,score,margin}
+}
+
+priv fn plan16_accept(v:Plan16Vote)->bool {
+    v.label!=0 && v.score>=3.75 && v.margin>=1.85 && v.margin>=v.score*0.33
+}
+// end plan16 shared
+
+priv struct Plan16Row {
+    label:u64
+    keys:Vec<u64>
+    scales:Vec<f64>
+}
+
+priv fn plan16_fit(rows:Vec<Plan16Row>,count:u64,size:u64)->Vec<f64> {
+    let weights=Vec.filled<f64>(size*count,0.0)
+    let order=Vec.new<u64>()
+    for i in 0..rows.len() {order.push(i)}
+    let seed=58737u64
+    let pred=Vec.filled<f64>(count,0.0)
+    for epoch in 0..28 {
+        for i in 1..order.len() {
+            seed=(seed*48271)%2147483647
+            let j=seed%(i+1)
+            let tmp=order[j]
+            order[j]=order[i]
+            order[i]=tmp
+        }
+        let rate=0.34/(1.0+epoch.to_f64()*0.09)
+        for index in order {
+            let row=rows[index]
+            for k in 0..count {pred[k]=0.0}
+            for j in 0..row.keys.len() {
+                let offset=row.keys[j]*count
+                for k in 0..count {pred[k]+=weights[offset+k]*row.scales[j]}
+            }
+            let mx=0.0f64
+            for v in pred {mx=std.num.max(mx,v)}
+            let z=0.0f64
+            for k in 0..count {
+                pred[k]=std.f64.exp(pred[k]-mx)
+                z+=pred[k]
+            }
+            for k in 0..count {pred[k]/=z}
+            pred[row.label]-=1.0
+            for j in 0..row.keys.len() {
+                let offset=row.keys[j]*count
+                let step=rate*row.scales[j]
+                for k in 0..count {weights[offset+k]-=step*pred[k]}
+            }
+        }
+        for w in mut weights {w*=1.0-0.022*rate}
+    }
+    move weights
+}
+
+priv fn plan16_pack(mut b:std.bytes.Bytes,v:u64,n:u64) {
+    let div=1u64
+    for _ in 1..n {div*=50}
+    for _ in 0..n {
+        b.push_byte((42+v/div%50).to_u8())
+        div/=50
+    }
+}
+
+priv fn plan16_encode(weights:Vec<f64>,keys:Vec<u64>,index:Map<u64,u64>,n:u64)->str {
+    let sorted=keys.clone()
+    sorted.sort()
+    let out=std.bytes.Bytes.new()
+    for key in sorted {
+        let offset=(index.get(key) ?? return "")*n
+        for k in 0..n {
+            let w=weights[offset+k]
+            if w.abs()<0.045 {continue}
+            plan16_pack(mut out,key,4)
+            plan16_pack(mut out,k,2)
+            plan16_pack(mut out,std.num.clamp(w*300.0+1250.5,0.0,2499.0).to_u64(),2)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn examples()->Vec<str> {
+    [
+    "missile|machine|1270|plink.magicMissile|ref.whoosh.airy|128|spell,arcane,magic,magical,mage,wizard,sorcerer,enchanted,sorcery|mana dart,magic missile,arcane bolt,wizard shot,magical projectile,enchanted arrow|fired,launched,flying,casts,shooting|mage casting a bolt,shooting a magic dart,magical shot,fire a sorcery missile,zap from a wizard,wand launches a projectile|a sorcerer hurls an arcane projectile",
+    "frost|impact|1900|plink.ice|ref.ice.crack|210|freeze,freezes,freezing,frost,frosty,ice,icy,cryo,cryogenic|frost spell,frost magic,ice blast,freeze ray,ice enchantment,freezing spell|cast,spreading,forming,fired|frozen magic,freeze attack,icy spell,frostbolt,instant ice,cryo cannon,magical freezing,freeze beam,ice mage casting|cryogenic freeze blast",
+    "fireball|impact|1590|plink.fireball|ref.fire.whoosh|133|fireball,fireballs,fire,flaming,flame,pyro|fireball,fire spell,ball of fire,flaming orb,pyro spell|cast,launch,hurled,flying,shooting|mage casts fire,shoot fireballs,magic flame attack,fire bolt,throwing a fireball,wizard shooting flames,fire magic|sorcerer launches a blazing fireball",
+    "hex|creature|2200|plink.curse|glorb.creature.call|194|hex,cursed,curse,curses,witch,warlock,dark,necromancer,evil|dark curse,evil spell,witch curse,black magic,dark magic,evil hex|cast,descending,summoning,whispering|casting curses,necromancer spell,hex on you,witch casts spell,warlock casts a curse|a witch casting a wicked hex",
+    "dispel|machine|1380|plink.dispel|glorb.glass.ping|82|dispel,dispelling,undoing,breaking,cleansing,purify,cancel,banish,nullify|dispel spell,cleansing spell,dispel magic,banish magic|casting,cast,effect,activation|breaking an enchantment,undoing magic,spell to purify,dispelling a curse,cancel magic,nullify spell,breaking the spell|a wizard dispelling dark magic",
+    "rift|machine|2500|plink.portal|ref.swell.air|30|portal,rift,gateway,doorway,wormhole,dimensional|magic portal,interdimensional rift,warp gate,portal,energy gateway,wormhole|appears,opening,forms,opens|a rift opening into another world,shimmering portal,glowing dimensional gateway,opening a wormhole,portal materializing,tear in spacetime|a magical doorway opens between dimensions",
+    "teleport|machine|1360|plink.teleport|ref.whoosh.spin|75|teleport,teleports,teleporting,teleportation,dematerialize,beaming,beamed,warp,vanishing|teleport,teleportation,warp jump,teleporter,phase shift|out,in,activating,effect|beaming someone up,hero teleports,dematerialize a character,teleporting away,beamed away,vanishing in a flash,beam me up,blink teleport|a person teleporting across space",
+    "barrier|machine|1740|plink.shieldOn|plink.forceField|112|shield,shields,barrier,forcefield,force|energy shield,magic barrier,force field,magical shield,forcefield|activating,appears,up,deploying,turning on|protective barrier materializes,shields go up,raise shields,activate defensive bubble,force field coming on,raise a magic barrier|deploy a glowing energy barrier",
+    "collapse|machine|1520|plink.shieldOff|foley.downlifter|51|shield,shields,barrier,forcefield,force|energy shield,magic barrier,protective shield,forcefield,force field|dropping,collapsing,down,deactivated,failing,gone|shields go down,disable forcefield,turn off magic barrier,shield fails,barrier vanishing,barrier dissipates|a force field collapsing under fire",
+    "treasure|impact|1510|plink.chestOpen|ref.lock.latch|14|treasure,chest,loot,coffer,lootbox|treasure chest,loot chest,chest of gold,pirate chest,lootbox,loot box|opens,opening,unlocked|open a treasure chest,open lootbox,lifting treasure lid,popping a loot crate,unlock coffer,treasure reveal|opening a pirate treasure coffer",
+    "level|machine|1070|plink.powerupRetro||0|powerup,powerups,level,leveling,levelling,upgrade,bonus,power|level up,leveling up,power up,powerup,upgrade acquired|game,retro,chime,arcade,effect|game bonus,arcade powerup,char levels up,levelling up,collecting a powerup,retro bonus pickup,gain a level|hero gets a retro power up",
+    "gem|impact|812|plink.gem|glorb.glass.ping|59|jewel,gem,crystal,gems,diamond,ruby,emerald,diamonds|gem,gemstone,diamond,emerald,jewel,crystal,ruby|pickup,collected,acquired,collect,picked up|collect a gem,picking up diamonds,collecting gems,grab a jewel,game gem reward,pick up a crystal|player picking up an emerald",
+    "orb|machine|735|plink.xpOrb||0|experience,xp,orb,orbs,mana|xp orb,experience orb,experience points,mana orb,xp points|collected,pickup,gained,acquired|getting experience,gain xp,collecting xp orbs,player collecting experience,collecting mana,earning xp|experience orbs getting picked up",
+    "heartbeat|creature|2780|ref.heart.beat||0|pounding,heart,heartbeat,heartbeats,cardiac,heartbeating|heartbeat,beating heart,cardiac pulse,heart beats,heart pounding|fast,up close,slow,in chest|a racing heart,thumping heartbeat,heart beating hard,human heart,heavy heartbeats,pulse of the heart|heartbeat racing inside my chest",
+    "oxygen|machine|2060|plink.lowHealth||0|health,hp,life,lives,damage,critical,warning|low health,low hp,critical damage,life support,critical health|alarm,warning,alert,beeping,pulse|low life warning,hp running low,player about to die,health dangerously low,low hit points,last life warning|game alert for dangerously low hp",
+    "denial|machine|818|ref.buzzer.deny||0|invalid,denied,deny,access,wrong,rejected,incorrect,buzzer,error,failure,failed|access denied,wrong answer,incorrect entry,invalid input,login failed,card rejected|sound,buzzer,tone,alert|deny access,wrong password,invalid keycard,game over buzzer,wrong buzzer,security clearance denied,bad answer buzzer,error buzzer|incorrect password rejection buzzer",
+    "sonar|machine|2120|glorb.underwater.sonar||0|sonar,submarine,sub,echo,sweep,radar|sonar,submarine sonar,sub sonar,radar,underwater sonar|ping,pinging,pulsing,blip,pulse|echo location ping,sweep of a sonar,navy submarine ping,deep water sonar,radar sweep pulse,underwater radar|an intermittent submarine sonar pulse",
+    "monster|creature|2140|plink.zombieGroan|glorb.creature.breath|83|zombie,undead,ghoul,zombies,walker,corpse|zombie,undead creature,ghoul,walking corpse|moan,groaning,groan,moaning,growl|moaning zombies,groans from the undead,zombie vocalization,zombie voice,large undead moan|a shambling ghoul groans nearby",
+    "ghost|creature|2700|plink.ghostMoan|ref.swell.air|73|ghost,specter,spectre,spirit,ghostly,phantom,ghosts,haunting|ghost,phantom,spirit,specter,ghostly voice|wailing,crying,moaning,howl,groan|haunting wail,moan of a ghost,ghosts howling,distant ghostly moan,spectral howl,cry of a phantom|a spooky spectre wailing downstairs",
+    "glitch|machine|1020|plink.glitch|plink.staticBurst|155|glitch,glitches,glitching,glitched,corrupted,corruption,digital,distorting|digital glitch,glitching screen,corrupted signal,data glitch,glitch|burst,computer,effect,noise|computer glitching out,glitched data,electronic glitches,data corruption,broken digital signal,computer stuttering,synthetic glitch|a corrupted digital transmission glitching",
+    "hologram|machine|1250|plink.scan|glorb.electricity.hum|55|scanner,scan,scanning,scans,biometric,retina,iris,holographic,robotic|scanner,biometric scanner,laser scanner,retina scan,robotic scan|scanning,sweep,pulse,effect|robot scanning a face,scanning for lifeforms,iris scanner,scan beam,computer scans,biometric check,face scan,scanning a fingerprint|a handheld scanner sweeps across a room",
+    "static|machine|1470|plink.staticBurst||0|radio,television,screen,channel,tv,walkie,transmission|radio,television,tv,walkie talkie,shortwave radio|static,interference,snow,fuzz,white noise|dead channel on tv,static on radio,radio cutting out,tuning interference,crackly transmission,radio hiss|shortwave crackle between radio channels",
+    "fluorescent|machine|3960|glorb.electricity.hum||0|neon,fluorescent,flourescent,fluroscent,ballast,bulb,bulbs,transformer,fluorescents|neon tube,neon sign,fluorescent lamp,fluorescent tubes,fluorescents,transformer,ballast|humming,buzz,hum,buzzing,drone|flourescent buzz,buzz of a neon light,electric ballast hum,fluroscent lights buzzing,office lights hum,faulty bulb buzz,neon lights flickering|the hum from a flickering neon sign",
+    "swing|impact|1000|ref.sword.swing||0|sabre,saber,sword,blade,katana,swordsman,scimitar|sword,katana,saber,blade,scimitar|swinging,swishes,swiping,swing,whizzes|swish of a sword,slash through the air with a blade,swing a sabre,sword cutting air,slicing air with katana,whoosh of a blade|a swordsman swings his katana",
+    "sheath|impact|1350|ref.sword.draw||0|sheath,unsheathing,unsheathe,scabbard,sword,blade,saber,katana|sword,katana,saber,blade|unsheathed,drawn,draw,leaves scabbard,drawn from sheath|unsheathing a blade,drawing a sword,pulling sword from scabbard,unsheathe katana,blade out of sheath,draw sword|steel blade sliding out of its scabbard",
+    "arrow|impact|1330|ref.bow.shot|ref.whoosh.stick|95|bow,string,bowstring,arrow,archer,crossbow,longbow|arrow,bow,bowstring,crossbow,longbow|shooting,shot,firing,fired,released|archer lets go,bowstring twang,shoot an arrow,loosing an arrow,firing a bow,bow and arrow release|an archer releases a longbow",
+    "reload|machine|1120|plink.reload||0|reload,reloads,reloading,magazine,mag,magazines|gun,pistol,rifle,shotgun,blaster|reloading,reloads,reload|loading a magazine,swapping a magazine,reload a handgun,slapping in a fresh mag,change magazines,weapon reload|soldier reloading his rifle",
+    "firecracker|impact|2130|plink.firework|ref.explosion.far|775|firework,fireworks,firecracker,skyrocket,rocket,pyrotechnics|firework,fireworks,skyrocket,bottle rocket,firecracker|burst,shooting up,explodes,launch,pop|pyrotechnics overhead,firework show,fireworks finale,firecracker popping,new years fireworks,rocket firework|sparkly fireworks exploding above us",
+    "bomb|impact|1820|plink.bombFuse||0|wick,fuse,dynamite,firecracker,detonator|fuse,dynamite fuse,firecracker fuse,bomb fuse,wick|sizzling,hissing,sputtering,burning,lit|lighting the fuse,fuse on dynamite,sparkling fuse,light a firecracker fuse,fuse lit|the sizzling wick of a stick of dynamite",
+    "whip|impact|910|ref.whip.crack||0|whip,bullwhip,whiplash,lashing,whipcrack|whip,bullwhip,leather whip,horsewhip|snap,crack,snapping,cracking|a whipcrack,crack a whip,lash of a whip,whip goes snap,sharp whip cracking|someone cracks a long bullwhip",
+    "alarmclock|machine|2260|foley.alarm_clock_bell||0|clock,wakeup,alarm,waking,morning|bedside alarm,morning alarm,wakeup clock,windup alarm|going off,rings,sounding,ringing|time to get up,wakeup alarm,rise and shine bell,an old alarm clock,ringing clock|a bedside clock sounds the morning alarm",
+    "typewriter|machine|940|ref.typewriter.key||0|typewriter,typewriters,typing,ribbon|typewriter,mechanical typewriter,old typewriter|clacks,typing,key,clicking,keystroke|typing on a typewriter,typewriters clatter,single typewriter key,vintage typing,typewriter keys|hitting keys on an antique typewriter",
+    "calculator|impact|645|ref.keyboard.mechanical||0|keyboard,keycap,keystroke,keys|mechanical keyboard,keycap,computer key|clack,pressed,tap,click,clicky|one keystroke,loud mechanical key,keycap clicking,pressing a computer key,keyboard keypress|single press of a mechanical keycap",
+    "keys|impact|1220|foley.keys_drop||0|keys,keyring,keychain|keys,keyring,car keys,keychain,house keys|dropped,fall,land,dropped on floor|dropping my keys,keyring hits table,keys fall down,drop a keychain,keys hit the ground|someone drops their car keys",
+    "fumble|impact|1400|foley.keys_jingle||0|keys,keyring,keychain|keys,keychain,keyring,car keys|jingle,rattling,shaking,jingling|jangle of keys,fumbling for keys,shaking my keychain,keys in my pocket,keys jangling|a jingle from my keyring",
+    "billiards|impact|1550|foley.billiard_balls||0|pool,billiards,billiard,snooker,cueball,cue|pool balls,snooker balls,billiard balls,cue ball|colliding,break,hit,clack|pool break,billiards shot,breaking in pool,pool table shot,billiard break,playing snooker|breaking the rack at a pool table",
+    "dice|impact|1200|ref.dice.throw||0|dice,die,d20,diecast|dice,pair of dice,gaming dice,die|rolled,tossed,rattling,roll|throwing dice,rolling dice,roll a d20,shake the dice,roll the die|tabletop gaming dice tumbling",
+    "cards|impact|1450|plink.cardShuffle||0|cards,card,deck,poker|playing cards,cards,deck of cards,poker cards|shuffling,shuffled,shuffle,riffle|shuffle the deck,card shuffle,bridge shuffle,shuffling poker deck,riffling cards|riffle a fresh deck of cards",
+    "film|impact|704|ref.clapperboard.clap||0|slate,clapper,clapperboard,film,movie|film slate,clapperboard,movie clapper,film clapper|snap,closes,clap,snaps|film set slate,slate clap,slating a take,director clapper,clapper board|snapping a film slate on set",
+    "pencil|impact|1870|ref.pencil.write||0|writing,scribbling,scribble,pencil,lead,graphite,sketching|pencil,graphite pencil,pencil on paper|writing,sketching,scribbling,scratch|writing with a pencil,scribbling notes,drawing with pencil,pencil strokes,sketching on paper|soft scratch of graphite on paper",
+    "marker|impact|1550|ref.marker.whiteboard||0|marker,whiteboard,sharpie,felt|marker,whiteboard marker,sharpie,felt pen|squeaking,writing,scribbling,squeaks|writing on a whiteboard,squeaky marker pen,marker on glass,drawing with marker,felt tip on board|scribble on the board in marker",
+    "bubblewrap|impact|680|ref.bubblewrap.pop||0|bubblewrap,bubble,packaging,wrap|bubblewrap,bubble wrap,packing bubbles|pop,popping,pops,popped|squeezing bubble wrap,pop bubblewrap,popping air packaging,plastic bubbles popping|popping bubbles in the protective wrap",
+    "tongs|impact|814|ref.scissors.cut||0|scissors,snipping,snip,snips,shears|scissors,shears,metal scissors|snipping,snip,cut,cutting|snip with scissors,cutting with scissors,snip snip,scissors through paper,snipping paper|a pair of scissors cuts fabric",
+    "leaves|weather|2750|foley.wind_in_leaves||0|breeze,leaves,trees,foliage,wind,branches,canopy|leaves,foliage,tree branches,trees|rustling,rustle,blowing,shivering|summer breeze through leaves,wind in the trees,canopy in the wind,wind in foliage,trees swaying|a breeze stirs the canopy of leaves",
+    "fountain|weather|3060|foley.fountain||0|fountain,fountains|water fountain,garden fountain,stone fountain,fountain|running,bubbling,splashing,trickling|water from a fountain,fountains in a park,murmur of fountain,garden water feature|the trickle of an outdoor fountain",
+    "river|weather|4190|foley.rapids||0|rapids,river,whitewater,creek,water|river rapids,whitewater,fast river,rapids|rushing,turbulent,roaring,flowing|raging river,white water rapids,rushing river,fast flowing stream,river rushing over rocks|loud turbulent rapids in a canyon",
+    "mud|weather|2300|foley.bubbling_mud||0|mud,muddy,swamp,bog,tar|mud,mud pool,tar pit,bog|bubbles,bubbling,gurgles,boiling|swamp bubbles,thick mud bubbling,mud pot,thick bubbling tar,muddy gurgles|bubbling in a muddy swamp",
+    "rattle|creature|2090|foley.rattlesnake_rattle||0|snake,rattlesnake,rattler,rattlesnakes|rattlesnake,rattler,snake tail|rattling,rattle,shaking,rattles|snake rattle,rattlesnake warning,rattlesnakes in the grass,snake shaking its tail,warning rattle|an angry rattler shaking its tail",
+    "dolphin|creature|2160|foley.dolphin_clicks||0|dolphin,dolphins,porpoise,echolocation|dolphin,dolphins,porpoise|clicking,chirps,clicks,chattering|echolocation clicks,dolphin noises,clicking like dolphins,underwater dolphins,dolphin sonar|a porpoise clicking beneath the waves",
+    "cicada|weather|3130|glorb.insects.cicada||0|cicada,cicadas,insects|cicada,cicadas,summer cicadas|buzzing,chirping,chorus,droning|summer insects singing,cicada whine,noisy cicadas,screaming cicadas,loud cicada noise|a swarm of cicadas in the heat",
+    "mower|machine|3510|foley.lawn_mower||0|mower,lawnmower,lawn,grass,mowing|lawn mower,lawnmower,mower|running,cutting grass,buzzing,motor|mowing the lawn,mowing grass,neighbor cutting grass,push mower,grass cutter motor|someone mowing a patch of lawn",
+    "hatch|impact|1140|ref.car_trunk.slam||0|trunk,tailgate,boot,hatchback|car trunk,tailgate,car boot,hatchback|slamming,slam,closing,slams|shut the trunk,slam the boot,closing the tailgate,shut a car trunk,slamming car boot|the trunk of a sedan slammed shut",
+    "bucket|impact|1200|ref.bin.lid||0|garbage,trash,dustbin,bin,dumpster|garbage lid,trash can lid,bin lid,dustbin lid|slams,closed,bang,closes|garbage can shutting,bin lid slamming,shutting the trash can,metal dumpster lid,trash lid falling|the lid slams on a garbage bin",
+    "hammer|impact|900|ref.hammer.nail||0|hammer,hammering,nail,nails,carpenter|hammer,nail,carpenter hammer|strike,hitting wood,hit,blow|hammer a nail,driving nails,hammering into wood,building with a hammer,carpenter pounding nails|driving a nail into a board with a hammer",
+    "anvil|impact|1230|ref.anvil.strike||0|anvil,blacksmith,forge,smith|anvil,blacksmith hammer,steel anvil|ringing,hit,struck,strike|blacksmith pounding metal,hammer against anvil,smithy forging iron,hammering at the forge,ring of the anvil|blacksmith hammers a steel ingot",
+    "drill|machine|2160|ref.drill.electric||0|drill,drilling,drills|power drill,electric drill,cordless drill,drill|running,whining,spinning,working|drilling holes,drilling into wall,power tool drilling,electric drilling,using a drill|drilling a hole in a wall",
+    "saw|machine|2280|ref.saw.wood||0|saw,sawing,handsaw,hacksaw|handsaw,hand saw,saw|cutting wood,cutting,rasping,cutting timber|sawing a plank,sawing wood,sawing logs,crosscut saw,sawing back and forth|a carpenter sawing through pine",
+    "plank|impact|1240|ref.twigs.snap||0|twig,twigs,branches,branch,stick,sticks|twig,stick,tree branch,dry branch|snaps,breaking,snapping,crack|snap a twig,breaking sticks,branch breaks,twig underfoot,stick cracking|a dry twig snapping under a boot"
+    ]
+}
+
+// All positives and negatives pass through identical feature extraction.
+priv fn add(mut rows:Vec<Plan16Row>,mut index:Map<u64,u64>,mut keys:Vec<u64>,text:str,label:u64) {
+    let row=Plan16Row {label,keys:[],scales:[]}
+    for term in plan16_terms(text) {
+        if !index.contains(term.key) {
+            index.insert(term.key,keys.len())
+            keys.push(term.key)
+        }
+        row.keys.push(index.get(term.key) ?? return)
+        row.scales.push(term.scale)
+    }
+    rows.push(move row)
+}
+
+priv fn alterations(text:str)->str {
+    let words=text.split(" ")
+    let out=""
+    let changed=false
+    for word in words {
+        if !changed && word.len()>=6 {
+            let at=word.len()/2
+            out.push(word[0..at])
+            out.push(word[at+1..word.len()])
+            changed=true
+        } else {out.push(word)}
+        out.push(" ")
+    }
+    out.trim()
+}
+
+priv fn plan20_anchor(raw:str,anchor:str)->bool {
+    let w=" $raw "
+    for token in anchor.split(",") {if w.contains(" $token ") {return true}}
+    false
+}
+
+priv fn plan20_vote(v:Plan16Vote,text:str,routes:Vec<str>)->bool {
+    if v.label==0 || v.score<3.45 || v.margin<1.80 || v.margin<v.score*0.23 {return false}
+    plan20_anchor(text,routes[v.label-1].split("|")[6])
+}
+
+priv fn negatives()->Vec<str> {
+    ["a tall tree in the wind","a frost covered puddle","a quiver of arrows","a magic show","a room in a haunted building","opening an old notebook","the office at night","a brick wall","a medieval sword","a school bell","the clock strikes midnight","trapped air","a can rolling down stairs","a bottle of water","a flashlight falls on a rock","a cat batting at a laser","a knife through skin","a horse walks through mud","throwing keys at somebody","unlocking with a key","hitting a shield with a stick","hearing a person breathing","a gun shot","football game","someone walking in a forest","computer noise","fast footsteps","car alarm going off","camera lens broke","a keyboard concert","engine knocking","river of lava","the wind over a hill","a person running with a sword","a wood fire","car crash","a drum roll","a plank breaking","electricity going out","a tree blows over","a whispered spell","leaves crunching underfoot","a lake freezing over","a snake hisses","a glass breaks","a sparrow flies","dry ice in a drink","a chair falls over","a padlock snapping shut","skis through snow","a guitar string snapping","a fan spins slowly","a man whistles","turning an iron key","a vacuum cleaner","an electric fence","a siren outside","cars on gravel","fighter plane","an airlock in space"]
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let data=examples()
+        let index=Map.new<u64,u64>()
+        let keys=Vec.new<u64>()
+        let rows=Vec.new<Plan16Row>()
+        let seen=Set.new<str>()
+        let reserved=Vec.new<str>()
+        let labels=Vec.new<str>()
+        let code="/// Generated by tools/plan20_train.blood. One based voice ids.\nnamespace studio\n\npriv fn plan20_routes()->Vec<Plan20Voice> {\n    [Plan20Voice {}"
+        for i in 0..data.len() {
+            let d=data[i].split("|")
+            if d.len()!=11 {return 2}
+            labels.push(d[0].clone())
+            reserved.push(d[10].clone())
+            let anchor=d[6].replace(",","|")
+            code.push(",\n    Plan20Voice {actor:\"${d[0]}\",family:\"${d[1]}\",ms:${d[2]},key:\"${d[3]}\",body:\"${d[4]}\",offset:${d[5]},anchor:\"$anchor\"}")
+        }
+        code.push("]\n}\n")
+        let generated=0u64
+        for i in 0..data.len() {
+            let d=data[i].split("|")
+            let phrases=d[9].split(",")
+            for obj in d[7].split(",") {
+                for action in d[8].split(",") {
+                    phrases.push("$obj $action")
+                    phrases.push("$action $obj")
+                }
+            }
+            for phrase in phrases {
+                if seen.contains(phrase) {continue}
+                if reserved.contains(phrase) {std.sys.Stdio.eprintln("reserved $phrase");return 2}
+                seen.insert(phrase.clone())
+                add(mut rows,mut index,mut keys,phrase,i+1)
+                if rows.len()%3==0 {
+                    let noisy=alterations(phrase)
+                    if noisy!=phrase && !seen.contains(noisy) && !reserved.contains(noisy) {
+                        add(mut rows,mut index,mut keys,noisy,i+1)
+                        generated+=1
+                    }
+                }
+            }
+        }
+        let n=rows.len()
+        // Adapt rejection across the old inventory. Skip its final reserved
+        // item per row, and leave every shared exact positive out.
+        let old=std.sys.Fs.read_text("tools/plan16_train.blood") ?? return 2
+        for line in old.split("\n") {
+            let q=line.trim()
+            if !q.starts_with("\"") || !q.contains("|") {continue}
+            let fields=q.split("|")
+            if fields.len()<6 {continue}
+            for i in 1..fields.len()-1 {
+                if i%9==1 && !seen.contains(fields[i]) && !reserved.contains(fields[i]) {add(mut rows,mut index,mut keys,fields[i],0)}
+            }
+        }
+        let hard="just magic|ice cubes|ice melting|glass ice|fire crackling|open a door|coin dropped|key turning|key in a door|paper in a typewriter|pencil falling|typing on a keyboard|someone playing cards|castle gate|speaker interference|bell rings|air raid warning|a normal alarm|a lamp breaks|press a button|morse code|dust in the wind|lamp turned off|power cut|neon sign breaking|a flat tire|a hammer falling|running in mud|a gun being fired|landing in mud|a tree falling|steps on leaves|frozen lake|an apple drops|ice cracking|hum|the wind|wind blows|a forest|data transfer|a heart monitor|camera shooting|river in woods|dice bag|a spell book|wind chime|guitar string|old sword|sword drops|swords clashing|a snake hissing|snake moving|keys typing|piano keys|car starts|a clock ticking|static electricity|a cigarette lighter|the trunk of a tree|ice skates|ears ringing|truck reversing|swamp ambience|bird calling|tree branch falls|war drums|camera recording|snoring person|pencil breaking|wood snapping|fire crackle|an animal in the brush|rocket engine|tidal river|typing a letter|typing on computer|bicycle bell|siren wailing|scanner beeping|storm|scanner is dropped|radar in a plane|fighter jet|coat of armor|energy sword swinging|incoming call|electric guitar|crunching leaves|shooting stars|magic music|camera flash|rain on glass|a deep voice|owl under a tree|keys are turning|flying overhead|a mouse click|the floor collapses|door shutting|a piece of ice|wind in a tunnel|a fireplace|thunder storm|a spell uttered|lamp bouncing|a car horn|heavy rain|dripping water|a whisper|computer keyboard|sword hitting a wall|microwave|screen glitch music"
+        for s in hard.split("|") {if !seen.contains(s) {add(mut rows,mut index,mut keys,s,0)}}
+        let w=plan16_fit(rows,data.len()+1,keys.len())
+        let packed=plan16_encode(w,keys,index,data.len()+1)
+        if packed.is_empty() {return 2}
+        let top=0u64
+        let accepted=0u64
+        let right=0u64
+        for i in 0..reserved.len() {
+            let text=reserved[i]
+            let v=plan16_score(text,packed,data.len()+1)
+            let yes=plan20_vote(v,text,data)
+            if v.label==i+1 {top+=1}
+            if yes {accepted+=1;if v.label==i+1 {right+=1}}
+            std.sys.Stdio.eprintln("hold\t$text\t${labels[i]}\t${v.label}\t$yes\t${v.score}\t${v.margin}")
+        }
+        let errors=0u64
+        for text in negatives() {
+            let v=plan16_score(text,packed,data.len()+1)
+            if plan20_vote(v,text,data) {
+                errors+=1
+                std.sys.Stdio.eprintln("negative\t$text\t${labels[v.label-1]}")
+            }
+        }
+        std.sys.Stdio.eprintln("classes=${data.len()} positives=$n perturbations=$generated negatives=${rows.len()-n} features=${keys.len()} coefficients=${packed.len()/8} top=$top accepted=$accepted right=$right unsupported=${negatives().len()} errors=$errors")
+        code.push("\npriv fn plan20_weights()->str {r#\"$packed\"#}\n")
+        std.sys.Stdio.write_out(code)?
+        0
+    }
+}

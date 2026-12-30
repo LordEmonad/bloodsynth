@@ -1,0 +1,59 @@
+/// These checks cover timing, continuity and deterministic native rendering.
+/// Whether an effect is convincing is a separate listening question.
+namespace sound
+
+test "Machine27 finite at control limits and exact over arbitrary page boundaries" {
+    for id in 61..64 {
+        for v in [0.0f64,1.0] {
+            let c=Cue {sound:"probe",length:97731,seed:385,pan:0.19,pitch:v,color:v,roughness:v,
+                force:v,wetness:v,evolution:v,scale:1.0-v}
+            let full=machine27(c,id,0,c.length)
+            assert full.all_finite() && full.samples.len()==2*c.length && full.sample_rate==48000
+            assert full.samples[0]==0.0f32 && full.samples[2*c.length-1]==0.0f32
+            for x in full.samples {assert x.abs()<1.0f32}
+            for start in [0u64,119,503,2017,4823,9477,30492,65021,94201,97425] {
+                let p=c.clone()
+                p.length=301
+                let chunk=machine27(p,id,start,c.length)
+                for i in 0..2*p.length {assert chunk.samples[i]==full.samples[2*start+i]}
+            }
+            c.length=128
+            let far=machine27(c,id,999999999872,1000000000000)
+            assert far.all_finite() && far.samples.len()==256
+        }
+    }
+}
+
+test "Machine27 lid is local, foam decays through the requested span and shaft coasts" {
+    for seed in [41u64,1098,463] {
+        let c=Cue {sound:"probe",length:96000,seed}
+        let tab=machine27(c,61,0,c.length)
+        assert field_energy(tab,1300,8700)>field_energy(tab,0,1100)*4.0
+        assert field_energy(tab,18000,96000)==0.0
+        let fizz=machine27(c,62,0,c.length)
+        let early=field_energy(fizz,2000,10000)
+        let mid=field_energy(fizz,44000,52000)
+        let late=field_energy(fizz,84000,92000)
+        assert early>mid*2.0 && mid>late*2.0 && late>0.002
+        for i in 0..19 {assert field_energy(fizz,i*4800,i*4800+4800)>0.0001}
+        let brief=machine27(c,63,0,c.length)
+        c.evolution=1.0
+        let long=machine27(c,63,0,c.length)
+        assert field_energy(long,69000,77600)<0.65*field_energy(brief,69000,77600)
+        assert field_energy(long,88000,94500)<0.18*field_energy(long,40000,46500)
+        for i in 0..88000 {assert brief.samples[i]==long.samples[i]}
+    }
+}
+
+test "Machine27 rotor angle follows speed continuously across power transitions" {
+    for j in 1..1000 {
+        let t=j.to_f64()
+        let (v,a)=shaft27(t,130.0,610.0,390.0)
+        let (_,left)=shaft27(t-0.0001,130.0,610.0,390.0)
+        let (_,right)=shaft27(t+0.0001,130.0,610.0,390.0)
+        assert v>0.0 && v<=1.0 && a>0.0
+        assert ((right-left)/0.0002-v).abs()<0.00001
+    }
+    let (stop,_)=shaft27(1000.0,130.0,610.0,390.0)
+    assert stop==0.0
+}

@@ -1,0 +1,173 @@
+/// Local-only transport fixture. Validate dynamic tickets, the call budget,
+/// and actual PCM after the project transaction, independent of any account.
+namespace studio
+
+priv linear struct Peer25 {
+    fd:std.os.Fd
+    mode:str
+}
+
+priv fn audition25_request(peer:std.os.Fd)->Option<str> needs {std.sys.Net,std.sys.Clock} {
+    let request=std.bytes.Bytes.new()
+    let target=0u64
+    let header=0u64
+    for _ in 0..6000 {
+        if (try std.sys.Net.recv(peer,mut request)) is .Ok(count) {
+            if count==0 || request.len()>2200000 {return .None}
+            if target==0 {
+                let v=request.to_str() ?? return .None
+                let parts=v.split("\r\n\r\n")
+                if parts.len()<2 {continue}
+                if !v.starts_with("POST /v1/chat/completions ") || parts[0].contains("Authorization:") {return .None}
+                header=parts[0].len()+4
+                for line in parts[0].split("\r\n") {
+                    if line.starts_with("Content-Length: ") {
+                        target=header+(std.num.parse_u64(line[16..line.len()]) ?? return .None)
+                    }
+                }
+                if target>2200000 || target<=header {return .None}
+            }
+            if request.len()==target {
+                let s=request.to_str() ?? return .None
+                return .Some(s[header..s.len()].clone())
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+priv fn audition25_serve(peer:std.os.Fd,turn:u64,mode:str)->bool needs {std.sys.Net,std.sys.Clock} {
+    let body=audition25_request(peer) ?? return false
+    if !body.contains("Three basketball bounces on concrete.") || body.contains("hidden-project-name") ||
+        body.contains("private-prior-brief") || body.contains("private-answer") || body.contains("FixtureKey") {return false}
+    let parts=body.split("Ticket ")
+    if parts.len()!=2 {return false}
+    let ticket=std.num.parse_u64(parts[1].split(".")[0]) ?? return false
+    let content=""
+    if turn==1 {
+        if body.contains("input_audio") || !body.contains("gesture.dash-relay") {return false}
+        let p=trial25_plan()
+        p.steps[0].values[3]= -0.62
+        if mode=="bad-source" {p.steps[0].input="Sample"}
+        content=std.json.encode(PilotPlan {ticket,listen:"cues",note:"Test impact",steps:p.steps.clone()})
+    } else {
+        let messages=std.json.Cursor.new(body).field("messages") ?? return false
+        let msg=messages.index(0) ?? return false
+        let pieces=msg.field("content") ?? return false
+        let block=pieces.index(1) ?? return false
+        let input=block.field("input_audio") ?? return false
+        let data=input.field("data") ?? return false
+        let encoded=data.as_str() ?? return false
+        let wave=std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(),.Standard) ?? return false
+        let audio=session.Source.take(move wave) ?? return false
+        if audio.bits()!=16 || audio.rate()!=48000 || audio.frames()!=(if turn==2 {48000u64} else {108000u64}) {return false}
+        if turn==2 {
+            if !body.contains("Rendered operations") {return false}
+            if mode=="disconnect" {return true}
+            let p=PilotPlan {ticket,listen:"cues",note:"Reviewed the draft",steps:[]}
+            if mode=="invalid" {p.steps.push(PilotStep {op:"source.load",input:"cues"})}
+            else if mode!="approve" {p.steps.push(PilotStep {op:"cue.set",name:"pan",index:0,value:0.62})}
+            content=std.json.encode(p)
+        } else {
+            if body.contains("Rendered operations") || body.contains("gesture.ball-floor") || body.contains("Reviewed the draft") {return false}
+            for i in 48000..60000 {if audio.sample(i).left.abs()>0.0001f32 {return false}}
+            let pan=0.0
+            for i in 0..48000 {
+                pan+=audio.sample(i).right.abs().to_f64()-audio.sample(i).left.abs().to_f64()
+                pan-=audio.sample(i+60000).right.abs().to_f64()-audio.sample(i+60000).left.abs().to_f64()
+            }
+            if pan.abs()<0.4 {return false}
+            let pick=if pan>0.0 {"A"} else {"B"}
+            content=std.json.encode(Vote25 {ticket:if mode=="stale" {ticket+1} else {ticket},pick,note:"Prefer the right-hand placement."})
+        }
+    }
+    let response=model_wrap(content)
+    let result="HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${response.len()}\r\n\r\n$response"
+    std.sys.Net.send(peer,std.bytes.of_str(result).view_of()) ?? return false
+    true
+}
+priv fn audition25_server(move arg:Peer25)->bool needs {std.sys.Net,std.sys.Clock} {
+    let Peer25 {fd,mode}=move arg
+    defer std.sys.Net.close_quiet(move fd)
+    let count=if mode=="accept" || mode=="stale" {3u64} else if mode=="bad-source" {1u64} else {2u64}
+    for turn in 1..=count {
+        let served=false
+        for _ in 0..6000 {
+            if (try std.sys.Net.accept_nonblocking(fd)) is .Ok(peer) {
+                defer std.sys.Net.close_quiet(move peer)
+                if !audition25_serve(peer,turn,mode) {return false}
+                served=true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        if !served {return false}
+    }
+    true
+}
+
+test "Audition25 real local HTTP renders, critiques, compares and safely keeps drafts on faults" {
+    provide {std.sys.Host,Kit,std.sys.Threads.Live} {
+        let scratch=std.r#test.TempDir.new_in("/private/tmp","bs-audio25")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let doc=LoadedStudio {s:initial(),work:Workspace {}}
+        doc.work.desks.session_cues=.Some(cue_model())
+        doc.work.pilot.push(PilotMemo {brief:"private-prior-brief",note:"private-answer",listen:"cues",steps:[],level: -18.0})
+        let raw=project_bytes(doc.s,doc.work,doc.audio) ?? {assert false;return}
+        let req=PilotRequest {brief:"Three basketball bounces on concrete.",provider:"audio",audition:true,focus:"take"}
+        provide {std.sys.Env.Test} {
+            for mode in ["accept","approve","disconnect","invalid","stale","bad-source"] {
+                let dir="${scratch.path()}/$mode"
+                std.sys.Fs.make_dir_all(dir)?
+                let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1})?
+                std.sys.Net.set_nonblocking(listener,true) ?? {std.sys.Net.close_quiet(move listener);assert false;return}
+                let port=std.sys.Net.local_port(listener) ?? {std.sys.Net.close_quiet(move listener);assert false;return}
+                let packet=Peer25 {fd:move listener,mode:mode.clone()}
+                let task=match std.sys.Thread.spawn(move packet,std.sys.Thread.Options {},audition25_server) {
+                    .Ok(h)=>move h
+                    .Err(e)=>{
+                        let std.sys.Thread.SpawnError {arg,..}=move e
+                        let Peer25 {fd,..}=move arg
+                        std.sys.Net.close_quiet(move fd)
+                        assert false
+                        return
+                    }
+                }
+                std.sys.Env.Test.set("BLOODSYNTH_DIRECTOR_MODEL","FixtureAudio")
+                std.sys.Env.Test.set("BLOODSYNTH_DIRECTOR_ENDPOINT","http://127.0.0.1:$port/v1/chat/completions")
+                std.sys.Env.Test.set("BLOODSYNTH_DIRECTOR_KEY","FixtureKey")
+                let report=PilotReport {}
+                let issue=pilot_make(raw.view_of(),dir,req,mut report)
+                let served=task.join()
+                if !served || !issue.is_empty() {std.sys.Stdio.eprintln("$mode $issue ${std.json.encode(report.rejected)}")}
+                assert served && issue.is_empty()
+                assert report.choices.len()==(if mode=="accept" || mode=="stale" {2u64} else {1u64})
+                if mode=="bad-source" {assert report.audition==.Some("local")}
+                if mode=="approve" {assert report.audition==.Some("approved")}
+                if mode=="accept" {
+                    if report.audition!=.Some("revision") || report.before.frames!=24000 {std.sys.Stdio.eprintln("frames=${report.before.frames} reviews=${std.json.encode(report.reviews)}")}
+                    assert report.audition==.Some("revision")
+                    assert report.before.frames==24000
+                    let v=PilotReview {done:.Some(DirectionJob {task:Kit.files_class(),dir:dir.clone(),start:0.0}),
+                        report:report.clone(),selected:report.recommended}
+                    let d=DirectorRoom {}
+                    pilot_change(mut v,mut d,12)
+                    assert !d.comparing && v.selected==0 && !v.trace.is_empty()
+                    let a=pilot_listen(v,d.comparing) ?? {assert false;return}
+                    pilot_change(mut v,mut d,13)
+                    assert !d.comparing && v.selected==1 && !v.trace.is_empty()
+                    let b=pilot_listen(v,d.comparing) ?? {assert false;return}
+                    assert a.len()==96000 && b.len()==96000 && a!=b
+                    let x=ear_measure(a.view_of()) ?? {assert false;return}
+                    let y=ear_measure(b.view_of()) ?? {assert false;return}
+                    assert (x.lufs-y.lufs).abs()<0.03
+                }
+                if mode=="invalid" || mode=="disconnect" || mode=="stale" {assert report.audition==.Some("draft")}
+                assert report.recommended==(if mode=="accept" {1u64} else {0u64})
+                assert report.rejected.is_empty()==(mode=="approve" || mode=="accept")
+                assert std.sys.Fs.exists("$dir/1/Preview.wav")?
+            }
+        }
+    }
+}

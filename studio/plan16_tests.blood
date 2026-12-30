@@ -1,0 +1,113 @@
+namespace studio
+
+test "Plan16 sparse learned logits, rejection and deterministic spelling features" {
+    assert plan16_guess(" a few fierce woofs ")=="dog barks"
+    assert plan16_guess(" a kitten going mewww ")=="cat meows"
+    assert plan16_guess(" a low steady purr ")=="cat purrs"
+    assert plan16_guess(" a cold draught blowing ")=="wind blowing"
+    assert plan16_guess(" a plasma cannon firing ")=="laser shots"
+    assert plan16_guess(" ").is_empty()
+    assert plan16_guess(" ☄️ ").is_empty()
+    assert plan16_guess(" hjqpwzo ").is_empty()
+    assert plan16_guess(" deep water ").is_empty()
+    let v=Plan16Vote {label:1,score:7.4,margin:0.1}
+    assert !plan16_accept(v)
+    let packed=plan16_weights()
+    let labels=plan16_labels()
+    assert packed.len()%8==0 && labels.len()==93
+    let prior=0u64
+    for row in 0..packed.len()/8 {
+        let key=plan16_unpack(packed,row*8,4)
+        let label=plan16_unpack(packed,row*8+4,2)
+        let value=key*labels.len()+label
+        assert label<labels.len() && (row==0 || value>prior)
+        prior=value
+    }
+}
+
+test "Plan16 preserves existing edits, identities, negation, scenes and specific actions" {
+    for text in ["Change that plasma cannon","Before the dawn chorus, a door opens.","do not play the chopper",
+        "Make my layer sound like a chopper","emit a digital pip without the chopper","ref.soda.can",
+        "Which chopper?","how does a chopper sound","A chopper named June","move the chopper to 5 seconds",
+        "A door slams shut.","The engine starts, then dies.","crack a cold one then pour it",
+        "a whale in deep water","a wave on a beach","the current plasma cannon","a toy hits the floor",
+        "A dog barks twice.", "Can this chopper be louder?","a robot powers down","No plasma cannon"] {
+        assert plan16_description(text)==meaning15_description(text)
+    }
+}
+
+test "Plan16 inferred event roles reach the offline clock with counts intact" {
+    let cases=["two digital pips","a chopper","dawn chorus at sunrise","clip clop","crack a cold one","throttle blip","evacuation klaxon","live wire crackling","terrier goes woof","the sound of a low steady purr"]
+    let actors=["beeper","helicopter","bird","horse","can","engine","alarm","electricity","dog","cat"]
+    for i in 0..cases.len() {
+        let local=plan16_description(cases[i])
+        assert local!=meaning15_description(cases[i])
+        let plan=scene11_read(local)
+        scene11_prepare(mut plan,"",false)
+        assert plan.issue.is_empty() && plan.events.len()==1 && plan.events[0].actor==actors[i]
+        if i==0 {assert compose9_count(plan.events[0].words)==2}
+    }
+}
+
+test "Plan16 chooses an electrical arc and a two pulse signal in real local renders" {
+    provide {std.sys.Host} {
+        let zap=compose9_run(plan16_description("live wire crackling"),"",41,0) ?? {assert false;return}
+        assert !zap.samples.is_empty() && zap.info.scene[0].actor=="electricity"
+        let pip=compose9_run(plan16_description("Can I get two digital pips?"),"",41,0) ?? {assert false;return}
+        assert pip.info.scene[0].actor=="beeper" && pip.info.scene[0].count==2
+        assert pip.sheet.cues.len()==2
+    }
+}
+
+test "Plan16 two shutter releases and a pan frying reach the Core score" {
+    provide {std.sys.Host} {
+        let camera=compose9_run(plan16_description("Can I get two snapshots?"),"",41,0) ?? {assert false;return}
+        assert camera.info.scene[0].count==2 && camera.sheet.cues.len()==2
+        assert camera.sheet.cues[0].sound=="ref.camera.shutter"
+        assert camera.sheet.cues[1].at.ticks>camera.sheet.cues[0].at.ticks
+        let food=compose9_run(plan16_description("bacon frying"),"",41,0) ?? {assert false;return}
+        assert food.sheet.cues[0].sound=="ref.pan.sizzle" && !food.samples.is_empty()
+    }
+}
+
+// Authored integration examples, including training phrases. Each new
+// class must make a concrete playable cue after the normal actor pass.
+test "Plan16 all everyday expansions reach distinct playable voices" {
+    let cases=[
+        "hoovering upstairs","making a smoothie","whistling teakettle","kettle bubbling","toast is ready",
+        "reheating leftovers","a percolator brewing coffee","lighting the gas hob","bacon frying","dicing carrots",
+        "crack an eggshell","popping champagne","rattling silverware","a champagne toast","flush the loo",
+        "water draining","a hot shower","a few keystrokes","clicking a link","two snapshots",
+        "a buzz in my pocket","incoming call","ka ching","leafing through pages","peeling velcro",
+        "pennies falling","a ballpoint click","stapling papers","popping a balloon","creaking underfoot",
+        "flicking a switch","sweeping the porch","brakes squealing","a blinker","impatient honk",
+        "freewheeling","skateboarding by","backup alarm","turning the ignition","car idling at a stoplight",
+        "a motorcycle idles at a light","metro pulling in","pneumatic brakes","distant foghorn"]
+    let labels=plan16_labels()
+    let used=Set.new<str>()
+    assert labels.len()==49+cases.len()
+    for i in 0..cases.len() {
+        let local=plan16_description(cases[i])
+        assert local!=meaning15_description(cases[i])
+        let voice=plan16_voice(labels[49+i])
+        assert sound.model_valid(voice.job) && !used.contains(voice.job)
+        used.insert(voice.job.clone())
+        let plan=scene11_read(local)
+        scene11_prepare(mut plan,"",false)
+        assert plan.issue.is_empty() && plan.events.len()==1 && plan.events[0].actor==voice.actor
+        let s=compose9_score([],plan.events,plan.frames,41,"",1.0,1.0) ?? {assert false;return}
+        assert s.sheet.cues[0].sound==voice.job && s.sheet.cues[0].length>0
+    }
+}
+
+test "Plan16 everyday ambiguity and incompatible explicit actions stay untouched" {
+    for text in ["quiet buzz","popping sound","something rattling","motor moving","a loud hiss","car door opening",
+        "phone falling","the phone goes silent","burner blows up","a boiling pot","ice cubes clattering",
+        "a squeaky hinge","glass breaks","my car doors swing open","a balloon floating","the sound of a phone",
+        "car rolls backwards","a chef drops a knife","a pile of books","a television set","two tapping sounds",
+        "clicking fingers","a person on the stairs","animal noises","a ship sinks","a truck crashes",
+        "turn off the blender then take a photo","ref.kettle.whistle","mute my phone layer","no bacon frying",
+        "an electric kettle","cracking eggs","motorbike at idle","a fan starts","a microwave beeps"] {
+        assert plan16_description(text)==meaning15_description(text)
+    }
+}

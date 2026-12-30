@@ -1,0 +1,61 @@
+namespace studio
+
+test "Performance21 a held electrical load keeps sounding after the first half second" {
+    provide {std.sys.Host} {
+        for s in ["A fluorescent tube hums for 4 seconds","A microwave runs for 5 seconds","An extractor fan running for 4 seconds"] {
+            let t=compose9_run(s,"",97,2) ?? {assert false;return}
+            assert !t.sheet.cues.is_empty()
+            assert t.info.after.clipped==0
+            for window in 1..8 {
+                let energy=0.0f64
+                for j in 0..9600 {
+                    let u=t.samples[window*t.samples.len()/9+j].to_f64()
+                    energy+=u*u
+                }
+                assert energy>0.07
+            }
+        }
+    }
+}
+
+test "Performance21 keeps a mechanism and a timer separate" {
+    provide {std.sys.Host} {
+        let t=compose9_run("Microwave runs for 3 seconds then stops and beeps twice","",907,1) ?? {assert false;return}
+        assert t.info.scene.len()==2 && t.info.scene[1].first==144000
+        let n=0u64
+        for c in t.sheet.cues {
+            assert !c.sound.contains("microwave.close")
+            if c.sound=="gesture.piezo" {n+=1;assert c.at.ticks>=144000}
+        }
+        assert n==2
+        for s in ["The oven door opens","A microwave door slams","Police car brakes hard","A horn and an ambulance siren","A shoe skids on gravel","A rolling bowling ball hits the stairs"] {
+            assert source21_read(brief_words(s)).job.is_empty()
+        }
+        assert compose9_count(brief_words("Let the hiss go on for a couple of seconds"))==0
+        assert compose9_count(brief_words("A couple of taps"))==2
+    }
+}
+
+test "Performance21 dropped balls keep a fixed size and falling contact velocity" {
+    let words=brief_words("A basketball rebounds four times on a wood floor")
+    let p=Phrase10 {words:words.clone(),family:"impact",end:139200}
+    let a=compose9_score([],[p],139200,717,"",1.0,1.0) ?? {assert false;return}
+    assert a.sheet.cues.len()==4 && a.roles.len()==4
+    let previous:f64=1.0
+    for c in a.sheet.cues {
+        assert c.sound=="gesture.court-bounce" && c.interaction==0 && c.scale==0.5
+        assert c.force<previous
+        previous=c.force
+    }
+}
+
+test "Performance21 explicit sources win and no hidden key layer accompanies an opening hinge" {
+    if sound.field12_size()<12587 {return}
+    let k="field.a.dog-bark-236967"
+    let pinned=compose9_run("A rubber ball bounces","",77,0,k) ?? {assert false;return}
+    assert pinned.sheet.cues[0].sound==k
+    let t=compose9_run("A rusty gate creaks open slowly","",17,1) ?? {assert false;return}
+    for c in t.sheet.cues {
+        assert !c.sound.contains("jangling") && !c.sound.contains("chain") && !c.id.starts_with("tail")
+    }
+}

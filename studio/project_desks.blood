@@ -10,6 +10,9 @@ priv struct ProjectRack {
     tempo: u64
     pan: f64
     room: f64
+    articulation: str = "natural"
+    round_robin: bool = false
+    dynamics: f32 = 0.0
     steps: Vec<u64>
     loaded: bool
     score: str
@@ -19,22 +22,25 @@ priv struct ProjectRack {
 
 priv fn project_rack(d: RackDesk) -> ProjectRack {
     ProjectRack { voice: d.voice, pitch: d.pitch, intensity: d.intensity, length_ms: d.length_ms,
+        articulation: d.articulation.clone(), round_robin: d.round_robin, dynamics: d.dynamics,
         tempo: d.tempo, pan: d.pan, room: d.room, steps: d.steps.clone(), loaded: d.loaded,
         score: if d.score.tracks.is_empty() { "" } else { std.json.encode(d.score) }, track: d.track, looped: d.looped }
 }
 
 priv fn project_unrack(r: ProjectRack) -> Option<RackDesk> {
-    if r.voice >= 23 || r.pitch < 24 || r.pitch > 96 || !unit_dial(r.intensity) || r.intensity < 0.01 ||
+    if r.voice >= cinema.score_bank().len() || r.pitch < 24 || r.pitch > 96 || !unit_dial(r.intensity) || r.intensity < 0.01 ||
         r.length_ms < 50 || r.length_ms > 3000 || r.tempo < 45 || r.tempo > 240 || !r.pan.is_finite() ||
         r.pan.abs() > 1.0 || !unit_dial(r.room) || r.steps.len() != 16 { return .None }
-    for step in r.steps { if step > 2 { return .None } }
+    if !cinema.rack_articulation(r.articulation) || !unit_dial(r.dynamics.to_f64()) { return .None }
+    for step in r.steps { if step > 102 { return .None } }
     let score = cinema.ScoreFile { schema: 1, frames: 0, tracks: [] }
     if !r.score.is_empty() {
         score = std.json.decode<cinema.ScoreFile>(r.score) ?? return .None
         let _ = score.validate() ?? return .None
         if r.track >= score.tracks.len() { return .None }
     } else if r.loaded || r.track != 0 { return .None }
-    let d = RackDesk { voice: r.voice, pitch: r.pitch, intensity: r.intensity, length_ms: r.length_ms,
+    let d = RackDesk { browser: rack_browser(r.voice), voice: r.voice, pitch: r.pitch, intensity: r.intensity, length_ms: r.length_ms,
+        articulation: r.articulation.clone(), round_robin: r.round_robin, dynamics: r.dynamics,
         tempo: r.tempo, pan: r.pan, room: r.room, steps: r.steps.clone(), loaded: r.loaded,
         score: move score, track: r.track, looped: r.looped }
     rackdesk_render(mut d)

@@ -1,0 +1,110 @@
+/// Actuator, free disk and displaced stones. Keep a single mechanical
+/// identity across repeated contacts, varying the excitation at each one.
+namespace sound
+
+priv fn relay23(mut g:Gesture,rate:f64) {
+    let period=(16100.0/(0.98+0.69*rate)).to_u64()
+    for k in g.start.saturating_sub(6200)/period..((g.end+period-1)/period) {
+        let pull=k%2==0
+        let h=std.rand.splitmix_word(g.seed,k)
+        let at=k*period+610+(if pull {0u64} else {366u64})
+        if at+1300>=g.total {continue}
+        let pitch=g.pitch*(if pull {1.02} else {0.8})*(1.0+0.006*gesture_noise(h,4))
+        let amp=(if pull {0.66} else {0.55})*(1.0+0.025*gesture_noise(h,7))
+        let front=if pull {129u64} else {201u64}
+        for j in 0..3 {
+            let tap=at+[0u64,front,front+88+h%36][j]
+            let a=amp*[0.7f64,1.0,0.45][j]
+            let s=std.rand.splitmix_word(h,31+j)
+            let snap=a*(0.46+0.75*g.color)
+            grain23(mut g,tap,s,4.4,snap*0.38,0.14,0.76,0.0)
+            mode23(mut g,tap,1461.0*pitch,14.0*g.damp,a*0.188,0.0)
+            mode23(mut g,tap+2,3042.0*pitch,11.7*g.damp,-snap*0.144,0.01)
+            mode23(mut g,tap+3,5719.0*pitch,5.3*g.damp,snap*0.13,-0.01)
+            mode23(mut g,tap+7,695.0*pitch,17.0*g.damp,a*0.16,-0.015)
+        }
+        grain23(mut g,at+43,h,71.0,amp*0.42,0.065,0.32,0.0)
+        mode23(mut g,at+front+11,358.0*g.pitch,45.0*g.damp,amp*0.101,0.0)
+        grain23(mut g,at+front+306,h^187,29.0,amp*0.275,0.095,0.56,0.02)
+        mode23(mut g,at+front+335,816.0*pitch,17.0,amp*0.043,0.01)
+        grain23(mut g,at+1105,h^95,97.0,0.117,0.026,0.26,-0.12)
+        mode23(mut g,at+88,196.0,60.0*g.damp,amp*0.028,0.0)
+    }
+}
+
+priv fn coin23(mut g:Gesture,surface:u64) {
+    if g.start>115200 {return}
+    let tune=g.pitch*(1.0+0.012*gesture_noise(g.seed,1))
+    let hard=if surface==5 || surface==8 {0.35} else {1.0}
+    let t=82u64
+    let gap=5840.0*(0.51+0.74*g.force)*(1.0+0.21*gesture_noise(g.seed,60))
+    let point=0.0
+    // The rim strikes the board several times before sustained precession.
+    // The wobble speeds up while the angle and radiated power collapse.
+    let wobble=0.73+0.19*g.grit+0.19*gesture_noise(g.seed,12)
+    for j in 0..38 {
+        let h=std.rand.splitmix_word(g.seed,j+87)
+        let u=j.to_f64()/37.0
+        let a=(if j<3 {[0.85f64,0.66,0.57][j]} else {0.353*std.f64.pow(1.0-u,1.24)})*(0.88+0.18*gesture_noise(h,4))
+        let angle=0.56+0.41*std.f64.sin(point)
+        let pan=0.19*u+0.028*gesture_noise(h,5)
+        let shine=(0.21+g.color)*hard*a
+        let r=g.damp*(if j<3 {1.0} else {0.55-0.29*u})
+        mode23(mut g,t,4172.0*tune,129.0*r,shine*angle*0.078,pan)
+        mode23(mut g,t+2,6455.0*tune,66.0*r,shine*(1.1-angle)*0.077,pan)
+        mode23(mut g,t+3,9420.0*tune,65.0*r,-shine*0.078,pan)
+        mode23(mut g,t+1,13330.0*tune,45.0*r,shine*angle*0.14,pan)
+        grain23(mut g,t,h,6.2,shine*0.64,0.33,0.87,pan)
+        grain23(mut g,t+4,h^782,24.0,0.47*a,0.111,0.58,pan)
+        // A rocking coin loads opposite edges unevenly. At low angles
+        // short scrapes fill the spaces between edge contacts.
+        let skid=t+196+h%381
+        grain23(mut g,skid,h^213,9.1,0.24*shine,0.31,0.83,pan)
+        grain23(mut g,t+21,h^809,78.0,0.189*a,0.17,0.74,pan)
+        mode23(mut g,skid,9380.0*tune,46.0*r,0.035*a,pan)
+        mode23(mut g,t+9,735.0,27.0,a*0.041,pan)
+        mode23(mut g,t+14,335.0,40.0,-a*0.027,pan)
+        if j<3 {gap*=0.75} else {gap=(394.0+2190.0*std.f64.pow(1.0-u,1.32))*wobble}
+        t+=(gap*(1.0+0.166*gesture_noise(h,9))).to_u64()
+        point+=1.99+0.54*gesture_noise(h,11)
+    }
+    grain23(mut g,t,g.seed^192,23.0,0.092*hard,0.18,0.64,0.16)
+}
+
+priv fn stone23(mut g:Gesture) {
+    if g.start>45000 {return}
+    let seed=g.seed
+    let load=0.55+0.65*g.force
+    let stride=3205+std.rand.splitmix_word(seed,113)%3510
+    for j in 0..3 {
+        let at=[212u64,stride,stride*2+1162][j]
+        let a=[0.68f64,0.91,0.37][j]*load*(1.0+0.27*gesture_noise(seed,j+128))
+        let s=std.rand.splitmix_word(seed,90+j)
+        grain23(mut g,at,s,146.0,a*0.64,0.015,0.132,0.0)
+        grain23(mut g,at+552,s^317,178.0,a*0.129,0.146,0.65,0.04)
+        grain23(mut g,at+630,s^45,241.0,a*0.39,0.014,0.068,0.0)
+        grain23(mut g,at+480,s^77,318.0,a*0.13,0.06,0.46,0.09)
+        grain23(mut g,at+3502,s^698,215.0,a*0.089,0.032,0.188,-0.07)
+        grain23(mut g,at+339,s^236,249.0,a*0.20,0.16,0.54,0.01)
+        mode23(mut g,at,91.0+14.0*gesture_noise(s,3),118.0,a*0.053,0.0)
+        mode23(mut g,at+32,164.0+23.0*gesture_noise(s,7),90.0,a*0.025,0.0)
+        for k in 0..(19+(45.0*g.grit).to_u64()) {
+            let h=std.rand.splitmix_word(s,k+145)
+            let u=unit23(h,3)
+            let t=at+(3620.0*u+3450.0*u*u).to_u64()
+            let size=unit23(h,5)
+            let f=(680.0+3120.0*size*size)*g.pitch
+            let pan=0.26*gesture_noise(h,4)
+            let weight=(0.012+0.097*std.f64.pow(unit23(h,7),4.0))*a*(1.0-0.66*u)
+            let slip=weight*(0.43+0.79*g.color)
+            mode23(mut g,t,f,(20.0-12.0*size)*g.damp,weight,pan)
+            mode23(mut g,t+5,f*1.78,9.0*g.damp,-0.63*weight,pan)
+            grain23(mut g,t,h,11.2,slip*1.68,0.12,0.64+0.29*size,pan)
+            if k%4==0 {
+                let r=t+170+h%760
+                mode23(mut g,r,f*1.11,10.0,weight*0.64,pan)
+                grain23(mut g,r,h^376,8.5,slip*0.87,0.24,0.93,pan)
+            }
+        }
+    }
+}

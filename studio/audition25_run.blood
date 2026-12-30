@@ -1,0 +1,88 @@
+/// An audition is a bounded, explicit transaction. Use the original snapshot
+/// for every replay, including the final resolved sequence of incremental edits.
+namespace studio
+
+// Resolve excessive level to actual per-layer edits before sending audio.
+// The saved plan must produce the exact preview without a hidden limiter.
+priv fn audition25_meter(mut doc:LoadedStudio,mut pcm:Vec<f32>,mut choice:PilotChoice)->bool needs {std.sys.Fs} {
+    let m=choice.after
+    if m.peak<= -80.0 || m.frames<12000 || m.frames>288000 {return false}
+    if m.true_peak<= -1.0 && m.clipped==0 {return true}
+    let sheet=pilot_sheet(doc)
+    let trim=std.num.max(0.0,m.true_peak+2.0)
+    for i in 0..sheet.cues.len() {
+        let level=std.num.max(-96.0,sheet.cues[i].gain_db-trim)
+        let s=PilotStep {op:"cue.set",name:"gain",index:i,value:level}
+        if !pilot_scene_cues(mut doc,s) {return false}
+        choice.steps.push(move s)
+    }
+    if !pilot_steps_ok(choice.steps) || std.json.encode(PilotOption {listen:"cues",note:choice.note.clone(),steps:choice.steps.clone()}).len()>MODEL_REPLY_LIMIT {return false}
+    let .Some(out)=pilot_audio(doc,"cues") else {return false}
+    let .Some(newMeter)=ear_measure(out.view_of()) else {return false}
+    if newMeter.peak<= -80.0 || newMeter.true_peak> -1.0 || newMeter.clipped>0 {return false}
+    choice.observations.push("Reduced all layers by ${short_number(trim)} dB for headroom and verified the new render.")
+    choice.after=newMeter
+    pcm=move out
+    true
+}
+
+priv fn audition25_ticket()->u64 needs {Kit} {100000u64+Kit.draw_seed().to_u64()%900000}
+
+priv fn audition25_draft(raw:[u8],dir:str,r:PilotRequest,answer:str,ticket:u64,mut report:PilotReport)->str
+    needs {Kit,std.sys.Fs,std.sys.Env,std.sys.Process}
+{
+    let p=pilot_plan(answer,ticket) ?? return "Expected one complete plan with the correct ticket."
+    let option=PilotOption {listen:p.listen.clone(),note:p.note.clone(),steps:p.steps.clone()}
+    if !p.alternatives.is_empty() || !audition25_validate(option) {return "Use one new synthesized sheet, valid voices and complete layer controls."}
+    pilot_try(raw,dir,r,option,mut report)
+}
+
+priv fn audition25_review(config:ModelConfig,raw:[u8],dir:str,r:PilotRequest,mut report:PilotReport)->str
+    needs {Kit,std.sys.Fs,std.sys.Env,std.sys.Process}
+{
+    let draft=report.choices[0]
+    let first=job_audio("$dir/1/Preview.wav",draft.after.frames) ?? return "Could not read the first take."
+    let ticket=audition25_ticket()
+    let text=audition25_guide(r.brief,ticket,true,false)
+    text.push("\nRendered operations ${std.json.encode(draft.steps)}. Local checks ${std.json.encode(draft.flags)}. Meter ${std.json.encode(draft.after)}.")
+    let body=pilot_audio_body(config.name,text,first.view_of(),draft.after) ?? return "Could not prepare the first take."
+    let (ok,answer)=audition25_post(config,body)
+    if !ok {return "Audio review unavailable. $answer"}
+    let plan=pilot_plan(answer,ticket) ?? return "Audio review had an invalid format or ticket."
+    let next=pilot_extend(draft,plan) ?? return "Audio review must propose incremental changes to the same sound."
+    if plan.steps.is_empty() {
+        report.audition=.Some("approved")
+        report.reviews.push("Audio review kept proposal 1. ${plan.note}")
+        return ""
+    }
+    if !audition25_validate(next) {return "Revision exceeded the allowed synthesis controls or duration."}
+    let problem=pilot_try(raw,dir,r,next,mut report)
+    if !problem.is_empty() {return problem}
+    report.reviews.push("Rendered a second proposal. ${plan.note}")
+    audition25_compare(config,r.brief,dir,first.view_of(),audition25_ticket(),mut report)
+}
+
+priv fn audition25_run(raw:[u8],dir:str,r:PilotRequest,doc:LoadedStudio,mut report:PilotReport)->str
+    needs {Kit,std.sys.Fs,std.sys.Env,std.sys.Process}
+{
+    if !audition25_options(r) || r.locks.contains("cues") {return "New effects need editable Cues. Unfreeze Cues or use a normal proposal."}
+    if doc.work.desks.direction is .Some(d) && !d.locks.is_empty() {return "A new effect would replace locked layers. Use a fresh project or an ordinary edit."}
+    if brief_has(brief_words(r.brief),"read only|no edits|no changes|do not edit|do not change|dont change|listen only|measure only|critique only") {
+        return "New effect mode creates a proposal. Turn it off for read-only requests."
+    }
+    if r.ears {return ears26_run(raw,dir,r,mut report)}
+    let config=model_environment() ?? return audition25_fallback(raw,dir,r,"Audio model is not configured.",mut report)
+    let ticket=audition25_ticket()
+    let (ok,answer)=audition25_design(config,r.brief,ticket)
+    if !ok {return audition25_fallback(raw,dir,r,"Design unavailable. $answer",mut report)}
+    let issue=audition25_draft(raw,dir,r,answer,ticket,mut report)
+    if !issue.is_empty() {return audition25_fallback(raw,dir,r,"No valid connected draft. $issue",mut report)}
+    report.audition=.Some("draft")
+    report.reviews.push("Synthesized a new effect from the brief. No project sound was sent.")
+    let review=audition25_review(config,raw,dir,r,mut report)
+    if !review.is_empty() {
+        report.reviews.push("Previewing the first proposal. $review")
+        report.rejected.push(review.clone())
+    }
+    ""
+}

@@ -1,0 +1,54 @@
+/// Local recovery only. Nothing in this path can call an account or
+/// transmit a local design. Preserve the same synthesis and size bounds.
+namespace studio
+
+priv fn audition25_local(sheet:FoleySheet)->Option<PilotOption> {
+    if sheet.frames<12000 || sheet.frames>288000 || sheet.cues.is_empty() || sheet.cues.len()>16 {return .None}
+    let steps=Vec.new<PilotStep>()
+    for i in 0..sheet.cues.len() {
+        let c=sheet.cues[i]
+        if !audition25_voice(c.sound) || !c.body.is_empty() || !c.edge.is_empty() || c.motion.is_some() ||
+            c.printed_from.is_some() || c.interaction!=0 {return .None}
+        let time=c.at.samples() ?? return .None
+        if time<sheet.start {return .None}
+        let at=time.to_f64()-sheet.start.to_f64()
+        let len=std.num.min(c.length.to_f64(),if c.sound=="Riser" {at} else {sheet.frames.to_f64()-at})
+        // A local procedural scene can carry a 64-bit random seed. Fit
+        // it to the plan's exact integer range before rendering either copy.
+        let seed=if c.seed<=10000000000u64 {c.seed} else {c.seed%10000000000u64}
+        let v:Vec<f64> = [at,len,std.num.clamp(c.gain_db,-60.0,0.0),c.pan,c.pitch,c.color,c.force,seed.to_f64()]
+        steps.push(PilotStep {op:if i==0 {"cue.new"} else {"cue.add"},name:"Part${i+1}",input:c.sound.clone(),
+            value:if i==0 {sheet.frames.to_f64()} else {0.0},values:move v})
+        let fields=["fade_in","fade_out","environment","room","travel","evolution","scale","roughness","wetness","distance_m","obstruction","surface"]
+        let values=[std.num.min(c.fade_in.to_f64(),len),std.num.min(c.fade_out.to_f64(),len),c.environment.to_f64(),
+            c.room,c.travel,c.evolution,c.scale,c.roughness,c.wetness,c.distance_m,c.obstruction,c.surface.to_f64()]
+        let defaults=[0.0f64,0.0,0.0,0.0,0.0,0.0,0.5,0.5,0.0,1.0,0.0,0.0]
+        for j in 0..fields.len() {
+            if values[j]!=defaults[j] {steps.push(PilotStep {op:"cue.set",name:fields[j].clone(),index:i,value:values[j]})}
+        }
+    }
+    let p=PilotOption {note:"Local fallback. The connected design was unavailable.",listen:"cues",steps:move steps}
+    if !audition25_validate(p) {return .None}
+    .Some(move p)
+}
+
+priv fn audition25_fallback(raw:[u8],dir:str,r:PilotRequest,reason:str,mut report:PilotReport)->str
+    needs {Kit,std.sys.Fs,std.sys.Env,std.sys.Process}
+{
+    let take=direct(Direction {brief:r.brief.clone(),sheet:spot_example(),mode:"create",passes:2})
+    let issue="$reason No compatible local effect. Use Local for longer or layered projects."
+    let candidate=if take.info.action=="create" {audition25_local(take.sheet)} else {Option<PilotOption>.None}
+    // A larger installation can retrieve a recording where Core would use
+    // procedural layers. Give the built-in scene planner a separate try.
+    if candidate.is_none() {
+        let scene=director_plan(spot_example(),0,r.brief,41,true)
+        if scene.action=="create" {candidate=audition25_local(scene.sheet)}
+    }
+    let p=candidate ?? return issue
+    let status=pilot_try(raw,dir,r,p,mut report)
+    if !status.is_empty() {return "$reason Local proposal failed. $status"}
+    report.audition=.Some("local")
+    report.reviews.push("Local fallback · no connected review. $reason")
+    report.rejected.push(reason.clone())
+    ""
+}

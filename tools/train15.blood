@@ -1,0 +1,176 @@
+/// Offline ridge regression. Run on the trusted, tab-delimited output of
+/// sound training-rows. Only numbers and the fixed vocabulary below may
+/// enter generated Blood. The final split never influences model selection.
+namespace train15
+
+priv const D:u64=28
+priv const WIDTH:u64=56
+
+priv struct Row {
+    split:u64
+    tags:str
+    x:Vec<f64>
+}
+
+priv fn vocab()->Vec<str> {
+    ["water|liquid","engine|engines|motor|motors","car|cars|vehicle|traffic","wind|windy","door|doors",
+    "rain|rainfall|raining|raindrops","thunder|thunderstorm","storm|stormy","fire|flames|flame|burning",
+    "dog|dogs|bark|barks|barking|puppy","cat|cats|purr|meow|meows|meowing|kitten","bird|birds|tweet|chirping|chirp",
+    "insect|insects|cricket|crickets","footstep|footsteps|steps|walking","metal|metallic|steel","glass|glasses",
+    "wood|wooden","typing|keyboard|typewriter","click|clicking|clicks","clock|ticking|tick|ticks",
+    "hammer|hammering","coin|coins","keys|jingle|jingling|jangling","lock|locks|locking",
+    "splash|splashes|splashing","pour|pouring|pours","drip|drips|dripping|trickle","sink|faucet","toilet|flush|flushing",
+    "running|run|runs","paper|crumpling|crumple","tearing|tear|rip|ripping","plastic","rustle|rustling|crinkling",
+    "machine|mechanical|machinery","zipper|zipping|zip|unzipping","camera|shutter","bicycle|bike|cycling",
+    "train|rail|railway","buzz|buzzing","alarm|siren","bell|bells","fan|ventilation","ocean|sea|waves|beach",
+    "creak|creaks|creaking|squeak|squeaking","knock|knocking|knocks","slam|slamming|slams","break|breaking|shatter|shattering",
+    "thump|thud","rattle|rattling","impact|hit|hits|bang","snap|snapping","cutlery|silverware|dishes",
+    "pencil|writing|scribble","sawing|saw","clink|clinking","bottle|bottles","drill|drilling","scissors|cutting",
+    "crackle|crackling","crack|cracking","stream|river","sizzle|sizzling|frying","motorcycle|motorbike"]
+}
+
+priv fn read(raw:str)->Option<Vec<Row>> {
+    let rows=Vec.new<Row>()
+    let seen=Map.new<u64,bool>()
+    for line in raw.split("\n") {
+        if line.is_empty() {continue}
+        let cols=line.split("\t")
+        if cols.len()!=3 || rows.len()>15000 {return .None}
+        let id=std.num.parse_u64(cols[0]) ?? return .None
+        if seen.contains(id) {return .None}
+        seen.insert(id,true)
+        let a=std.json.decode<Vec<f64>>(cols[2]) ?? return .None
+        if a.len()!=D {return .None}
+        for z in a {if !z.is_finite() || z.abs()>1000.0 {return .None}}
+        // Group neighbouring source IDs to reduce leakage between takes.
+        let group=(id/10)%10
+        rows.push(Row {split:if group<7 {0u64} else if group==7 {1u64} else {2u64},tags:" ${cols[1]} ",x:move a})
+    }
+    .Some(move rows)
+}
+
+// Cholesky decomposition of the common regularized Gram matrix.
+priv fn factor(mut a:Vec<f64>) {
+    for i in 0..WIDTH {
+        for j in 0..=i {
+            let v=a[i*WIDTH+j]
+            for k in 0..j {v-=a[i*WIDTH+k]*a[j*WIDTH+k]}
+            a[i*WIDTH+j]=if i==j {std.f64.sqrt(v)} else {v/a[j*WIDTH+j]}
+        }
+    }
+}
+
+priv fn solve(l:Vec<f64>,mut b:Vec<f64>) {
+    for i in 0..WIDTH {
+        for j in 0..i {b[i]-=l[i*WIDTH+j]*b[j]}
+        b[i]/=l[i*WIDTH+i]
+    }
+    for k in 0..WIDTH {
+        let i=WIDTH-1-k
+        for j in i+1..WIDTH {b[i]-=l[j*WIDTH+i]*b[j]}
+        b[i]/=l[i*WIDTH+i]
+    }
+}
+
+priv fn dot(a:Vec<f64>,b:Vec<f64>)->f64 {
+    let v=0.0
+    for j in 0..WIDTH {v+=a[j]*b[j]}
+    v
+}
+
+priv fn auc(rows:Vec<Row>,target:Vec<bool>,w:Vec<f64>,set:u64)->(u64,f64) {
+    let yes=Vec.new<f64>()
+    let no=Vec.new<f64>()
+    for i in 0..rows.len() {
+        if rows[i].split!=set {continue}
+        let z=std.num.clamp(dot(rows[i].x,w),-2.0,2.0)
+        if target[i] {yes.push(z)} else {no.push(z)}
+    }
+    let wins=0.0f64
+    for a in yes {for b in no {if a>b {wins+=1.0} else if a==b {wins+=0.5}}}
+    (yes.len(),wins/std.num.max(1.0,(yes.len()*no.len()).to_f64()))
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=1 {return 2}
+        let raw=std.sys.Fs.read_text(args[0]) ?? return 2
+        let rows=read(raw) ?? return 2
+        let sizes=[0u64;3]
+        let mean=Vec.filled<f64>(D,0.0)
+        let scale=Vec.filled<f64>(D,0.0)
+        for r in rows {
+            sizes[r.split]+=1
+            if r.split!=0 {continue}
+            for j in 0..D {mean[j]+=r.x[j];scale[j]+=r.x[j]*r.x[j]}
+        }
+        let n=sizes[0].to_f64()
+        if n<100.0 || sizes[1]<50 || sizes[2]<50 {return 2}
+        for j in 0..D {
+            mean[j]/=n
+            scale[j]=1.0/std.f64.sqrt(std.num.max(1e-8,scale[j]/n-mean[j]*mean[j]))
+        }
+        let a=Vec.filled<f64>(WIDTH*WIDTH,0.0)
+        for r in mut rows {
+            for j in 0..D {
+                let v=std.num.clamp((r.x[j]-mean[j])*scale[j],-3.0,3.0)
+                r.x[j]=v
+                r.x.push(v*v-1.0)
+            }
+            if r.split!=0 {continue}
+            for i in 0..WIDTH {for j in 0..=i {a[i*WIDTH+j]+=r.x[i]*r.x[j]}}
+        }
+        for j in 0..WIDTH {a[j*WIDTH+j]+=0.12*n}
+        factor(mut a)
+        let head="/// Generated by tools/train15.blood from CC0 recording features. See docs/Offline-0150.md.\nnamespace studio\n\n"
+        head.push("priv fn trait15_center()->Vec<f64> {${std.json.encode(mean)}}\n")
+        head.push("priv fn trait15_scale()->Vec<f64> {${std.json.encode(scale)}}\n")
+        let output="priv fn trait15_row(key:str)->Vec<f64> {\n    match key {\n"
+        let keys=Vec.new<str>()
+        let stats="tag\ttrain_positive\tvalidation_positive\tvalidation_auc\tenabled\ttest_positive\ttest_auc\n"
+        for group in vocab() {
+            let target=Vec.new<bool>()
+            let pos=0u64
+            let tokens=group.split("|")
+            for r in rows {
+                let yes=for word in tokens {if r.tags.contains(" $word ") {break true}} else {false}
+                target.push(yes)
+                if r.split==0 && yes {pos+=1}
+            }
+            if pos<20 {continue}
+            let w=Vec.filled<f64>(WIDTH,0.0)
+            let p=pos.to_f64()/n
+            for i in 0..rows.len() {
+                if rows[i].split!=0 {continue}
+                let y=if target[i] {1.0-p} else {-p}
+                for j in 0..WIDTH {w[j]+=rows[i].x[j]*y}
+            }
+            solve(a,mut w)
+            let sum=0.0
+            for r in rows {
+                if r.split!=0 {continue}
+                let v=dot(r.x,w)
+                sum+=v*v
+            }
+            if sum<1e-12 {continue}
+            for e in mut w {e*=std.f64.sqrt(n/sum)}
+            let (v,check)=auc(rows,target,w,1)
+            let keep=v>=4 && check>=0.68
+            if keep {
+                keys.push(group.clone())
+                output.push("        \"${tokens[0]}\"=>${std.json.encode(w)}\n")
+            }
+            let (t,hold)=auc(rows,target,w,2)
+            stats.push("${tokens[0]}\t$pos\t$v\t$check\t$keep\t$t\t$hold\n")
+        }
+        if keys.is_empty() {return 2}
+        std.sys.Stdio.eprintln("fit=${sizes[0]} validation=${sizes[1]} test=${sizes[2]} retained=${keys.len()}")
+        std.sys.Stdio.eprintln(stats)
+        head.push("priv fn trait15_groups()->Vec<str> {${std.json.encode(keys)}}\n\n")
+        output.push("        _=>[]\n    }\n}\n")
+        std.sys.Stdio.write_out(head)?
+        std.sys.Stdio.write_out(output)?
+        0
+    }
+}

@@ -1,0 +1,149 @@
+/// Conservative second pass after exact local search. Every source or
+/// action word must be accounted for. Descriptors can break ties but may
+/// never nominate a sound. All work runs on the Director planning path.
+namespace studio
+
+priv fn retrieve15_contact(w:str)->bool {
+    brief_has(w,"on|against") && brief_has(w,"tap|tapped|taps|tapping|knock|knocking|bounce|bouncing") &&
+        brief_has(w,"porcelain|pottery|earthenware|timber|lumber|mahogany|oak|steel|copper|iron|aluminium|aluminum")
+}
+
+priv fn retrieve15_query(w:str)->Vec<Trait15> {
+    if w.len()>512 || w.trim().is_empty() {return []}
+    let s=w.replace(" public domain "," ").replace(" no attribution "," ").replace(" without attribution "," ")
+        .replace(" cc 0 "," ").replace(" cc0 "," ").replace(" can you "," ").replace(" could you "," ").replace(" would you "," ")
+        .replace(" mobile phone "," phone ").replace(" cell phone "," phone ").replace(" a pair of "," ")
+    if brief_has(s,"not|no|nothing|never|without|avoid|except|but|instead|exclude|excluding|dont|don t|isn t|isnt|stop|ignore|away from|mute|trim|edit|delete|pause|replace|redo|undo|save|load|import|export|remove|enable|disable|move|project|track|take|button above|volume|gain|pitch|layer|mix|pan|keep|adjust|change|make it|how|why|what|explain|select|listen|repeat that|while|then|followed by|and|before|after|plus|together|speech|talking|voice|music|song|lyrics|melody") {return []}
+    // A later bed or location cannot rescue an unrecognized subject.
+    let head=s.clone()
+    for cut in [" with "," in "," under "," near "," behind "," beside "," inside "," outside "," through "," across "," over "," beneath "] {
+        if head.contains(cut) {head=" ${head.split(cut)[0].trim()} "}
+    }
+    let tokens=field_terms(head)
+    if tokens.len()>=12 {return []}
+    let terms=Vec.new<Trait15>()
+    let hard=0u64
+    let expansion=false
+    for t in tokens {
+        if kinetic10_quantity(t).is_some() || brief_has(" $t ","need|would|hear|get|find|design|sfx|audio|noise|making|made|being|when|someone|somebody|goes|go|just|exactly|only|once|double|triple|quadruple|times|against|downwards|out|your|their|his|her|our|realism|cinematic|clear|clean|crisp|lifelike|professional|isolated|stereo|mono|simple|classic|ancient|vintage|modern|local|closeup|soundscape|effects|sec|secs|duration") {continue}
+        let item=retrieve15_trait(t)
+        if item.weight>7 {
+            hard+=1
+            if !item.related.is_empty() || item.word!=" $t " {expansion=true}
+        }
+        terms.push(move item)
+    }
+    // Single nouns, adjectives on their own, and pure literal searches
+    // belong to the existing precise path. Bound the amount of metadata.
+    if hard<2 || hard>6 || terms.len()>8 || !expansion {return []}
+    terms
+}
+
+priv fn retrieve15_quality(t:Trait15,title:str,tags:str)->u64 {
+    if title.contains(t.word) {return 10}
+    if !tags.is_empty() && tags.contains(t.word) {return 8}
+    for variant in t.related {
+        if title.contains(variant) {return 7}
+    }
+    if !tags.is_empty() {
+        for variant in t.related {if tags.contains(variant) {return 5}}
+    }
+    0
+}
+
+priv fn retrieve15_rank(terms:Vec<Trait15>,title:str,tags:str)->u64 {
+    let score=0u64
+    let primary=false
+    let literal=false
+    for t in terms {
+        let strength=retrieve15_quality(t,title,tags)
+        if t.weight>7 {
+            if strength==0 {return 0}
+            if strength==10 || strength==7 {primary=true}
+            if strength>=8 {literal=true}
+        }
+        score+=t.weight*strength
+    }
+    if !primary || !literal {return 0}
+    // Prefer a concise direct label over a broad scene with many
+    // incidental tags. Do not let these bonuses exceed a literal hit.
+    if !tags.is_empty() {
+        if tags.contains(" isolated ") || tags.contains(" complete ") {score+=30}
+        if tags.contains(" noise ") || tags.contains(" background ") {score=score.saturating_sub(70)}
+    }
+    score.saturating_sub(std.num.min(85u64,title.len()+tags.len()/4))
+}
+
+priv fn retrieve15_title(key:str)->str {
+    let label=key.replace("ref.","").replace("foley.","").replace("glorb.","")
+        .replace("_"," ").replace("."," ").replace("-"," ")
+    " $label "
+}
+
+priv fn retrieve15_key(w:str)->str {
+    let terms=retrieve15_query(w)
+    if terms.is_empty() {return ""}
+    let winner=""
+    let best=0u64
+    let second=0u64
+    for keys in [sound.reference_keys(),sound.foley7_names(),sound.glorb7_names()] {
+        for key in keys {
+            let score=retrieve15_rank(terms,retrieve15_title(key),"")
+            if score>best {
+                second=best
+                best=score
+                winner=key.clone()
+            } else if score>second {second=score}
+        }
+    }
+    // Small differences in caption length cannot settle a disagreement
+    // between two different performances.
+    if best<=second+24 {return ""}
+    winner
+}
+
+priv fn retrieve15_field(w:str)->str {
+    let terms=retrieve15_query(w)
+    if terms.is_empty() {return ""}
+    let cc0=find10_cc0(w)
+    let winner=""
+    let best=0u64
+    let second=0u64
+    for key in sound.field8_names() {
+        let m=sound.field8_meta(key)
+        if m.frames==0 || cc0 && (m.tags.contains(" by3") || key.starts_with("field.x.") && !m.tags.contains(" cc0")) {continue}
+        let tags=" ${m.tags} "
+        // Test the title and caption before inspecting credits.
+        let title=" ${key[8..key.len()].clone().replace("-"," ")} "
+        let score=retrieve15_rank(terms,title,tags)
+        if score==0 || !bank11_eligible(key,m.tags) {continue}
+        if score>best {
+            second=best
+            best=score
+            winner=key.clone()
+        } else if score>second {second=score}
+    }
+    if best<=second+12 {return ""}
+    let credit=sound.field10_attribution(winner)
+    if credit.is_empty() || cc0 && !credit.contains("CC0") {return ""}
+    winner
+}
+
+priv fn retrieve15_note(w:str,key:str)->str {
+    let field=key.starts_with("field.")
+    let title=if field {" ${key[8..key.len()].clone().replace("-"," ")} "} else {retrieve15_title(key)}
+    let tags=if field {" ${sound.field8_meta(key).tags} "} else {""}
+    let evidence=Vec.new<str>()
+    for t in retrieve15_query(w) {
+        if t.weight<=7 || title.contains(t.word) || tags.contains(t.word) {continue}
+        for alt in t.related {
+            if title.contains(alt) || tags.contains(alt) {
+                evidence.push("${t.word.trim()} ≈ ${alt.trim()}")
+                break
+            }
+        }
+    }
+    if evidence.is_empty() {return "Matched local source · $key"}
+    let why=std.text.join(evidence,", ")
+    "Estimated source · $key · $why"
+}

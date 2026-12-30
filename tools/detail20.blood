@@ -1,0 +1,179 @@
+/// Fit acoustic contrasts within the same subject family. Positive and
+/// negative recordings share the context. Only the action distinguishes
+/// their labels. Near-neighbour source IDs stay in one partition.
+namespace detail20
+
+priv const D:u64=28
+priv const WIDTH:u64=84
+
+priv struct Row {
+    split:u64
+    tags:str
+    x:Vec<f64>
+}
+
+priv fn read(raw:str)->Option<Vec<Row>> {
+    let rows=Vec.new<Row>()
+    let seen=Map.new<u64,bool>()
+    for line in raw.split("\n") {
+        if line.is_empty() {continue}
+        let cols=line.split("\t")
+        if cols.len()!=3 || rows.len()>15000 {return .None}
+        let id=std.num.parse_u64(cols[0]) ?? return .None
+        if seen.contains(id) {return .None}
+        seen.insert(id,true)
+        let a=std.json.decode<Vec<f64>>(cols[2]) ?? return .None
+        if a.len()!=D {return .None}
+        for z in a {if !z.is_finite() || z.abs()>1000.0 {return .None}}
+        // Group neighbouring source IDs to reduce leakage between takes.
+        let group=(id/10)%10
+        rows.push(Row {split:if group<7 {0u64} else if group==7 {1u64} else {2u64},tags:" ${cols[1]} ",x:move a})
+    }
+    .Some(move rows)
+}
+
+priv fn dot(a:Vec<f64>,b:Vec<f64>)->f64 {
+    let v=0.0
+    for j in 0..WIDTH {v+=a[j]*b[j]}
+    v
+}
+
+
+priv fn groups()->Vec<str> {
+    [
+        "door|gate|hinge|latch/knock|knocking|knocks/slam|slamming|slams|shut/squeak|squeaks|creak|creaks|creaking/open|opens|opening/closing|closes|close/lock|unlock|locking|unlocking",
+        "glass|ceramic|cup|mug|bottle|dishes|cutlery|plate|kitchen|clink/clink|clinking|tink|chink/smash|breaking|break|shatter|shattering|smashes/rattle|rattling|clatter|clattering/tap|tapping|hit",
+        "wood|wooden|metal|metallic|hit|impact|knock/wood|wooden/metal|metallic/thud|thump|heavy/tap|tapping|click/knock|knocks|knocking/scrape|scraping|dragging",
+        "rain|thunder|wind|storm|weather|rainfall/thunder|thunderstorm|lightning/rain|rainfall|raining|downpour/wind|windy|gust|gusts",
+        "water|liquid|sink|tap|faucet|drip|splash|pour/drip|drops|dripping|drips|droplet/splashes|splash|splashing|splatter/pour|pouring|pours|filling/flow|flowing|stream|trickle|running/bubble|bubbles|bubbling|gurgle/drain|draining|flush|flushing",
+        "engine|car|motor|truck|motorbike|vehicle|motorcycle|diesel/idle|idles|idling/starter|starting|start|starts|ignition/revving|rev|revs|accelerates|accelerating/passing|passes|pass|passby/stop|stopping|shutdown/horn|honk|honking/motorcycle|motorbike/diesel|truck",
+        "animal|cat|dog|bird|birds|insect|crow|bark|meow|frog|horse/bark|barking|barks/growl|growls|growling/meow|meows|meowing/purr|purring|purrs/chirp|chirps|chirping|tweet|twitter|singing/hiss|hisses|hissing/buzz|buzzing|hum|humming/crow|caw|cawing|crows/horse|neigh|snort|hooves",
+        "paper|cardboard|plastic|cloth|clothing|fabric|leather|bag|wrapper/tear|tearing|rip|ripping|rips/rustle|rustling|crinkle|crinkling|crumpling|crumple/zipper|zip|zipping/flap|pages|page|flipping",
+        "footstep|step|walk|run|walking|running|footsteps|steps/walk|walking|walks/run|running|runs|jogging|sprinting/gravel|crunch|crunching/grass|leaves|dirt/boots|shoes|heels/wood|wooden/concrete|stone|asphalt",
+        "typing|keyboard|computer|typewriter|mouse|button|switch|keys|click/typing|types|typewriter|keyboard/mouse|switch|button|clicking/beep|bleep|beeping",
+        "clock|alarm|tick|beep|ring|buzzer|bell|phone|timer/beep|bleep|beeping|beeps/bell|chime|ding|chimes/tick|ticking|ticks",
+        "coin|coins|drop|fall|rolling|bounce|money/coin|coins|money/bounce|bouncing|bounces/roll|rolling|rolls"
+    ]
+}
+
+priv fn has(tags:str,terms:Vec<str>)->bool {
+    for t in terms {if tags.contains(" $t ") {return true}}
+    false
+}
+
+priv fn quality(rows:Vec<Row>,pos:Vec<u64>,neg:Vec<u64>,w:Vec<f64>)->f64 {
+    if pos.is_empty() || neg.is_empty() {return -1.0}
+    let scores=Vec.new<f64>()
+    for b in neg {scores.push(dot(rows[b].x,w))}
+    let total=0.0f64
+    for a in pos {
+        let z=dot(rows[a].x,w)
+        for s in scores {if z>s {total+=1.0} else if z==s {total+=0.5}}
+    }
+    total/(pos.len()*neg.len()).to_f64()
+}
+
+priv fn fit(rows:Vec<Row>,pos:Vec<u64>,neg:Vec<u64>)->Vec<f64> {
+    let w=Vec.filled<f64>(WIDTH,0.0)
+    let seed=919u64
+    for epoch in 0..18 {
+        let rate=0.009/(1.0+epoch.to_f64()*0.35)
+        for a in pos {
+            let left=rows[a].x
+            for j in 0..6 {
+                seed=(seed*48271)%2147483647
+                let right=rows[neg[seed%neg.len()]].x
+                let margin=dot(left,w)-dot(right,w)
+                let step=1.0/(1.0+std.f64.exp(std.num.clamp(margin,-24.0,24.0)))
+                for i in 0..WIDTH {
+                    let prior=if i<D {0.21} else {0.47}
+                    w[i]+=rate*((left[i]-right[i])*step-prior*w[i])
+                }
+            }
+        }
+    }
+    let total=0.0f64
+    for k in pos {let v=dot(w,rows[k].x);total+=v*v/pos.len().to_f64()}
+    for k in neg {let v=dot(w,rows[k].x);total+=v*v/neg.len().to_f64()}
+    let scale=1.0/std.f64.sqrt(std.num.max(1e-7,total*0.5))
+    for i in 0..WIDTH {w[i]=std.f64.round(w[i]*scale*100000.0)/100000.0}
+    w
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=1 {return 2}
+        let raw=std.sys.Fs.read_text(args[0]) ?? return 2
+        let rows=read(raw) ?? return 2
+        let sizes=[0u64;3]
+        let mean=Vec.filled<f64>(D,0.0)
+        let scale=Vec.filled<f64>(D,0.0)
+        for r in rows {
+            sizes[r.split]+=1
+            if r.split!=0 {continue}
+            for j in 0..D {mean[j]+=r.x[j];scale[j]+=r.x[j]*r.x[j]}
+        }
+        let n=sizes[0].to_f64()
+        if n<100.0 || sizes[1]<50 || sizes[2]<50 {return 2}
+        for j in 0..D {
+            mean[j]/=n
+            scale[j]=1.0/std.f64.sqrt(std.num.max(1e-8,scale[j]/n-mean[j]*mean[j]))
+        }
+
+        for r in mut rows {
+            for j in 0..D {
+                let z=std.num.clamp((r.x[j]-mean[j])*scale[j],-3.0,3.0)
+                r.x[j]=z
+                r.x.push(z*z-1.0)
+            }
+            for j in 0..D {r.x.push(r.x[j]*r.x[(j+9)%D])}
+        }
+
+        let keys=Vec.new<str>()
+        let program="/// Generated in Blood by tools/detail20.blood.\nnamespace studio\n\npriv fn detail20_weights(i:u64)->Vec<f64> {\n    match i {\n"
+        let count=0u64
+        let sum=0.0f64
+        let evaluated=0u64
+        let stats="action,fit_positive,fit_negative,validation_positive,validation_negative,validation_auc,enabled,reserved_positive,reserved_negative,reserved_auc\n"
+        for group in groups() {
+            let patterns=group.split("/")
+            let context=patterns[0].split("|")
+            let local=Vec.new<u64>()
+            for k in 0..rows.len() {if has(rows[k].tags,context) {local.push(k)}}
+            for c in 1..patterns.len() {
+                let target=patterns[c].split("|")
+                let a=Vec.new<u64>()
+                let b=Vec.new<u64>()
+                let va=Vec.new<u64>()
+                let vb=Vec.new<u64>()
+                let ha=Vec.new<u64>()
+                let hb=Vec.new<u64>()
+                for i in local {
+                    let yes=has(rows[i].tags,target)
+                    if rows[i].split==0 {if yes {a.push(i)} else {b.push(i)}}
+                    else if rows[i].split==1 {if yes {va.push(i)} else {vb.push(i)}}
+                    else {if yes {ha.push(i)} else {hb.push(i)}}
+                }
+                if a.len()<16 || b.len()<25 {continue}
+                let w=fit(rows,a,b)
+                count+=a.len()*108
+                let valid=quality(rows,va,vb,w)
+                let enable=va.len()>=5 && vb.len()>=8 && valid>=0.72
+                if enable {
+                    program.push("        ${keys.len()}=>${std.json.encode(w)}\n")
+                    keys.push("${patterns[0]}/${patterns[c]}")
+                }
+                let hold=quality(rows,ha,hb,w)
+                if enable && hold>=0.0 {sum+=hold;evaluated+=1}
+                stats.push("${target[0]},${a.len()},${b.len()},${va.len()},${vb.len()},$valid,$enable,${ha.len()},${hb.len()},$hold\n")
+            }
+        }
+        if keys.is_empty() || evaluated==0 {return 2}
+        std.sys.Stdio.eprintln("fit=${sizes[0]} valid=${sizes[1]} reserved=${sizes[2]} trained=$count enabled=${keys.len()} evaluated=$evaluated macro=${sum/evaluated.to_f64()}")
+        std.sys.Stdio.eprintln(stats)
+        program.push("        _=>[]\n    }\n}\n\npriv fn detail20_terms()->Vec<str> {${std.json.encode(keys)}}\n")
+        std.sys.Stdio.write_out(program)?
+        0
+    }
+}

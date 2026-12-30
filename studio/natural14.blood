@@ -1,0 +1,92 @@
+/// Distinguish actions within a sound family. A pass needs a sustained
+/// motor, a hearth needs smouldering fuel, and a whine is not a bark.
+namespace studio
+
+priv fn natural14(w:str)->Action14 {
+    let road=brief_has(w,"car|automobile|sedan|racecar|sports car|racing car|vehicle")
+    if road && brief_has(w,"rain|raining|rainfall|raindrops") && brief_has(w,"roof|inside|windshield|windscreen") &&
+        !brief_has(w,"drive|drives|passes|speeds|engine|wiper|wipers|crashes|hail|thunder|lightning|starts|stops") {
+        return job14("rain","natural-cabin",5120,"weather")
+    }
+    let trip=brief_has(w,"passes|passes by|passing|pass by|zooms by|zips by|past|drives by|drive by|speeds by|left to right|right to left")
+    if road && trip && !brief_has(w,"toy|model|electric|cable|train|horn|honks|horns|siren|alarm|crashes|crash|hits|starts|stops|idles|idle|ignition|shuts|door|doors|braking|skids|screeches|parked|footsteps|walking|walks|runs|ran|running|dog|bike|roadside|traffic jam|truck|cars|vehicles") {
+        let fast=brief_has(w,"fast|racing|races|race|racecar|speeds|speeding|zoom|zooms|zips|whips|high speed")
+        return job14("car",if fast {"natural-speed"} else {"natural-pass"},if fast {2860u64} else {3960u64})
+    }
+    if (brief_has(w,"campfire|camp fire|bonfire|wood fire|fireplace|log fire|hearth") ||
+        brief_has(w,"fire|wood|logs|embers|flames") && brief_has(w,"crackles|crackle|crackling|burning logs")) &&
+        !brief_has(w,"lights|ignites|starts|extinguished|dies|puts out|match|matchstick|gun|sparks fly|beside|near|next to|steps|walking|rain|wind|splash") {
+        return job14("fire","natural-hearth",4330,"weather")
+    }
+    let pup=brief_has(w,"puppy|pup|little dog|small dog|tiny dog|young dog|lapdog|chihuahua|little bark|small bark|tiny bark")
+    if pup && !brief_has(w,"growls|growling|howls|howling|running|runs|chases|walks|dogs|puppies|big dog") {
+        let cry=brief_has(w,"whimper|whimpers|whimpering|whines|whine|whining|cries|crying")
+        let bark=brief_has(w,"bark|barks|barking|yaps|yips|yap|yip")
+        if cry!=bark {
+            let n=std.num.clamp(compose9_count(w),1u64,16u64)
+            let period=if cry {1240u64} else {590u64}
+            let actor=if brief_has(w,"puppy|pup|little bark|small bark|tiny bark") {"puppy"} else {"dog"}
+            return job14(actor,if cry {"natural-whine"} else {"natural-yip"},n*period,"creature")
+        }
+    }
+    Action14 {}
+}
+
+// Field references must come through the edition-filtered bank. On Core
+// the corresponding stock voice is a deliberately marked approximation.
+priv fn natural14_score(mut a:Score9,b:Vec<Stock9>,job:str,w:str,span:u64)->bool {
+    let start=a.sheet.cues.len()
+    if span<112 {return false}
+    if job=="natural-cabin" {
+        part14(mut a,b,"foley.rain_on_car",18,span-31,-7.0,0.46,0.0,"roof",85,180)
+        if brief_has(w,"inside|from within|interior|muffled") && a.sheet.cues.len()>start {
+            a.sheet.cues[start].obstruction=0.31
+        }
+    } else if job=="natural-pass" || job=="natural-speed" {
+        let fast=job=="natural-speed"
+        let racing=brief_has(w,"racing|race|racecar|sports car|race track")
+        let key=if racing {"field.x.car-passing-race-racing-400130"}
+            else if fast {"field.a.car-passing-engine-traffic-156063"} else {"field.a.car-passing-traffic-noise-26792"}
+        // perspective10 adds direction and motion after this step. A
+        // recorded drive-by already has Doppler baked into its pitch.
+        if !scene13_recording(mut a,b,"pass",key,32,span-65,-6.0,0.5,0.0,132,260) {
+            part14(mut a,b,"ref.pass.car",32,span-65,-6.0,0.5,0.0,"pass",121,247)
+        }
+    } else if job=="natural-hearth" {
+        let t=34u64
+        let i=0u64
+        while t+90<span && i<4 && a.sheet.cues.len()<a.limit {
+            let key=if i%2==0 {"field.a.burn-burning-wood-fire-379193"} else {"field.x.fire-bonfire-burning-234548"}
+            let before=a.sheet.cues.len()
+            if !scene13_recording(mut a,b,"wood",key,t,span-t-33,-6.0,0.477,0.0,110,259) {
+                part14(mut a,b,"foley.fireplace",t,span-t-33,-8.0,0.45,0.0,"wood",115,211)
+            }
+            if before==a.sheet.cues.len() {break}
+            let length=a.sheet.cues[before].length/48
+            if t+length+150>=span || length<400 {break}
+            t+=length-250
+            i+=1
+        }
+        if !brief_has(w,"only pops|just pops|only the pops") {
+            part14(mut a,b,"foley.bonfire",36,span-65,-14.0,0.44,-0.08,"bed",220,293)
+        }
+    } else if job=="natural-yip" || job=="natural-whine" {
+        let cry=job=="natural-whine"
+        let n=std.num.clamp(compose9_count(w),1u64,16u64)
+        let stride=span/n
+        for i in 0..n {
+            let at=i*stride+36
+            if stride<99 {break}
+            let len=std.num.min(stride-65,if cry {1110u64} else {423u64})
+            let pitch=if cry {0.597} else if i%2==0 {0.557} else {0.53}
+            let rise=if cry {246u64} else {4u64}
+            let level:f64=if i%2==0 {-7.0} else {-8.0}
+            let key=if cry {"field.a.small-dog-351876"} else {"field.x.bark-dog-small-162148"}
+            if scene13_recording(mut a,b,"call",key,at,len,level,pitch,0.0,rise,74) {continue}
+            if !cry && scene13_recording(mut a,b,"call","field.a.small-dog-barking-361544",at,len,level,pitch,0.0,rise,62) {continue}
+            let voice=if cry {"ref.puppy.whimper"} else {"ref.dog.small"}
+            part14(mut a,b,voice,at,if cry {len} else {std.num.min(len,302u64)},level,pitch,0.0,"call",6,51)
+        }
+    }
+    a.sheet.cues.len()>start
+}

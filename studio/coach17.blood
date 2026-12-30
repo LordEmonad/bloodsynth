@@ -1,0 +1,195 @@
+/// Bloodhound. Learn the difference between performances of the same
+/// source. This listener sees 10 ms channel energies, never the cue sheet.
+namespace studio
+
+@derive(Copy)
+priv struct Aim17 {
+    head:u64=0
+    count:u64=0
+    sign:f64=1.0
+}
+
+priv fn coach17_motion(s:str)->f64 {
+    let l=brief_has(s,"left to right|left to the right|left toward the right|from the left going right|left ear to the right|left side to the right")
+    let r=brief_has(s,"right to left|right to the left|right toward the left|from the right going left|right ear to the left|right side to the left")
+    if l==r {0.0} else if l {1.0} else {-1.0}
+}
+
+priv fn coach17_aim(w:str)->Vec<Aim17> {
+    let out=Vec.new<Aim17>()
+    if w.len()>3000 || scene11_negation(w) || brief_has(w,"while|then|simultaneously|followed|instead|except|layer|layers") {return out}
+    let n=listen15_target(w)
+    if n>0 && n<=12 {out.push(Aim17 {count:n})}
+    if n<=1 && !brief_has(w,"every|repeated|series|pause|after|slowly|distant|background|gradually|getting|swells|burst of|several") &&
+        brief_has(w,"hiss|hissing|hisses|bark|barks|snort|snorts|meow|meows|sneeze|cough|snap|snaps|click|chirp|pop|clap|beep|squeak|knock|chime|one shot") {
+        out.push(Aim17 {head:4})
+    }
+    let pan=coach17_motion(w)
+    if pan!=0.0 {out.push(Aim17 {head:1,sign:pan})}
+    let up=brief_has(w,"getting louder|grows louder|gets louder|fades in|fade in|increasing in volume|getting heavier|gets heavier|grows stronger|crescendo")
+    let down=brief_has(w,"getting quieter|grows quieter|gets quieter|fades away|fades out|fade out|decreasing in volume|decrescendo")
+    if up!=down {out.push(Aim17 {head:2,sign:if up {1.0} else {-1.0}})}
+    if n==0 && !up && !down && pan==0.0 && (roll16_held(w) ||
+        brief_has(w,"steady|continuous|uninterrupted|constant|sustained|nonstop") &&
+        brief_has(w,"rain|wind|flow|stream|hum|hiss|buzzing|engine|motor|drone|noise|rumbling")) {
+        out.push(Aim17 {head:3})
+    }
+    out
+}
+
+priv fn coach17_side(b:Block15)->f64 {
+    (b.right-b.left)/(listen15_total(b)+1e-12)
+}
+
+priv fn coach17_read(bins:Vec<Block15>,aim:Aim17)->Vec<f64> {
+    if bins.len()<24 || bins.len()>1200 || aim.head>4 {return []}
+    let peak=0.0f64
+    for b in bins {peak=std.num.max(peak,listen15_total(b))}
+    if peak<=1e-9 || !peak.is_finite() {return []}
+    let features=Vec.new<f64>()
+    if aim.head==4 {
+        // Look for handling noise under the lead-in to a single effect.
+        // Work backwards from the first strong burst. Exclude its attack.
+        let main=for i in 0..bins.len() {if listen15_total(bins[i])>peak*0.097 {break i}} else {0u64}
+        for margin in [4u64,8,12,16] {
+            let sum=0.0f64
+            let high=0.0f64
+            for j in main.saturating_sub(80)..main.saturating_sub(margin) {
+                let e=listen15_total(bins[j])/peak
+                sum+=e
+                high=std.num.max(high,e)
+            }
+            features.push(0.5-std.num.min(1.0,sum*30.0))
+            features.push(0.5-std.num.min(1.0,high*135.0))
+        }
+    } else if aim.head==0 || aim.head==3 {
+        // A quiet room can sit above an absolute threshold for the
+        // entire take. Estimate its floor from the quietest decile.
+        let floor=0.0f64
+        if aim.head==0 {
+            let levels=Vec.new<u64>()
+            for b in bins {levels.push((listen15_total(b)/peak*1000000.0).to_u64())}
+            levels.sort()
+            floor=std.num.min(0.035,levels[levels.len()/10].to_f64()*0.0000018)
+        }
+        for thresh in [0.0004f64,0.003,0.015,0.06] {
+            let gate=peak*(thresh+floor)
+            let gap=0u64
+            let active=0u64
+            let count=0u64
+            let last=0u64
+            let widest=0u64
+            for j in 0..bins.len() {
+                let energy=listen15_total(bins[j])
+                if energy<gate {gap+=1;widest=std.num.max(widest,gap);continue}
+                active+=1
+                if energy>=gate*1.6 {
+                    if count==0 || gap>=3 && j>=last+8 {count+=1;last=j}
+                    gap=0
+                }
+            }
+            if aim.head==0 {
+                let distance=(count.to_f64()-aim.count.to_f64()).abs()
+                features.push(if count==aim.count {1.0} else {0.0})
+                features.push(-std.num.min(3.0,distance)/3.0)
+            } else {
+                features.push(active.to_f64()/bins.len().to_f64())
+                features.push(-widest.to_f64()/bins.len().to_f64())
+            }
+        }
+    } else {
+        let first=bins.len()
+        let stop=0u64
+        for j in 0..bins.len() {
+            if listen15_total(bins[j])>=peak*0.0002 {
+                first=std.num.min(first,j)
+                stop=j+1
+            }
+        }
+        if stop<first+16 {return []}
+        for k in [2u64,3,5,8] {
+            let n=(stop-first)/k
+            let a=Block15 {}
+            let b=Block15 {}
+            for j in 0..n {
+                let left=bins[first+j]
+                let right=bins[stop-1-j]
+                a.left+=left.left
+                a.right+=left.right
+                b.left+=right.left
+                b.right+=right.right
+            }
+            if aim.head==1 {
+                let l= -coach17_side(a)*aim.sign
+                let r=coach17_side(b)*aim.sign
+                features.push((l+r)*0.5)
+                features.push(std.num.min(l,r))
+            } else {
+                let gain=listen15_db(listen15_total(b),listen15_total(a))*aim.sign
+                features.push(std.num.clamp(gain/15.0,-1.0,1.0))
+                features.push(if gain>2.0 {1.0} else if gain< -2.0 {-1.0} else {0.0})
+            }
+        }
+    }
+    features
+}
+
+priv fn coach17_value(x:Vec<f64>,w:Vec<f64>)->f64 {
+    if x.len()!=8 || w.len()!=8 {return 0.0}
+    let s=0.0f64
+    for i in 0..8 {s+=w[i]*x[i]}
+    s
+}
+
+priv fn coach17_listen(pcm:[f32],words:str)->Listen15 {
+    let intent=coach17_aim(words)
+    if intent.is_empty() || pcm.len%2!=0 || pcm.len>1152000 || pcm.len<23040 {return Listen15 {}}
+    let bins=listen15_blocks(pcm)
+    let notes=Vec.new<str>()
+    let loss=0.0f64
+    let titles=["contact count","stereo movement","level change","continuity","clean onset"]
+    for aim in intent {
+        let x=coach17_read(bins,aim)
+        if x.is_empty() {continue}
+        let weights=coach17_weights(aim.head)
+        if weights.len()!=8 {continue}
+        let z=coach17_value(x,weights)
+        if !z.is_finite() {continue}
+        let cost=1.0/(1.0+std.f64.exp(std.num.clamp(z,-12.0,12.0)))
+        loss+=cost
+        notes.push("${titles[aim.head]} ${short_number(cost)}")
+    }
+    if notes.is_empty() {return Listen15 {}}
+    Listen15 {loss:loss,note:"Bloodhound · timing and motion cost · ${std.text.join(notes," · ")}"}
+}
+
+// Keep objective checks independent. Learned costs are relative preferences
+// and do not calibrate the probability of a successful sound.
+priv fn local17_listen(pcm:[f32],words:str)->Listen15 {
+    let r=listen15(pcm,words)
+    let learned=coach17_listen(pcm,words)
+    if !learned.note.is_empty() {
+        if !r.note.is_empty() {r.note.push(" · ")}
+        r.note.push(learned.note)
+        r.loss+=0.48*learned.loss
+    }
+    r
+}
+
+// A challenger only. Respect recorded passes, the physical trajectory,
+// user choices, background motion and pinned sources.
+priv fn coach17_pan(mut a:Score9,words:str) {
+    let pan=coach17_motion(words)
+    if pan==0.0 || scene11_negation(words) || !a.key.is_empty() || a.roles.len()!=a.sheet.cues.len() {return}
+    for i in 0..a.roles.len() {
+        if a.roles[i].pinned {continue}
+        let c=a.sheet.cues[i].clone()
+        if !judge9_primary(i,c.id) || c.printed_from.is_some() || c.motion.is_some() ||
+            c.length<14400 || c.length<a.sheet.frames/2 || c.sound.starts_with("field.") {continue}
+        c.travel=0.92*pan
+        c.pan=0.0
+        a.sheet.cues[i]=move c
+        a.notes.push("Bloodhound · wider stereo crossing")
+        return
+    }
+}

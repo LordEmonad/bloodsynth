@@ -1,0 +1,226 @@
+/// Identify instructions that change the physical event, before a noun
+/// alone can assign the wrong part of an appliance or a stock impact.
+namespace studio
+
+priv fn source21_read(w:str)->Action14 {
+    if scene11_negation(w) || brief_has(w,"ref|field|cut|foley|preset|recording|model|delete|remove|replace") {return Action14 {}}
+    let run=brief_has(w,"running|runs|run|heats|heating|cooking|cooks|turns on|turn on|start|starts|humming|hums|hum|buzzing|buzzes|drone|drones|droning|whirring|whirs|spinning")
+    if run && brief_has(w,"microwave|microwaves|oven") && !brief_has(w,"door|opens|closes|button|slams|squeaks|beeps|beep") {
+        return job14("microwave","motor-load",4120)
+    }
+    if run && brief_has(w,"fan|blower|ventilator|extractor") && !brief_has(w,"broke|breaks|stops|slows|rattles|heater|engine|car|truck") {
+        return job14("fan","ventilation",4460)
+    }
+    if brief_has(w,"siren|sirens") && brief_has(w,"police|ambulance|emergency|patrol|firetruck|fire truck|fire engine|paramedic|paramedics|rescue") &&
+        !brief_has(w,"pulses|alarm clock|siren off|stops|honks|horn|crash") {
+        return job14("siren","sweep",6300)
+    }
+    if brief_has(w,"shoes|shoe|sneakers|sneaker|trainers|trainer|sneaker soles|soles") &&
+        brief_has(w,"skid|skidding|skids|squeak|squeal|squealing|squeaks|squeaking|screech|screeches") &&
+        !brief_has(w,"mud|gravel|leaves|grit|snow|carpet|sand|footsteps|walks|walking") {
+        return job14("shoe","skidding",1190,"impact")
+    }
+    if brief_has(w,"bowling|tenpin|ten pin|skittles") && !brief_has(w,"stairs|staircase|steps|glass|smashes through") {
+        if brief_has(w,"rolls|roll|rolling|lane|rumble|rumbles") {return job14("ball","rolling",3170,"impact")}
+        if brief_has(w,"pins|skittles") {return job14("pins","scattering",1620,"impact")}
+    }
+    if brief_has(w,"suitcase|luggage|carry on|trolley|handcart|cart") &&
+        brief_has(w,"rolls|rolling|rolled|wheeled|wheels|pulled|trundles|pushed") && !brief_has(w,"falls|crashes|opens|lock|drops|stairs") {
+        return job14("wheels","rolling",3670,"impact")
+    }
+    if brief_has(w,"rocket|firework|missile") && brief_has(w,"launches|launching|takeoff|blasts off|lifts off|sputters") &&
+        !brief_has(w,"aircraft|plane|fighter|spaceship|craft|tank|ship|underwater") {
+        return job14("rocket","launch",4200,"machine")
+    }
+    Action14 {}
+}
+
+// Surface response is inside each gesture. A second generic hit at each
+// contact changes the perception of size and can mask the cavity mode.
+priv fn rebound21(mut a:Score9,b:Vec<Stock9>,w:str,span:u64) {
+    let c=kinetic10_pair(w)
+    let large=brief_has(w,"basketball|basketballs|basket ball|volleyball|football|soccer ball|playground ball")
+    let n=compose9_count(w)
+    let limit=if n>0 {n} else if brief_has(w,"once|single|one bounce") {1u64} else {11u64}
+    let step=std.num.clamp(c.restitution,0.24,0.9)
+    let speed=std.f64.sqrt(19.62*c.height)
+    let duration:f64=0.0
+    let ratio:f64=1.0
+    let times=Vec.new<f64>()
+    let levels=Vec.new<f64>()
+    let dribble=brief_has(w,"dribbled|dribble|dribbles|dribbling|steadily|evenly")
+    for i in 0..limit {
+        if n==0 && (duration+95.0>span.to_f64() || ratio*speed<0.34) {break}
+        times.push(duration)
+        levels.push(ratio)
+        if !dribble {ratio*=step}
+        duration+=2000.0*speed*ratio/9.81
+    }
+    if times.is_empty() {return}
+    let available=(span-96).to_f64()*0.91
+    let stretch=n==0 && brief_has(w,"to a stop|to rest|to a halt|stops bouncing") && kinetic10_unit(w,"m")==0.0
+    let fit=std.num.min(if stretch {1.67} else {1.0},available/std.num.max(1.0,times[times.len()-1]))
+    for j in 0..times.len() {
+        let v=std.num.max(0.042,levels[j])
+        let index=a.sheet.cues.len()
+        let at=35+(times[j]*fit).to_u64()
+        let name=if large && brief_has(w,"basketball|basket ball|basketballs") && brief_has(w,"concrete|asphalt|cement|pavement|parking garage") {"gesture.ball-floor"} else if large {"gesture.court-bounce"} else if brief_has(w,"tennis|squash") {"gesture.rubber-rebound"} else {"gesture.rubber-ball"}
+        let db= -4.0+8.686*std.f64.ln(v)
+        part14(mut a,b,name,at,if name=="gesture.ball-floor" && brief_has(w,"parking garage|parking structure|multi storey car park") {1170u64} else if large {672u64} else {456u64},db,0.5,0.038*compose9_number(a.seed,j),"strike",0,41)
+        if index==a.sheet.cues.len() {break}
+        let scale=if large {0.5} else if brief_has(w,"small|tiny|little|tennis|squash") {0.35} else {0.47}
+        kinetic10_surface(mut a,index,c.floor,w,0,0.28+0.52*v,scale)
+        a.sheet.cues[index].pitch=0.5
+    }
+}
+
+// A staggered cascade of unequal collisions with a short, hard early
+// hit. Leave room at the end for the last pin sliding out of the group.
+priv fn pins21(mut a:Score9,b:Vec<Stock9>,start:u64,span:u64) {
+    let offsets=[0u64,17,44,63,103,156,214,271,349,511,653,881]
+    let names=["field.a.thump-thud-wood-impact-349273","field.a.hit-wooden-spoon-406285","field.x.thud-dry-108617",
+        "field.a.thump-thud-wood-impact-349267","field.a.tap-wood-hit-137080"]
+    for j in 0..offsets.len() {
+        let r=compose9_number(a.seed,103+j)
+        let t=start+offsets[j]*std.num.min(span,1400u64)/1400+(r*14.0).to_u64()
+        let pan=(compose9_number(a.seed,34+j)-0.5)*(0.19+j.to_f64()*0.083)
+        let level= -5.0-j.to_f64()*0.87-2.0*r
+        let role=if j==0 {"strike"} else {"scatter"}
+        let key=names[j%names.len()]
+        if !scene13_recording(mut a,b,role,key,t,572,level,0.38+r*0.29,pan,1,95) {
+            part14(mut a,b,"gesture.oak-block",t,338,level,0.36+r*0.24,pan,role,0,82)
+        }
+    }
+}
+
+priv fn roll21(mut a:Score9,b:Vec<Stock9>,w:str,span:u64,ball:bool) {
+    let crash=ball && brief_has(w,"pins|skittles|crash|strike|smashes")
+    let index=a.sheet.cues.len()
+    let run=if crash {span*3/5} else {span}
+    part14(mut a,b,"gesture.roll",31,run,-7.0,0.5,0.0,"strike",19,72)
+    if a.sheet.cues.len()==index {return}
+    let speed=if brief_has(w,"slow|slowly|gently") {0.42} else if brief_has(w,"fast|quickly|rushing") {0.92} else {0.69}
+    kinetic10_surface(mut a,index,if ball {"wood"} else {"ceramic"},w,0,speed,if ball {0.8} else {0.5})
+    let c=a.sheet.cues[index].clone()
+    c.roughness=if brief_has(w,"bumpy|rough|seams|joins|joints|cracks") {0.8} else if ball {0.27} else {0.47}
+    c.evolution=if brief_has(w,"slows|stops|slowing|to a stop") {1.0} else {0.0}
+    a.sheet.cues[index]=move c
+    if ball && !brief_has(w,"already|smoothly|continuous|smooth roll") {
+        part14(mut a,b,"gesture.padded-drop",37,256,-6.0,0.32,0.0,"contact",0,76)
+        let _=scene13_recording(mut a,b,"lane","field.a.tap-wood-hit-137080",36,357,-12.0,0.28,0.0,1,82)
+    }
+    if crash {pins21(mut a,b,run,span-run)}
+}
+
+priv fn motor21_run(mut a:Score9,b:Vec<Stock9>,span:u64,fan:bool) {
+    let primary=if fan {"field.a.mechanical-fan-exhaust-start-352805"} else {"field.a.microwave-oven-232566"}
+    let n=a.sheet.cues.len()
+    let actual=scene13_recording(mut a,b,"strike",primary,28,span,-7.0,0.50,0.0,16,78)
+    // A long run must survive the end of the recorded start, including
+    // in Core where the entire load is procedural.
+    if !actual || a.sheet.cues[n].length+4800<span*48 {
+        let db=if actual {-12.0} else {-7.0}
+        part14(mut a,b,"gesture.appliance",32,span,db,if fan {0.61} else {0.5},0.0,
+            if actual {"body"} else {"strike"},if actual {436u64} else {14u64},52)
+        if fan {let _=scene13_recording(mut a,b,"air","field.a.mechanical-fan-air-235609",span.saturating_sub(3890),span,-13.0,0.5,0.07,504,180)}
+    }
+}
+
+priv fn launch21(mut a:Score9,b:Vec<Stock9>,w:str,span:u64) {
+    let ignition=if brief_has(w,"sputters|sputter|sputtering|coughs|fizzles") {span/4} else {span/14}
+    let burst=brief_has(w,"pop|pops|bang|bursts|explodes|firework|fireworks")
+    let end=if burst {span*4/5} else {span}
+    for i in 0..3 {
+        let t=ignition*i/3
+        if !scene13_recording(mut a,b,"spark","field.x.crackle-fire-match-light-169025",t,ignition/4,-13.0+2.0*i.to_f64(),0.39,0.0,1,49) {
+            part14(mut a,b,"plink.snakeHiss",t,ignition/4,-12.0,0.41)
+        }
+    }
+    part14(mut a,b,"Gale rise",ignition,end-ignition,-8.0,0.38,0.09,"body",40,354)
+    part14(mut a,b,"foley.riser",ignition,end-ignition,-11.0,0.62,0.16,"exhaust",110,75)
+    if burst {
+        part14(mut a,b,"gesture.balloon-pop",end,span-end,-5.0,0.40,0.15,"strike",0,74)
+        let _=scene13_recording(mut a,b,"spark","field.x.fire-short-378639",end+26,span-end,-15.0,0.62,0.23,3,294)
+    }
+}
+
+priv fn performance21(mut a:Score9,b:Vec<Stock9>,w:str,span:u64)->bool {
+    if span<236 || scene11_negation(w) || !a.key.is_empty() {return false}
+    let prior=a.sheet.cues.len()
+    let job=source21_read(w)
+    let count=std.num.clamp(compose9_count(w),1u64,12u64)
+    let step=span/count
+    if job.job=="motor-load" || job.job=="ventilation" {
+        motor21_run(mut a,b,span,job.job=="ventilation")
+    } else if job.job=="sweep" {
+        part14(mut a,b,"gesture.wail",32,span,-8.0,0.50,0.0,"strike",294,397)
+    } else if job.job=="skidding" {
+        for j in 0..count {
+            let t=37+step*j
+            part14(mut a,b,"gesture.skid",t,step,-6.0,0.5,0.0,"strike",6,46)
+            part14(mut a,b,"gesture.padded-drop",t,175,-6.0,0.47,0.0,"body",1,46)
+        }
+    } else if job.job=="rolling" {
+        roll21(mut a,b,w,span,job.actor=="ball")
+    } else if job.job=="scattering" {
+        pins21(mut a,b,21,span)
+    } else if job.job=="launch" {
+        launch21(mut a,b,w,span)
+    } else if brief_has(w,"balloon|balloons") && brief_has(w,"pop|pops|popping|burst|bursts|bursting|popped|explodes") {
+        for j in 0..count {
+            let k=a.sheet.cues.len()
+            part14(mut a,b,"gesture.latex-burst",27+j*step,std.num.min(step,925u64),-3.0,0.50,0.0,"strike",0,71)
+            if a.sheet.cues.len()>k {a.sheet.cues[k].force=0.91}
+        }
+    } else if brief_has(w,"ball|basketball|basketballs|football|volleyball|tennis ball|bouncy ball") &&
+        brief_has(w,"bounce|bounces|bounced|bouncing|rebounds|rebounding|dribbles|dribbling|dribble") &&
+        !brief_has(w,"cannon|glass|metal|bowling|marble|steel|stairs|staircase|steps|shatters|breaks|water|pool|billiard") {
+        rebound21(mut a,b,w,span)
+    } else if brief_has(w,"appliance|oven|microwave|kitchen timer") && brief_has(w,"beep|beeps|beeping|bleeps") {
+        for j in 0..count {
+            let t=36+j*step
+            part14(mut a,b,"gesture.piezo",t,std.num.min(394u64,step*3/4),-9.0,0.5,0.0,"strike",1,27)
+            if a.sheet.cues.len()>prior+j {
+                a.sheet.cues[prior+j].pitch=0.5
+                a.sheet.cues[prior+j].seed=a.sheet.cues[prior].seed
+            }
+        }
+    } else if brief_has(w,"fluorescent|ballast|neon|tube light|streetlight|light bulb") &&
+        brief_has(w,"buzz|buzzes|buzzing|humming|hum|hums|drone|droning|flickers|flickering") {
+        part14(mut a,b,"gesture.ballast",27,span,-8.0,0.50,0.0,"strike",28,64)
+        let _=scene13_recording(mut a,b,"body","field.a.electric-plug-buzz-341612",35,span,-17.0,0.5,-0.03,53,234)
+    } else if brief_has(w,"sparking|sparks|crackles|crackling|arcing|shorts out") && brief_has(w,"electrical|circuit|electric|electricity|wire|wires|connection|socket|outlet|wiring") {
+        let n=if count>1 {count} else if brief_has(w,"bursts|uneven|irregular|intermittent") {4u64} else {1u64}
+        let period=span/n
+        for j in 0..n {
+            let f=compose9_number(a.seed,j+420)
+            let t=23+period*j+(f*0.29*period.to_f64()).to_u64()
+            let len=if n>1 {(period.to_f64()*(0.25+0.39*f)).to_u64()} else {span}
+            if !scene13_recording(mut a,b,"strike","field.x.tools-metal-tool-electric-396511",t,len,-7.0,0.49+f*0.19,0.0,1,15) {
+                part14(mut a,b,"glorb.electricity.hum",t,len,-10.0,0.67,0.0,"strike",2,18)
+            }
+            part14(mut a,b,"gesture.ballast",t,len,-14.0,0.61,0.0,"body",1,13)
+        }
+    } else if brief_has(w,"gate|hinges|hinge|door") && brief_has(w,"creak|creaks|creaking|squeals|rusty|rusted|groan|groaning") &&
+        !brief_has(w,"slam|slamming|slams|locked|lock|latch|bolt|chains|chain|rattles|bangs|crashes|knocks|barks|wind|rain|hydraulic|drawbridge") && count==1 {
+        let slow=brief_has(w,"slow|slowly|very slowly|gradually|heavy|massive")
+        let metal=brief_has(w,"steel|metal|iron|rusty|rusted|gate")
+        let key=if metal {"field.x.old-gate-squeaking-394673"} else {"field.x.door-creak-29690"}
+        let tone=if slow {0.24} else {0.394}
+        if scene13_recording(mut a,b,"strike",key,76,std.num.min(span,if slow {3610u64} else {2700u64}),-8.0,tone,0.02,125,254) {
+            if metal {
+                let _=scene13_recording(mut a,b,"body","field.x.metal-gate-31231",91,span*3/4,-14.0,0.43,-0.03,166,293)
+            }
+            if brief_has(w,"shuts|shutting|shut|close|closed|closes|closing") {
+                part14(mut a,b,"ref.door.shut",span.saturating_sub(485),450,-13.0,0.46,0.0,"detail")
+            }
+        }
+    } else if verb18_read(w).job=="verb-wring" && count==1 {
+        if scene13_recording(mut a,b,"strike","field.a.trickle-dribble-bucket-water-280243",32,span,-7.0,0.57,0.0,92,241) {
+            let _=scene13_recording(mut a,b,"body","field.x.cloth-movement-jacket-jeans-778509",32,span,-16.0,0.34,0.14,38,156)
+        }
+    }
+    if a.sheet.cues.len()==prior {return false}
+    a.notes.push("Physical performance · ${a.sheet.cues[prior].sound} · ${a.sheet.cues.len()-prior} layers")
+    true
+}

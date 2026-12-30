@@ -1,0 +1,123 @@
+/// Explain a gesture by checking the actual final cues in this event.
+/// These checks cannot decide how convincing the listener will find it.
+namespace studio
+
+priv fn action14_coverage(mut e:SceneEvent,sheet:FoleySheet) {
+    let job=""
+    for note in e.notes {
+        if note.starts_with("Designed action · ") {job=note.replace("Designed action · ","");break}
+    }
+    if job.is_empty() || job=="trajectory" {return}
+    let sources=Vec.new<str>()
+    for id in e.cues {
+        let .Some(i)=hearing11_index(sheet,id) else {continue}
+        let c=sheet.cues[i]
+        if c.length==0 || c.at.ticks<0 || c.at.ticks.to_u64()>=e.end || c.at.ticks.to_u64()+c.length<=e.first {continue}
+        sources.push(c.sound.clone())
+    }
+    let needed:Vec<str>=match job {
+        name if name.starts_with("state-")=>state17_needed(name)
+        "effect-clash"=>["ref.clash.sword","plink.swordClash"]
+        "effect-hinge"=>["ref.door.creak","foley.creak"]
+        "effect-latch"=>["ref.lock.key","foley.padlock_open"]
+        "effect-breath"=>["plink.whisper"]
+        "effect-match"=>["ref.match.light"]
+        "effect-charge"=>["plink.chargeUp","plink.shieldOn"]
+        "effect-screen"=>["glorb.electricity.hum"]
+        "effect-insect"=>["ref.bee.buzz"]
+        "effect-wail"=>["ref.baby.cry"]
+        "strain"=>["glorb.underwater.creak","Rumble"]
+        "signal"=>["foley.beep"]
+        "alarm"=>["plink.siren"]
+        "cycle"=>["ref.bicycle_bell.ring"]
+        "arc"=>["glorb.electricity.arc"]
+        "squeak"=>["ref.mouse.squeak"]
+        "honk"=>["ref.geese.honk"]
+        "pop"=>["plink.pop"]
+        "cans"=>["ref.can.drop"]
+        "report"=>["ref.gunshot.rifle"]
+        "cock"=>["ref.gun.reload"]
+        "rupture"=>["ref.bulb.burst","ref.hose.spray"]
+        "flood"=>["foley.waterfall","foley.big_splash"]
+        "flame"=>["ref.fire.whoosh","foley.bonfire"]
+        "unfold"=>["ref.wings.flap"]
+        "inhale"=>["glorb.creature.breath"]
+        "turn"|"brake"|"lift"=>["Mechanism"]
+        "shutdown"=>["foley.engine_shutdown"]
+        "startup"=>["plink.powerupRetro"]
+        "rev"=>["plink.engineRev"]
+        "turbine"=>["foley.jet"]
+        "grind"|"spin"=>["foley.motor","foley.granular"]
+        "split"=>["ref.ice.crack"]
+        "fracture"=>["ref.glass.break","glorb.glass.shards"]
+        "trip"=>["foley.scrape","ref.person.fall"]
+        "swarm"=>["ref.fly.buzz"]
+        "suction"=>["ref.swell.air"]
+        "resonate"=>["foley.downlifter"]
+        _=>if job.starts_with("gesture.") || job.starts_with("ref.") || job.starts_with("foley.") {[job.clone()]} else {Vec.new<str>()}
+    }
+    if needed.is_empty() {return}
+    for key in needed {
+        if !sources.contains(key) {
+            coverage12_add(mut e,"gesture",job,.Unresolved,"Missing planned sound · $key","Check the time and exclusions.")
+            return
+        }
+    }
+    let proof=std.text.join(needed," + ")
+    coverage12_add(mut e,"gesture",job,.Estimated,"Layered from $proof","Solo this event to check its identity.")
+}
+
+// An estimated gesture only explains words for which its sound was
+// actually retained. Unrelated objects and additional verbs stay visible.
+priv fn action14_evidence(e:SceneEvent,word:str)->bool {
+    for item in e.coverage {
+        if item.kind!="gesture" || item.status!="estimated" {continue}
+        let labels=match item.text {
+            name if name.starts_with("state-")=>state17_labels(name)
+            "gesture.indicator"=>"blinker|blinkers|indicator|turn|signal|signals|relay|ticking|ticks|clicks|clicking"
+            "gesture.dash-relay"=>"blinker|blinkers|indicator|turn|signal|signals|relay|ticking|ticks|clicks|clicking"
+            "gesture.oil-sizzle"=>"oil|sizzle|sizzling|sizzles|fry|fries|frying|crackle|crackling|spitting|sputtering"
+            "gesture.pan-fry"=>"oil|sizzle|sizzling|sizzles|fry|fries|frying|crackle|crackling|spitting|sputtering"
+            "gesture.coin-wobble"=>"coin|quarter|nickel|penny|drops|dropped|dropping|falls|lands"
+            "gesture.strap-peel"=>"strap|fastener|velcro|peel|peeling|tearing|rip|ripping|open|opens"
+            "gesture.hook-release"=>"strap|fastener|velcro|peel|peeling|tearing|rip|ripping|open|opens"
+            "gesture.loose-stones"=>"gravel|pebbles|stones|walks|walking|footsteps|footfalls"
+            "gesture.gravel-step"=>"gravel|pebbles|stones|walks|walking|footsteps|footfalls"
+            "effect-clash"=>"sword|swords|blade|blades|clash|clashing|clashes|clang|clanging"
+            "effect-hinge"=>"lid|creaks|creaking|opens|opening"
+            "effect-latch"=>"lock|unlocks|unlocking|unlatching|unlatches"
+            "effect-breath"=>"whisper|whispers|whispering"
+            "effect-match"=>"struck|match|matchstick|striking|lit|igniting"
+            "effect-wail"=>"cry|cries|crying|wails|wailing|baby|infant|newborn"
+            "strain"=>"strain|strains|straining|groan|groans|groaning|creaks|creaking|metal|metallic"
+            "signal"=>"beeps|beep|bleeps|beeping|emits|electronic"
+            "alarm"=>"alarm|alarms|warning|pulse|pulses|siren|blaring|blare"
+            "cycle"=>"bicycle|bike|ring|rings|dings"
+            "arc"=>"sparks|sparking|shorts|circuit|arcs|crackles"
+            "squeak"=>"squeaks|squeaking|squeak"
+            "honk"=>"honks|honking"
+            "cock"=>"cocked|cocks|cocking|racks"
+            "report"=>"gunshot|gunshots|rifle|shot|shots|fired|fires"
+            "rupture"=>"burst|bursts|ruptures|sprays"
+            "flood"=>"floods|flooding|rushes|rushing|gushing|gushes"
+            "flame"=>"flames|flamethrower|fire|jet|stream|roaring"
+            "unfold"=>"unfolds|spreads|flapping|flaps|wing|wings"
+            "inhale"=>"breathing|inhales|inhale|breathes"
+            "shutdown"=>"shuts|dies|die|motors|motor|engine|engines|powering|powers"
+            "turn"=>"turns|rotates|pivots|around"
+            "startup"=>"powers|boots|machine|starts"
+            "rev"=>"revs|revving|accelerate|accelerates|engine|engines"
+            "trip"=>"trips|stumbles|tripping"
+            "split"|"fracture"=>"cracks|cracking|shatters|shattering|splits|breaks"
+            "resonate"=>"descending|resonates|vibrating"
+            _=>""
+        }
+        if !labels.is_empty() && brief_has(word,labels) {return true}
+        if item.text.starts_with("ref.") || item.text.starts_with("foley.") {
+            for part in brief_words(item.text).trim().split(" ") {
+                if part!="ref" && part!="foley" && library13_form(word.trim())==library13_form(part) {return true}
+            }
+        }
+    }
+    false
+}

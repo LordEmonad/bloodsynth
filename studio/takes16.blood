@@ -1,0 +1,243 @@
+/// Controlled comparisons for a fresh local scene. Give the listener a
+/// different recording of the same event while keeping the rest of the mix.
+/// Called off the audio thread. No files, accounts or mutable model state.
+namespace studio
+
+priv struct Take16Need {
+    heads:Vec<str>
+    terms:Vec<str>
+    required:Vec<str>=[]
+    exclude:Vec<str>=[]
+    focus:Vec<str>=[]
+    source:str=""
+    words:str=""
+    sustained:str=""
+}
+
+priv fn takes16_need(r:Role10,p:Phrase10,source:str)->Take16Need {
+    let terms=r.query.trim().split(" ")
+    let n=Take16Need {terms:terms.clone(),heads:terms[0].split("|"),focus:subject10_terms(p.words),
+        source:source.clone(),words:p.words.clone(),sustained:sustain10_kind(r),exclude:p.exclude.clone()}
+    // Keep evidence the original has for a specific object, surface or
+    // action. Generic prompts may leave these facets open for the listener.
+    for w in n.focus {
+        if field_hit(source,w) {n.required.push(w.clone())}
+    }
+    let actor=p.kind
+    if actor.len()>1 && field_hit(source,actor) && !n.required.contains(actor) {n.required.push(actor.clone())}
+    let material=compose9_material(p.words)
+    if !material.is_empty() && field_hit(source,material) && !n.required.contains(material) {
+        n.required.push(material.clone())
+    }
+    n
+}
+
+priv fn takes16_conflict(v:str,n:Take16Need)->bool {
+    if brief_has(v,"speech|talking|voices|voice|vocals|speaking|conversation|music|singing|narration|laughter|talk") {return true}
+    // Do not let a good timbre introduce an opposite action, a change
+    // of direction, a stray performer, or an unintended foreground.
+    for pair in ["open|opens|opening/close|shut|closing|slams","starting|starts|ignition/stopping|stops|shutdown",
+        "idle|idles|idling/rev|revving|accelerates|accelerating","fast|quick|rapid/slow|slowly",
+        "distant|far/closeup|nearby","heavy|large|big/light|tiny|small",
+        "soft|quiet|gentle/loud|violent","walking|walk/run|running",
+        "dry/wet|splash","electric/diesel|petrol","bark|barks|barking/growling|growl|howl|howling"] {
+        let sides=pair.split("/")
+        let first=brief_has(n.words,sides[0])
+        let last=brief_has(n.words,sides[1])
+        if first!=last && brief_has(v,if first {sides[1]} else {sides[0]}) {return true}
+    }
+    for other in ["applause|crowd","thunder|lightning|thunderstorm","gun|gunshot|rifle|shotgun",
+        "horn|siren","birds|bird|chirping","bark|barking|dog","cat|meow","footsteps|footstep","traffic|highway",
+        "typing|keyboard","engine|motor|fan","knock|door|slam"] {
+        if brief_has(v,other) && !brief_has(n.words,other) && !brief_has(n.source,other) {return true}
+    }
+    false
+}
+
+// Metadata is a shortlist, never a substitute for rendering. Restrict
+// the O(bank) pass to cheap tests until the role's subject has matched.
+priv fn takes16_fit(row:Stock9,n:Take16Need,r:Role10)->f64 {
+    let front=false
+    let match_head=for key in n.heads {
+        if key.is_empty() {continue}
+        if field_hit(row.title,key) {front=true;break true}
+        if field_hit(row.caption,key) {break true}
+    } else {false}
+    if !match_head || row.frames<768 || row.profile.width==0 {return -100000.0}
+    let tags="${row.title}${row.caption}"
+    for word in n.required {if !field_hit(tags,word) {return -100000.0}}
+    let merit:f64=if front {14.0} else {0.0}
+    let contact=r.mode=="hit"
+    for j in 1..n.terms.len() {
+        let word=n.terms[j]
+        if word.is_empty() {continue}
+        if word.starts_with("!") {
+            if word.len()>1 && field_hit(tags,word[1..word.len()]) && !(contact && word=="!single") {return -100000.0}
+        } else if field_hit(tags,word) {
+            merit+=if field_hit(row.title,word) {16.0} else {11.0}
+        } else if field_hit(n.source,word) {
+            // The query also contains unrequested preferences. "Rain"
+            // may favour "downpour" yet a steady shower is still fair.
+            if brief_has(" $word ","complete|natural|single|double|twice|isolated|whole|clear|recorded|take|real|field") {continue}
+            if !brief_has(" $word ","weather|downpour|soft|light|short|outdoor|fast|slow|loud|quiet|nature|water|sustained|plop") ||
+                field_hit(n.words,word) {return -100000.0}
+            merit-=5.0
+        }
+    }
+    if scene11_forbidden(row.caption,row.title,n.exclude) || takes16_conflict(tags,n) {return -100000.0}
+    if !n.sustained.is_empty() {
+        if !sustain10_allowed(n.sustained,tags) {return -100000.0}
+        // A single isolated bump can dominate a quiet background. Keep
+        // dense excerpts ahead of short clumps in continuous textures.
+        if row.profile.density<0.43 {return -100000.0}
+        merit+=12.0*row.profile.density
+    }
+    let bias=bank11_bias(row,n.terms[0],r.query,contact)
+    if bias< -25.0 {return -100000.0}
+    merit+=bias+row.subject
+    for word in n.focus {if field_hit(tags,word) {merit+=8.0}}
+    if contact {
+        if row.profile.pulses==1 && row.profile.start<2160 {merit+=11.0}
+        if row.caption.contains(" isolated ") {merit+=6.0}
+    } else {
+        let span=std.num.max(1u64,std.num.min(r.span,r.hi.saturating_sub(r.target)))
+        merit+=18.0*std.num.min(1.0,row.profile.width.to_f64()/span.to_f64())
+        if row.profile.start>19200 {merit-=14.0}
+    }
+    merit
+}
+
+priv fn takes16_free(a:Score9,i:u64)->bool {
+    let job=a.roles[i]
+    let cue=a.sheet.cues[i]
+    if job.pinned || job.joined<16 || job.span<768 || job.target>=job.hi || job.lo>job.target ||
+        job.query.trim().is_empty() || cue.motion.is_some() || cue.printed_from.is_some() ||
+        !(cue.sound.starts_with("field.") || cue.sound.starts_with("cut.")) {return false}
+    for other in a.roles {if other.joined==i {return false}}
+    true
+}
+
+// Keep a performer's contacts together. A candidate either supplies all
+// articulations or leaves the old performance completely untouched.
+priv fn takes16_group(a:Score9)->Vec<u64> {
+    if !takes16_free(a,0) {return []}
+    let group:Vec<u64>=[0]
+    let first=a.roles[0]
+    for i in 1..a.roles.len() {
+        let job=a.roles[i]
+        if first.query!=job.query || first.lo!=job.lo {continue}
+        if first.mode!="hit" || job.mode!="hit" || !takes16_free(a,i) {return []}
+        group.push(i)
+    }
+    group
+}
+
+priv fn takes16_usable(v:sound.Profile10,job:Role10,at:u64,expected:u64)->bool {
+    if v.width<240 || at>=job.hi {return false}
+    if job.mode=="hit" {
+        let gap=(at.to_f64()+v.start.to_f64()-job.target.to_f64()).abs()
+        return v.pulses==1 && gap<=1920.0
+    }
+    if job.mode=="performance" || job.mode=="texture" {
+        return v.start<=20160 && v.width*5>=expected*3
+    }
+    v.start<=10800 && v.width>=std.num.min(2400u64,expected/5)
+}
+
+// A loud knock or burst of handling noise can hide in a correctly tagged
+// bed. Measure the rendered stereo peak relative to its own mean power.
+priv fn takes16_even(pcm:[f32])->bool {
+    if pcm.len<2 {return false}
+    let total=0.0
+    let peak=0.0
+    for sample in pcm {
+        let level=sample.to_f64()*sample.to_f64()
+        total+=level
+        peak=std.num.max(peak,level)
+    }
+    total.is_finite() && total>1e-12 && peak*pcm.len.to_f64()<158.49*total
+}
+
+priv fn takes16_variant(base:Score9,row:Stock9,group:Vec<u64>,p:Phrase10,cc0:bool)->Option<Score9> {
+    if !scene11_source_allowed(row.key,p.exclude,cc0) {return .None}
+    let meta=sound.field8_meta(row.key)
+    let credit=sound.field10_attribution(row.key)
+    if meta.id==0 || !bank11_eligible(row.key,meta.tags) || credit.is_empty() || cc0 && !credit.contains("CC0") {return .None}
+    let a=base.clone()
+    let pool:Vec<Stock9>=[row.clone()]
+    let prev=base.sheet.cues[0].sound.clone()
+    let played=Vec.new<str>()
+    for i in group {
+        let job=base.roles[i]
+        if job.witness==row.key {return .None}
+        let pick=compose9_find(pool,[],played,job.query,job.span,base.seed+i*2161,job.mode) ?? return .None
+        if pick.size<768 || pick.parent!=row.key || review10_parent(pick.key)!=row.key {return .None}
+        let cue=base.sheet.cues[i].clone()
+        let speed=std.f64.pow(2.0,(cue.pitch-0.5)*2.0)
+        let hit=job.mode=="hit"
+        let tick=cue.at.samples() ?? return .None
+        if tick<0 {return .None}
+        let at=if hit {std.num.max(job.lo,job.target.saturating_sub(review10_advance(pick,speed)))}
+            else {tick.to_u64()}
+        if at<job.lo || at>=job.hi || job.hi>a.sheet.frames {return .None}
+        let natural=(pick.size.to_f64()/speed).to_u64()+if cue.environment==0 {240u64} else {a.decay}
+        let span=std.num.min(288000u64,std.num.min(job.span,job.hi-at))
+        let length=std.num.min(span,natural)
+        if hit && job.hi==a.sheet.frames && at+2400<=job.hi && tick.to_u64()+cue.length+1152<=job.hi {
+            length=std.num.min(length,job.hi-at-1152)
+        }
+        if length<768 || cue.travel!=0.0 && length!=cue.length {return .None}
+        let pos=for k in 0..a.pieces.len() {if a.pieces[k]==cue.sound {break k}} else {return .None}
+        a.used[pos]=row.key.clone()
+        a.pieces[pos]=pick.key.clone()
+        cue.sound=pick.key.clone()
+        cue.at=session.Time {ticks:at.to_i64(),scale:48000}
+        cue.length=length
+        cue.fade_in=std.num.min(cue.fade_in,length/6)
+        cue.fade_out=std.num.min(cue.fade_out,length/4)
+        if !sound.valid(spot_cue(cue)) {return .None}
+        let solo=judge9_render(cue) ?? return .None
+        if !takes16_usable(solo.profile,job,at,span) {return .None}
+        let sustained=sustain10_kind(job)
+        if sustained=="rain" || sustained=="wind" || sustained=="water" {
+            if !takes16_even(solo.pcm.view_of()) {return .None}
+        }
+        a.roles[i].pinned=true
+        a.sheet.cues[i]=move cue
+        played.push(pick.key.clone())
+    }
+    a.lead=played[0].clone()
+    if !spot_valid(a.sheet) || !scene11_check(a.sheet,p,cc0) {return .None}
+    a.notes.push("Alternate recording · $prev → ${a.lead} · ${group.len()} cue(s)")
+    .Some(move a)
+}
+
+priv fn takes16_candidates(base:Score9,bank:Vec<Stock9>,p:Phrase10,cc0:bool,limit:u64=2)->Vec<Score9> {
+    if limit==0 || bank.is_empty() || !base.key.is_empty() || !p.library.is_empty() || p.repeat>0 ||
+        base.exclude!=p.exclude || !p.pair.is_empty() ||
+        !p.stage.is_empty() || base.roles.is_empty() || base.roles.len()>16 || base.roles.len()!=base.sheet.cues.len() ||
+        base.used.len()!=base.pieces.len() || !scene11_check(base.sheet,p,cc0) {return []}
+    if base.roles[0].mode!="hit" && compose9_count(p.words)>0 {return []}
+    let group=takes16_group(base)
+    if group.is_empty() {return []}
+    let current=review10_parent(base.sheet.cues[0].sound)
+    let first=for i in 0..bank.len() {if bank[i].key==current {break i}} else {return []}
+    let need=takes16_need(base.roles[0],p,"${bank[first].title}${bank[first].caption}")
+    let near=Peers10 {}
+    for j in 0..bank.len() {
+        let row=bank[j]
+        if j==first || row.key==base.roles[0].witness || base.used.contains(row.key) {continue}
+        let fit=takes16_fit(row,need,base.roles[0])
+        if fit> -20.0 {peers10_insert(mut near,j,fit)}
+    }
+    let results=Vec.new<Score9>()
+    for k in 0..6 {
+        if near.score[k]<= -20.0 || near.score[k]<near.score[0]-23.0 {break}
+        let row=bank[near.index[k]]
+        if takes16_variant(base,row,group,p,cc0) is .Some(next) {
+            results.push(move next)
+            if results.len()>=std.num.min(limit,3u64) {break}
+        }
+    }
+    results
+}

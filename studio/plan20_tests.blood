@@ -1,0 +1,47 @@
+namespace studio
+
+test "Plan20 label table contains distinct playable leads" {
+    let voices=plan20_routes()
+    assert voices.len()==59 && plan20_weights().len()%8==0
+    let used=Set.new<str>()
+    for i in 1..voices.len() {
+        let r=voices[i]
+        assert !r.actor.is_empty() && r.ms>500
+        assert sound.model_valid(r.key)
+        assert !used.contains(r.key)
+        used.insert(r.key.clone())
+        assert r.body.is_empty() || sound.model_valid(r.body)
+    }
+}
+
+test "Plan20 infers new actions and protects incompatible descriptions" {
+    for text in ["Mute my radio layer","Do not play sonar","ghost moan then a sword","ref.dice.throw","my saved powerup preset","a piano player","a witch speaking","a crew of ghosts","a snake hisses","a blacksmith hammering while birds sing","a gun shot","the computer screen is off","spinning in the wind","a guitar string snapping"] {
+        let label=plan20_intent(brief_words(text)).job
+        assert label==""
+    }
+    let cases=["a sorcerer hurls an arcane projectile","cryogenic freeze blast","opening a pirate treasure coffer","a shambling ghoul groans nearby","the hum from a flickering neon sign"]
+    let actors=["missile","frost","treasure","monster","fluorescent"]
+    for i in 0..cases.len() {
+        let w=brief_words(cases[i])
+        assert plan20_intent(w).actor==actors[i]
+        if actors[i]=="treasure" {
+            // The authored hinged container still takes precedence.
+            assert action14_read(w).job=="effect-hinge"
+        } else {assert action14_read(w).actor==actors[i]}
+    }
+}
+
+test "Plan20 inferred spell and electronic body produce audible layers" {
+    provide {std.sys.Host} {
+        let cases=["An arcane bolt fired","A neon sign buzzing","Casting an ice spell"]
+        let keys=["plink.magicMissile","gesture.ballast","plink.ice"]
+        for i in 0..cases.len() {
+            let local=plan16_description(cases[i])
+            let desc=if local.is_empty() {cases[i].clone()} else {local.clone()}
+            let result=compose9_run(desc,"",41,2) ?? {assert false;return}
+            assert !result.sheet.cues.is_empty()
+            assert result.sheet.cues[0].sound==keys[i]
+            assert result.info.after.peak> -54.0 && result.info.after.clipped==0
+        }
+    }
+}

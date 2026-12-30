@@ -1,0 +1,76 @@
+/// Pair naturalness before reveal with the same listener's joint score.
+/// No free text, user logs or fitted weights. Missing takes have no votes.
+namespace identity22
+
+priv fn ratings(path:str,column:u64)->Option<Map<str,u64>> needs {std.sys.Fs} {
+    let text=std.sys.Fs.read_text(path) ?? return .None
+    let result=Map.new<str,u64>()
+    for line in text.trim().lines() {
+        let cells=line.split("\t")
+        if cells.len()!=3 || cells[0].is_empty() || result.contains(cells[0]) {return .None}
+        let value=std.num.parse_u64(cells[column]) ?? return .None
+        if value==0 || value>5 {return .None}
+        result.insert(cells[0].clone(),value)
+    }
+    .Some(move result)
+}
+
+priv fn counts(folder:str)->Option<str> needs {std.sys.Fs} {
+    let key=std.sys.Fs.read_text("$folder/Key.tsv") ?? return .None
+    let before=Vec.new<Map<str,u64>>()
+    let after=Vec.new<Map<str,u64>>()
+    for letter in ["A","B","C"] {
+        let g=ratings("$folder/Guesses$letter.tsv",2) ?? return .None
+        let s=ratings("$folder/Scores$letter.tsv",1) ?? return .None
+        before.push(move g)
+        after.push(move s)
+    }
+    let out="set\tversion\tplayable\tnatural4\tjoint4\tpaired4\tpaired5\tnatural4jointLow\n"
+    for prefix in ["D","H","V","S"] {
+        for version in ["0.19.0","0.20.0"] {
+            let n=0u64
+            let natural=0u64
+            let joint=0u64
+            let both=0u64
+            let perfect=0u64
+            let misled=0u64
+            for row in key.trim().lines() {
+                let k=row.split("\t")
+                if k.len()!=9 {return .None}
+                if !k[1].starts_with(prefix) || k[4].is_empty() || k[5]!=version && k[5]!="Both versions" {continue}
+                let first=0u64
+                let second=0u64
+                let paired=0u64
+                let fives=0u64
+                let low=0u64
+                for i in 0..3 {
+                    let g=before[i].get(k[4]) ?? return .None
+                    let s=after[i].get(k[4]) ?? return .None
+                    if g>=4 {first+=1}
+                    if s>=4 {second+=1}
+                    if g>=4 && s>=4 {paired+=1}
+                    if g==5 && s==5 {fives+=1}
+                    if g>=4 && s<=2 {low+=1}
+                }
+                n+=1
+                if first>=2 {natural+=1}
+                if second>=2 {joint+=1}
+                if paired>=2 {both+=1}
+                if fives>=2 {perfect+=1}
+                if low>=2 {misled+=1}
+            }
+            if n>0 {out.push("$prefix\t$version\t$n\t$natural\t$joint\t$both\t$perfect\t$misled\n")}
+        }
+    }
+    .Some(move out)
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=1 {return 2}
+        let out=counts(args[0]) ?? return 3
+        std.sys.Stdio.write_out(out)?
+        0
+    }
+}

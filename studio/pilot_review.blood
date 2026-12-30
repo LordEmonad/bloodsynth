@@ -17,6 +17,8 @@ priv struct PilotReview {
     share: bool = false
     learn: bool = false
     reviews: u64 = 1
+    audition: bool = false
+    ears: bool = false
     library: bool = false
     recall: u64 = 0
     chain: bool = false
@@ -26,6 +28,14 @@ priv struct PilotReview {
     trace: Vec<f64> = []
     lines: Vec<str> = []
     span: f64 = 0.0
+}
+
+priv fn ears26_active(v:PilotReview,d:DirectorRoom)->bool {
+    d.remote && d.picker.active=="chatgpt" && v.ears
+}
+
+priv fn ears26_creating(v:PilotReview,d:DirectorRoom)->bool {
+    ears26_active(v,d) || d.remote && d.picker.active=="audio" && v.audition
 }
 
 priv fn pilot_ready(v: PilotReview) -> bool { v.done.is_some() && v.selected < v.report.choices.len() }
@@ -84,10 +94,26 @@ priv fn pilot_send(mut v: PilotReview, mut d: DirectorRoom, p: StudioPage, brief
     let r = PilotRequest { brief: brief.clone(), focus: PILOT_TRACKS[v.focus].clone(), locks: v.frozen.clone(),
         variants: v.variations, share_history: v.share, recipe: plan.clone(), only:v.only }
     if remote { r.provider = d.picker.active.clone(); r.model = d.picker.model.clone() }
-    r.targets = taste_project(mut d,remote)
+    if remote && ears26_creating(v,d) {
+        if v.chain || v.only.is_some() || v.frozen.contains("cues") {
+            d.status="Start from the project with all layers selected and Cues unfrozen."
+            return
+        }
+        r.ears=ears26_active(v,d)
+        let question=if r.ears {"Create new Cues with up to two ChatGPT requests? Send your brief, generated controls and local analysis as text. No audio or project history is sent. Requests can use your allowance. Applying replaces Cues."}
+            else {"Make a new effect with up to three model calls? The provider gets your brief and up to two six-second clips of newly synthesized sound. Calls may cost money. Your existing audio stays here. Applying the result replaces Cues."}
+        if !confirm_loss(question,if r.ears {"Send text"} else {"Send & audition"}) {
+            d.status="Cancelled. Nothing sent."
+            return
+        }
+        r.audition=true
+        if !r.ears {r.model=""}
+        r.share_history=false
+        r.variants=false
+    } else { r.targets = taste_project(mut d,remote) }
     if !remote && r.focus == "gesture" && pilot_mask_intent(r) { r.focus = "cues"; v.focus = 7 }
-    if remote && director_provider(r.provider) && !v.variations { r.reviews = v.reviews }
-    if v.library {
+    if remote && !r.ears && director_provider(r.provider) && !v.variations { r.reviews = v.reviews }
+    if v.library && !r.audition {
         let .Some(home) = Kit.path_of(Kit.home_dir(Kit.files(Kit.files_class()))) else { d.status = "Cannot find the Library."; return }
         r.library = std.path.join(native_text(home),"Music/Bloodsynth/Library")
     }
@@ -113,7 +139,7 @@ priv fn pilot_send(mut v: PilotReview, mut d: DirectorRoom, p: StudioPage, brief
     d.job = move job
     d.busy = true
     d.status = ""
-    d.waiting = if remote { "Waiting for ${account_label(r.provider)} and checking the result…" } else { "Rendering a private copy and measuring the sound…" }
+    d.waiting = if r.ears { "Designing with ChatGPT and reviewing sound locally…" } else if r.audition { "Designing, listening and comparing on a private copy…" } else if remote { "Waiting for ${account_label(r.provider)} and checking the result…" } else { "Rendering a private copy and measuring the sound…" }
 }
 
 priv fn pilot_read(dir: str) -> Option<PilotReport> needs { std.sys.Fs } {
@@ -143,7 +169,7 @@ priv fn pilot_poll(mut v: PilotReview, mut d: DirectorRoom, now: f64, cancel: bo
     if !d.picker.pending.is_empty() { return room_poll(mut d,now,cancel) }
     let .Some(j) = std.mem.replace(mut d.job,Option<DirectionJob>.None) else { return false }
     if Kit.director_running(j.task) {
-        let stop = (cancel || now > j.start + 300.0 * v.reviews.to_f64()) && !j.cancel
+        let stop = (cancel || now > j.start + 300.0 * (if v.ears {2.0} else {v.reviews.to_f64()})) && !j.cancel
         if stop { j.cancel = true; d.waiting = "Stopping…"; Kit.director_stop(j.task) }
         d.job = .Some(move j)
         return stop
@@ -194,7 +220,12 @@ priv fn pilot_poll(mut v: PilotReview, mut d: DirectorRoom, now: f64, cancel: bo
     true
 }
 
+priv fn audition25_two(v:PilotReview)->bool {
+    v.report.audition.is_some() && v.report.choices.len()==2
+}
+
 priv fn pilot_aligned(v: PilotReview) -> bool {
+    if audition25_two(v) {return false}
     if !pilot_ready(v) { return false }
     let b = v.report.choices[v.selected]
     v.before == b.listen && v.report.before_start == b.preview_start && v.report.before.frames == b.after.frames && b.difference.is_some()
@@ -225,7 +256,7 @@ priv fn pilot_listen(v: PilotReview, original: bool) -> Option<Vec<f32>> needs {
         return .Some(move delta)
     }
     let pcm = pilot_pcm(v,original) ?? return .None
-    let a = v.report.before
+    let a = if audition25_two(v) {v.report.choices[1-v.selected].after.clone()} else {v.report.before.clone()}
     let b = v.report.choices[v.selected].after
     let gain = 0.25f32 * audio.db_to_lin(pilot_trim(a,b,original).to_f32())
     for x in mut pcm { x *= gain }

@@ -1,0 +1,135 @@
+/// Keep attack targets on the 48 kHz clock, independently of the
+/// millisecond performance models and the current selection of recordings.
+namespace studio
+
+priv fn clock17_resolve(mut p:Phrase10,r:SceneReading,multi:bool)->str {
+    let step=p.cadence
+    if (step>0 || !rhythm18_shape(p.words).is_empty()) &&
+        brief_has(p.words,"tap|faucet|pipe|spout|leak|leaky|leaking") && brief_has(p.words,"drop|drops|drip|drips|droplet|droplets|dripping") &&
+        !brief_has(p.words,"water drips|drops of water|drop of water|water drops") {
+        p.words=" water drips ${p.words.trim()} "
+    }
+    if step==0 {return ""}
+    let start=if p.fixed_delay {p.delay} else {p.first}
+    let length=p.span
+    if p.stop>0 {length=p.stop.saturating_sub(start)}
+    else if !multi && r.total && length==0 {length=r.frames.saturating_sub(start)}
+    let n=compose9_count(p.words)
+    if n<2 {
+        if length==0 || p.quiet_gap>0 {return "Give a repeat count or a duration for the requested spacing."}
+        // The end is exclusive. An onset exactly on it would be silent.
+        n=1+(length-1)/step
+        if n>sound.MAX_CUES {return "There are more repeated contacts than editable cues. Increase the spacing."}
+        if n>12 || length>STORY10_WINDOW {
+            if multi {return "Split this repeated action into groups of up to twelve contacts and 12 seconds."}
+            p.repeats=n
+        } else {p.words.push("$n times ")}
+    }
+    if length==0 {length=n*step-p.quiet_gap}
+    if length<24000 || length>STORY10_WINDOW && p.repeats==0 {return "The counted sequence must fit between half a second and 12 seconds."}
+    if length<(n-1)*step+768 {return "The last contact needs at least 16 ms before the end. Extend the duration or reduce the count."}
+    if p.stop==0 {p.span=length}
+    p.notes.push("Requested spacing · $n slots of $step samples")
+    if p.quiet_gap>0 {p.notes.push("Quiet between contacts · ${p.quiet_gap} samples")}
+    ""
+}
+
+// Split an extended recurrence at slot boundaries. The scene renderer
+// overlaps continuous beds, which would double attacks near the joins.
+priv fn clock17_batches(mut r:SceneReading) {
+    if r.events.len()!=1 || r.events[0].repeats==0 {return}
+    let p=r.events[0].clone()
+    let slots=std.num.min(12u64,STORY10_WINDOW/p.cadence)
+    let blocks=1+(p.repeats-1)/slots
+    if blocks>STORY10_ACTIONS {r.issue="This cadence needs too many actions. Increase the spacing.";return}
+    let total=if p.stop>0 {p.stop-p.first} else {p.span}
+    let events=Vec.new<Phrase10>()
+    for i in 0..blocks {
+        let first=i*p.repeats/blocks
+        let end=(i+1)*p.repeats/blocks
+        let stop=if end==p.repeats {total} else {end*p.cadence}
+        let q=p.clone()
+        q.span=stop-first*p.cadence
+        if q.span<24000 {r.issue="Allow at least half a second per group of twelve contacts.";return}
+        q.stop=0
+        q.repeats=0
+        q.words.push("${end-first} times ")
+        if i>0 {
+            q.first=0
+            q.marked=false
+            q.fixed_delay=false
+            q.delay=0
+            q.relation="then"
+        }
+        q.notes.push("Contacts ${first+1}–$end of ${p.repeats}")
+        events.push(move q)
+    }
+    r.events=move events
+}
+
+// Collapse only an actual directed crossing, keeping two independent
+// static positions and a pair of simultaneous actors separate.
+priv fn clock17_path(s:str)->str {
+    if !s.contains(" left ") || !s.contains(" right ") {return s.clone()}
+    let out=s.clone()
+    for a in ["left","right"] {
+        let b=if a=="left" {"right"} else {"left"}
+        for side in [""," ear"," side"," channel"," speaker"] {
+            for to in ["to","toward","towards"] {
+                for article in [""," my"," the"," your"] {
+                    out=out.replace(" $a$side $to$article $b "," $a to $b ")
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn clock17_apply(mut a:Score9,parts:Vec<Phrase10>)->bool {
+    for p in parts {
+        let shape=if p.cadence==0 {rhythm18_shape(p.words)} else {""}
+        if p.cadence==0 && shape.is_empty() {continue}
+        // A performance can have several layers per attack. Use their
+        // intended times, since a field recording can carry a pre-roll.
+        let targets=Vec.new<u64>()
+        for i in 0..a.roles.len() {
+            let job=a.roles[i]
+            if job.target<p.first || job.target>=p.end {continue}
+            let id=a.sheet.cues[i].id
+            if judge9_primary(i,id) || id.starts_with("drop-") || id.starts_with("call-") {
+                targets.push(job.target)
+            }
+        }
+        let variable=!shape.is_empty()
+        if !variable && (targets.len()!=compose9_count(p.words) || targets.is_empty()) {return false}
+        let slots=if variable {rhythm18_slots(shape,targets.len(),p.first,p.end)} else {Vec.new<u64>()}
+        if variable && slots.is_empty() {continue}
+        targets.sort()
+        for i in 0..a.roles.len() {
+            let job=a.roles[i].clone()
+            if job.target<p.first || job.target>=p.end {continue}
+            let k=0u64
+            while k+1<targets.len() && targets[k+1]<=job.target {k+=1}
+            let slot=if variable {slots[k]} else {p.first+k*p.cadence}
+            let stop=if variable {if k+1<slots.len() {slots[k+1]} else {p.end}}
+                else {std.num.min(p.end,slot+p.cadence-p.quiet_gap)}
+            let offset=job.target.saturating_sub(targets[k])
+            let at=slot+if variable {std.num.min(offset,(stop-slot)/3)} else {offset}
+            if at+384>stop {return false}
+            let cue=a.sheet.cues[i].clone()
+            cue.at=session.Time {ticks:at.to_i64(),scale:48000}
+            cue.length=std.num.min(cue.length,stop-at)
+            cue.fade_in=std.num.min(cue.length/4,cue.fade_in)
+            cue.fade_out=std.num.min(cue.length/4,cue.fade_out)
+            job.target=at
+            job.lo=at
+            job.hi=stop
+            job.span=std.num.min(job.span,stop-at)
+            a.roles[i]=move job
+            a.sheet.cues[i]=move cue
+        }
+        if variable {a.notes.push("Repeated contacts · $shape · ${targets.len()} attacks")}
+        else {a.notes.push("Placed ${targets.len()} attacks every ${p.cadence} samples")}
+    }
+    true
+}

@@ -1,0 +1,45 @@
+/// Source-only probes. No hardware, recording or account dependencies.
+namespace sound
+
+test "Fan27 motion boundaries, arbitrary cuts and extreme clock positions" {
+    for v in [0.0f64,0.63,1.0] {
+        let c=Cue {sound:"gesture.fan-blades",length:103169,pan:0.33,seed:911,
+            pitch:v,force:v,evolution:v,scale:1.0-v,roughness:v,color:v,wetness:v}
+        let a=fan27(c,0,c.length)
+        assert a.samples.len()==2*c.length && a.sample_rate==48000 && a.all_finite()
+        assert a.samples[0]==0.0f32 && a.samples[2*c.length-1]==0.0f32
+        assert field_energy(a,0,9600)>0.00005
+        for x in a.samples {assert x.abs()<1.0f32}
+        for start in [0u64,117,900,960,1199,1200,4011,31803,66127,87459,100002] {
+            let p=c.clone()
+            p.length=2847
+            let b=fan27(p,start,c.length)
+            for i in 0..2*p.length {assert b.samples[i]==a.samples[2*start+i]}
+        }
+        c.length=128
+        let tail=fan27(c,999999999872,1000000000000)
+        assert tail.samples.len()==256 && tail.all_finite()
+    }
+}
+
+test "Fan27 speed controls vary the timbre, coast leaves the powered body intact" {
+    let c=Cue {sound:"gesture.fan-blades",length:192000,roughness:0.36,pitch:0.47}
+    let brief=fan27(c,0,c.length)
+    c.evolution=1.0
+    let long=fan27(c,0,c.length)
+    for i in 0..180000 {assert brief.samples[i]==long.samples[i]}
+    let steady=field_energy(long,72000,81600)
+    assert field_energy(long,0,9600)<0.46*steady && steady>2.0
+    assert field_energy(long,182400,192000)<0.05*steady
+    assert field_energy(long,140000,149600)<0.45*field_energy(brief,140000,149600)
+    c.length=4000
+    let base=fan27(c,65021,192000)
+    c.pitch=0.78
+    let faster=fan27(c,65021,192000)
+    c.roughness=0.86
+    let rougher=fan27(c,65021,192000)
+    c.seed=944
+    let different=fan27(c,65021,192000)
+    assert base.samples!=faster.samples && faster.samples!=rougher.samples
+    assert rougher.samples!=different.samples
+}

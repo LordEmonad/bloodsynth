@@ -1,0 +1,156 @@
+/// Worker-only stereo inspection. No cue, file name, source ID, layer count
+/// or model response enters the feature extractor. Times are 48 kHz frames.
+namespace studio
+
+@derive(std.Json)
+priv struct Track26 {
+    frames:u64
+    onset:u64
+    end:u64
+    hit_ms:Vec<u64>=[]
+    hit_db:Vec<f64>=[]
+    occupied:f64=0.0
+    // Eight equal portions of the active interval. Positive = to the right.
+    right_minus_left_db:Vec<f64>=[]
+    envelope_db:Vec<f64>=[]
+    ridge_hz:Vec<u64>=[]
+    ridge_fraction:Vec<f64>=[]
+    gaps_ms:u64=0
+    peak_dbtp:f64
+    clicks:u64
+    clipped:u64
+    brightness:f64
+    bass:f64
+    flags:Vec<str>=[]
+}
+
+priv fn ears26_round(x:f64)->f64 {std.f64.round(x*100.0)/100.0}
+priv fn ears26_db(x:f64)->f64 {
+    ears26_round(10.0*std.f64.ln(std.num.max(1e-12,x))/std.f64.ln(10.0))
+}
+
+// 5 ms stereo energy. A landmark needs an attack relative to recent
+// energy, a minimum absolute share of peak energy and 90 ms separation.
+// Use a higher threshold for sustained noise than for a strike after quiet.
+priv fn ears26_hits(mut r:Track26,energy:Vec<f64>,high:f64) {
+    let last=0u64
+    let valley=0.0f64
+    let rest=0u64
+    let live=0u64
+    let first=r.onset/240
+    let end=std.num.min(energy.len(),(r.end+239)/240)
+    for i in first..end {
+        let x=energy[i]/high
+        if x>0.0004 {live+=1;rest=0} else {
+            rest+=1
+            r.gaps_ms=std.num.max(r.gaps_ms,rest*5)
+        }
+        if !r.hit_ms.is_empty() && i<last+18 {continue}
+        let floor=1.0f64
+        for j in i.saturating_sub(9)..i {floor=std.num.min(floor,energy[j]/high)}
+        if i==first {floor=0.0}
+        valley=std.num.min(valley,x)
+        if x<0.0008 || x<floor*14.0 || x<valley*14.0 {continue}
+        let maximum=x
+        for j in i..std.num.min(i+12,end) {maximum=std.num.max(maximum,energy[j]/high)}
+        if maximum<0.002 || maximum<floor*26.0 {continue}
+        if r.hit_ms.len()<64 {
+            r.hit_ms.push(i*5)
+            r.hit_db.push(ears26_db(maximum))
+        }
+        last=i
+        valley=1.0
+    }
+    r.occupied=ears26_round(live.to_f64()/std.num.max(1u64,end-first).to_f64())
+}
+
+// A stereo FFT every 20 ms. Report the dominant band only in active
+// segments. This is a spectral ridge, not a fundamental frequency.
+priv fn ears26_segments(mut r:Track26,pcm:[f32]) {
+    let n=2048u64
+    let re=Vec.filled<f32>(n,0.0)
+    let im=Vec.filled<f32>(n,0.0)
+    let win=audio.hann_window(n)
+    let high=0.0f64
+    for k in 0..8 {
+        let a=r.onset+k*(r.end-r.onset)/8
+        let b=r.onset+(k+1)*(r.end-r.onset)/8
+        let l=0.0f64
+        let h=0.0f64
+        for i in a..b {
+            let x=pcm[2*i].to_f64()
+            let y=pcm[2*i+1].to_f64()
+            l+=x*x
+            h+=y*y
+        }
+        let power=(h+l)/std.num.max(1u64,b-a).to_f64()
+        high=std.num.max(high,power)
+        r.envelope_db.push(power)
+        r.right_minus_left_db.push(std.num.clamp(ears26_db((h+1e-20)/(l+1e-20)),-60.0,60.0))
+        let bins=Vec.filled<f64>(n/2,0.0)
+        let t=a
+        while t<b {
+            for j in 0..n {
+                let ix=t+j
+                if ix<a+n/4 || ix>=b+n/4 {re[j]=0.0;im[j]=0.0;continue}
+                let i=ix-n/4
+                re[j]=win[j]*pcm[2*i]
+                im[j]=win[j]*pcm[2*i+1]
+            }
+            audio.fft_radix2_inplace(mut re,mut im,n)
+            for j in 1..n/2 {
+                for v in [j,n-j] {
+                    let x=re[v].to_f64()
+                    let y=im[v].to_f64()
+                    bins[j]+=x*x+y*y
+                }
+            }
+            t+=960
+        }
+        let sum=0.0f64
+        let top=1u64
+        for j in 1..n/2 {sum+=bins[j]; if bins[j]>bins[top] {top=j}}
+        let fraction=(bins[top-1]+bins[top]+bins[std.num.min(n/2-1,top+1)])/std.num.max(1e-20,sum)
+        r.ridge_fraction.push(ears26_round(fraction))
+        r.ridge_hz.push(if sum>0.0 {(top*48000+n/2)/n} else {0u64})
+    }
+    for k in 0..8 {
+        r.envelope_db[k]=ears26_db(r.envelope_db[k]/std.num.max(1e-20,high))
+        if r.envelope_db[k]< -50.0 {
+            r.right_minus_left_db[k]=0.0
+            r.ridge_hz[k]=0
+            r.ridge_fraction[k]=0.0
+        }
+    }
+}
+
+priv fn ears26_track(pcm:[f32])->Option<Track26> {
+    if pcm.len<3840 || pcm.len>1152000 || pcm.len%2!=0 {return .None}
+    let n=pcm.len/2
+    let energy=Vec.filled<f64>((n+239)/240,0.0)
+    let high=0.0f64
+    let peak=0.0f64
+    for i in 0..n {
+        let x=pcm[2*i].to_f64()
+        let y=pcm[2*i+1].to_f64()
+        if !x.is_finite() || !y.is_finite() || x.abs()>32.0 || y.abs()>32.0 {return .None}
+        peak=std.num.max(peak,std.num.max(x.abs(),y.abs()))
+        energy[i/240]+=x*x+y*y
+        high=std.num.max(high,energy[i/240])
+    }
+    if peak<=0.0001 {return .None}
+    let start=n
+    let end=0u64
+    for i in 0..n {
+        let amp=std.num.max(pcm[2*i].abs(),pcm[2*i+1].abs()).to_f64()
+        if amp>=peak*0.001 {start=std.num.min(start,i)}
+        if amp>=peak*0.004 {end=i+1}
+    }
+    if end<=start {return .None}
+    let m=ear_measure(pcm) ?? return .None
+    let r=Track26 {frames:n,onset:start,end,brightness:ears26_round(m.brightness),bass:ears26_round(m.weight),
+        peak_dbtp:ears26_round(m.true_peak),clicks:m.clicks,clipped:m.clipped,flags:pilot_flags(m)}
+    ears26_hits(mut r,energy,high)
+    ears26_segments(mut r,pcm)
+    .Some(move r)
+}

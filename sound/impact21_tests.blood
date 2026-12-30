@@ -1,0 +1,83 @@
+/// Synthetic engine probes. None of these tests classifies an object or
+/// establishes that a person will accept it as a real recording.
+namespace sound
+
+priv fn bass21(b:audio.Buffer)->f64 {
+    let n=16384u64
+    let re=Vec.filled<f32>(n,0.0)
+    let im=Vec.filled<f32>(n,0.0)
+    for i in 0..n {re[i]=b.samples[i*2]}
+    audio.fft_radix2_inplace(mut re,mut im,n)
+    let low=0.0
+    let total=0.0
+    for i in 1..(n/2) {
+        let e=(re[i]*re[i]+im[i]*im[i]).to_f64()
+        if i*48000<165*n {low+=e}
+        total+=e
+    }
+    low/std.num.max(0.000001,total)
+}
+
+test "Impact21 separates the hollow pneumatic strike from a small solid contact" {
+    for seed in [17u64,41,97,512] {
+        let c=Cue {sound:"gesture.basketball",force:0.8,gain_db:0.0,length:24000,seed}
+        let .Some(ball)=layer(c,[]) else {assert false;return}
+        c.sound="gesture.rubber-ball"
+        c.scale=0.35
+        let .Some(solid)=layer(c,[]) else {assert false;return}
+        assert bass21(ball)>0.70 && bass21(solid)<0.32
+        c.surface=5
+        let .Some(soft)=layer(c,[]) else {assert false;return}
+        assert solid.samples!=soft.samples
+    }
+}
+
+test "Impact21 released air has a sharp onset and a finite spatial tail" {
+    for seed in [0u64,41,97,512] {
+        let c=Cue {sound:"gesture.balloon-pop",force:0.91,length:48000,seed}
+        let .Some(p)=layer(c,[]) else {assert false;return}
+        let front=field_energy(p,0,720)
+        let returns=field_energy(p,720,7200)
+        assert front>10.0 && returns>front*0.03 && returns<front
+        assert field_energy(p,38400,48000)==0.0
+        assert p.samples[0]==0.0 && p.samples[1]==0.0
+    }
+}
+
+test "Impact21 extreme settings, page boundaries and seed preservation" {
+    for name in ["gesture.basketball","gesture.rubber-ball","gesture.balloon-pop","gesture.roll"] {
+        for edge in [0.0f64,1.0] {
+            let c=Cue {sound:name.clone(),length:72000,surface:5,wetness:edge,roughness:edge,pitch:edge,
+                force:edge,color:edge,scale:1.0-edge,seed:959}
+            let .Some(a)=layer(c,[]) else {assert false;return}
+            assert a.all_finite() && field_energy(a,0,4096)>0.001
+            for first in [35u64,2060,19391,64181] {
+                let part=c.clone()
+                part.length=1007
+                part.seed=19
+                let .Some(p)=layer(part,[],first,c.seed,c.length) else {assert false;return}
+                for j in 0..part.length*2 {
+                    assert (a.samples[first*2+j]-p.samples[j]).abs()<0.000002
+                }
+            }
+            c.length=128
+            let .Some(late)=layer(c,[],999999999872,c.seed,1000000000000) else {assert false;return}
+            assert late.all_finite()
+        }
+    }
+}
+
+test "Roll21 each partition uses the integrated speed, seams persist at moving wheel contacts" {
+    let (x0,v0)=roll21_track(0.0,4.0,1.2,1.0)
+    let (x1,v1)=roll21_track(4.0,4.0,1.2,1.0)
+    assert x0==0.0 && v0==1.2 && (x1-3.2).abs()<0.00001 && v1==0.0
+    let c=Cue {sound:"gesture.roll",length:136000,surface:6,seed:475,scale:0.5}
+    let .Some(b)=layer(c,[]) else {assert false;return}
+    let page=c.clone()
+    page.length=2048
+    let .Some(end)=layer(page,[],92631,c.seed,c.length) else {assert false;return}
+    for j in 0..page.length*2 {assert (end.samples[j]-b.samples[2*92631+j]).abs()<0.000002}
+    c.surface=1
+    let .Some(wood)=layer(c,[]) else {assert false;return}
+    assert field_energy(b,0,c.length)>field_energy(wood,0,c.length)
+}

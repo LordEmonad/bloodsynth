@@ -1,0 +1,93 @@
+namespace studio
+
+test "Ear21 all 56 heads reproduce the trainer probe and validate packed rows" {
+    assert ear21_count()==4
+    let x=ear21_center()
+    let scale=ear21_scale()
+    assert x.len()==172 && scale.len()==172
+    for d in 0..172 {
+        assert x[d].is_finite() && scale[d].is_finite() && scale[d]>0.0
+        x[d]+=(if d%2==0 {0.5f64} else {-0.5f64})/scale[d]
+    }
+    for i in 0..ear21_count() {
+        let encoder=ear21_data(i,"")
+        assert encoder.len()==3*173*160
+        for c in encoder.chars() {assert c>=48 && c<80}
+    }
+    let groups=trait15_groups()
+    let sum=0.0f64
+    for k in 0..groups.len() {
+        let tag=groups[k].split("|")[0].clone()
+        for i in 0..ear21_count() {
+            let row=ear21_data(i,tag)
+            assert row.len()==3*161
+            for c in row.chars() {assert c>=48 && c<80}
+        }
+        let score=ear21_predict(x,[move tag]) ?? {assert false;return}
+        assert score.is_finite() && score>=-2.0 && score<=2.0
+        sum+=score*(k+1).to_f64()
+    }
+    assert (sum-1303.449287401404).abs()<1e-7
+}
+
+test "Ear21 declines malformed features, untrained tags and blank stereo" {
+    let blank=Vec.filled<f32>(12000,0.0)
+    assert ear21_frames(blank.view_of()).is_empty()
+    assert ear21_frames(blank.view_of()[0..11999]).is_empty()
+    assert ear21_predict([],["glass"]).is_none()
+    let x=ear21_center()
+    assert ear21_predict(x,[]).is_none()
+    assert ear21_predict(x,["water","drip","pour","ocean"]).is_none()
+    assert ear21_predict(x,["click","untrained"]).is_none()
+    x[67]=1001.0
+    assert ear21_predict(x,["click"]).is_none()
+}
+
+test "Ear21 level and silent margins leave subband shapes unchanged and preserve antiphase" {
+    let pcm=Vec.filled<f32>(96000,0.0)
+    for i in 0..27000 {
+        let t=i.to_f64()
+        let a=(0.4*std.f64.sin(t*0.029)*std.f64.exp(-t/7000.0)).to_f32()
+        pcm[2*i]=a
+        pcm[2*i+1]= -a
+    }
+    let padded=Vec.filled<f32>(1374,0.0)
+    for v in pcm {padded.push(v*0.25)}
+    let x=ear21_features(pcm.view_of(),ear16_center())
+    let y=ear21_features(padded.view_of(),ear16_center())
+    assert x.len()==172 && y.len()==172
+    for d in 28..172 {assert x[d].is_finite() && (x[d]-y[d]).abs()<1e-9}
+    // The energy in the low band is concentrated near the start.
+    assert x[28+4*24+2]<0.0
+}
+
+test "Ear21 Director uses time-varying evidence and retains level independent ranking" {
+    provide {std.sys.Host} {
+        let rain=model7_sheet("foley.rain",41) ?? {assert false;return}
+        let click=model7_sheet("foley.mouse_click",41) ?? {assert false;return}
+        let wet=judge9_render(rain.cues[0]) ?? {assert false;return}
+        let tick=judge9_render(click.cues[0]) ?? {assert false;return}
+        let x=trait15_features(wet.pcm.view_of())
+        let y=trait15_features(tick.pcm.view_of())
+        let now=ear21_score(wet.pcm.view_of(),x,["rain"])
+        let estimate=ear21_predict(ear21_features(wet.pcm.view_of(),x),["rain"]) ?? {assert false;return}
+        assert (now-0.35*ear20_score(x,["rain"])-0.65*estimate).abs()<1e-8
+        assert now>ear21_score(tick.pcm.view_of(),y,["rain"])
+        assert ear21_score(tick.pcm.view_of(),y,["click"])>ear21_score(wet.pcm.view_of(),x,["click"])
+        let query=rank16_query(" rain ")
+        let heard=rank16_hear(wet.pcm.view_of(),query)
+        let expected=if sound.field12_size()==0 {ear20_score(x,["rain"])} else {now}
+        assert !heard.note.is_empty() && (heard.loss-0.13*(2.0-expected)).abs()<1e-8
+        for v in mut wet.pcm {v*=0.5}
+        assert (rank16_hear(wet.pcm.view_of(),query).loss-heard.loss).abs()<0.001
+    }
+}
+
+test "Ear21 mix repair retains evidence for a named tool or surface beyond the role query" {
+    let knife="field.a.scrape-knife-348086"
+    let glass="field.a.glass-scrape-scratch-377805"
+    assert !review21_preserves(knife,glass,brief_words("Scraping a knife against a plate"))
+    assert review21_preserves(knife,glass,brief_words("A brief scrape"))
+    assert review21_preserves(knife,"field.a.steel-metal-scrape-knife-348083",brief_words("A knife scrape"))
+    assert !review21_preserves("field.a.wood-knock-66397","field.a.scrape-knife-348086",brief_words("Something bumps a wooden board"))
+}

@@ -1,0 +1,248 @@
+/// Event-level annotations for real performances. The archive's labels
+/// describe whole recordings. They can't tell us that a chair recording
+/// starts with keys or that a motorbike recording is a stationary rev.
+/// Only use these off the audio thread, on the edition-filtered bank.
+namespace studio
+
+priv fn field21_pass(key:str)->bool {
+    match key {
+        "field.x.motorcycle-engine-bike-motor-22459"|"field.x.engine-speed-traffic-22460"|
+        "field.x.motorcycle-motor-engine-398121"|"field.a.skateboard-154854"|"field.x.skateboard-341564"=>true
+        _=>false
+    }
+}
+
+// Each source has a minimum useful window (including attack, gesture
+// and release), and optionally the onset of the next unrelated event.
+// Times here are in ms in the recording, before speed conversion.
+priv struct Field21 {
+    key:str
+    min_ms:u64
+    stop_ms:u64=6000
+}
+
+priv fn field21_clip(key:str,ms:u64,stop:u64=6000)->Field21 {
+    Field21 {key:key.clone(),min_ms:ms,stop_ms:stop}
+}
+
+priv fn field21_call(w:str)->str {
+    if brief_has(w,"cat|kitten|kitty|feline") && brief_has(w,"purr|purrs|purring") &&
+        !brief_has(w,"meow|meows|meowing|hisses|hissing|yowls|growls|scratches|walking|eating|engine|motor") {
+        return if brief_has(w,"close|closely|near|microphone|mic|ear|closeup") {"close purr"} else {"purr"}
+    }
+    if brief_has(w,"rooster|cockerel") && !brief_has(w,"flap|flaps|steps|hen|clucks|clucking|chicken|pecking") &&
+        brief_has(w,"crow|crowed|crowing|crows|calls|cock a doodle doo|at dawn|at sunrise") {return "crow"}
+    if brief_has(w,"goose|geese") && brief_has(w,"honk|honks|honking") && !brief_has(w,"wings|flaps|flock|fly|flying|swimming|chasing") {return "honk"}
+    if brief_has(w,"crow|raven") && brief_has(w,"caw|caws|cawing|calls") &&
+        !brief_has(w,"flies|flying|flaps|flapping|wings|wingbeats|flock|takes off") {return "caw"}
+    if brief_has(w,"bird|birds|crow|raven|pigeon|wing|wings|wingbeats") &&
+        brief_has(w,"flies away|flaps|flapping|flap|takes off|takeoff|wingbeats") &&
+        !brief_has(w,"caw|caws|calls|crowd|lands|landing|flock|chirp|chirps|goose|owl|jet|plane") {return "wings"}
+    if brief_has(w,"dog|canine|terrier|retriever|pup|puppy|hound|labrador") &&
+        !brief_has(w,"paw|paws|collar|snaps|whines|whimpers|running|runs|jumps|howls|scratches|chases|walking|pants|shakes") {
+        let small=brief_has(w,"tiny|little|puppy|pup|small|young")
+        let bark=brief_has(w,"barks|bark|barking|woof|woofs")
+        let growl=brief_has(w,"growls|growling|growl|snarls|snarling")
+        if bark && !growl && !small {return "bark"}
+        if growl && !bark {return if small {"pup"} else {"growl"}}
+    }
+    ""
+}
+
+priv fn field21_motion(w:str)->str {
+    let pass=brief_has(w,"pass|passes|passing|past|by me|by us|left to right|right to left|flies by|zooms by|speeds by|whizzes by|drive by")
+    if pass && brief_has(w,"motorcycle|motorbike|motor bike|motor cycle") &&
+        !brief_has(w,"toy|electric|starts|starting|revving|idle|idles|idling|stops|honk|horn|brakes|crash|crashes|screech|skids|bikes|siren") {return "ride"}
+    if brief_has(w,"skateboard|longboard") && (pass || brief_has(w,"rolling|rides|pavement|concrete|asphalt|across|downhill|rattles")) &&
+        !brief_has(w,"jumps|jump|trick|lands|landing|ollie|kickflip|grind|grinds|drops|crashes|falls|skids|spinning") {return "skate"}
+    if brief_has(w,"gravel|pebbles") && brief_has(w,"walk|walking|walks|footsteps|steps|sneakers|boots|shoes") &&
+        !brief_has(w,"car|truck|horse|wet|slips|running|runs|sprints|dragging|stops|across|approaching|away|heels|stairs|pace|limping|dog|paws|bicycle|to grass|onto") {
+        return "gravel"
+    }
+    if brief_has(w,"car|sedan|automobile|van") && brief_has(w,"rain|rainfall|raindrops|raining") &&
+        brief_has(w,"roof|interior|inside|cabin") &&
+        !brief_has(w,"driving|drives|thunder|storm|thunderstorm|engine|wipers|opens|shuts|hail|window open") {return "cabin"}
+    ""
+}
+
+priv fn field21_gesture(w:str)->str {
+    if brief_has(w,"drops|dropped|falling|falls|broken|breaking|breaks|shatters|smash|smashes|throw|throws|crashes|spills|try again") {return ""}
+    if brief_has(w,"coffee|espresso|cappuccino") && brief_has(w,"machine|maker|brewer") &&
+        brief_has(w,"brews|brewing|fills|filling|dispenses|dispensing|pours|pouring|making|makes|running") &&
+        !brief_has(w,"grinds|grinding|beans|frothing|milk|steam wand|empty|off|stops") {return "brew"}
+    if brief_has(w,"cup|mug|teacup") && brief_has(w,"puts|sets|set|put|places|placed|placing|setting") &&
+        brief_has(w,"counter|table|desk|countertop|worktop|tabletop|saucer") &&
+        !brief_has(w,"spoon|stir|filling|fills|glass|plastic|paper|metal|pour|pours|pouring|hot water|liquid") {return "set down"}
+    if brief_has(w,"blender|food processor") && brief_has(w,"starts|starting|running|runs|whirring|whirs|whirl|blending|spins") &&
+        !brief_has(w,"jams|stalls|stops|switches off|breaks|slows|pulses|ice") {return "blender"}
+    if brief_has(w,"stirring|stirs|stir|stirred|swirls") && brief_has(w,"cup|teacup|mug|coffee|tea|glass|spoon") &&
+        !brief_has(w,"pot|pan|ice|cubes|soup|pour|pouring|knife|wooden spoon|plastic") {
+        return if brief_has(w,"ceramic|china|porcelain|mug") {"ceramic"} else {"stir"}
+    }
+    if brief_has(w,"wine glass|wineglass|goblet|crystal glass|champagne flute") &&
+        brief_has(w,"clink|clinks|tap|tapped|taps|flick|flicking|flicks|rings|ping|ting|strike|strikes|tapping|knock") &&
+        !brief_has(w,"rubbing|rub|rim with|drinking|together|bottle|pouring") {return "ring"}
+    if brief_has(w,"shutter|snapshot|camera|dslr") && brief_has(w,"photo|photograph|camera|dslr|snapshot") &&
+        !brief_has(w,"projector|lens|zoom|motor|focus|rewind|film|winding|burst|beeps|shutters|video|phone|security") {return "shutter"}
+    if brief_has(w,"stapler|stapling") && !brief_has(w,"empty|jammed|stuck|staple gun|loading|refill|electric|sliding|thrown") {return "staple"}
+    if brief_has(w,"leather") && brief_has(w,"chair|armchair|sofa|couch|seat|recliner") &&
+        brief_has(w,"squeaks|creaks|sits|sitting|sit|sinking|sinks|sink|settles|settling|shifting|shifts") &&
+        !brief_has(w,"scrapes|drag|drags|wheel|wheels|moving") {return "leather"}
+    if brief_has(w,"zipper|unzipping|zipping|unzips|zips|zip|unzip") && brief_has(w,"jacket|coat|hoodie|anorak|clothing") &&
+        !brief_has(w,"stuck|tears|rips|jammed|slowly|unzipped halfway") {return "zip"}
+    if brief_has(w,"paper|receipt|letter|newspaper") && brief_has(w,"crumple|crumpled|crumples|crumpling|crinkles|crinkling|scrunch|scrunches|rustles|rustling|unfolding|unfolds|uncrumpling") &&
+        !brief_has(w,"rip|tear|tearing|rips|tears|plastic|wrapper|aluminum|foil|burning|footsteps|steps|typing") {
+        return if brief_has(w,"bag|sack") {"bag"} else {"paper"}
+    }
+    if brief_has(w,"door") && brief_has(w,"slams|slam|slamming|slammed|bangs shut") &&
+        !brief_has(w,"car|truck|van|garage|elevator|metal|glass|vault|train|airlock|microwave|opens|creaks|knocks|knocking|hinge|locks|sliding|chain") {return "slam"}
+    if brief_has(w,"key") && brief_has(w,"lock|keyhole|deadbolt|unlocks|locking|unlocking") &&
+        brief_has(w,"turns|turn|turning|twists|unlocks|unlocking|locking|twisting") &&
+        !brief_has(w,"car|padlock|opens|opening|slams|swings|stuck|piano|keys") {return "lock"}
+    if brief_has(w,"match|matchstick") && brief_has(w,"struck|strike|strikes|striking|lights|light|lighting|lit|ignites") &&
+        !brief_has(w,"firework|fails|blows|extinguishes|fuse|gas|lighter|matchbox|ball|football|tennis") {return "match"}
+    if brief_has(w,"can") && brief_has(w,"cola|soda|drink|beer|beverage|fizzy") &&
+        brief_has(w,"tab|pops|popping|open|opens|opening|opened") &&
+        !brief_has(w,"pour|pours|pouring|crush|crushing|rattle|shaken|explodes|sprays|rolls") {return "can"}
+    ""
+}
+
+priv fn field21_role(w:str)->str {
+    if scene11_negation(w) || compose9_count(w)>1 ||
+        brief_has(w,"synthesized|synthetic|cartoon|game|8 bit|retro|robotic|mechanical animal|clockwork|robot|magic|fantasy|repeatedly|every|several|repeating|while|then|followed|instead|loop|loops|field key") {return ""}
+    let motion=field21_motion(w)
+    if !motion.is_empty() {return motion}
+    // Let the multi-layer planner handle explicit accompanying actions.
+    if brief_has(w,"thunder|rain|wind|speech|voices|traffic|music|singing|birds chirping|footsteps|footfalls|engine running|sirens|gunshot|background noise|alarm") {return ""}
+    let call=field21_call(w)
+    if !call.is_empty() {return call}
+    field21_gesture(w)
+}
+
+// Whole gestures keep physically coupled sub-events together. In
+// particular don't crop the shutter return, the rebound of the stapler,
+// or the rattle of a lock into one narrow transient.
+priv fn field21_clips(role:str)->Vec<Field21> {
+    match role {
+        "crow"=>[field21_clip("field.a.rooster-crow-233161",2080),field21_clip("field.a.rooster-crow-233160",2180),
+            field21_clip("field.a.rooster-crow-233167",2500),field21_clip("field.a.chicken-rooster-call-fowl-149189",1280)]
+        "honk"=>[field21_clip("field.x.fowl-204333",535,730),field21_clip("field.x.chirp-tweet-bird-fowl-call-137764",246,318)]
+        "close purr"=>[field21_clip("field.x.purr-cat-echo-kitten-427081",670,3370)]
+        "purr"=>[field21_clip("field.x.purr-cat-echo-kitten-427081",670,3370),field21_clip("field.x.purr-cat-kitten-420887",740)]
+        "caw"=>[field21_clip("field.a.crow-bird-348192",368,538),field21_clip("field.x.crow-bird-250811",325,416)]
+        "wings"=>[field21_clip("field.a.short-pigeon-flap-414671",645)]
+        "bark"=>[field21_clip("field.a.dog-bark-381799",352),field21_clip("field.a.dog-bark-118961",638)]
+        "growl"=>[field21_clip("field.a.dog-growling-372537",760),field21_clip("field.a.growling-dog-growl-395921",1380,1710)]
+        "pup"=>[field21_clip("field.x.growling-dog-growl-371279",766)]
+        "ride"=>[field21_clip("field.x.motorcycle-engine-bike-motor-22459",2380),field21_clip("field.x.engine-speed-traffic-22460",3480,4600),
+            field21_clip("field.x.motorcycle-fast-405019",2680)]
+        "skate"=>[field21_clip("field.a.skateboard-154854",2480),field21_clip("field.x.skateboard-341564",1670)]
+        "gravel"=>[field21_clip("field.r.footstep-walk-gravel-dry-645451",1670),field21_clip("field.r.footstep-walk-gravel-580343",1580),
+            field21_clip("field.r.footstep-walk-gravel-398777",1470)]
+        "cabin"=>[field21_clip("field.a.rain-car-73260",760),field21_clip("field.x.rain-inside-car-369492",680)]
+        "stir"=>[field21_clip("field.x.cup-glass-spoon-tea-62944",910),field21_clip("field.a.spoon-coffee-cup-214848",1100),
+            field21_clip("field.a.spoon-coffee-cup-214850",1340)]
+        "ceramic"=>[field21_clip("field.a.spoon-coffee-cup-214848",1100),field21_clip("field.a.spoon-coffee-cup-214850",1340)]
+        "ring"=>[field21_clip("field.a.wine-glass-clink-178178",702)]
+        "shutter"=>[field21_clip("field.a.camera-shutter-249750",322),field21_clip("field.a.camera-photo-shutter-403069",254)]
+        "staple"=>[field21_clip("field.r.stapler-757875",452),field21_clip("field.r.stapler-753330",802),
+            field21_clip("field.r.stapler-756245",403)]
+        "leather"=>[field21_clip("field.a.squeak-chair-leather-151892",1040,1370)]
+        "zip"=>[field21_clip("field.r.zipper-zip-jacket-611288",660),field21_clip("field.r.zipper-zip-jacket-51174",393)]
+        "bag"=>[field21_clip("field.a.paper-bag-40953",945)]
+        "paper"=>[field21_clip("field.a.crumpling-paper-272015",802),field21_clip("field.a.paper-crumpling-59878",948)]
+        "slam"=>[field21_clip("field.a.door-slam-413274",617),field21_clip("field.a.door-slam-164663",552)]
+        "lock"=>[field21_clip("field.x.key-metal-lock-423823",453,675),field21_clip("field.x.keys-jangling-door-slow-lock-219563",710,937)]
+        "match"=>[field21_clip("field.a.fire-match-423810",1120),field21_clip("field.a.fire-match-423811",703),
+            field21_clip("field.x.crackle-fizz-hiss-match-50043",539)]
+        "can"=>[field21_clip("field.a.opening-bottle-184789",180,286)]
+        "brew"=>[field21_clip("field.x.coffee-water-pour-hiss-118202",2080)]
+        "set down"=>[field21_clip("field.x.cup-table-435557",275),field21_clip("field.a.cups-clink-ceramic-214193",265)]
+        "blender"=>[field21_clip("field.a.food-motor-185823",1750),field21_clip("field.a.food-speed-353528",1540)]
+        _=>[]
+    }
+}
+
+priv fn field21_choice(b:Vec<Stock9>,role:str,span:u64,seed:u64,speed:f64)->Option<Field21> {
+    let clips=field21_clips(role)
+    let best= -1e9
+    let picked=clips.len()
+    let window=(span.to_f64()*speed).to_u64()
+    let bed=brief_has(" $role ","gravel|cabin|paper|bag|stir|ceramic")
+    for j in 0..clips.len() {
+        let clip=clips[j]
+        if window<clip.min_ms {continue}
+        let k=for i in 0..b.len() {if clip.key==b[i].key {break i}} else {continue}
+        let row=b[k]
+        let p=row.profile
+        let end=std.num.min(clip.stop_ms,row.frames/48)
+        if end<clip.min_ms || p.width==0 || p.start>=48*std.num.min(end,window) {continue}
+        // Prefer a complete phrase. Very short gestures can live in
+        // a longer shot, but a continuous performance must fill it.
+        let fit=std.num.min(1.0,window.to_f64()/end.to_f64())
+        let coverage=std.num.min(1.0,end.to_f64()/window.to_f64())
+        let merit=10.0*fit+compose9_number(seed,j+651)*8.0-3.5*j.to_f64()
+        if bed {merit+=30.0*coverage}
+        if role=="ride" || role=="skate" {
+            // Align the *recorded* acoustic crest to closest approach.
+            let peak=(p.start+p.rise).to_f64()/48.0
+            merit-=26.0*(peak/window.to_f64()-0.5).abs()
+            if peak>window.to_f64()*0.85 {merit-=12.0}
+        }
+        if merit>best {best=merit;picked=j}
+    }
+    if picked>=clips.len() {return .None}
+    .Some(clips[picked].clone())
+}
+
+priv fn field21_performance(mut a:Score9,b:Vec<Stock9>,w:str,span:u64)->bool {
+    if span<180 || span>6000 || b.is_empty() || !a.key.is_empty() {return false}
+    let role=field21_role(w)
+    if role.is_empty() {return false}
+    let moving=role=="ride" || role=="skate"
+    let held=role=="cabin" || role=="gravel"
+    let offset=if held {0u64} else if role=="can" {72u64} else {27u64}
+    let budget=span-offset-12
+    let gain:f64=if brief_has(w,"quiet|quietly|soft|gentle|gently") {-12.0} else {-7.0}
+    // voice9 also applies mass and a touch of jitter. Limit mass shift
+    // so that "old" doesn't transform a flesh-and-blood animal or engine.
+    let shift=if moving || held {0.0} else if role=="wings" {0.058} else if role=="honk" {0.03}
+        else {std.num.clamp(a.mass*0.45,-0.035,0.058)}
+    let pitch=0.5-shift+a.mass
+    // Cap at the next event in *source* time, including the same
+    // seed variation as voice9. A second honk cannot leak into the tail.
+    let slot=a.seed+a.sheet.cues.len()*2161
+    let rate=std.f64.pow(2.0,2.0*((compose9_number(slot,6)-0.5)*0.025-shift))
+    let clip=field21_choice(b,role,budget,a.seed,rate) ?? return false
+    let ms=std.num.min(budget,(clip.stop_ms.to_f64()/rate).to_u64())
+    let rise=if moving || held {66u64} else if role=="leather" {130u64} else {1u64}
+    let tail=if moving || held || role=="brew" {193u64} else if role=="honk" {87u64} else if role=="leather" {160u64} else {57u64}
+    let name=if moving {"pass"} else if role=="wings" {"wing"} else {"strike"}
+    let before=a.sheet.cues.len()
+    if !scene13_recording(mut a,b,name,clip.key,offset,ms,gain,pitch,0.0,rise,tail) {return false}
+    if role=="can" {
+        // Retain only the vent of the container. A lifting tab starts
+        // before the seal breaks and the lever snaps back afterwards.
+        let _=scene13_recording(mut a,b,"tab","field.r.button-press-metal-254713",27,191,gain-4.0,0.64,-0.02,1,34)
+        let _=scene13_recording(mut a,b,"lever","field.r.switch-toggle-metal-light-700985",259,231,gain-1.5,0.58,0.02,1,57)
+        let _=scene13_recording(mut a,b,"gas","field.x.opening-bottle-274256",136,573,gain-10.0,0.35,0.01,22,183)
+    }
+    if role=="match" && span>750 && brief_has(w,"burn|burns|burning|lit|flame|sizzle|hiss") {
+        let _=scene13_recording(mut a,b,"flame","field.x.hiss-crackle-fire-16797",269,span-296,gain-12.0,0.61,0.04,94,225)
+    }
+    if role=="brew" {
+        // Steam and liquid are coupled in the lead. A lower motor
+        // engages at the valve and stops before the last dribble.
+        let _=scene13_recording(mut a,b,"pump","field.x.motor-kitchen-187340",352,std.num.min(3500u64,span-641),gain-12.0,0.33,-0.04,59,76)
+    }
+    if role=="cabin" && !brief_has(w,"muffled|behind|through a wall") {
+        // The recording is already inside the vehicle. Applying the
+        // obstruction a second time removes most of the droplet edges.
+        a.sheet.cues[before].obstruction=0.0
+        a.sheet.cues[before].room=0.0
+        a.sheet.cues[before].environment=0
+    }
+    let actual=a.sheet.cues[before].length/48
+    a.notes.push("Recorded $role · ${clip.key} · $actual ms")
+    true
+}

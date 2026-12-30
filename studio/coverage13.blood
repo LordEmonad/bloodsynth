@@ -1,0 +1,98 @@
+/// Check the actual layer roles after candidate selection. A named action
+/// can be verified as scheduled while the perceived actor is still an estimate.
+namespace studio
+
+priv fn coverage13_actions(mut e:SceneEvent,sheet:FoleySheet,contacts:u64) {
+    flight14_coverage(mut e,sheet)
+    action14_coverage(mut e,sheet)
+    let joints=0u64
+    let debris=0u64
+    let fracture=false
+    let street=false
+    let landing=false
+    let wings=0u64
+    let deep=false
+    let sliding=false
+    let splash=false
+    let w=" ${e.words} "
+    for id in e.cues {
+        let .Some(i)=hearing11_index(sheet,id) else {continue}
+        let c=sheet.cues[i]
+        if id.starts_with("actuator-") {joints+=1}
+        if id.starts_with("debris-") {debris+=1}
+        if id.starts_with("fracture-") {fracture=true}
+        if id.starts_with("bed-roadway-") {street=true}
+        if id.starts_with("approach-") && c.sound=="Whoosh" {landing=true}
+        if id.starts_with("wing-") {wings+=1}
+        if id.starts_with("slide-") {sliding=true}
+        if id.starts_with("splash-") {splash=true}
+        if c.sound=="Vocal tract" && c.pitch<0.47 {deep=true}
+    }
+    if e.family=="steps" && industrial_machine(w) && industrial_walker(w) {
+        if joints>0 {
+            coverage12_add(mut e,"gait","Mechanical walk",.Mapped,"$contacts contacts · $joints joint movements","Listen for the motor before each landing.")
+        } else {
+            coverage12_add(mut e,"gait","Mechanical walk",.Unresolved,"No actuator layer","Allow more time or fewer steps.")
+        }
+    }
+    if (e.family=="impact" || e.family=="steps") && fracture {
+        if debris>0 {
+            coverage12_add(mut e,"destruction","Fracture and debris",.Mapped,"$debris fragment layers after the strike","Check the material and scale in solo.")
+        } else {
+            coverage12_add(mut e,"destruction","Fracture only",.Estimated,"No separate falling debris","Check the length of the decay.")
+        }
+    }
+    if street {coverage12_add(mut e,"street","City",.Mapped,"Separate roadway layer","Check the background level.")}
+    if !street && e.family=="steps" && brief_has(w,"deserted|abandoned") && brief_has(w,"city|downtown|street") {
+        coverage12_add(mut e,"empty","No street bed",.Mapped,"No additional traffic layer")
+    }
+    if wings>0 {coverage12_add(mut e,"flight","Wing movement",.Mapped,"$wings wing layers","Check the weight of each stroke.")}
+    if sliding {coverage12_add(mut e,"slide","Sliding motion",.Mapped,"Successive friction layers")}
+    if splash {coverage12_add(mut e,"splash","Water entry",.Mapped,"Separate splash layer")}
+    if deep && brief_has(w,"growl|growls|roars|roar|howls|howl") && brief_has(w,"low|deep") {
+        coverage12_add(mut e,"voice","Low call",.Mapped,"Pitched-down vocal synthesis","Check the voice in solo.")
+    }
+    if e.actor=="spacecraft" && brief_has(w,"takes off|taking off") && e.source=="Glide" {
+        coverage12_add(mut e,"launch","Takeoff",.Mapped,"Glide layer on launch")
+    }
+    if landing && e.family=="impact" {coverage12_add(mut e,"landing","Landing",.Mapped,"Air movement followed by contact")}
+    if landing && brief_has(w,"roof|rooftop") && e.source=="Wood knock" {
+        coverage12_add(mut e,"roof","Roof",.Estimated,"Used a wooden contact","Specify the surface to change it.")
+    }
+    for note in e.notes {
+        if !e.source.is_empty() && note.starts_with("Estimated source · ${e.source} · ") {
+            coverage12_add(mut e,"library","Related source",.Estimated,note,"Compare the articulation in solo.")
+            break
+        }
+        if note.starts_with("Matched local source · ") && note.ends_with(e.source) && !e.source.is_empty() {
+            coverage12_add(mut e,"library","Library match",.Mapped,"Source · ${e.source}","Check the articulation in solo.")
+            break
+        }
+    }
+}
+
+priv fn coverage13_explained(e:SceneEvent,token:str)->bool {
+    if flight14_explained(e,token) {return true}
+    if action14_evidence(e,token) {return true}
+    for item in e.coverage {
+        if item.kind=="roof" && item.status=="estimated" && brief_has(token,"roof|rooftop") {return true}
+        if item.status!="mapped" {continue}
+        if item.kind=="empty" && brief_has(token,"deserted|abandoned") {return true}
+        if item.kind=="flight" && brief_has(token,"flaps|flapping|wing|wings") {return true}
+        if item.kind=="slide" && brief_has(token,"slithers|slithering") {return true}
+        if item.kind=="splash" && brief_has(token,"splash|splashes|splashing") {return true}
+        if item.kind=="voice" && brief_has(token,"lets|low|deep") {return true}
+        if item.kind=="launch" && brief_has(token,"takes|taking") {return true}
+        if item.kind=="destruction" && brief_has(token,"bits|pieces|rubble|debris|fragments|collapses|collapse|collapsing|crumbles|crumbling|destroyed|destroys|crushing|crushes|through|apart|demolishes|demolition|punches|rams|shatters|smashes|smashing") {return true}
+        if item.kind=="gait" && brief_has(token,"mechanical|robotic|clockwork|industrial|scurries|scuttles|stomp|stomping|walks|marches|strides|striding") {return true}
+        if item.kind=="street" && brief_has(token,"city|downtown|urban|boulevard|avenue|metropolis|cityscape") {return true}
+        if item.kind=="landing" && brief_has(token,"lands|landing") {return true}
+        if item.kind=="library" {
+            let term=library13_form(token.trim())
+            for word in brief_words(e.source).trim().split(" ") {
+                if library13_form(word)==term {return true}
+            }
+        }
+    }
+    false
+}

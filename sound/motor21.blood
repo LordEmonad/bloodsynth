@@ -1,0 +1,100 @@
+/// Continuous electrical and friction sources. Absolute phase survives
+/// paging, including rotor speed changes. No sampler looping or new I/O.
+namespace sound
+
+// Two time scales for air, in addition to the mechanical harmonics.
+// Integrate a first-order rise to running speed for the fan, so its blade
+// passage frequency is independent of the fixed transformer buzz.
+priv fn motor21_load(mut g:Gesture) {
+    let fan=g.id==32
+    let line=if gesture_noise(g.seed,318)>0.3 {50.0} else {60.0}
+    let base=TAU*line*std.num.clamp(g.pitch,0.72,1.4)
+    let rotor=TAU*(27.9+2.6*gesture_noise(g.seed,317))*g.pitch
+    let offset=TAU*gesture_noise(g.seed,136)
+    let air=0.0
+    let body=0.0
+    let grit=0.0
+    let lo=0.0
+    for i in g.start.saturating_sub(1536)..g.end {
+        let t=i.to_f64()/48000.0
+        let white=gesture_noise(g.seed,i)
+        air+=0.174*(white-air)
+        body+=0.026*(air-body)
+        lo+=0.008*(body-lo)
+        grit+=0.53*(white-grit)
+        if i<g.start {continue}
+        let trem=std.f64.sin(12.2*t+offset)+0.59*std.f64.sin(19.182*t)+0.22*std.f64.sin(3.19*t)
+        let p=base*t+offset+0.015*trem
+        let cycle=std.f64.sin(2.0*p)
+        let core=cycle+0.45*std.f64.sin(4.0*p+0.5)+0.21*std.f64.sin(6.0*p+2.1)
+        if fan {
+            let run=1.0-std.f64.exp(-13.0*t)
+            let q=rotor*(t-0.068*run)+0.24*trem
+            let vane=std.f64.sin(5.0*q+0.081*std.f64.sin(q))
+            let pressure=std.f64.sin(q)+0.58*std.f64.sin(2.0*q+0.2)+1.56*vane+0.52*std.f64.sin(10.0*q)
+            let flow=0.46*(body-lo)+0.137*(air-body)+0.019*(grit-air)
+            let hum=0.105*core+0.078*std.f64.sin(p)+0.028*std.f64.sin(8.0*p+0.03*trem)
+            let motor=run*(0.038*pressure+flow*(1.0+0.19*vane+0.1*trem))
+            gesture_put(mut g,i,hum+motor+0.029*std.f64.sin(2.0*p+q)*run,0.035*trem)
+        } else {
+            // Intermittent high-frequency discharge follows each half
+            // cycle. A vibrating housing supplies several narrow modes.
+            let gap=std.num.max(0.0,cycle-0.41+0.05*trem)
+            let chatter=gap*gap*(0.74+0.23*trem)
+            let frame=0.061*std.f64.sin(8.0*p+0.38)+0.033*std.f64.sin(12.0*p+1.6)+0.018*std.f64.sin(22.0*p)
+            let edge=(grit-air)*(0.012+0.41*chatter)*g.color
+            gesture_put(mut g,i,(0.114*core+frame)*(0.88+0.066*trem)+0.18*chatter+edge+0.044*air,0.013*trem)
+        }
+    }
+}
+
+// A horn is heard both directly and as returns from nearby buildings.
+// Integrate a slow sweep with a shorter return and small phase ripple.
+priv fn motor21_horn(t:f64,hz:f64,rate:f64)->f64 {
+    let a=TAU*rate*t
+    let p=TAU*hz*t-hz/rate*(0.337*std.f64.sin(a)+0.046*std.f64.sin(2.0*a))+0.19*std.f64.sin(29.7*t)
+    let tone=std.f64.sin(p)+0.51*std.f64.sin(2.0*p+0.37)+0.46*std.f64.sin(3.0*p+0.19)+0.19*std.f64.sin(5.0*p)
+    tone*(0.86-0.14*std.f64.cos(a))
+}
+
+priv fn motor21(mut g:Gesture) {
+    if g.id<33 {motor21_load(mut g);return}
+    let pitch=std.num.clamp(g.pitch,0.55,1.55)
+    let rate=0.262+0.039*gesture_noise(g.seed,88)
+    let offset=0.148*gesture_noise(g.seed,298)
+    let air=0.0
+    let rub=0.0
+    for i in g.start.saturating_sub(768)..g.end {
+        let t=i.to_f64()/48000.0
+        let white=gesture_noise(g.seed,i)
+        air+=0.36*(white-air)
+        rub+=0.049*(air-rub)
+        if i<g.start {continue}
+        if g.id==33 {
+            // Piezo disc builds quickly, then free-rings as drive ends.
+            let life=std.num.min(0.31,g.total.to_f64()*0.76/48000.0)
+            let env=(1.0-std.f64.exp(-410.0*t))*std.f64.exp(-111.0*std.num.max(0.0,t-life))
+            let p=TAU*2240.0*pitch*t+0.26*std.f64.exp(-192.0*t)
+            let x=0.27*std.f64.sin(p)+0.065*std.f64.sin(2.0*p+1.1)+0.021*std.f64.sin(3.0*p)
+            gesture_put(mut g,i,env*(x+0.016*air)+0.35*std.f64.exp(-103.0*t)*rub,0.0)
+        } else if g.id==34 {
+            let hz=1067.0*pitch
+            let direct=motor21_horn(t+offset,hz,rate)
+            let bounce=motor21_horn(t+offset-0.032,hz*1.002,rate)
+            let distant=motor21_horn(t+offset-0.113,hz*0.994,rate)
+            gesture_put(mut g,i,0.197*direct+0.095*rub,0.0)
+            gesture_put(mut g,i,0.079*bounce,-0.54)
+            gesture_put(mut g,i,0.047*distant,0.65)
+        } else {
+            // Intermittent stick-slip, two pressure maxima as the sole
+            // twists. A short scrape continues through the loss of grip.
+            let u=t/(0.41+offset*0.7)
+            if u>1.44 {break}
+            let slip=std.f64.exp(-43.0*(u-0.30)*(u-0.30))+0.83*std.f64.exp(-89.0*(u-0.73)*(u-0.73))
+            let phase=TAU*1780.0*pitch*t*(1.09-0.158*u)+12.0*std.f64.sin(44.0*t)+2.13*std.f64.sin(327.0*t)+0.63*air
+            let strain=0.89+0.16*std.f64.sin(277.0*t)+0.081*std.f64.sin(429.0*t)
+            let squeal=0.213*std.f64.sin(phase)+0.119*std.f64.sin(2.0*phase)+0.066*std.f64.sin(3.0*phase)
+            gesture_put(mut g,i,slip*(strain*squeal+0.23*air)+0.73*rub*std.f64.exp(-2.7*u),0.22*u-0.09)
+        }
+    }
+}

@@ -1,0 +1,44 @@
+/// Probe the dry source independently of subsequent room or motion filters.
+namespace sound
+
+test "Bolt27 release draw stop and absolute cue timing" {
+    for length in [18400u64,40800,115200] {
+        for seed in [41u64,517,734] {
+            let c=Cue {sound:"gesture.bolt-slide",length,seed,force:0.81,color:0.59,scale:0.56,pitch:0.45,roughness:0.58}
+            let a=bolt27(c,0,length)
+            let stop=length-std.num.min(8640u64,length*29/100)
+            let mid=stop/2
+            let release=field_energy(a,0,2400)
+            let drag=field_energy(a,mid,mid+2400)
+            let end=field_energy(a,stop,stop+2400)
+            assert a.all_finite() && a.samples[0]==0.0f32 && a.samples[length*2-1]==0.0f32
+            assert release>0.01 && drag>0.001 && end>release && end>drag*2.0
+            let b=bolt27(c,0,length)
+            assert a.samples==b.samples
+            for start in [1u64,1172,3479,mid-945,stop-792,stop+99,stop+947,length-1013] {
+                let page=c.clone()
+                page.length=1013
+                let p=bolt27(page,start,length)
+                for j in 0..2*page.length {assert a.samples[2*start+j].to_bits()==p.samples[j].to_bits()}
+            }
+            c.seed+=1
+            assert a.samples!=bolt27(c,0,length).samples
+        }
+    }
+}
+
+test "Bolt27 extreme controls short cues and long seeks remain bounded" {
+    for x in [0.0f64,1.0] {
+        let c=Cue {sound:"gesture.bolt-slide",length:128,seed:913,force:x,color:x,pitch:x,scale:1.0-x,roughness:x,wetness:x}
+        for start in [0u64,583,73432,999999999872] {
+            let b=bolt27(c,start,start+128)
+            assert b.all_finite() && b.frames()==128 && b.samples[255]==0.0f32
+            for v in b.samples {assert v.abs()<=1.0f32}
+        }
+        c.length=48000
+        let original=bolt27(c,0,c.length)
+        c.roughness=1.0-x
+        let changed=bolt27(c,0,c.length)
+        assert original.samples!=changed.samples
+    }
+}

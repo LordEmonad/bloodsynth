@@ -1,0 +1,86 @@
+/// Prepare blind acoustic comparisons in a disposable Core copy. The Full
+/// command, the trainer's stderr and a new output folder are explicit.
+/// This tool prints the hidden key. Keep the key private during evaluation.
+namespace studio
+
+priv fn print21(app:str,key:str,name:str)->Option<audio.Buffer> needs {std.sys.Process,std.sys.Fs} {
+    let cmd=std.sys.command(app)
+    for x in ["sound","model",key.clone(),name.clone(),"41"] {std.sys.arg(mut cmd,x)}
+    std.sys.timeout(mut cmd,30000000000)
+    let r=std.sys.Process.run_status(cmd) ?? return .None
+    if r.status!=(std.sys.Exit.Code {code:0u8}) {return .None}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(name,5000000) ?? return .None
+    let b=audio.decode_wav(raw.view_of()) ?? return .None
+    if b.sample_rate!=48000 || b.samples.is_empty() || !b.all_finite() {return .None}
+    .Some(move b)
+}
+
+priv fn random21(mut seed:u64,n:u64)->u64 {
+    seed=48271*seed%2147483647
+    (seed*n)/2147483647
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=3 || std.sys.Fs.exists(args[2])? {return 2}
+        let keys=Map.new<str,str>()
+        for file in ["Evidence","Evidence10"] {
+            let data=std.sys.Fs.read_text("docs/licenses/field/$file.csv") ?? return 2
+            for line in data.split("\n") {
+                if !line.starts_with("field.a.") && !line.starts_with("field.x.") {continue}
+                let key=line.split(",")[0].clone()
+                let parts=key.split("-")
+                keys.insert(parts[parts.len()-1].clone(),move key)
+            }
+        }
+        let log=std.sys.Fs.read_text(args[1]) ?? return 2
+        let pairs=Vec.new<Vec<str>>()
+        let seed=73903u64
+        for line in log.split("\n") {
+            if !line.starts_with("take\t") {continue}
+            let cols=line.split("\t")
+            if cols.len()!=4 {return 2}
+            if cols[2]!=cols[3] {pairs.push(move cols)}
+        }
+        if pairs.is_empty() {return 2}
+        for i in 1..pairs.len() {
+            let j=random21(mut seed,i+1)
+            let tmp=pairs[j].clone()
+            pairs[j]=pairs[i].clone()
+            pairs[i]=move tmp
+        }
+        let path=args[2]
+        std.sys.Fs.make_dir_all("$path/Raw")?
+        std.sys.Stdio.write_out("trial\ttag\tA\tB\tnew_label\tRMS\n")?
+        for i in 0..pairs.len() {
+            let side=random21(mut seed,2)
+            let keys_a=keys.get_cloned(pairs[i][2+side]) ?? return 2
+            let keys_b=keys.get_cloned(pairs[i][3-side]) ?? return 2
+            let index=i+1
+            let a=print21(args[0],keys_a,"$path/Raw/${index}A.wav") ?? return 2
+            let b=print21(args[0],keys_b,"$path/Raw/${index}B.wav") ?? return 2
+            let rms=Vec.new<f64>()
+            let target=0.085f64
+            for buf in [a.samples.view_of(),b.samples.view_of()] {
+                let sum=0.0f64
+                let peak=0.0f64
+                for x in buf {
+                    sum+=x.to_f64()*x.to_f64()
+                    peak=std.num.max(peak,x.to_f64().abs())
+                }
+                let level=std.f64.sqrt(sum/buf.len.to_f64())
+                if level<1e-8 {return 2}
+                target=std.num.min(target,level*0.89/peak)
+                rms.push(level)
+            }
+            for x in mut a.samples {x*=(target/rms[0]).to_f32()}
+            for x in mut b.samples {x*=(target/rms[1]).to_f32()}
+            std.sys.Fs.write("$path/${index}A.wav",audio.encode_wav_f32(a) ?? return 2)?
+            std.sys.Fs.write("$path/${index}B.wav",audio.encode_wav_f32(b) ?? return 2)?
+            let answer=if side==0 {"B"} else {"A"}
+            std.sys.Stdio.write_out("$index\t${pairs[i][1]}\t$keys_a\t$keys_b\t$answer\t$target\n")?
+        }
+        0
+    }
+}

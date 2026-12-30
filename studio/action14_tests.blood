@@ -1,0 +1,55 @@
+namespace studio
+
+test "Action14 distinguishes a request from a transport, question or change to a take" {
+    assert request14_description("Could you make me a dog bark, then a bell?")=="a dog bark, then a bell"
+    assert request14_description("Can you make it sound like keys jingling?")=="keys jingling"
+    for s in ["Can you make this louder?","How does this sound?","Can you remove layer 1?","Can you make it brighter?","Can you explain my take?","Could you create an edit of the current take?"] {
+        assert request14_description(s).is_empty()
+    }
+}
+
+test "Action14 contact verbs protect cups, coins, mouths, controls and vehicle starts" {
+    assert action14_read(brief_words("Tea pouring into a mug")).job=="ref.drink.pour"
+    assert action14_read(brief_words("A nickel spins on a desk")).job=="foley.coin_spin"
+    assert action14_read(brief_words("A man sneezes twice")).job=="ref.sneeze.person"
+    assert action14_read(brief_words("A dog sneezes")).job!="ref.sneeze.person"
+    assert action14_read(brief_words("The engine starts")).job!="startup"
+    assert action14_read(brief_words("A machine powers itself on")).job=="startup"
+    assert action14_read(brief_words("A mouse squeaks")).job=="squeak"
+    assert action14_read(brief_words("A metallic howl from vibrating strings")).job=="resonate"
+    assert action14_read(brief_words("A wolf howls")).job!="resonate"
+    assert industrial_walker(brief_words("An enormous mechanical spider climbs a wall"))
+}
+
+test "Action14 keep every pressure event on the clock and verify assigned sources" {
+    provide {std.sys.Host} {
+        let s="Steel walls groan. A warning alarm pulses. A pipe bursts. Water floods the room."
+        let take=compose9_run(s,"",41,1) ?? {assert false;return}
+        assert take.info.scene.len()==4
+        let keys=["glorb.underwater.creak","plink.siren","ref.bulb.burst","foley.waterfall"]
+        for i in 0..4 {
+            let e=take.info.scene[i]
+            assert e.source==keys[i] && e.end>e.first
+            if i>0 {assert e.first==take.info.scene[i-1].end}
+            assert coverage12_has(e,"gesture","estimated")
+        }
+        let pipe=take.info.scene[2].clone()
+        pipe.coverage=[]
+        pipe.cues=[pipe.cues[0].clone()]
+        action14_coverage(mut pipe,take.sheet)
+        assert coverage12_has(pipe,"gesture","unresolved")
+    }
+}
+
+test "Action14 count a device signal and retain a following event under a negative" {
+    provide {std.sys.Host} {
+        let take=compose9_run("A pager beeps three times. Then sparks fly. No thunder.","",41,1) ?? {assert false;return}
+        let s=take.info.scene
+        assert s.len()==2 && s[0].count==3 && s[0].cues.len()==3
+        assert s[1].source=="glorb.electricity.arc"
+        for c in take.sheet.cues {
+            if s[0].cues.contains(c.id) {assert c.sound=="foley.beep"}
+            assert scene11_source_allowed(c.sound,["thunder"],false)
+        }
+    }
+}

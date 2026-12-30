@@ -1,0 +1,65 @@
+namespace studio
+
+test "Planner27 compact generated voices from partial matches and distinct actions" {
+    let s=planner27_guide("A heavy boot crosses gravel while rain strikes a window pane")
+    assert s.contains("Ticket 0.") && s.contains("gesture.gravel-step") && s.contains("gesture.work-boot")
+    assert s.contains("gesture.rain-shower") && s.contains("pass_mps") && s.contains("interaction")
+    assert !s.contains("gesture.canine-bark") && !s.contains("field.") && !s.contains("cut.") && !s.contains("ref.")
+    let keys=planner27_bank("An apricot")
+    assert keys.contains("Impact") && !keys.contains("gesture.gravel-step")
+    let zz=planner27_bank("Dogs clap chimes clocks birds wind bells piano police engines drums hiss boots rain water barks steps hit falls splash click glass motors open slam footsteps on a stormy night")
+    assert zz.split("\n- ").len()<=29 && zz.len()<4000
+    assert planner27_bank("Two hollow knocks").contains("gesture.wood-knock")
+    for (key,query) in [("gesture.dc-motor","electric fan"),("gesture.stone-scatter","pebbles scatter"),
+        ("gesture.shard-fall","jar fragments"),("gesture.can-tab","open a soda"),("gesture.carbonation","fizzy beer"),
+        ("gesture.panel-knock","knocking on a door"),("gesture.fan-blades","small fan"),
+        ("gesture.bolt-slide","iron latch"),("gesture.coin-settle","spinning coin")] {
+        assert audition25_voice(key) && planner27_bank(query).contains(key)
+    }
+}
+
+test "Planner27 signed physical pass ranges and interaction values are checked" {
+    let p=trial25_plan()
+    p.steps.push(PilotStep {op:"cue.set",index:0,name:"pass_mps",value: -4.0})
+    assert audition25_validate(p)
+    p.steps[1].value=121.0
+    assert !audition25_validate(p)
+    p.steps[1].name="interaction"
+    p.steps[1].value=2.0
+    assert audition25_validate(p)
+    p.steps[1].value=2.25
+    assert !audition25_validate(p)
+}
+
+test "Planner27 only generated layers can be inspected and overlapping levels are measured" {
+    provide {std.sys.Host,Kit} {
+        let p=trial25_plan()
+        let sub=p.steps[0].clone()
+        sub.op="cue.add"
+        sub.value=0.0
+        sub.values[2]= -34.0
+        sub.name="Ghost"
+        p.steps.push(sub)
+        let c=PilotChoice {listen:"cues",note:"",steps:p.steps.clone(),after:EarReport {}}
+        let fresh=LoadedStudio {s:initial(),work:Workspace {}}
+        for step in p.steps {assert pilot_scene_cues(mut fresh,step)}
+        let mixed=pilot_audio(fresh,"cues") ?? {assert false;return}
+        let rows=planner27_layers(c,mixed.view_of()) ?? {assert false;return}
+        let layers=std.json.decode<Vec<Layer27>>(rows) ?? {assert false;return}
+        assert layers.len()==2 && layers[0].index==0 && layers[1].index==1
+        assert layers[0].onset>=3400 && layers[0].peak_at==layers[1].peak_at
+        assert layers[1].margin_db< -20.0 && layers[1].masked_fraction>0.9
+        assert layers[0].margin_db>20.0 && !rows.contains("Ghost")
+        c.after=ear_measure(mixed.view_of()) ?? {assert false;return}
+        let a=ears26_review("one contact",mixed.view_of()) ?? {assert false;return}
+        let trials=std.json.decode<Vec<Trial27>>(tune27(c,"one contact",a,rows)) ?? {assert false;return}
+        assert trials.len()==2
+        for v in trials {
+            let changed=v.measured_layer ?? {assert false;return}
+            assert changed.index==1 && changed.margin_db>layers[1].margin_db+3.5
+        }
+        c.steps[1].input="field.private"
+        assert planner27_layers(c,mixed.view_of()).is_none()
+        assert !planner27_problem("{}",78363).is_empty()
+    }
+}

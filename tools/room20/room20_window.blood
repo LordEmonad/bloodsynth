@@ -1,0 +1,232 @@
+namespace studio
+
+priv fn room20_move(mut q:RoomDesk,w:Id,k:u64) needs {Kit,std.sys.Fs} {
+    let _=Kit.responder(w,.None)
+    room20_note(mut q)
+    if q.file_error {return}
+    q.state.current=k%q.state.trials.len()
+    room20_load(mut q)
+    room20_save(mut q)
+}
+
+priv fn room20_loop(app:Id,w:Id,view:Id,mut q:RoomDesk) needs {Kit,std.sys.Fs} {
+    let mode=text_id("kCFRunLoopDefaultMode")
+    let clock=Kit.process(Kit.process_class())
+    while Kit.visible(w) || Kit.minimized(w) {
+        let pool=Kit.pool()
+        defer Kit.drain(pool)
+        let now=Kit.uptime(clock)
+        if q.now!=0 && (now-q.start)*1000.0>q.lengths[q.now-1].to_f64()+65.0 {room20_stop(mut q)}
+        if q.dirty || q.now!=0 {
+            room20_paint(q,view,now)
+            Kit.update(app)
+            q.dirty=false
+        }
+        let delay=if q.now==0 {0.16} else {0.035}
+        let .Some(e)=Kit.next(app,std.u64.MAX,Kit.after(Kit.date_class(),delay),mode,true) else {
+            room20_note(mut q)
+            continue
+        }
+        let kind=Kit.event_type(e)
+        if kind==10 {
+            let code=Kit.key(e)
+            let command=(Kit.modifiers(e)&0x100000)!=0
+            if command && (code==12 || code==13) {break}
+            if command && code==1 {room20_note(mut q);room20_save(mut q);continue}
+            let editing=for field in q.fields {
+                let .Some(ed)=Kit.editor(field) else {continue}
+                if !Kit.marked(ed) && (code==36 || code==76 || code==53) {
+                    let _=Kit.responder(w,.None)
+                } else if command && code==9 {Kit.director_paste(ed,field)}
+                else if command && code==0 {Kit.director_all(ed,field)}
+                else if command && code==8 {Kit.director_copy(ed,field)}
+                else if command && code==7 {Kit.director_cut(ed,field)}
+                else {Kit.dispatch(app,e)}
+                break true
+            } else {false}
+            if editing {room20_note(mut q);continue}
+            if !command && !Kit.repeat_key(e) {
+                if code==35 {q.prompt_visible= !q.prompt_visible;q.dirty=true;continue}
+                if code==0 || code==11 {
+                    room20_play(mut q,if code==0 {0u64} else {1u64},Kit.uptime(clock))
+                    continue
+                }
+                if code==49 || code==53 {room20_stop(mut q);continue}
+                if code==123 || code==124 {
+                    let n=q.state.trials.len()
+                    let k=q.state.current+if code==123 {n-1} else {1u64}
+                    room20_move(mut q,w,k)
+                    continue
+                }
+            }
+        }
+        if kind==1 && (Kit.event_window(e) ?? Id {raw:0}).raw==w.raw {
+            let p=Kit.location(e)
+            if inside(row(724.0,474.0,160.0,36.0),p.x,p.y) {
+                let _=Kit.responder(w,.None)
+                room20_note(mut q)
+                q.prompt_visible= !q.prompt_visible
+                q.dirty=true
+                continue
+            }
+            let n=q.state.trials.len()
+            if inside(row(32.0,515.0,852.0,25.0),p.x,p.y) {
+                room20_move(mut q,w,((p.x-32.0)*n.to_f64()/852.0).to_u64())
+                continue
+            }
+            if inside(row(32.0,72.0,112.0,39.0),p.x,p.y) || inside(row(736.0,72.0,148.0,39.0),p.x,p.y) {
+                let k=q.state.current+if p.x<200.0 {n-1} else {1u64}
+                room20_move(mut q,w,k)
+                continue
+            }
+            if inside(row(154.0,72.0,155.0,39.0),p.x,p.y) {
+                q.reveal= !q.reveal
+                q.dirty=true
+                continue
+            }
+            if inside(row(319.0,72.0,127.0,39.0),p.x,p.y) {
+                let _=Kit.responder(w,.None)
+                room20_note(mut q)
+                room20_save(mut q)
+                let parent=std.path.parent(q.location) ?? continue
+                let url=Kit.location_url(Kit.url_class(),text_id(parent))
+                let _=Kit.show_bounces(Kit.workspace(Kit.workspace_class()),url)
+                continue
+            }
+            let used=false
+            for j in 0..2 {
+                let x=room20_slot(j)
+                if inside(row(x+19.0,279.0,379.0,100.0),p.x,p.y) {
+                    let _=Kit.responder(w,.None)
+                    room20_note(mut q)
+                    room20_play(mut q,j,Kit.uptime(clock))
+                    used=true
+                }
+                for k in 0..5 {
+                    if !inside(row(x+20.0+k.to_f64()*77.0,235.0,68.0,37.0),p.x,p.y) {continue}
+                    let _=Kit.responder(w,.None)
+                    room20_note(mut q)
+                    room20_rate(mut q,j,k+1)
+                    used=true
+                }
+            }
+            if used {continue}
+        }
+        Kit.dispatch(app,e)
+        if kind==10 || kind==1 {room20_note(mut q)}
+    }
+    let _=Kit.responder(w,.None)
+    room20_note(mut q)
+    room20_stop(mut q)
+}
+
+priv fn room20_check(mut q:RoomDesk,w:Id,view:Id) -> bool needs {Kit,std.sys.Fs} {
+    // The caller supplies a scratch directory, never the listener's log.
+    for i in 0..q.state.trials.len() {
+        q.state.current=i
+        room20_load(mut q)
+        for j in 0..2 {
+            if !q.state.trials[i].clips[j].file.is_empty() && q.waves[j].len()!=94 {return false}
+        }
+    }
+    q.state.current=0
+    room20_load(mut q)
+    let side=if q.state.trials[0].clips[0].file.is_empty() {1u64} else {0u64}
+    for j in 0..2 {
+        if q.lengths[j]==0 {continue}
+        room20_play(mut q,j,0.0,true)
+        let .Some(player)=q.playing else {return false}
+        if q.now!=j+1 || (Kit.clip_duration(player)*1000.0-q.lengths[j].to_f64()).abs()>5.0 {return false}
+        room20_play(mut q,j,0.0,true)
+        if q.now!=0 || q.playing.is_some() {return false}
+    }
+    room20_rate(mut q,side,4)
+    room20_rate(mut q,side,4)
+    if q.state.trials[0].clips[side].rating!=0 {return false}
+    room20_rate(mut q,side,4)
+    Kit.set_text(q.fields[side],text_id("Check café ✓"))
+    room20_note(mut q)
+    q.prompt_visible=true
+    q.reveal=true
+    room20_paint(q,view,0.0)
+    let folder=std.path.parent(q.location) ?? return false
+    if !welcome12_snapshot(Kit.content(w),folder,"Prompt") {return false}
+    room20_move(mut q,w,1)
+    if q.prompt_visible || q.reveal {return false}
+    room20_move(mut q,w,0)
+    room20_paint(q,view,0.0)
+    let root=std.path.parent(q.location) ?? return false
+    if !welcome12_snapshot(Kit.content(w),root,"Proof") {return false}
+    let txt=std.sys.Fs.read_text(q.location) ?? return false
+    let saved=std.json.decode<RoomLog>(txt) ?? return false
+    room20_resume(q.state,saved) && saved.trials[0].clips[side].rating==4 &&
+        saved.trials[0].clips[side].note=="Check café ✓" && native_text(Kit.get_text(q.fields[side]))=="Check café ✓"
+}
+
+priv fn room20_open(check:str) -> u8 needs {Kit,std.sys.Fs,std.sys.Stdio} {
+    let pool=Kit.pool()
+    defer Kit.drain(pool)
+    let app=Kit.app(Kit.app_class())
+    let _=Kit.policy(app,if check.is_empty() {0} else {1})
+    Kit.launch(app)
+    let bundle=Kit.director_bundle(Kit.director_bundle_class())
+    let url=Kit.resource_url(bundle,text_id("Session"),text_id("json")) ?? return 2
+    let path=native_text(Kit.path_of(url) ?? return 2)
+    let dir=std.path.parent(path) ?? return 2
+    let raw=std.sys.Fs.read_text(path) ?? return 2
+    let state=std.json.decode<RoomLog>(raw) ?? return 2
+    if !room20_valid(state) {return 2}
+    let home=Kit.path_of(Kit.home_dir(Kit.files(Kit.files_class()))) ?? return 2
+    let dest=if !check.is_empty() {check.clone()} else {std.path.join(native_text(home),"Library/Application Support/Bloodsynth/Listening Room")}
+    if (try std.sys.Fs.make_dir_all(dest)).is_err() {return 3}
+    let location=std.path.join(dest,"Bloodhound-42.json")
+    if (std.sys.Fs.exists(location) ?? true) {
+        if !check.is_empty() {return 3}
+        let txt=std.sys.Fs.read_text(location) ?? return 3
+        let previous=std.json.decode<RoomLog>(txt) ?? return 3
+        if !room20_resume(state,previous) {
+            std.sys.Stdio.eprintln("This file belongs to another session. Kept the original ratings.")
+            return 3
+        }
+        state=move previous
+    }
+    let w=Kit.window(Kit.alloc(Kit.window_class()),row(0.0,0.0,916.0,610.0),7,2,false) ?? return 4
+    Kit.release_on_close(w,false)
+    Kit.title(w,text_id("Bloodhound  ·  Listening Room  ·  42"))
+    Kit.set_appearance(w,Kit.appearance(Kit.appearance_class(),text_id("NSAppearanceNameDarkAqua")))
+    Kit.background(w,color(0.07,0.07,0.09))
+    Kit.center(w)
+    let root=Kit.content(w)
+    let view=plane(root,"Blind audio comparison")
+    let fields=Vec.new<Id>()
+    for j in 0..2 {
+        let field=name_field(root)
+        Kit.frame(field,row(room20_slot(j)+30.0,164.0,355.0,24.0))
+        Kit.placeholder(field,text_id("Your guess and what sounded off"))
+        Kit.accessible_label(field,text_id(if j==0 {"Notes for take A"} else {"Notes for take B"}))
+        Kit.accessible_help(field,text_id("Write a listening note. Changes save on this Mac."))
+        fields.push(field)
+    }
+    let q=RoomDesk {dir:dir.clone(),location:location.clone(),state:move state,fields:move fields}
+    if !check.is_empty() {
+        if !room20_check(mut q,w,view) {return 5}
+        std.sys.Stdio.eprintln("Listening Room · ${q.state.trials.len()} prompts decoded · muted playback, score, UTF-8 note, reload and navigation passed")
+        return 0
+    }
+    room20_load(mut q)
+    room20_paint(q,view,0.0)
+    Kit.front(w,app)
+    let _=Kit.responder(w,.None)
+    Kit.activate(app)
+    room20_loop(app,w,view,mut q)
+    Kit.close(w)
+    0
+}
+
+pub fn main()->u8 {
+    provide {std.sys.Host,Kit} {
+        let args=std.os.args()
+        if args.len()==2 && args[0]=="--room-check" {return room20_open(args[1])}
+        room20_open("")
+    }
+}

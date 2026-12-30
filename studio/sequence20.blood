@@ -1,0 +1,142 @@
+/// Relation inference uses short, bounded language fragments. A label
+/// supplies timing only. Actor, source, count and duration remain explicit.
+namespace studio
+
+priv fn sequence20_safe(w:str)->bool {
+    w.len()<600 && !scene11_negation(w) && !brief_has(w,"remove|layer|track|replace|loop|edit|undo|change the|reverse|mute|solo|delete|project|song|melody|lyrics|ref|field|foley|bpm|instead|except|without|rather|never|nor|or|exactly")
+}
+
+priv fn sequence20_same(w:str,v:str)->bool {
+    for group in ["knock|knocks|knocking","click|clicks|clicking","beep|beeps|beeping","drip|drips|drops|drop|dripping","clap|claps|clapping","tap|taps|tapping","bark|barks|barking","tick|ticks|ticking","bell|bells|chime|chimes","bang|bangs|banging"] {
+        if brief_has(v,group) && !brief_has(w,group) {return false}
+    }
+    true
+}
+
+priv fn sequence20_suffix(w:str)->bool {
+    for word in w.trim().split(" ") {
+        if !brief_has(" $word ","a|the|an|in|of|another|it|and|to|then|but|for|once|one|ones|1|last|final|third|fourth|fifth|2nd|3rd|4th|5th|second|with|comes|arrives|come|followed|by|follow|repeat|put|make|leave|keep|out|off|on|held|back|hold|hesitate|hesitation|pause|pauses|wait|waiting|lag|lags|lagging|delay|gap|space|spacing|break|later|after|before|late|behind|others|themselves|delayed|slow|slower|little|well|slightly|brief|really|big|extra|short|long|longer|more|much|bit|way|follows|knock|click|beep|drip|drop|clap|tap|bark|tick|hit|strike|beat|contact|bang|chime|bell|sound|noise") {return false}
+    }
+    true
+}
+
+// A trailing "one" can mean an extra contact OR one already included
+// in a leading total. "Three taps, two fast" mentions both quantities.
+priv fn sequence20_late(w:str)->str {
+    if !sequence20_safe(w) || !rhythm18_contact(w) ||
+        !brief_has(w,"pause|gap|break|later|late|held back|hold back|delay|delayed|waiting|wait|hesitate|lags|lagging|space|behind") ||
+        !brief_has(w,"last|final|third|fourth|fifth|one|another|1|3rd|4th|5th") ||
+        brief_has(w,"ms|second|seconds|sec|s|minute|samples|every|apart|while|until|simultaneously") {return w.clone()}
+    let tokens=w.trim().split(" ")
+    for i in 2..tokens.len() {
+        if !brief_has(" ${tokens[i]} ","and|then|with|the|but|pause|delay|gap|break|wait|before|delayed|later|last|hold|leave|after|a|one|another|hesitate") {continue}
+        let lead=" ${std.text.join(tokens.slice(0,i)," ")} "
+        if lead.contains(" then ") || !rhythm18_contact(lead) {continue}
+        let count=compose9_count(lead)
+        if count<2 || count>12 {continue}
+        let tail=" ${std.text.join(tokens.slice(i,tokens.len())," ")} "
+        if !sequence20_suffix(tail) || !sequence20_same(lead,tail) || sequence20_phase(tail.replace("wait and ","wait then "))!="late" {continue}
+        if !brief_has(tail,"last|final|third|fourth|fifth|another|one|once|1|3rd|4th|5th") {continue}
+        let numbers=0u64
+        for word in lead.trim().split(" ") {
+            if kinetic10_quantity(word).is_some() || brief_has(" $word ","double|triple|twice|thrice") {numbers+=1}
+        }
+        let ordinal=if brief_has(tail,"third|3rd") {3u64} else if brief_has(tail,"fourth|4th") {4u64} else if brief_has(tail,"fifth|5th") {5u64} else {0u64}
+        if ordinal>0 && ordinal!=count && ordinal!=count+1 {return w.clone()}
+        let extra=brief_has(tail,"another|more|one last|one final|a final|a last|one after|one much later|one later|one late|one delayed|repeat once|then one|and one|then 1|and 1|a delayed")
+        let total=if ordinal>0 {ordinal} else if numbers<2 && extra {count+1} else {count}
+        if total<3 || total>12 {return w.clone()}
+        let body=if brief_has(lead,"hits") && !compose9_ok(lead) {"impact ${lead.trim()}"} else {lead.trim()}
+        return " $total times $body delayed last "
+    }
+    w.clone()
+}
+
+priv fn sequence20_rate(w:str)->str {
+    if !sequence20_safe(w) || !rhythm18_contact(w) || brief_has(w,"then|while|until|every|tempo in|after|before|seconds apart|starts to move|slower and faster|faster and slower") {return ""}
+    if !brief_has(w,"interval|intervals|pace|picks|spaces|space|spacing|time between|gaps|tempo|faster|slower|accelerates|accelerate|decelerates|quicker|speed|speeding|slowing|quickening|frequent|sooner|more often|less often|closer and closer|wider|shorter|further|tighter|spreading|rapid") {return ""}
+    if brief_has(w,"car|train|truck|motor|engine|approaches|approaching|driving|running|moving|arrives|comes closer|moving away|closer to") {return ""}
+    let tail=w.clone()
+    for split in [" with "," that "," getting "," are "] {
+        if tail.contains(split) {tail=" ${tail.split(split)[1]} "}
+    }
+    match sequence20_phase(tail.replace(" tight spacing "," tighter spacing ").replace(" increasingly "," ")) {
+        "faster"=>"accelerating"
+        "slower"=>"decelerating"
+        _=>""
+    }
+}
+
+// Restrict connectors to an explicit boundary between two nonempty
+// fragments so a learned relation cannot split a noun or a time value.
+priv fn sequence20_links(w:str)->str {
+    if !sequence20_safe(w) || !brief_has(w,"parallel|alongside|overlap|overlapping|layered|accompanied|overlaid|mixed|background|ending|finishes|finish|followed|ends|blends|backed|leads|leading|straight|in sync|concurrently|follow|next up") {return w.clone()}
+    let out=w.clone()
+    for link in ["in parallel with","playing alongside","overlapping with","layered over","layered with","accompanied by","overlaid with","mixed in with","in the background with","blends with","backed by","in sync with","concurrently with","straight into","followed quickly by","followed shortly by","followed right away by","followed closely by","follow this with","follow it up with","ending with","finishes with","finish with","ends with","leads into","leading into","next up"] {
+        let matchword=" $link "
+        if !out.contains(matchword) {continue}
+        let sides=out.split(matchword)
+        if sides.len()!=2 || sides[0].trim().is_empty() || sides[1].trim().is_empty() {continue}
+        let left=" ${sides[0].trim()} "
+        let right=" ${sides[1].trim()} "
+        if !compose9_ok(left) || !compose9_ok(right) || !syntax14_predicate(right) && phrase10_actor(right).is_empty() {continue}
+        let label=sequence20_phase(link)
+        if label=="overlap" {out=out.replace(matchword," while ")}
+        else if label=="chain" {out=out.replace(matchword," then ")}
+    }
+    out
+}
+
+// "Dead air", a gap or an explicit wait can be its own timed beat.
+// Reject anything containing an actual actor or location.
+priv fn sequence20_rest(w:str)->str {
+    if !sequence20_safe(w) || !brief_has(w,"silence|quiet|silent|dead air|nothing|wait|gap|pause|break|lull") {return w.clone()}
+    let duration=""
+    let words=" "
+    let tokens=w.trim().split(" ")
+    let i=0u64
+    while i<tokens.len() {
+        let word=tokens[i]
+        if i+1<tokens.len() && story10_factor(tokens[i+1])!=0.0 && kinetic10_quantity(word).is_some() {
+            if !duration.is_empty() {return w.clone()}
+            duration="for $word ${tokens[i+1]} "
+            i+=2
+            continue
+        }
+        if !brief_has(" $word ","give|me|some|please|leave|start|with|of|hold|keep|go|a|an|the|for|just|quiet|silence|silent|gap|pause|wait|break|lull|brief|short|long|pure|dead|air|nothing|complete|absolute|completely|absolutely|total|stay|at|all|little|moment|beat") {return w.clone()}
+        words.push("$word ")
+        i+=1
+    }
+    if sequence20_phase(words)!="rest" {return w.clone()}
+    if duration.is_empty() {
+        if brief_has(words,"brief|short|beat|little|moment") {duration="for 0.5 seconds "}
+        else if brief_has(words,"long") {duration="for 1.6 seconds "}
+    }
+    " silence $duration"
+}
+
+priv fn sequence20_clause(w:str)->str {
+    if !sequence20_safe(w) {return w.clone()}
+    let new=sequence20_rest(w)
+    if new!=w || brief_has(w,"silence|quiet|pause|wait|while|after|before|until|and|next|when|during|meanwhile|simultaneously|because|at|from|duration|seconds|ms|samples") {return new}
+    if w.trim()=="pop" || w.trim()=="a pop" || w.trim()=="one pop" {return " little pop "}
+    if !action14_read(w).actor.is_empty() {return w.clone()}
+    if brief_has(w,"balloon|balloons") && brief_has(w,"pop|pops|popping|burst|bursts|bursting") &&
+        !brief_has(w,"water|foil|inflates|inflating|deflating|hissing|leaking|bursting into") {
+        // Reorder the noun form into an action. The event model has to
+        // recognize the normalized wording before a voice can be used.
+        let clean=w.replace(" balloon pop "," popping a balloon ").replace(" balloon pops "," popping a balloon ")
+            .replace(" balloon burst "," bursting a balloon ")
+        let voice=plan16_resolve(clean)
+        if !voice.is_empty() {return " $voice ${clean.trim()} "}
+        let isolated=" popping a balloon "
+        let tag=plan16_resolve(isolated)
+        if !tag.is_empty() && compose9_count(w)<=1 && w.len()<60 {
+            for token in w.trim().split(" ") {
+                if !brief_has(" $token ","a|the|one|1|balloon|balloons|pop|pops|burst|bursts|bursting|popping|loud|really|single|very|sudden|big|quick|short|loudly") {return w.clone()}
+            }
+            return " $tag${isolated}"
+        }
+    }
+    w.clone()
+}

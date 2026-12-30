@@ -1,0 +1,126 @@
+/// A gesture can contain a moving object, a different reacting material
+/// and a sustained tail. Durations below are in milliseconds within an
+/// event, never absolute offsets in the assembled scene.
+namespace studio
+
+priv fn part14(mut a:Score9,b:Vec<Stock9>,key:str,at:u64,len:u64,db:f64,pitch:f64=0.5,
+    pan:f64=0.0,role:str="detail",rise:u64=4,release:u64=84) {
+    let n=a.sheet.cues.len()
+    industrial_voice(mut a,b,role,key,at,len,db,pitch,pan,0.54)
+    if n>=a.sheet.cues.len() {return}
+    let c=a.sheet.cues[n].clone()
+    c.fade_in=std.num.min(c.length/3,rise*48)
+    c.fade_out=std.num.min(c.length/3,release*48)
+    a.sheet.cues[n]=move c
+}
+
+// Main attacks have priority in the sheet budget. A beacon and an alarm
+// can pulse, but a requested number of clicks or shots must remain exact.
+priv fn repeats14(mut a:Score9,b:Vec<Stock9>,job:str,w:str,span:u64) {
+    let goal=compose9_count(w)
+    let n=std.num.min(16u64,if goal>0 {goal} else if job=="alarm" || job=="cans" || brief_has(w,"repeatedly|pulsing|beeping") {3u64} else {1u64})
+    let key=match job {
+        "signal"=>"foley.beep"
+        "alarm"=>"plink.siren"
+        "report"=>"ref.gunshot.rifle"
+        "cycle"=>"ref.bicycle_bell.ring"
+        "squeak"=>"ref.mouse.squeak"
+        "honk"=>"ref.geese.honk"
+        "pop"=>"plink.pop"
+        _=>"ref.can.drop"
+    }
+    let step=span/n
+    for i in 0..n {
+        let bright=brief_has(w,"cheerful|happy|rising|ascending|playful")
+        let tune=if bright {0.46+0.053*(i%4).to_f64()} else if job=="report" {0.411} else if job=="alarm" {0.345} else {0.5}
+        let length=if job=="signal" {std.num.min(190u64,step*3/5)} else if job=="alarm" {step*3/4} else {step}
+        let spread=if job=="cans" {if i%2==1 {0.32} else {-0.22}} else {0.0}
+        part14(mut a,b,key,27+i*step,length,-6.0,tune,spread,"strike",1,42)
+    }
+    if job=="report" && brief_has(w,"echo|echoes|echoing|canyon|tunnel") && step>470 {
+        for i in 0..n {
+            part14(mut a,b,"ref.gunshot.rifle",286+i*step,step-300,-17.0,0.33,-0.37,"reflection",21,244)
+            if step>820 {part14(mut a,b,"ref.gunshot.rifle",657+i*step,step-680,-22.0,0.31,0.41,"reflection",35,311)}
+        }
+    }
+    if job=="honk" && (industrial_machine(w) || brief_has(w,"mechanical|clockwork")) {part14(mut a,b,"Mechanism",52,span,-13.0,0.52)}
+}
+
+priv fn action14_score(mut a:Score9,b:Vec<Stock9>,w:str,span:u64)->bool {
+    if span<112 {return false}
+    let cue=action14_read(w)
+    let job=cue.job
+    if job.is_empty() {return false}
+    if job.starts_with("learned-") {return plan20_play(mut a,b,cue,w,span)}
+    if job.starts_with("contact-") || brief_has(" $job ","ref.can.open|ref.knife.chop|ref.floor.creak|ref.toaster.pop") {return contact17_score(mut a,b,cue,w,span)}
+    if job=="trajectory" {return flight14_score(mut a,b,w,span)}
+    if job=="rail-horn" {return rail14_score(mut a,b,w,span)}
+    if job.starts_with("verb-") {return verb18_score(mut a,b,cue,w,span)}
+    if job.starts_with("state-") {return state17_score(mut a,b,cue,w,span)}
+    if job.starts_with("natural-") {return natural14_score(mut a,b,job,w,span)}
+    if job.starts_with("effect-") {return effect14_score(mut a,b,job,w,span)}
+    if job.starts_with("ref.") || job.starts_with("foley.") || job.starts_with("plink.") {
+        return ordinary14_play(mut a,b,cue,w,span)
+    }
+    let n=a.sheet.cues.len()
+    let mid=span/2
+    let late=span*2/3
+    let mech=brief_has(w,"steel|metal|metallic|mechanical|hydraulic|machine|robot|clockwork|robotic|cybernetic|machinery")
+    match job {
+        "signal"|"report"|"alarm"|"cycle"|"honk"|"squeak"|"pop"|"cans"=>repeats14(mut a,b,job,w,span)
+        "strain"|"flex"=>{
+            if job=="flex" {
+                part14(mut a,b,"foley.creak",31,span,-9.0,0.56)
+                part14(mut a,b,"ref.hands.rub",109,span,-12.0,0.35)
+            } else {
+                part14(mut a,b,"glorb.underwater.creak",33,span,-7.0,if cue.actor=="cable"{0.5}else{0.33},0.0,"body",54,246)
+                if !scene13_recording(mut a,b,"stress","field.a.squeaky-metal-squeak-creak-335752",span/6,late,-11.0,0.25,-0.23,88,210) {
+                    part14(mut a,b,"ref.gate.metal",span/5,late,-16.0,0.27,-0.23,"stress",68,203)
+                }
+                part14(mut a,b,"Rumble",52,span,-14.0,0.33,0.0,"bed",343,381)
+                part14(mut a,b,"foley.large_metal_tap",late,span/4,-18.0,0.27,0.27)
+            }
+        }
+        "rupture"=>{
+            part14(mut a,b,"ref.bulb.burst",38,span,-7.0,0.315,0.0,"strike",1)
+            part14(mut a,b,"ref.hose.spray",93,span,-8.0,0.54,0.12,"spray",18,70)
+            part14(mut a,b,"plink.metalClang",55,mid,-12.0,0.33,-0.14)
+            part14(mut a,b,"ref.spray_can.spray",mid,mid,-15.0,0.41,0.2)
+        }
+        "flood"=>{
+            part14(mut a,b,"foley.waterfall",32,span,-7.0,0.4,0.0,"flow",450,367)
+            part14(mut a,b,"foley.big_splash",130,late,-11.0,0.35,-0.32,"splash",14,322)
+            part14(mut a,b,"ref.drain.gurgle",mid,mid,-13.0,0.39,0.27,"flow",131,281)
+            part14(mut a,b,"foley.bubbles_rising",late,mid,-18.0,0.32,0.19)
+        }
+        "unfold"=>{
+            part14(mut a,b,"ref.wings.flap",123,late,-8.0,0.27,-0.3,"wing",12,240)
+            part14(mut a,b,"ref.wings.flap",span/4,late,-10.0,0.35,0.34,"wing",24,196)
+            if mech {
+                part14(mut a,b,"Mechanism",32,late,-8.0,0.31,-0.08,"actuator")
+                part14(mut a,b,"ref.chain.rattle",mid,mid,-10.0,0.3,0.32)
+                part14(mut a,b,"foley.large_metal_tap",late,mid,-11.0,0.26,0.08)
+            }
+        }
+        "inhale"=>{
+            part14(mut a,b,"glorb.creature.breath",36,span,-6.0,0.34,0.0,"breath",122,165)
+            part14(mut a,b,"ref.swell.air",span/8,span*3/4,-12.0,0.32,0.0,"air",184,70)
+            if mech {
+                part14(mut a,b,"Mechanism",65,span,-14.0,0.31,-0.19)
+                part14(mut a,b,"ref.spray_can.spray",mid,mid,-13.0,0.52,0.19)
+            }
+        }
+        "flame"=>{
+            part14(mut a,b,"ref.fire.whoosh",42,span,-6.0,0.34,0.0,"flame",4,206)
+            part14(mut a,b,"plink.flamethrower",110,span,-10.0,0.35,0.12,"blast",48,280)
+            part14(mut a,b,"foley.bonfire",span/4,span,-10.0,0.46,-0.14,"tail",86,260)
+            if brief_has(w,"roaring|roars|roar|dragon") {part14(mut a,b,"glorb.creature.growl",80,late,-12.0,0.31)}
+        }
+        "turn"|"lift"|"brake"|"startup"|"shutdown"|"rev"|"spin"|"grind"|"drag"|"turbine"|"swarm"=>motor14(mut a,b,job,w,span)
+        "fracture"|"arc"|"rattle"|"split"|"jingle"|"cock"|"resonate"|"suction"|"trip"|"shake"=>texture14(mut a,b,job,w,span)
+        _=>{}
+    }
+    if a.sheet.cues.len()==n {return false}
+    a.notes.push("Layered approximation · $job · ${a.sheet.cues.len()-n} cues")
+    true
+}

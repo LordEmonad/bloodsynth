@@ -1,0 +1,243 @@
+/// Standalone local listening session. Compiled against the studio Core
+/// workspace in a separate build directory. No service or web connection.
+namespace studio
+
+@derive(std.Json)
+priv struct RoomItem {
+    file:str
+    version:str
+    rating:u64=0
+    note:str=""
+}
+
+@derive(std.Json)
+priv struct RoomPair {
+    prompt:str
+    listen:str
+    clips:Vec<RoomItem>
+}
+
+@derive(std.Json)
+priv struct RoomLog {
+    session:str
+    current:u64=0
+    trials:Vec<RoomPair>
+}
+
+priv struct RoomDesk {
+    dir:str
+    location:str
+    state:RoomLog
+    fields:Vec<Id>
+    playing:Option<Id>=.None
+    now:u64=0
+    start:f64=0.0
+    lengths:Vec<u64>=[0,0]
+    waves:Vec<Vec<f64>>=[[],[]]
+    reveal:bool=false
+    prompt_visible:bool=false
+    file_error:bool=false
+    status:str="Autosave on"
+    dirty:bool=true
+}
+
+priv fn room20_valid(t:RoomLog)->bool {
+    if t.session.is_empty() || t.trials.is_empty() || t.trials.len()>128 || t.current>=t.trials.len() {return false}
+    for p in t.trials {
+        if p.clips.len()!=2 || p.prompt.is_empty() {return false}
+        for c in p.clips {
+            if c.file.contains("/") || c.file.contains("..") || c.rating>5 {return false}
+            if !c.file.is_empty() && !c.file.ends_with(".wav") {return false}
+        }
+    }
+    true
+}
+
+priv fn room20_resume(t:RoomLog,previous:RoomLog)->bool {
+    if !room20_valid(previous) || t.session!=previous.session || t.trials.len()!=previous.trials.len() {return false}
+    for i in 0..t.trials.len() {
+        let a=t.trials[i]
+        let b=previous.trials[i]
+        if a.prompt!=b.prompt || a.listen!=b.listen {return false}
+        for j in 0..2 {
+            if a.clips[j].version!=b.clips[j].version || a.clips[j].file!=b.clips[j].file {return false}
+        }
+    }
+    true
+}
+
+priv fn room20_save(mut q:RoomDesk) needs {Kit} {
+    let url=Kit.location_url(Kit.url_class(),text_id(q.location))
+    let raw=std.json.encode(q.state)
+    q.file_error=write_wav(url,std.bytes.of_str(raw).view_of())!=1
+    q.status=if q.file_error {"Save failed · retry with ⌘S"} else {"Saved on this Mac"}
+    q.dirty=true
+}
+
+priv fn room20_stop(mut q:RoomDesk) needs {Kit} {
+    if q.playing is .Some(clip) {
+        let _=Kit.clip_stop(clip)
+        Kit.release(clip)
+        q.playing=.None
+    }
+    q.now=0
+    q.dirty=true
+}
+
+priv fn room20_load(mut q:RoomDesk) needs {Kit,std.sys.Fs} {
+    room20_stop(mut q)
+    q.reveal=false
+    q.prompt_visible=false
+    let trial=q.state.trials[q.state.current]
+    for j in 0..2 {
+        let c=trial.clips[j]
+        let field=q.fields[j]
+        Kit.hidden(field,c.file.is_empty())
+        Kit.set_text(field,text_id(c.note))
+        q.lengths[j]=0
+        q.waves[j]=[]
+        if c.file.is_empty() {continue}
+        let raw=std.sys.Fs.read_regular_bounded_nofollow("${q.dir}/${c.file}",24000000) ?? continue
+        let buf=audio.decode_wav(raw.view_of()) ?? continue
+        let n=buf.samples.len()
+        if n<2048 {continue}
+        let data=Vec.filled<f64>(94,0.0)
+        let top=0.00001
+        for i in 0..n {
+            let v=buf.samples[i].to_f64().abs()
+            let bin=i*94/n
+            if v>data[bin] {data[bin]=v}
+            if v>top {top=v}
+        }
+        for v in mut data {v=std.f64.sqrt(v/top)}
+        q.lengths[j]=n/96
+        q.waves[j]=move data
+    }
+}
+
+priv fn room20_play(mut q:RoomDesk,j:u64,now:f64,silent:bool=false) needs {Kit,std.sys.Fs} {
+    let pause=q.now==j+1
+    room20_stop(mut q)
+    if pause || q.lengths[j]==0 {return}
+    let name=q.state.trials[q.state.current].clips[j].file
+    q.status="Audio unavailable"
+    let raw=std.sys.Fs.read_regular_bounded_nofollow("${q.dir}/$name",24000000) ?? return
+    let .Some(data)=Kit.save_data(Kit.data_class(),raw.view_of(),raw.len()) else {return}
+    let .Some(clip)=Kit.clip_data(Kit.alloc(Kit.clip_class()),data) else {return}
+    q.playing=.Some(clip)
+    if silent {Kit.source_volume(clip,0.0)}
+    if !Kit.clip_play(clip) {room20_stop(mut q);return}
+    q.status=if q.file_error {"Save failed · retry with ⌘S"} else {"Autosave on"}
+    q.start=now
+    q.now=j+1
+}
+
+priv fn room20_note(mut q:RoomDesk) needs {Kit} {
+    for j in 0..2 {
+        let text=native_text(Kit.get_text(q.fields[j]))
+        if text==q.state.trials[q.state.current].clips[j].note {continue}
+        q.state.trials[q.state.current].clips[j].note=text.clone()
+        room20_save(mut q)
+    }
+}
+
+priv fn room20_rate(mut q:RoomDesk,j:u64,n:u64) needs {Kit} {
+    let i=q.state.current
+    if q.state.trials[i].clips[j].file.is_empty() {return}
+    let last=q.state.trials[i].clips[j].rating
+    q.state.trials[i].clips[j].rating=if n==last {0u64} else {n}
+    room20_save(mut q)
+}
+
+priv fn room20_reviewed(p:RoomPair)->bool {
+    for c in p.clips {
+        if !c.file.is_empty() && c.rating==0 && c.note.is_empty() {return false}
+    }
+    true
+}
+
+priv fn room20_button(b:Rect,t:str,fill:u64,col:u64) needs {Kit} {
+    tile(context(),b,8.0,fill)
+    words(t,b.x+b.w*0.5,b.y+b.h*0.5,14.0,0.34,col,false,1)
+}
+
+priv fn room20_slot(j:u64)->f64 {32.0+436.0*j.to_f64()}
+
+priv fn room20_size(value:str,size:f64,weight:f64)->f64 needs {Kit} {
+    let attrs=Kit.dictionary(Kit.dictionary_class())
+    Kit.put(attrs,Kit.font(Kit.font_class(),size,weight),text_id("NSFont"))
+    let width=Kit.measure(text_id(value),attrs).x
+    if width<=850.0 {size} else {size*848.0/width}
+}
+
+priv fn room20_paint(q:RoomDesk,view:Id,now:f64) needs {Kit} {
+    let area=row(0.0,0.0,916.0,610.0)
+    let image=layer_at(area)
+    let c=context()
+    let state=q.state
+    let i=state.current
+    let p=state.trials[i]
+    let n=state.trials.len()
+    let total=0u64
+    box(c,area,0x111116)
+    for k in 0..7 {
+        let bars=[10.0f64,18.0,31.0,19.0,24.0,13.0,7.0]
+        tile(c,row(33.0+4.9*k.to_f64(),569.0-bars[k]/2.0,3.0,bars[k]),1.5,HOT)
+    }
+    words("BLOODHOUND",81.0,570.0,14.0,0.62,PAPER,false,0)
+    type_in("Listening Room",206.0,570.0,14.0,SUB)
+    for k in 0..n {
+        let x=852.0/n.to_f64()
+        let done=room20_reviewed(state.trials[k])
+        if done {total+=1}
+        tile(c,row(32.0+x*k.to_f64(),525.0,x-3.0,6.0),2.0,if i==k {HOT} else if done {MINT} else {0x36363f})
+    }
+    mono("$total / $n reviewed",883.0,570.0,13.0,MINT,2)
+    mono("PROMPT ${i+1}  /  $n",33.0,493.0,12.0,HOT,0)
+    room20_button(row(724.0,474.0,160.0,36.0),if q.prompt_visible {"Hide prompt  ·  P"} else {"Show prompt  ·  P"},0x35353d,PAPER)
+    if q.prompt_visible {
+        words(p.prompt,32.0,450.0,room20_size(p.prompt,23.0,0.42),0.42,PAPER,false,0)
+        type_in(p.listen,33.0,417.0,room20_size(p.listen,14.0,0.07),SUB)
+    } else {
+        words("What made that sound?",32.0,450.0,24.0,0.42,PAPER,false,0)
+        type_in("Listen first. Note your guess for each take, then press P to see the request and score the match.",33.0,417.0,14.0,SUB)
+    }
+    for j in 0..2 {
+        let x=room20_slot(j)
+        let clip=p.clips[j]
+        let a=if j==0 {"A"} else {"B"}
+        let on=q.now==j+1
+        let paint=if j==0 {HOT} else {MINT}
+        tile(c,row(x,134.0,416.0,258.0),14.0,0x202027)
+        if clip.file.is_empty() {
+            title(if j==1 && p.clips[0].version.contains("Both") {"Identical audio"} else {"No take"},x+22.0,299.0,20.0,SUB)
+            type_in(if j==1 && p.clips[0].version.contains("Both") {"Your rating for A covers both versions."} else {"Director could not render this request."},x+22.0,265.0,14.0,DIM)
+            if q.reveal {type_in(clip.version,x+22.0,210.0,14.0,MINT)}
+            continue
+        }
+        room20_button(row(x+20.0,337.0,91.0,36.0),if on {"Stop $a"} else {"Play $a"},paint,CANVAS)
+        let name=if q.reveal {clip.version} else {"Take $a"}
+        title(name,x+128.0,355.0,15.0,PAPER)
+        mono("${q.lengths[j]} ms",x+395.0,355.0,12.0,SUB,2)
+        let progress=if on {(now-q.start)*1000.0/q.lengths[j].to_f64()} else {0.0}
+        for k in 0..q.waves[j].len() {
+            let v=2.0+35.0*q.waves[j][k]
+            box(c,row(x+21.0+4.0*k.to_f64(),303.0-v*0.5,2.5,v),if progress>k.to_f64()/94.0 {PAPER} else {paint})
+        }
+        for k in 0..5 {
+            let selected=clip.rating==k+1
+            room20_button(row(x+20.0+k.to_f64()*77.0,235.0,68.0,37.0),"${k+1}",if selected {paint} else {0x35353d},if selected {CANVAS} else {PAPER})
+        }
+        type_in("Miss",x+21.0,219.0,12.0,SUB)
+        words("Recognizable",x+208.0,219.0,12.0,0.0,SUB,false,1)
+        words("Sounds real",x+395.0,219.0,12.0,0.0,SUB,false,2)
+        tile(c,row(x+20.0,155.0,376.0,42.0),8.0,CANVAS)
+    }
+    room20_button(row(32.0,72.0,112.0,39.0),"Previous",0x2e2e37,PAPER)
+    room20_button(row(154.0,72.0,155.0,39.0),if q.reveal {"Hide versions"} else {"Reveal versions"},0x2e2e37,PAPER)
+    room20_button(row(319.0,72.0,127.0,39.0),"Ratings folder",0x2e2e37,PAPER)
+    room20_button(row(736.0,72.0,148.0,39.0),if i+1==n {"Back to first"} else {"Next prompt  →"},PAPER,CANVAS)
+    words(q.status,718.0,92.0,13.0,0.18,if q.file_error {HOT} else {MINT},false,2)
+    type_in("A / B to play   ·   ← / → to move   ·   Click a score again to clear it   ·   Tap the progress bar to jump",32.0,36.0,13.0,DIM)
+    complete(image,view,area)
+}

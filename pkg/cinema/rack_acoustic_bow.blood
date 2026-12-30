@@ -1,0 +1,68 @@
+/// The bow point splits the string into a long path to the nut and a
+/// short path to the bridge. Each ring holds the velocity leaving the bow.
+/// Both ends invert it. The bridge loses more high frequencies than the nut.
+namespace cinema
+
+priv struct AcousticGuide {
+    nut: Vec<f64>
+    bridge: Vec<f64>
+    index: u64 = 0
+    last: f64 = 0.0
+    position: f64
+    air: AcousticBand
+    back: AcousticBand
+    hill: AcousticBand
+    rosin: AcousticBand
+    grit: f64 = 0.0
+    finger: f64 = 0.0
+}
+
+priv fn acoustic_guide(p: AcousticPlayer) -> AcousticGuide {
+    let length = if p.source == .Bow { 16384u64 } else { 0u64 }
+    AcousticGuide {
+        nut: Vec.filled(length, 0.0f64), bridge: Vec.filled(length, 0.0f64),
+        position: 0.094 + p.centers[0] / 5400.0,
+        air: acoustic_filter(p.centers[0], 5.6),
+        back: acoustic_filter(p.centers[1], 6.8),
+        hill: acoustic_filter(1240.0 + p.centers[2] * 0.64, 2.3),
+        rosin: acoustic_filter(1880.0 + p.centers[2] * 1.19, 1.4)
+    }
+}
+
+@inline
+priv fn acoustic_return(ring: [f64], head: u64, length: f64) -> f64 {
+    let span = std.num.clamp(length, 1.0, 16382.0)
+    let i = span.to_u64()
+    let u = span - i.to_f64()
+    let index = head + 16384 - i
+    ring[index % 16384] * (1.0 - u) + ring[(index-1) % 16384] * u
+}
+
+// Friction locks the hair to slow motion and falls rapidly as the
+// string slips. Pressure sets the relative speed at which the lock breaks.
+@inline
+priv fn acoustic_stroke(mut g: AcousticGuide, hz: f64, speed: f64, pressure: f64, noise: f64) -> f64 {
+    let length = 48000.0 / hz
+    let near = acoustic_return(g.bridge, g.index, length * g.position - 0.5)
+    let far = acoustic_return(g.nut, g.index, length * (1.0 - g.position))
+    let reflected = -0.489 * (near + g.last)
+    let returned = -0.997 * far
+    g.last = near
+    g.grit += 0.27 * (noise - g.grit)
+    let delta = speed * (1.0 + 0.041 * g.grit) - reflected - returned
+    let x = std.num.max(1.0, 0.748 + delta.abs() * (5.55 - 2.56 * pressure))
+    let stick = delta / (x*x*x*x)
+    g.bridge[g.index] = returned + stick
+    g.nut[g.index] = reflected + stick
+    g.index = (g.index + 1) % 16384
+    // Radiation from the ribs and back reinforces the lower modes. The
+    // bridge hill carries the hard edge and the high, aperiodic scrape.
+    let radiation = near + stick * 0.18
+    g.finger += 0.006 * (radiation - g.finger)
+    let signal = radiation - g.finger
+    let air = acoustic_tick(mut g.air, signal)
+    let wood = acoustic_tick(mut g.back, signal)
+    let ridge = acoustic_tick(mut g.hill, signal)
+    let scrape = acoustic_tick(mut g.rosin, (0.15 * speed + stick.abs()) * noise)
+    signal * 1.2 + air * 0.6 + wood * 0.51 + ridge * (1.7 + pressure * 2.6) + scrape
+}

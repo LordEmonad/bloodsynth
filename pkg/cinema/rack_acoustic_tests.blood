@@ -1,0 +1,146 @@
+namespace cinema
+
+priv fn acoustic_test_note(key: str, pitch: f32, intensity: f32, held: u64, tail: u64) -> audio.Buffer {
+    let note = ScoreNote { at: 173, frames: held, midi: pitch, velocity: intensity }
+    let track = ScoreTrack { name: "Solo", instrument: key.clone(), notes: [note] }
+    rack_acoustic(track, note.at + held + tail)
+}
+
+test "acoustic rack: solo levels, stereo, silent lead, smooth stop and deterministic touch" {
+    for entry in rack_acoustic_list() {
+        let key = entry.key
+        for midi in [42.0f32, 57.0f32, 69.0f32] {
+            let dry = acoustic_test_note(key, midi, 0.8, 42240, 36000)
+            let peak = 0.0f32
+            let rms = 0.0
+            let side = 0.0
+            for i in 0..dry.frames() {
+                let l = dry.samples[i * 2]
+                let r = dry.samples[i * 2 + 1]
+                if i <= 173 || i == dry.frames() - 1 { assert l == 0.0 && r == 0.0 }
+                peak = std.num.max(peak, std.num.max(l.abs(), r.abs()))
+                if i < 42240 { rms += (l*l + r*r).to_f64() }
+                side += (l - r).abs().to_f64()
+            }
+            rms = std.f64.sqrt(rms / 84480.0)
+            assert dry.all_finite() && peak > 0.35 && peak < 0.97 && rms > 0.07 && rms < 0.27 && side > 0.01
+        }
+        let a = acoustic_test_note(key, 60.0, 0.85, 6200, 0)
+        let b = acoustic_test_note(key, 60.0, 0.85, 6200, 0)
+        let c = acoustic_test_note(key, 60.0, 0.425, 6200, 0)
+        let loud = 0.0
+        let soft = 0.0
+        let diff = 0.0
+        for i in 0..a.samples.len() {
+            assert a.samples[i] == b.samples[i]
+            loud += a.samples[i].abs().to_f64()
+            soft += c.samples[i].abs().to_f64()
+            diff += (a.samples[i] - c.samples[i] * 2.0).abs().to_f64()
+        }
+        assert a.samples[a.samples.len()-1] == 0.0 && a.samples[a.samples.len()-2] == 0.0
+        assert soft > 0.0 && soft < loud && diff > 0.05
+    }
+}
+
+test "acoustic rack: shortest notes, extreme slides and score macros stay bounded" {
+    for entry in rack_acoustic_list() {
+        for pitch in [16.0f32, 114.0f32] {
+            for length in [64u64, 7701u64] {
+                let n = ScoreNote { at: 0, frames: length, midi: pitch, velocity: 1.0,
+                    slide_st: if pitch == 16.0 { -24.0 } else { 24.0 }, crest: 0.99 }
+                let t = ScoreTrack { name: "Limit", instrument: entry.key.clone(), notes: [n],
+                    tight: 1.0, warm: 0.0, bright: 1.0, grit: 1.0, punch: 1.0 }
+                let b = rack_acoustic(t, length)
+                assert b.all_finite()
+                let peak = 0.0f32
+                for s in b.samples { peak = std.num.max(peak, s.abs()) }
+                assert peak > 0.0 && peak < 3.0
+                assert b.samples[0] == 0.0 && b.samples[1] == 0.0
+                assert b.samples[length*2-2] == 0.0 && b.samples[length*2-1] == 0.0
+            }
+        }
+    }
+}
+
+test "acoustic rack: moving contact and wide pitch bends on the bowed strings" {
+    for key in ["violin", "viola", "cello", "double_bass"] {
+        for pitch in [33.0f32, 62.0f32, 84.0f32] {
+            let n = ScoreNote { at: 0, frames: 96000, midi: pitch, velocity: 0.97,
+                slide_st: 12.0, glide_ms: 1020.0 }
+            let t = ScoreTrack { name: "Bow", instrument: key.clone(), notes: [n],
+                tight: 0.0, bright: 0.89, grit: 0.7 }
+            let b = rack_acoustic(t, 132000)
+            assert b.all_finite()
+            let peak = 0.0f32
+            for s in b.samples { peak = std.num.max(peak, s.abs()) }
+            assert peak > 0.15 && peak < 2.0
+            assert b.samples[263998] == 0.0 && b.samples[263999] == 0.0
+        }
+    }
+}
+
+priv fn acoustic_distance(a: audio.Buffer, b: audio.Buffer) -> f64 {
+    // Gain-independent residual. Two takes that differ only in level
+    // should not pass as different touches.
+    let aa = 0.0
+    let ab = 0.0
+    let bb = 0.0
+    for i in 0..a.samples.len() {
+        let x = a.samples[i].to_f64()
+        let y = b.samples[i].to_f64()
+        aa += x * x
+        ab += x * y
+        bb += y * y
+    }
+    1.0 - ab * ab / (aa * bb)
+}
+
+test "acoustic rack: four articulations, damping and velocity change the shape of each model" {
+    for entry in rack_acoustic_list() {
+        let n = ScoreNote { at: 47, frames: 24000, midi: 57.0, velocity: 0.8 }
+        let t = ScoreTrack { name: "Solo", instrument: entry.key.clone(), notes: [n],
+            dynamics: 0.65, round_robin: true }
+        let base = rack_acoustic(t, 44100)
+        for mode in ["accent", "soft", "short"] {
+            t.articulation = mode.clone()
+            let a = rack_acoustic(t, 44100)
+            let peak = 0.0f32
+            for i in 0..a.samples.len() {
+                if i < 96 || i >= 88198 { assert a.samples[i] == 0.0 }
+                if mode == "short" && i >= 44000 { assert a.samples[i] == 0.0 }
+                peak = std.num.max(peak, a.samples[i].abs())
+            }
+            assert a.all_finite() && peak > 0.1 && peak < 1.45
+            assert acoustic_distance(base, a) > 0.0001
+        }
+        t.articulation = "natural"
+        t.notes[0].velocity = 0.32
+        let expressive = rack_acoustic(t, 11600)
+        t.dynamics = 0.0
+        let plain = rack_acoustic(t, 11600)
+        assert acoustic_distance(expressive, plain) > 0.00001
+    }
+}
+
+test "acoustic rack: four different contacts repeat exactly on the fifth note" {
+    for entry in rack_acoustic_list() {
+        let stride = 37500u64
+        let t = ScoreTrack { name: "Solo", instrument: entry.key.clone(), round_robin: true }
+        for i in 0..5 {
+            t.notes.push(ScoreNote { at: i * stride, frames: 7000, midi: 62.0, velocity: 0.8 })
+        }
+        let b = rack_acoustic(t, 5 * stride)
+        for first in 0..4 {
+            for next in first+1..5 {
+                let d = 0.0
+                for i in 0..stride*2 {
+                    let x = b.samples[first*stride*2+i]
+                    let y = b.samples[next*stride*2+i]
+                    d += (x-y).abs().to_f64()
+                }
+                if first == 0 && next == 4 { assert d == 0.0 }
+                else { assert d > 1.0 }
+            }
+        }
+    }
+}

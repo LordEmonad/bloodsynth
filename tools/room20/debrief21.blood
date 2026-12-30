@@ -1,0 +1,68 @@
+/// Assemble the post-listening notes locally, outside the app and source.
+namespace debrief21
+
+priv fn table21(path:str)->Option<Map<str,Vec<str>>> needs {std.sys.Fs} {
+    let raw=std.sys.Fs.read_text(path) ?? return .None
+    let rows=Map.new<str,Vec<str>>()
+    for line in raw.trim().lines() {
+        let cells=line.split("\t")
+        if cells.len()!=3 || cells[1].is_empty() || cells[2].is_empty() || rows.contains(cells[0]) {return .None}
+        rows.insert(cells[0].clone(),move cells)
+    }
+    .Some(move rows)
+}
+
+priv fn cell21(s:str)->str {
+    s.replace("|","∣").replace("<","&lt;").replace(">","&gt;")
+}
+
+priv fn notes21(dir:str)->Option<str> needs {std.sys.Fs} {
+    let raw=std.sys.Fs.read_text("$dir/Key.tsv") ?? return .None
+    let reveal=table21("$dir/Reveal.tsv") ?? return .None
+    let labels=["A","B","C"]
+    let first=Vec.new<Map<str,Vec<str>>>()
+    let score=Vec.new<Map<str,Vec<str>>>()
+    for id in labels {
+        let g=table21("$dir/Guesses$id.tsv") ?? return .None
+        let s=table21("$dir/Scores$id.tsv") ?? return .None
+        if g.len()!=reveal.len() || s.len()!=reveal.len() {return .None}
+        first.push(move g)
+        score.push(move s)
+    }
+    let out="# Independent listening notes · contains answers\n\nOpen this after you finish the blind session. The numbers follow the order in the Listening Room. Audio links play the same level-matched files.\n\nThree AI reviewers heard each file independently. Each wrote a guess and rated naturalness from 1 to 5 before seeing the prompt. The final score from 1 to 5 combines fidelity to the prompt and plausibility after reveal. A score of 3 can still sound artificial. These reviews do not affect your ratings.\n"
+    let seen=Set.new<str>()
+    for line in raw.trim().lines() {
+        let row=line.split("\t")
+        if row.len()!=9 {return .None}
+        if row[0]=="pair" || row[4].is_empty() {continue}
+        let name=row[4]
+        let prompt=reveal.get(name) ?? return .None
+        if seen.contains(name) {return .None}
+        seen.insert(name.clone())
+        if row[3]=="A" || !out.contains("\n## ${row[0]} · ") {
+            out.push("\n## ${row[0]} · ${cell21(prompt[1])}\n\n${cell21(prompt[2])} · Seed ${row[2]} · ${row[1]}\n")
+        }
+        out.push("\n[Play ${row[3]}](Audio/$name) · ${row[5]}\n\n")
+        out.push("| Listener | First guess | Naturalness | Final | After reveal |\n|---|---|---:|---:|---|\n")
+        for i in 0..3 {
+            let g=first[i].get(name) ?? return .None
+            let s=score[i].get(name) ?? return .None
+            let x=std.num.parse_u64(g[2]) ?? return .None
+            let y=std.num.parse_u64(s[1]) ?? return .None
+            if x<1 || x>5 || y<1 || y>5 {return .None}
+            out.push("| ${labels[i]} | ${cell21(g[1])} | $x | $y | ${cell21(s[2])} |\n")
+        }
+    }
+    if seen.len()!=reveal.len() {return .None}
+    .Some(move out)
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=1 {return 2}
+        let text=notes21(args[0]) ?? return 3
+        std.sys.Stdio.write_out(text)?
+        0
+    }
+}

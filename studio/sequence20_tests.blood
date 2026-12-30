@@ -1,0 +1,60 @@
+namespace studio
+
+test "Sequence20 infers a delayed group without overwriting a second actor or unit" {
+    for phrase in ["Three taps on wood, two fast ones then a gap before the last","Two quick hits, wait and one more","A camera clicks twice and one more after a short break"] {
+        let r=scene11_read(phrase)
+        assert r.issue.is_empty() && r.events.len()==1
+        assert compose9_count(r.events[0].words)==3 && rhythm18_shape(r.events[0].words)=="delayed last"
+        assert rhythm18_shape(r.events[0].words)=="delayed last"
+    }
+    for phrase in ["Two taps then one late train arrives","Three knocks then a delayed beep","Two beeps and a dog barks","Three taps then a 2 second pause and a final tap","Three taps without a pause before the last","Two taps and one late train"] {
+        let w=brief_words(phrase)
+        assert sequence20_late(w)==w
+    }
+}
+
+test "Sequence20 composes complete actors with actual connectors and retains explicit rests" {
+    let a=scene11_fixture("Rain in the background with a cat meowing in front")
+    assert a.issue.is_empty() && a.events.len()==2
+    assert a.events[0].first==a.events[1].first
+    let b=scene11_fixture("A door slams followed shortly by a bell ringing")
+    assert b.issue.is_empty() && b.events.len()==2
+    assert b.events[1].first>=b.events[0].end
+    let c=scene11_fixture("Two seconds of dead air followed by an explosion")
+    assert c.issue.is_empty() && c.events.len()==2
+    assert c.events[0].family=="rest" && c.events[1].first==96000
+    for s in ["A dog waits quietly","A quiet rain in the woods","A dead battery","A car cruising down the road"] {
+        let w=brief_words(s)
+        assert sequence20_rest(w)==w
+    }
+}
+
+test "Sequence20 requested silence is silent in the mix, then the pop is audible" {
+    provide {std.sys.Host} {
+        for s in ["Silence for 2s then pop","Give me two seconds of silence, then one really loud balloon pop"] {
+            let take=compose9_run(s,"",41,2) ?? {assert false;return}
+            assert take.sheet.frames>96000 && !take.sheet.cues.is_empty()
+            assert take.sheet.cues[0].at.ticks>=96000
+            let signal=false
+            for i in 0..take.samples.len() {
+                if i<192000 {assert take.samples[i]==0.0}
+                else if take.samples[i].abs()>0.01 {signal=true}
+            }
+            assert signal
+        }
+    }
+}
+
+test "Sequence20 count, final pause and progressive spacing survive automatic timing" {
+    provide {std.sys.Host} {
+        let late=compose9_run("Three knocks on a door, two quick ones and then a pause before the last","",41,2) ?? {assert false;return}
+        let onsets=Vec.new<u64>()
+        for i in 0..late.sheet.cues.len() {
+            let c=late.sheet.cues[i]
+            if judge9_primary(i,c.id) {onsets.push(c.at.ticks.to_u64())}
+        }
+        assert onsets.len()==3 && onsets[2]-onsets[1]>3*(onsets[1]-onsets[0])
+        assert rhythm18_shape(brief_words("Five camera clicks with increasing gaps"))=="decelerating"
+        assert rhythm18_shape(brief_words("Four taps with increasingly tight spacing"))=="accelerating"
+    }
+}

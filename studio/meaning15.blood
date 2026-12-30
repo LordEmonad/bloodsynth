@@ -1,0 +1,220 @@
+/// Normalize only the command copy of a new local description. Retain the raw
+/// history, punctuation, clock, negative clauses, spelling of names and IDs.
+namespace studio
+
+priv fn meaning15_letter(c:u8)->bool {
+    c>=97 && c<=122
+}
+
+priv fn meaning15_protected(raw:str)->bool {
+    if raw.contains("/") || raw.contains("_") || raw.contains("\"") || raw.contains("`") ||
+        raw.contains("://") || raw.contains("{") {return true}
+    for i in 1..raw.len() {
+        if raw.byte(i)==46 && i+1<raw.len() && meaning15_letter(raw.byte(i-1)) && meaning15_letter(raw.byte(i+1)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn meaning15_guard(w:str)->bool {
+    if brief_help(w) || brief_keep(w) || brief_selected(w) ||
+        brief_has(w,"edit|edits|this|existing|delete|remove|replace|add|insert|overlay|mute|unmute|solo|unlock the layer|lock|layers|layer|track|cue|cues|takes|take 1|take 2|that take|my take|current|previous|undo|redo|export|save|import|load|copy|paste|playback|timeline|critique|trim|refine|master|mix|version|db|lufs|semitones|sample|samples|preset|model|named|called|suggest|explain|describe|inspect|what|how|why|could i use|can i use|more like|less like|rather than|sound more") {return true}
+    let n=brief_numbers(w) ?? return true
+    brief_editing(w,n)
+}
+
+priv struct Meaning15Token {
+    start:u64
+    end:u64
+    text:str
+}
+
+// Return a bounded run of adjacent words. A decimal point, comma,
+// timestamp, quoted name, slash or clause boundary always breaks a run.
+priv fn meaning15_tokens(raw:str)->Vec<Meaning15Token> {
+    let tokens=Vec.new<Meaning15Token>()
+    let i=0u64
+    while i<raw.len() {
+        if !meaning15_letter(raw.byte(i)) {i+=1;continue}
+        let start=i
+        while i<raw.len() && meaning15_letter(raw.byte(i)) {i+=1}
+        let before=if start==0 {32u8} else {raw.byte(start-1)}
+        let after=if i==raw.len() {32u8} else {raw.byte(i)}
+        if brief_digit(after) || before==39 || after==39 || before>127 || after>127 {continue}
+        let word=raw[start..i].clone()
+        if brief_digit(before) && !brief_has(" $word ","secs|sec|msec|msecs") {continue}
+        tokens.push(Meaning15Token {start,end:i,text:meaning15_recover(word)})
+    }
+    tokens
+}
+
+priv fn meaning15_next(tokens:Vec<Meaning15Token>,raw:str,i:u64)->u64 {
+    let stop=i+1
+    while stop<tokens.len() && stop<i+12 {
+        let end=tokens[stop-1].end
+        if tokens[stop].start!=end+1 || raw.byte(end)!=32 {break}
+        stop+=1
+    }
+    stop
+}
+
+priv fn meaning15_phrase(tokens:Vec<Meaning15Token>,i:u64,stop:u64)->(u64,str) {
+    let a=tokens[i].text
+    let b=if i+1<stop {tokens[i+1].text} else {""}
+    let c=if i+2<stop {tokens[i+2].text} else {""}
+    let d=if i+3<stop {tokens[i+3].text} else {""}
+    let long=match "$a $b $c $d" {
+        "from my left to"|"from the left to"=>if i+5<stop && (tokens[i+4].text=="my" || tokens[i+4].text=="the") && tokens[i+5].text=="right" {"from left to right"} else {""}
+        "from my right to"|"from the right to"=>if i+5<stop && (tokens[i+4].text=="my" || tokens[i+4].text=="the") && tokens[i+5].text=="left" {"from right to left"} else {""}
+        _=>""
+    }
+    if !long.is_empty() {return (6,long)}
+    let four=match "$a $b $c $d" {
+        "way off in the"=>if i+4<stop && tokens[i+4].text=="distance" {"far in the"} else {""}
+        "a couple of times"=>"twice"
+        "a couple seconds later"=>"two seconds later"
+        "at a slow pace"=>"slowly"
+        "at a fast pace"|"at a quick pace"=>"fast"
+        "going by really fast"=>"zooms past"
+        "goes by really fast"=>"zooms past"
+        "getting closer and closer"=>"approaching"
+        "out of the blue"=>"suddenly"
+        "all of a sudden"=>"suddenly"
+        _=>""
+    }
+    if !four.is_empty() {return (4,four)}
+    let three=match "$a $b $c" {
+        "a couple of"=>"two"
+        "a couple times"=>"twice"
+        "in the distance"=>"distant"
+        "up real close"|"right up close"=>"close"
+        "to my left"=>"to the left"
+        "to my right"=>"to the right"
+        "from my right"=>"from the right"
+        "from my left"=>"from the left"
+        "down the hall"=>"in the hallway"
+        "at full speed"=>"fast"
+        "in the meantime"|"all at once"=>"simultaneously"
+        "right after that"|"and after that"|"straight after that"=>"then"
+        "at that moment"=>"meanwhile"
+        "goes flying past"|"went flying past"=>"zooms past"
+        "starts to rain"=>"rain starts"
+        "raining really hard"|"raining very hard"=>"heavy rain"
+        "under the water"=>"underwater"
+        "makes a beep"=>"beeps"
+        _=>""
+    }
+    if !three.is_empty() {return (3,three)}
+    let two=match "$a $b" {
+        "foot steps"|"shoe steps"=>"footsteps"
+        "door bell"=>"doorbell"
+        "camp fire"=>"campfire"
+        "fire place"=>"fireplace"
+        "rain drops"=>"raindrops"
+        "rain storm"=>"rainstorm"
+        "thunder storm"=>"thunderstorm"
+        "hand claps"=>"handclaps"
+        "key board"=>"keyboard"
+        "air plane"=>"airplane"
+        "air lock"=>"airlock"
+        "space ship"=>"spaceship"
+        "water fall"=>"waterfall"
+        "zip up"|"zipped up"|"zips up"=>"zipping up"
+        "broke apart"=>"breaks apart"
+        "walks by"|"walked by"=>"walks past"
+        "going past"|"goes past"|"went past"|"went by"|"drove by"|"driving by"|"flew by"|"flew past"=>"passes"
+        "races by"|"blasts by"|"whizzes by"|"whizzing by"|"whizzed by"|"zipped by"|"sped by"|"racing by"|"zipping by"|"zooming by"|"zoomed by"|"speeding by"=>"zooms past"
+        "went off"=>"goes off"
+        "powered up"|"booted up"=>"powers on"
+        "powered down"|"turned off"=>"shuts down"
+        "turned on"=>"turns on"
+        "fired up"=>"starts"
+        "revved up"=>"revs"
+        "blew up"=>"explodes"
+        "fell over"=>"falls over"
+        "turned around"=>"turns around"
+        "died down"=>"fades out"
+        "getting nearer"=>"getting closer"
+        "far off"=>"distant"
+        "right nearby"=>"nearby"
+        "next up"=>"then"
+        "super fast"|"real quick"=>"fast"
+        "real slow"|"dead slow"=>"slow"
+        "dead quiet"|"total quiet"=>"silence"
+        "super loud"=>"loud"
+        "super heavy"=>"heavy"
+        "straight afterwards"=>"then"
+        _=>""
+    }
+    if !two.is_empty() {return (2,two)}
+    let call=match a {
+        "woof"|"woofs"|"arf"|"bowwow"=>"barks"
+        "ribbit"=>"croaks"
+        "meow"|"miaow"=>"meows"
+        "beep"|"bleep"=>"beeps"
+        "knock"=>"knocks"
+        "clap"=>"claps"
+        "tick"=>"ticks"
+        _=>""
+    }
+    if !call.is_empty() && b==a {
+        let j=i+2
+        while j<stop && tokens[j].text==a {j+=1}
+        return (j-i,"$call ${j-i} times")
+    }
+    (1,meaning15_form(a))
+}
+
+priv fn meaning15_words(raw:str)->str {
+    let lower=raw.ascii_lower_str()
+    let tokens=meaning15_tokens(lower)
+    let out=std.bytes.Bytes.new()
+    let cursor=0u64
+    let i=0u64
+    while i<tokens.len() {
+        let t=tokens[i]
+        let stop=meaning15_next(tokens,lower,i)
+        let (n,normal)=meaning15_phrase(tokens,i,stop)
+        let replacement=if t.start>0 && brief_digit(raw.byte(t.start-1)) {" $normal"} else {normal.clone()}
+        let end=tokens[i+n-1].end
+        if replacement!=lower[t.start..end] {
+            out.push_str(raw[cursor..t.start])
+            out.push_str(replacement)
+            cursor=end
+        }
+        i+=n
+    }
+    if cursor==0 {return raw.clone()}
+    out.push_str(raw[cursor..raw.len()])
+    out.to_str() ?? raw.clone()
+}
+
+priv fn meaning15_description(raw:str)->str {
+    if raw.is_empty() || raw.len()>3000 || raw.contains("\u{0}") {return ""}
+    let text=raw.trim().clone()
+    let lower=text.ascii_lower_str()
+    if meaning15_protected(lower) {return ""}
+    let direct=request14_description(text)
+    let base=if direct.is_empty() {text.clone()} else {direct.clone()}
+    // New colloquial prefixes can request creation. Test the remainder
+    // again, so a request to edit, explain or play a take stays untouched.
+    if direct.is_empty() {
+        for prefix in ["i wanna hear ","i want to hear ","i need to hear ","can i hear ","could i hear ","i'd like to hear ","i would like to hear ","i'm looking for the sound of ","im looking for the sound of ","i need a sound of ","i want a sound of ","i want a sound like ","i need a sound like ","give me a sound like ","could you do the sound of ","can you do the sound of ","can u make ","can u give me ","can you make me ","can you make ","can i get ","please give me ","make me a sound of ","gimme the sound of ","gimme ","give me the sound of ","the sound of ","the noise of ","sounds of ","sfx of "] {
+            if !lower.starts_with(prefix) {continue}
+            let end=if text.ends_with("?") {text.len()-1} else {text.len()}
+            if end<=prefix.len() {return ""}
+            base=text[prefix.len()..end].trim().clone()
+            break
+        }
+    }
+    let original=brief_words(base)
+    if meaning15_guard(original) || brief_question(original,base) ||
+        original.starts_with(" it ") || original.starts_with(" me ") {return direct}
+    let result=meaning15_words(base)
+    if result==raw || result.len()>3000 || result.is_empty() {return direct}
+    let words=brief_words(result)
+    if result!=base && (meaning15_guard(words) || brief_question(words,result)) {return direct}
+    if compose9_ok(words) || !library13_key(words).is_empty() || !phrase10_actor(words).is_empty() {return result}
+    direct
+}

@@ -1,0 +1,58 @@
+/// Synthetic regression probes. At 48 kHz the same excitation must
+/// reach the same samples even when a seek divides a rebound in half.
+namespace sound
+
+test "Contacts27 static pages and arbitrary seeks reproduce the uncut layers" {
+    for name in ["gesture.panel-knock","gesture.stone-scatter","gesture.shard-fall"] {
+        for v in [0.0f64,0.61,1.0] {
+            let c=Cue {sound:name.clone(),length:80000,seed:216,force:v,color:v,scale:1.0-v,
+                wetness:v,pitch:v,roughness:v,pan:v-0.42}
+            let full=layer(c,[]) ?? {assert false;return}
+            assert full.all_finite() && field_energy(full,0,3000)>0.00001
+            assert full.samples[0]==0.0f32 && full.samples[159999]==0.0f32
+            for i in [0u64,1,214,1455,1592,4892,11851,23875,43390,60823,78949] {
+                let p=c.clone()
+                p.length=1051
+                p.seed=900
+                let part=layer(p,[],i,c.seed,c.length) ?? {assert false;return}
+                for k in 0..2*p.length {
+                    assert part.samples[k].to_bits()==full.samples[2*i+k].to_bits()
+                }
+            }
+            c.length=128
+            let last=layer(c,[],999999999872,c.seed,1000000000000) ?? {assert false;return}
+            assert last.all_finite() && field_energy(last,0,128)==0.0
+            let short=layer(c,[]) ?? {assert false;return}
+            assert short.all_finite() && short.samples[255]==0.0f32
+        }
+    }
+}
+
+test "Contacts27 one isolated knock and two seeded populations of diminishing debris" {
+    for name in ["gesture.panel-knock","gesture.stone-scatter","gesture.shard-fall"] {
+        for seed in [41u64,216,609,3912] {
+            let c=Cue {sound:name.clone(),seed,length:96000,force:0.76,color:0.58}
+            let a=texture(c,[]) ?? {assert false;return}
+            let b=texture(c,[]) ?? {assert false;return}
+            assert a.samples==b.samples
+            let front=field_energy(a,0,12960)
+            let late=field_energy(a,12960,72000)
+            assert front>0.01 && front>late
+            if name=="gesture.panel-knock" {
+                assert late<front*0.0001 && field_energy(a,18000,96000)==0.0
+                assert field_energy(a,0,3000)>field_energy(a,3000,12960)*5.0
+            } else {
+                assert late>0.001
+                if name=="gesture.shard-fall" {assert field_energy(a,30000,72000)>0.0001}
+            }
+            assert field_energy(a,72000,96000)==0.0
+            c.force=0.2
+            let soft=texture(c,[]) ?? {assert false;return}
+            assert field_energy(soft,0,96000)<front+late
+            c.force=0.76
+            c.seed+=1
+            let alt=texture(c,[]) ?? {assert false;return}
+            assert alt.samples!=a.samples
+        }
+    }
+}

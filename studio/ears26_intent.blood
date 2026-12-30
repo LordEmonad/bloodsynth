@@ -1,0 +1,145 @@
+/// The listener is text-conditioned but has no access to the synthesis plan.
+/// Measurements are evidence, not a probability of realism.
+namespace studio
+
+@derive(Copy,std.Json)
+priv struct Intent26 {
+    count:u64=0
+    softer:bool=false
+    harder:bool=false
+    at_ms:i64= -1
+    duration_ms:u64=0
+    decay_ms:u64=0
+    direction:i64=0
+    crossing:bool=false
+    scatter:bool=false
+    steady:bool=false
+    breakage:bool=false
+    quick:bool=false
+    quiet_end:bool=false
+    motor:bool=false
+    hiss:bool=false
+    weight:bool=false
+}
+
+priv fn ears26_intent(w:str)->Intent26 {
+    let t=Intent26 {}
+    if scene11_negation(w) || brief_has(w,"rather than|instead of|anything but") {return t}
+    let words=w.trim().split(" ")
+    let left=0u64
+    let right=0u64
+    for i in 0..words.len() {
+        let s=words[i]
+        if s=="left" {left=i+1}
+        if s=="right" {right=i+1}
+        if i==0 || !brief_has(" $s ","s|sec|secs|second|seconds|millisecond|milliseconds|ms") {continue}
+        let before=if i>=2 && words[i-1]=="a" && words[i-2]=="half" {i-2} else {i-1}
+        let n=kinetic10_quantity(words[before]) ?? continue
+        let value=std.f64.round(if s.starts_with("m") {n} else {n*1000.0})
+        if !value.is_finite() || value<0.0 || value>12000.0 {continue}
+        let prefix=" "
+        for j in before.saturating_sub(4)..before {prefix.push(words[j]);prefix.push(" ")}
+        if brief_has(prefix,"at|after|timecode") && !brief_has(prefix,"least|most") {t.at_ms=value.to_i64()}
+        else if brief_has(prefix,"over|dies|fades|decay|decays|tail|trails") {t.decay_ms=value.to_u64()}
+        else if brief_has(prefix,"in|for|total|duration|lasts|exactly|long") || i==1 {t.duration_ms=value.to_u64()}
+    }
+    t.scatter=brief_has(w,"scatter|scatters|scattered|scattering|splinters|fragments|debris|pebbles|shards")
+    t.breakage=brief_has(w,"shatter|shatters|shattering|smashes|smash|breaks|breaking")
+    t.motor=brief_has(w,"motor|motors|engine|turbine|rotor|drill|fan")
+    t.hiss=brief_has(w,"hiss|hissing|fizz|fizzes|sizzle|sizzling|steam")
+    t.weight=brief_has(w,"heavy|weighty|massive|deep thud|stomp")
+    t.steady=t.motor || brief_has(w,"continuous|constant|steady hum|sustained|sustain")
+    t.crossing=left>0 && right>0
+    t.direction=if left==right {0i64} else if right>left {1i64} else { -1i64 }
+    t.softer=brief_has(w,"last|final|each|successive") && brief_has(w,"quieter|weaker|softer|fainter|fades")
+    t.harder=brief_has(w,"then|last|final|each|successive") && brief_has(w,"louder|stronger|harder|heavier")
+    t.quiet_end=brief_has(w,"then silence|then quiet|followed by silence|stops abruptly")
+    t.quick=brief_has(w,"quick|rapid|fast|quickly|rapidly")
+    if brief_has(w,"knock|knocks|knocking|hit|hits|tap|taps|steps|step|footstep|footsteps|boots|boot|stomps|slams|click|clicks|claps|pulses|pings|beeps|bounces|beats|barks|chimes|pops|snaps|shots|bangs|thumps|drips|times|twice|thrice") {
+        t.count=contacts27_count(w)
+    }
+    t
+}
+
+@derive(std.Json)
+priv struct Ears26 {
+    target:Intent26
+    track:Track26
+    acoustic_tags:Vec<str>=[]
+    learned_fit:Vec<f64>=[]
+    acoustic_note:str=""
+    faults:Vec<str>=[]
+    advice:Vec<str>=[]
+    penalty:f64=0.0
+    fit:f64=0.0
+}
+
+priv fn ears26_fault(mut a:Ears26,value:f64,reason:str) {
+    a.penalty+=value
+    a.faults.push(reason.clone())
+}
+
+priv fn ears26_rules(mut a:Ears26) {
+    let t=a.target
+    let r=a.track.clone()
+    if r.clipped>0 || r.peak_dbtp> -1.0 {ears26_fault(mut a,5.0,"Leave more headroom.")}
+    let delta=r.onset.to_f64()/48.0-t.at_ms.to_f64()
+    if t.at_ms>=0 && delta.abs()>12.0 {
+        ears26_fault(mut a,1.0+std.num.min(1.0,delta.abs()/120.0),"First sound misses the cue by ${ears26_round(delta)} ms. Move the attack and check any leading noise.")
+    }
+    let dur=r.frames.to_f64()/48.0
+    if t.duration_ms>0 && (dur-t.duration_ms.to_f64()).abs()>20.0 {ears26_fault(mut a,1.5,"Check the requested total duration.")}
+    let span=(r.end-r.onset).to_f64()/48.0
+    if t.decay_ms>0 {
+        let ratio=span/t.decay_ms.to_f64()
+        if ratio<0.82 || ratio>1.42 {ears26_fault(mut a,1.0+std.num.min(1.0,(ratio-1.0).abs()),"Active sound lasts ${ears26_round(span)} ms. Adjust the audible tail, not the file length.")}
+        if r.envelope_db[7]> -7.0 {ears26_fault(mut a,0.6,"The tail stays loud. Taper it toward silence.")}
+    }
+    let n=r.hit_db.len()
+    if t.count>0 {
+        let main=0u64
+        for x in r.hit_db {if !t.scatter || x>= -13.0 {main+=1}}
+        if main!=t.count {ears26_fault(mut a,1.4,"Detected $main prominent attacks. Expected ${t.count}. Check closely spaced or overlapping layers.")}
+        if t.quick && n>=2 && r.hit_ms[n-1]-r.hit_ms[0]>450*(n-1) {ears26_fault(mut a,0.5,"The hit sequence has long gaps.")}
+        if t.harder && !t.softer && n>=2 && r.hit_db[n-1]-r.hit_db[n-2]<3.0 {
+            ears26_fault(mut a,0.7,"The last hit needs a stronger accent.")
+        }
+        if t.softer && n>=2 {
+            let drop=r.hit_db[n-2]-r.hit_db[n-1]
+            if drop<6.0 {ears26_fault(mut a,0.9,"The last detected hit needs a larger drop in level.")}
+            if drop>21.0 {a.advice.push("The last contact may be too quiet to hear.")}
+        }
+    }
+    if t.quiet_end && r.frames-r.end<7200 {ears26_fault(mut a,0.45,"Leave at least a short quiet end after the last strike.")}
+    let sign=t.direction.to_f64()
+    let start=sign*(r.right_minus_left_db[0]+r.right_minus_left_db[1])/2.0
+    let end=sign*(r.right_minus_left_db[6]+r.right_minus_left_db[7])/2.0
+    if t.crossing {
+        if start> -2.0 || end<2.0 {ears26_fault(mut a,1.35,"Weak or reversed crossing. Separate the start and end in stereo.")}
+        if start>0.0 && end<0.0 {ears26_fault(mut a,0.8,"The path is backwards.")}
+    } else if t.direction!=0 && end<2.0 {
+        ears26_fault(mut a,0.85,"The end of the sound is not clearly on the requested side.")
+    }
+    if t.steady && (r.occupied<0.78 || r.gaps_ms>140) {
+        ears26_fault(mut a,1.1,"The body drops out. Overlap a continuous source across the gaps.")
+    }
+    if t.steady && t.duration_ms>0 && span<t.duration_ms.to_f64()*0.78 {ears26_fault(mut a,1.0,"The sustained part ends too soon.")}
+    if t.hiss && r.brightness<0.28 {a.advice.push("The mix has little high frequency energy for a hiss.")}
+    if t.weight && r.bass<0.24 {a.advice.push("The hit may need more low-frequency weight.")}
+    if t.scatter && span<380.0 {ears26_fault(mut a,0.6,"Very short scatter. Let smaller particles move away.")}
+    if t.scatter && r.envelope_db[7]> -6.0 {ears26_fault(mut a,0.5,"End fragments compete with the main hit. Lower the last contacts.")}
+    if t.breakage && n>1 && r.hit_ms[1]-r.hit_ms[0]>300 && r.hit_db[1]> -9.0 {
+        ears26_fault(mut a,0.65,"Two separated strong attacks. Bring the break closer to the impact.")
+    }
+    if t.motor {
+        let tonal=0u64
+        for fraction in r.ridge_fraction {if fraction>0.60 {tonal+=1}}
+        if tonal>=4 {a.advice.push("A single narrow tone dominates. Try a quieter whine and a broader bearing or air layer.")}
+        if r.ridge_hz[7]>=r.ridge_hz[5] && r.ridge_hz[5]>0 {a.advice.push("No clear fall in the dominant band at the end. Check the slowdown.")}
+    }
+    if !t.motor && (t.scatter || t.breakage || t.hiss) && r.ridge_fraction[7]>0.52 && r.ridge_hz[7]>500 {
+        a.advice.push("The last band rings strongly. Check for a pitched ping at the tail.")
+    }
+    if r.occupied<0.3 && n<2 {a.advice.push("Sparse signal. Check for a missing layer.")}
+    a.penalty=ears26_round(a.penalty)
+}

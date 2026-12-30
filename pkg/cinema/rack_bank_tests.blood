@@ -1,0 +1,47 @@
+namespace cinema
+
+test "Rack catalog preserves project ordinals, unique keys, labels and distinct audio" {
+    let original = "bowed brass choir bronze drum kick hat open_hat rim clap bass reese glass pluck wood metal bell membrane glass_hit pulse triangle noise metallic_noise"
+    let keys = score_instruments()
+    let bank = score_bank()
+    assert keys.len() == bank.len() && bank.len() == 113
+    assert std.text.join(keys.slice(0,23)," ") == original
+    let prints = Vec.new<Vec<f32>>()
+    for i in 0..bank.len() {
+        let v = bank[i]
+        assert v.key == keys[i] && !v.key.is_empty() && !v.name.is_empty()
+        assert v.family < SCORE_FAMILIES.len && v.pitch >= 24 && v.pitch <= 96
+        let f = ScoreFile {schema: 1, frames: 14400, tracks: [ScoreTrack {name: v.name.clone(),
+            instrument: v.key.clone(), notes: [ScoreNote {at: 0, frames: 12800, midi: 60.0}]}]}
+        let b = f.render()?.master
+        for j in 0..i {
+            assert v.name != bank[j].name && v.key != bank[j].key
+            assert b.samples != prints[j]
+        }
+        prints.push(move b.samples)
+    }
+}
+
+test "Rack percussion renders seeded grid and explicit notes at identical times, dynamics and durations" {
+    let drums = 0u64
+    for v in score_bank() {
+        if v.family != 7 { continue }
+        let f = ScoreFile { schema: 1, frames: 72000, tail: 24000, swing: 62.0, humanize_ms: 4.0,
+            tracks: [ScoreTrack {name: v.name.clone(), instrument: v.key.clone(), grid: ".x.3",
+                notes: [ScoreNote {at: 6000, frames: 24000, midi: 61.0}]}] }
+        assert f.validate()?.cues == 3 && score_drum(v.key) != 0
+        let b = f.render()?.master
+        let g = score_groove(f)
+        f.tracks[0].grid = ""
+        for j in [1u64,3] {
+            let at = audio.ns_to_frame(g.step_time_ns(j.to_u32(),0),audio.SR)
+            f.tracks[0].notes.push(ScoreNote {at, frames: 42240, velocity: if j == 1 {0.8f32} else {3.0f32/9.0f32}})
+        }
+        assert b.samples == f.render()?.master.samples
+        drums += 1
+    }
+    assert drums == 10
+    let f = ScoreFile { schema: 1, frames: 72000,
+        tracks: [ScoreTrack {name: "Keys", instrument: "grand_piano", grid: "x"}] }
+    assert (try f.validate()) is .Err(.Grid)
+}

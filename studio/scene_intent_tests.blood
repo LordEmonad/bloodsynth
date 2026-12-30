@@ -1,0 +1,124 @@
+namespace studio
+
+test "Intent13 an impact acts on the target after a mechanical gait, with shared space" {
+    for text in [
+        "a giant robot walking in a city and he smashes a building to bits",
+        "A giant robot walks through the city and it smashes the building.",
+        "A giant robot stomping in a city, smashing the building.",
+        "A giant robot walking in a city smashing a building.",
+        "A giant robot strides through the city then smashes a building."
+    ] {
+        let r=scene11_fixture(text)
+        assert r.issue.is_empty() && r.events.len()==2
+        let step=r.events[0]
+        let hit=r.events[1]
+        assert step.actor=="robot" && step.family=="steps" && industrial_walker(step.words)
+        assert step.words.contains(" giant ") && !step.words.contains(" building ")
+        assert hit.actor=="building" && hit.family=="impact" && industrial_failure(hit.words)
+        assert hit.room=="city" && hit.room==step.room
+        assert hit.first==step.end && hit.first>=192000 && hit.end-hit.first>=168000
+        assert hit.original.contains("building") && !hit.original.contains("robot")
+    }
+}
+
+test "Intent13 maintain object, material and timing independent of actor size" {
+    let wall=scene11_fixture("An enormous clockwork golem stomps across stone paving and punches through a brick wall.")
+    assert wall.issue.is_empty() && wall.events.len()==2
+    assert wall.events[0].actor=="golem" && wall.events[0].family=="steps"
+    assert wall.events[1].actor=="wall" && wall.events[1].family=="impact"
+    let glass=scene11_fixture("A girl in sneakers walks across a kitchen and she smashes a glass bottle on tile.")
+    assert glass.issue.is_empty() && glass.events.len()==2
+    assert glass.events[0].family=="steps" && !industrial_walker(glass.events[0].words)
+    assert glass.events[1].family=="impact" && !industrial_failure(glass.events[1].words)
+    assert compose9_material(glass.events[1].words)=="glass"
+    let knight=scene11_fixture("A knight in heavy armor runs down the hall and he slams the wooden door.")
+    assert knight.issue.is_empty() && knight.events.len()==2
+    assert knight.events[0].family=="steps" && knight.events[1].actor=="door"
+    assert knight.events[0].end==knight.events[1].first && knight.events[1].room=="hall"
+    let blocked=scene11_fixture("A giant robot walks without thunder or rain. At 3 seconds a tower crumbles. Total duration 7 seconds.")
+    assert blocked.issue.is_empty() && blocked.events.len()==2
+    assert blocked.events[0].exclude==["thunder","rain"] && blocked.events[1].first==144000
+    assert blocked.events[1].exclude.is_empty() && blocked.frames==336000
+}
+
+test "Intent13 distinguish a walker's destination from a setting and resume the original gait" {
+    let visit=scene11_fixture("A giant robot walks towards a brick tower and smashes it. Then walks away.")
+    assert visit.issue.is_empty() && visit.events.len()==3
+    assert visit.events[1].actor=="tower" && visit.events[1].family=="impact" && visit.events[1].implied
+    assert visit.events[1].words.contains(" brick tower ") && !visit.events[1].original.contains("tower")
+    assert visit.events[2].actor=="robot" && visit.events[2].prior=="event-1" && industrial_walker(visit.events[2].words)
+    assert intent_destination(" a man walks in a house "," he smashes it ").is_empty()
+    let a=scene11_fixture("A clumsy giant stomps twice and then crushes a parked car underfoot.")
+    assert a.issue.is_empty() && a.events.len()==2
+    assert a.events[0].family=="steps" && compose9_count(a.events[0].words)==2
+    assert a.events[1].actor=="car" && a.events[1].family=="impact" && industrial_failure(a.events[1].words)
+    let b=scene11_fixture("A bulldozer rams a brick wall and the wall collapses.")
+    assert b.issue.is_empty() && b.events.len()==2 && b.events[1].first==b.events[0].end
+    for e in b.events {assert e.actor=="wall" && e.family=="impact"}
+}
+
+test "Intent13 count actions separately from a time anchor and a rest" {
+    let clock=scene11_fixture("At second 2 a church bell rings. At second five a crow caws. Total duration 8 seconds.")
+    assert clock.issue.is_empty() && clock.events.len()==2
+    assert clock.events[0].first==96000 && clock.events[1].first==240000
+    for event in clock.events {assert event.marked && compose9_count(event.words)==0}
+    let gap=scene11_fixture("Three knocks at the door. A second of silence. The door creaks open.")
+    assert gap.issue.is_empty() && gap.events.len()==3
+    assert gap.events[1].state=="silence" && gap.events[1].end-gap.events[1].first==48000
+    assert compose9_count(gap.events[0].words)==3
+    let ms=scene11_fixture("At millisecond 500 a dog barks twice. Total duration 3 seconds")
+    assert ms.issue.is_empty() && ms.events[0].first==24000 && compose9_count(ms.events[0].words)==2
+}
+
+test "Intent13 movement, vocalization, engine states and landings consume separate beats" {
+    let dog=scene11_fixture("A small dog runs across the room and barks twice.")
+    assert dog.issue.is_empty() && dog.events.len()==2
+    assert dog.events[0].family=="steps" && dog.events[1].family=="creature" && dog.events[1].actor=="dog"
+    assert compose9_count(dog.events[0].words)==0 && compose9_count(dog.events[1].words)==2
+    assert dog.events[0].end==dog.events[1].first
+    let truck=scene11_fixture("A truck engine starts, idles for three seconds, then shuts down.")
+    assert truck.issue.is_empty() && truck.events.len()==3
+    for p in truck.events {assert p.actor=="truck" && p.family=="machine"}
+    assert truck.events[1].end-truck.events[1].first==144000
+    let dragon=scene11_fixture("A dragon flaps its wings, lands on the roof and lets out a low growl.")
+    assert dragon.issue.is_empty() && dragon.events.len()==3
+    assert dragon.events[0].family=="creature" && dragon.events[1].family=="impact" && dragon.events[2].family=="creature"
+    for p in dragon.events {assert p.actor=="dragon"}
+}
+
+test "Intent13 preserve independent overlaps, complements, ranges and negation" {
+    let simultaneous=scene11_fixture("A dog runs while a bell rings. Total duration 4 seconds.")
+    assert simultaneous.issue.is_empty() && simultaneous.events.len()==2
+    assert simultaneous.events[0].first==simultaneous.events[1].first
+    let joined=scene11_fixture("A bell rings on the left and a dog barks on the right.")
+    assert joined.issue.is_empty() && joined.events.len()==2 && joined.events[0].first==joined.events[1].first
+    let surfaces=scene11_fixture("Boots walk on gravel and sand from 1 to 4 seconds.")
+    assert surfaces.issue.is_empty() && surfaces.events.len()==1
+    let negative=scene11_fixture("A robot walks with no rain and thunder.")
+    assert negative.issue.is_empty() && negative.events.len()==1 && negative.events[0].exclude==["rain","thunder"]
+}
+
+test "Intent13 keep the actor through separate pet, landing and voice events" {
+    for text in ["A kitten pads softly and meows twice.", "A dog scampers down the hall, then it barks twice.", "A puppy runs across a yard and barks twice."] {
+        let r=scene11_fixture(text)
+        assert r.issue.is_empty() && r.events.len()==2
+        assert r.events[0].family=="steps" && r.events[1].family=="creature"
+        assert compose9_count(r.events[0].words)==0 && compose9_count(r.events[1].words)==2
+    }
+    let long=scene11_fixture("A dragon takes off. It flaps its wings then lands on a rooftop, and roars. Two seconds of absolute silence. At 12 seconds the same dragon growls. Total duration 16 seconds.")
+    assert long.issue.is_empty() && long.events.len()==6
+    for i in [0u64,1u64,2u64,3u64,5u64] {assert long.events[i].actor=="dragon"}
+    assert long.events[2].family=="impact" && long.events[3].family=="creature"
+    assert long.events[4].state=="silence" && long.events[4].end-long.events[4].first==96000
+    assert long.events[5].first==576000 && long.events[5].family=="creature"
+}
+
+test "Intent13 distinguish mechanically driven and worn objects from unrelated meanings" {
+    assert compose9_family(" a hydraulic ram extends ")=="machine"
+    assert compose9_family(" a ram bleats ")=="creature"
+    assert compose9_family(" a cat hisses ")=="creature"
+    assert compose9_family(" cat paws patter over a plastic tarp ")=="steps"
+    assert compose9_family(" someone in wooden clogs crosses from right to left ")=="steps"
+    assert compose9_family(" a pony cantering over hard ground ")=="steps"
+    assert compose9_family(" a horse snorts and trots in a barn ")=="creature"
+}

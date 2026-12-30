@@ -38,6 +38,9 @@ pub struct ScoreTrack {
     pub warm: f32 = 0.5
     pub grit: f32 = 0.2
     pub punch: f32 = 0.5
+    pub articulation: str = "natural"
+    pub round_robin: bool = false
+    pub dynamics: f32 = 0.0
     pub vowel: str = "O"
     pub to: str = "A"
     pub part: str = "auto"
@@ -77,12 +80,6 @@ pub struct ScorePlan {
 @derive(Copy, Show)
 pub enum ScoreFault { Header, Limit, Track, Instrument, Note, Grid, Automation, Render }
 
-pub fn score_instruments() -> Vec<str> {
-    ["bowed", "brass", "choir", "bronze", "drum", "kick", "hat", "open_hat", "rim", "clap",
-        "bass", "reese", "glass", "pluck", "wood", "metal", "bell", "membrane", "glass_hit",
-        "pulse", "triangle", "noise", "metallic_noise"]
-}
-
 priv fn score_in(s: str, choices: Vec<str>) -> bool {
     for c in choices { if s == c { return true } }
     false
@@ -105,15 +102,17 @@ pub fn ScoreFile.validate(f: ScoreFile) -> ScorePlan fails { ScoreFault } {
     if f.frames < 64 || f.frames > 5760000 || f.tail > 576000 || f.tracks.is_empty()
         || f.tracks.len() > 24 || (f.frames + f.tail) * (f.tracks.len() + 4) > 32000000 { fail .Limit }
     let g = score_groove(f)
+    let bank = score_bank()
     let cues = 0u64
     let work = 0u64
     for i in 0..f.tracks.len() {
         let t = f.tracks[i]
         let k = t.instrument
         let prev = cues
-        if !score_in(k, score_instruments()) { fail .Instrument }
+        let source = rack_source(bank, k)?
         if t.name.is_empty() || t.name.len() > 64 || !score_range(t.level_db, -96.0, 12.0)
             || !score_range(t.pan, -1.0, 1.0) || !score_unit(t.send) || !score_unit(t.tight)
+            || !rack_articulation(t.articulation) || !score_unit(t.dynamics)
             || !score_unit(t.warm) || !score_unit(t.punch) || !score_unit(t.grit) || !score_unit(t.bright)
             || !score_in(t.part, ["auto", "soprano", "alto", "tenor", "bass"])
             || !score_in(t.vowel, ["A", "E", "I", "O", "U"]) || !score_in(t.to, ["A", "E", "I", "O", "U"]) { fail .Track }
@@ -136,12 +135,14 @@ pub fn ScoreFile.validate(f: ScoreFile) -> ScorePlan fails { ScoreFault } {
         }
         if t.first_step > 16384 || t.grid.len() > 1024 || t.repeats < 1 || t.repeats > 128
             || t.grid.len() * t.repeats > 4096 { fail .Grid }
-        if !t.grid.is_empty() && !score_in(k, ["kick", "hat", "open_hat", "rim", "clap"]) { fail .Grid }
+        if !t.grid.is_empty() && score_drum(k) == 0 { fail .Grid }
         for j in 0..t.grid.len() * t.repeats {
             let ch = t.grid.byte(j % t.grid.len())
             if ch == 46 { continue }
             if ch != 120 && (ch < 49 || ch > 57) { fail .Grid }
-            if audio.ns_to_frame(score_grid_time(g, t, i, j), audio.SR) >= f.frames { fail .Grid }
+            let at = audio.ns_to_frame(score_grid_time(g, t, i, j), audio.SR)
+            if at >= f.frames { fail .Grid }
+            if source == .Struck { work += std.num.min(42240u64, f.frames + f.tail - at) }
             cues += 1
         }
         if cues == prev { fail .Track }
@@ -156,14 +157,16 @@ priv fn score_vowel(v: str) -> audio.Vowel {
 
 priv fn score_section(t: ScoreTrack, frames: u64) -> audio.Buffer {
     let e = Ensemble.new(audio.frame_to_ns(frames, audio.SR))
-    for n in t.notes {
+    for i in 0..t.notes.len() {
+        let n = t.notes[i]
+        let hit = rack_stroke(t,i)
         let start = n.at.to_f64() / 48000.0
-        let len = n.frames.to_f64() / 48000.0
-        let s = Swell { start_s: start, crest_s: start + len * n.crest, end_s: start + len,
-            hz: audio.midi_to_hz(n.midi).to_f64(), level_db: audio.lin_to_db(n.velocity.to_f64()), slide_st: n.slide_st }
+        let len = hit.gate.to_f64() / 48000.0
+        let s = Swell { start_s: start, crest_s: start + len * hit.crest, end_s: start + len,
+            hz: audio.midi_to_hz(n.midi).to_f64(), level_db: audio.lin_to_db(hit.velocity.to_f64()), slide_st: n.slide_st }
         match t.instrument {
             "bowed" => e.bow(s)
-            "brass" => e.brass(s, n.interval, t.grit)
+            "brass" => e.brass(s, n.interval, audio.clamp_f32(t.grit + hit.color*0.5f32,0.0,1.0))
             "choir" => {
                 let a = score_vowel(t.vowel)
                 let b = score_vowel(t.to)
@@ -176,13 +179,13 @@ priv fn score_section(t: ScoreTrack, frames: u64) -> audio.Buffer {
                 }
             }
             "bronze" => e.bronze(s)
-            _ => e.drum(start, s.hz.to_f32(), len.to_f32(), s.level_db)
+            _ => drum_contact(mut e,start, s.hz.to_f32(), len.to_f32(), s.level_db, hit.color, hit.pick)
         }
     }
     audio.sfx.Track.to_buffer(move e.track)
 }
 
-priv fn score_track(g: audio.Groove, t: ScoreTrack, i: u64, frames: u64) -> audio.Buffer {
+priv fn score_track(g: audio.Groove, t: ScoreTrack, frames: u64) -> audio.Buffer {
     let k = t.instrument
     if score_in(k, ["bowed", "brass", "choir", "bronze", "drum"]) { return score_section(t, frames) }
     let sc = audio.Score.new(g, audio.Key.major(0), audio.frame_to_ns(frames, audio.SR))
@@ -193,51 +196,50 @@ priv fn score_track(g: audio.Groove, t: ScoreTrack, i: u64, frames: u64) -> audi
         "glass" => audio.Rack.glass_fm_pluck()
         _ => audio.Rack.braun_kit()
     }
-    let rack = base.grit(t.grit).warm(t.warm).punch(t.punch).tight(t.tight).bright(t.bright).room(0.0)
     let role: audio.PadRole = match k {
         "kick" => .Kick, "hat" => .ClosedHat, "open_hat" => .OpenHat, "rim" => .Rim, _ => .Clap
     }
     let first = frames
-    for n in t.notes {
+    for j in 0..t.notes.len() {
+        let n = t.notes[j]
+        let hit = rack_stroke(t,j)
+        let bright = audio.clamp_f32(t.bright + hit.color,0.0,1.0)
+        let tight = audio.clamp_f32(t.tight + hit.damp,0.0,1.0)
+        let rack = base.grit(t.grit + hit.color * 0.32f32).warm(t.warm - hit.color * 0.39f32)
+            .punch(t.punch + hit.color * 0.84f32).tight(tight).bright(bright).room(0.0)
         first = std.num.min(first, n.at)
         let at_ns = audio.frame_to_ns(n.at, audio.SR)
-        let dur_ns = audio.frame_to_ns(n.frames, audio.SR)
+        let dur_ns = audio.frame_to_ns(hit.gate, audio.SR)
         let midi = n.midi
-        let vel = n.velocity
+        let vel = hit.velocity
         let glide_ms = n.glide_ms
         let glide_st = n.slide_st.to_f32()
         if k == "bass" { sc.bass_note_ns(rack, at_ns, dur_ns, midi, vel, glide_ms) }
         else if k == "reese" {
             sc.reese_note(audio.ReeseSpec { rack, at_ns, dur_ns, midi, vel, glide_ms, dive_oct: n.dive_oct })
         } else if k == "glass" {
-            sc.glass(audio.GlassSpec { rack, at_ns, midi, vel, glide_ms, glide_st, decay_mul: std.num.max(0.1f32, n.frames.to_f32() / 48000.0) })
+            sc.glass(audio.GlassSpec { rack, at_ns, midi, vel, glide_ms, glide_st, decay_mul: std.num.max(0.1f32, hit.gate.to_f32() / 48000.0) })
         } else if k == "pluck" {
-            sc.string_pluck(audio.PluckSpec { at_ns, midi, vel, bright: t.bright, damping: t.tight, room: 0.0 })
+            sc.string_pluck(audio.PluckSpec { at_ns, midi, vel, bright, damping: tight, room: 0.0 })
         } else if score_in(k, ["pulse", "triangle", "noise", "metallic_noise"]) {
             let wave: audio.ChipWave = match k {
                 "pulse" => .Pulse, "triangle" => .Triangle, "noise" => .Noise, _ => .NoiseMetallic
             }
-            sc.chip_note(audio.ChipSpec { wave, at_ns, dur_ns, midi, vel, glide_ms, glide_st, room: 0.0 })
+            sc.chip_note(audio.ChipSpec { wave, at_ns, dur_ns, midi, vel, glide_ms, glide_st, attack_ms: hit.attack,
+                decay_ms: if hit.sustain == 1.0 { 0.0f32 } else { 48.0f32 }, sustain: hit.sustain, release_ms: hit.release, room: 0.0 })
         } else if score_in(k, ["wood", "metal", "bell", "membrane", "glass_hit"]) {
             let material: audio.ModalMaterial = match k {
                 "wood" => .Wood, "metal" => .Metal, "bell" => .Bell, "membrane" => .Membrane, _ => .Glass
             }
-            sc.modal_hit(audio.ModalSpec { material, at_ns, midi, vel, bright: t.bright, tight: t.tight, room: 0.0 })
+            sc.modal_hit(audio.ModalSpec { material, at_ns, midi, vel, bright, tight, room: 0.0 })
         } else {
             sc.drum_hit(audio.DrumSpec { rack, role, at_ns, vel, pitch_st: midi - 57.0, pan: .Some(0.0) })
         }
     }
-    for j in 0..t.grid.len() * t.repeats {
-        let c = t.grid.byte(j % t.grid.len())
-        if c == 46 { continue }
-        let vel = if c == 120 { 0.8f32 } else { (c - 48u8).to_f32() / 9.0f32 }
-        let at_ns = score_grid_time(g, t, i, j)
-        first = std.num.min(first, audio.ns_to_frame(at_ns, audio.SR))
-        sc.drum_hit(audio.DrumSpec { rack, role, at_ns, vel, pan: .Some(0.0) })
-    }
     let b = sc.bounce_raw(audio.KitBank.empty())
     // Remove the rack anti-denormal bias before the first scheduled frame.
     for j in 0..2 * std.num.min(first, b.frames()) { b.samples[j] = 0.0 }
+    if t.articulation == "short" { rack_choke(t,mut b) }
     move b
 }
 
@@ -284,13 +286,21 @@ pub fn ScoreFile.render(f: ScoreFile) -> ScoreMix fails { ScoreFault } {
     let wet = false
     for t in f.tracks { if t.solo { solo = true } }
     let g = score_groove(f)
+    let bank = score_bank()
     for i in 0..f.tracks.len() {
         let t = f.tracks[i]
         if t.mute || (solo && !t.solo) {
             stems.push(audio.Buffer.silent(audio.SR, frames))
             continue
         }
-        let b = score_track(g, t, i, frames)
+        if !t.grid.is_empty() { rack_grid(g,mut t,i,frames) }
+        rack_order(mut t)
+        let b = match rack_source(bank, t.instrument)? {
+            .Original => score_track(g, t, frames)
+            .Acoustic => rack_acoustic(t, frames)
+            .Electric => rack_electric(t, frames)
+            .Struck => rack_struck(t, frames)
+        }
         if b.frames() != frames || !b.all_finite() { fail .Render }
         score_fader(t, audio.db_to_lin(f.gain_db), mut b, mut master, mut sends)
         if t.send > 0.0 { wet = true }

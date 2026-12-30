@@ -1,0 +1,62 @@
+/// Synthetic signal checks. No recognition or listener scores.
+namespace sound
+
+test "Contact22 preserves earlier impact keys and their render path" {
+    let old=["gesture.basketball","gesture.rubber-ball","gesture.balloon-pop"]
+    let next=["gesture.court-bounce","gesture.rubber-rebound","gesture.latex-burst"]
+    for j in 0..3 {
+        assert gesture_id(old[j])==.Some(28+j)
+        assert gesture_id(next[j])==.Some(43+j)
+        let c=Cue {sound:old[j].clone(),length:40000,seed:104770,force:0.8}
+        let .Some(a)=gesture_render(c,0,0) else {assert false;return}
+        let b=impact21(c,28+j,0,c.length)
+        assert a.samples==b.samples
+        c.sound=next[j].clone()
+        let .Some(new)=gesture_render(c,0,0) else {assert false;return}
+        assert new.samples!=a.samples
+        let end=model_frames(c.sound,c.seed)
+        assert end==[33600u64,23040,38400][j] && field_energy(new,end,c.length)==0.0
+    }
+}
+
+test "Contact22 separates low pressure, solid elastic recoil and the burst" {
+    for seed in [104770u64,97,512,41] {
+        let c=Cue {sound:"gesture.court-bounce",length:40000,seed,force:0.8,roughness:0.45}
+        let .Some(ball)=layer(c,[]) else {assert false;return}
+        assert bass21(ball)>0.86 && field_energy(ball,624,2496)>0.1
+        c.sound="gesture.rubber-rebound"
+        c.scale=0.35
+        let .Some(solid)=layer(c,[]) else {assert false;return}
+        assert bass21(solid)<0.24 && field_energy(solid,480,960)>0.1
+        c.surface=5
+        let .Some(muffled)=layer(c,[]) else {assert false;return}
+        assert solid.samples!=muffled.samples
+        c.sound="gesture.latex-burst"
+        c.scale=0.54
+        c.force=0.91
+        let .Some(burst)=layer(c,[]) else {assert false;return}
+        let front=field_energy(burst,0,480)
+        let tail=field_energy(burst,480,14400)
+        assert bass21(burst)<0.10 && front>10.0 && tail>front*0.14 && tail<front
+    }
+}
+
+test "Contact22 pages are stable across onset, early reflections and end" {
+    for key in ["gesture.court-bounce","gesture.rubber-rebound","gesture.latex-burst"] {
+        for edge in [0.0f64,1.0] {
+            let c=Cue {sound:key.clone(),length:48000,seed:104770,surface:5,
+                pitch:edge,scale:1.0-edge,color:edge,force:edge,wetness:edge,roughness:edge}
+            let .Some(a)=layer(c,[]) else {assert false;return}
+            assert a.all_finite() && field_energy(a,0,4096)>0.001
+            for first in [0u64,701,2104,14415,model_frames(key,c.seed)-493,40261] {
+                let part=c.clone()
+                part.seed=95
+                part.length=953
+                let .Some(b)=layer(part,[],first,c.seed,c.length) else {assert false;return}
+                for i in 0..b.samples.len() {
+                    assert (b.samples[i]-a.samples[2*first+i]).abs()<0.000002
+                }
+            }
+        }
+    }
+}

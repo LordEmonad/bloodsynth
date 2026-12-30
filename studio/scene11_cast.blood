@@ -22,7 +22,7 @@ priv fn scene11_portal(w:str)->str {
 }
 
 priv fn scene11_animal(s:str)->bool {
-    brief_has(" $s ","dog|puppy|hound|wolf|wolves|cat|kitten|horse|pony|cow|goat|sheep|pig|duck|owl|owls|bird|raven|ravens|crow|crows|frog|eagle|lion|tiger|bear|fox|donkey|hen|rooster|monster|dragon|beast|snake|goose|deer|gull|gulls|seagull|seagulls|mosquito|mosquitoes|insect|bee|bees|fly|wasp|squirrel|mouse|rat|bat|beetle|parrot|sparrow|mule")
+    brief_has(" $s ","dog|puppy|hound|wolf|wolves|cat|kitten|horse|pony|cow|goat|sheep|pig|duck|owl|owls|bird|raven|ravens|crow|crows|frog|eagle|lion|tiger|bear|fox|donkey|hen|rooster|monster|dragon|beast|snake|serpent|goose|deer|gull|gulls|seagull|seagulls|mosquito|mosquitoes|insect|bee|bees|fly|wasp|squirrel|mouse|rat|bat|beetle|parrot|sparrow|mule")
 }
 
 priv fn scene11_vehicle(s:str)->bool {
@@ -31,6 +31,10 @@ priv fn scene11_vehicle(s:str)->bool {
 
 priv fn scene11_compatible(p:Phrase10,w:str)->bool {
     let kind=p.kind
+    if brief_has(w,"slithers|slithering") {return brief_has(" $kind ","snake|serpent|snail|lizard|reptile")}
+    if industrial_failure(w) && !intent_structure(w).is_empty() {return kind==intent_structure(w)}
+    if brief_has(w,"flaps|flies|lands|landing") && brief_has(" $kind ","dragon|eagle|bird|crow|raven|owl|duck|hawk|bat|gull|goose|sparrow") {return true}
+    if brief_has(w,"lets out") && brief_has(w,"roar|growl|scream|howl|hiss|screech") {return scene11_animal(kind)}
     if brief_has(w,"comes closer|approaches|moves closer|moves away|retreats|gets closer|gets further") &&
         brief_has(" $kind ","door|gate|window|latch|valve|shutter|hatch") {return false}
     if brief_has(w,"barks|barking|bark|yaps|yips") {return brief_has(" $kind ","dog|puppy|hound|wolf")}
@@ -49,7 +53,7 @@ priv fn scene11_compatible(p:Phrase10,w:str)->bool {
     }
     if brief_has(w,"opens|closes|latches|locks|slams|unlocks|swings") {return brief_has(" $kind ","gate|door|window|latch|valve|hatch|drawer|shutter|box|jar|bottle|lift|elevator|locker|flap|cabinet")}
     if brief_has(w,"bounces|rolls|shatters|splinters|hits|tumbles") {return p.family=="impact"}
-    if brief_has(w,"runs|walks|trots|jogs") {return p.family=="steps" || scene11_animal(kind)}
+    if brief_has(w,"runs|walks|trots|jogs|stomps|trudges|paces|marches|strides|sprints|steps|striding") {return p.family=="steps" || scene11_animal(kind)}
     if brief_has(w,"fades|fade|fade away|recedes|dying away|vanishes|disappears|gets louder|gets quieter|settles down|continues|resumes|quiets|stops|slows|slows down|gets closer|gets further|moves closer|moves away|further away|retreats|speeds up|trails off|fades back in|repeats|grows louder|quieter|louder|returns|hurries|hesitates|settles|speeds up|slows down") {return true}
     phrase10_continuation(p.family,w) || brief_has(w,"again|same|its|their|she|he|they|other|comes closer|returns|repeats")
 }
@@ -94,9 +98,11 @@ priv fn scene11_passenger(w:str,carrier:str)->str {
 priv fn scene11_traits(prev:Phrase10,current:str)->str {
     let before=" ${prev.words.split(" ${prev.kind} ")[0].trim()} "
     let traits=""
-    for group in ["young|old|small|large|tiny|big|huge|massive|heavy|lightweight|little",
+    if prev.kind=="door" && brief_has(before,"car|sedan|van|taxi|truck|vehicle|automobile") &&
+        !brief_has(current,"garage|building|entry|station|house|gate|train|car|truck|van|taxi|vehicle") {traits.push("car ")}
+    for group in ["young|old|small|large|tiny|big|huge|massive|heavy|lightweight|little|giant|gigantic|enormous|colossal|titanic|towering|gargantuan",
         "brass|bronze|steel|iron|tin|metal|wood|wooden|glass|rubber|ceramic|silver|plastic|copper|clay|concrete",
-        "electric|automatic|pneumatic|diesel|gasoline|hydraulic|manual"] {
+        "mechanical|clockwork|electric|automatic|pneumatic|diesel|gasoline|hydraulic|manual"] {
         if !brief_has(before,group) || brief_has(current,group) {continue}
         for name in group.split("|") {
             if before.contains(" $name ") {traits.push("$name ");break}
@@ -134,7 +140,48 @@ priv fn scene11_cast(mut r:SceneReading,main:str,catalog:bool) {
             r.events[i]=move p
             continue
         }
-        let actor=phrase10_actor(w)
+        if i>0 {
+            let destination=intent_destination(r.events[i-1].words,w)
+            if !destination.is_empty() {
+                w.push("$destination ")
+                p.implied=true
+                p.notes.push("Resolved the target to $destination")
+            }
+        }
+        if i>0 && brief_has(w,"its bell|its horn") && brief_has(" ${r.events[i-1].kind} ","bicycle|bike|truck|bus|car|train|ship|van") {
+            w=w.replace(" its "," ${r.events[i-1].kind} ")
+            p.implied=true
+            p.notes.push("Signal from ${r.events[i-1].actor}")
+        }
+        // Carry the appliance or impact target into a bare second
+        // clause. Keep the original wording and both editable events.
+        if i>0 && brief_has(r.events[i-1].words,"bowling|tenpin|ten pin") &&
+            brief_has(w,"pins|skittles") && !brief_has(w,"bowling|tenpin|ten pin") {
+            w.push("bowling ")
+        }
+        if i>0 && brief_has(r.events[i-1].words,"microwave|oven|timer") &&
+            brief_has(w,"beeps|beep|beeping|chimes|bleeps") && !brief_has(w,"phone|car|watch|alarm|clock|truck|microwave|oven") {
+            w.push("appliance ")
+        }
+        // Resolve the action before searching for a recording. An object
+        // receiving an impact is not necessarily the one making the pass.
+        let task=action14_read(w)
+        let material_action=false
+        if !catalog && (i!=0 || main.is_empty()) {
+            let event=object22(w)
+            if !event.job.is_empty() {task=move event;material_action=true}
+        }
+        let routed= !task.actor.is_empty()
+        let actor=if routed {task.actor.clone()} else {phrase10_actor(w)}
+        // A transitive collision is performed on the target. A pronoun
+        // names the cause, not an instruction to reuse the walk itself.
+        let damage=industrial_failure(w)
+        let target=damage || (intent_collision(w) || brief_has(w,"taps|knocks|drops|throws|tosses|spills|pushes over") &&
+            !brief_has(w,"drops off") && payload.is_empty()) && !actor.is_empty() &&
+            brief_has(" $actor ","door|gate|window|bottle|glass|brick|rock|crate|jar|plate|cup|mug|vase|car|truck|box|fence|shutter|hatch|chair|tray|knock|blackboard|chalkboard|board|desk|table")
+        if target && i>0 && (intent_collision(intent_head(w)) || brief_has(w,"he|she|they|it")) {
+            p.notes.push("Impact following ${r.events[i-1].actor}")
+        }
         let named=scene11_name(w,actor)
         if !actor.is_empty() && named==actor && !brief_has(w,"same|first|original|it|its|they") {
             let reply=brief_has(w,"answers|replies|responds|answers back|calls back|responds from")
@@ -166,10 +213,13 @@ priv fn scene11_cast(mut r:SceneReading,main:str,catalog:bool) {
         let prior=Option<u64>.None
         let first_named=brief_has(w,"the former|the first one|first one|original one")
         let second_named=brief_has(w,"the latter|the second one|second one")
-        let implied=actor.is_empty() || first_named || second_named || brief_has(w,"it|its|she|he|they|other one") ||
+        let resumes=actor=="footsteps" && (intent_gait(intent_head(w)) || brief_has(w,"takes|taking") && brief_has(w,"steps|strides")) &&
+            !brief_has(w,"footsteps|footfalls|walker|runner|boots|shoes|heels|person|man|woman|another")
+        let implied= !routed && !target && (resumes || actor.is_empty() || first_named || second_named || brief_has(w,"it|its|she|he|they|other one") ||
+            ((actor=="dog" || actor=="cat") && !w.contains(" $actor ")) ||
             (actor=="engine" && brief_has(w,"the engine|its engine|kills|restarts|shuts down")) ||
-            (actor=="hooves" || actor=="paws") || brief_has(w,"lifts|carries|lowers|drops off|releases") && actor==payload
-        let craft=sky10_match(w)
+            (actor=="hooves" || actor=="paws") || brief_has(w,"lifts|carries|lowers|drops off|releases") && actor==payload)
+        let craft= !routed && sky10_match(w)
         let next_stage= !stage.is_empty() || sky10_lift(w)
         if !craft && next_stage && i>0 && r.events[i-1].kind=="spacecraft" &&
             (implied || actor==payload || brief_has(w,"alien|aliens|laboratory|ufo|ship")) {craft=true}
@@ -245,6 +295,35 @@ priv fn scene11_cast(mut r:SceneReading,main:str,catalog:bool) {
                 }
             }
         }
+        let unknown=actor.is_empty() && !compose9_ok(w)
+        // The old catalog query intentionally stops at "on". For a
+        // contact, the material after that preposition may be essential.
+        let surface=retrieve15_contact(w)
+        if !routed && task.job!="rail-horn" && !(catalog && i==0) && (i!=0 || main.is_empty()) && prior.is_none() && !craft &&
+            (unknown || library13_specific(w) || surface) {
+            p.library=if surface {retrieve15_key(w)} else {library13_key(w)}
+            if p.library.is_empty() && unknown && sound.field12_size()>0 {
+                let ms=if p.span>0 {p.span/48} else if r.total && r.events.len()==1 {r.frames/48} else {4000u64}
+                let archive=archive22_actor(w,r.cc0,p.exclude,ms)
+                if !archive.is_empty() {
+                    p.archived=true
+                    let nouns=library13_terms(w)
+                    actor=if nouns.is_empty() {"recording"} else {nouns[0].clone()}
+                    named=actor.clone()
+                    p.notes.push("Archive candidate · $archive")
+                }
+            }
+            if p.library.is_empty() && unknown && !p.archived && r.events.len()>1 {
+                let subject=if r.cc0 {"$w cc0 only "} else {w.clone()}
+                p.library=find10_key(subject)
+            }
+            if !p.library.is_empty() && !scene11_source_allowed(p.library,p.exclude,r.cc0) {p.library=""}
+            if !p.library.is_empty() {
+                let nouns=library13_terms(w)
+                if actor.is_empty() && !nouns.is_empty() {actor=nouns[0].clone();named=actor.clone()}
+                p.notes.push(retrieve15_note(w,p.library))
+            }
+        }
         if actor.is_empty() && !(catalog && i==0) && !compose9_ok(w) && (i!=0 || main.is_empty()) {
             if r.events.len()>1 {
                 // Preserve both the unsupported clause and its place on
@@ -261,9 +340,11 @@ priv fn scene11_cast(mut r:SceneReading,main:str,catalog:bool) {
             return
         }
         if scene11_vehicle(actor) {
+            if brief_has(w,"drives out|drives off|pulls out|pulls away|speeds out|speeds off|leaves the garage") {
+                w.push("accelerates receding ")
+            }
             if brief_has(w,"kills|cuts the|turns off|switches off") {w.push("shuts down ")}
             if brief_has(w,"restarts") {w.push("starts ")}
-            if brief_has(w,"pulls away|drives off") {w.push("accelerates drives away ")}
             if brief_has(w,"jams|snags|binds|seizes") {w.push("stalls under load ")}
             else if brief_has(w,"bites into|digs into|strains") {w.push("accelerates under load ")}
         }
@@ -277,16 +358,29 @@ priv fn scene11_cast(mut r:SceneReading,main:str,catalog:bool) {
         }
         if brief_has(" $actor ","mosquito|bee|wasp|beetle|insect|fly") {w=w.replace(" leaves "," flies away receding ")}
         if brief_has(w,"crows|ravens|seagulls") && brief_has(w,"trade calls|call|answer|cry|caw") {w.push("caws ")}
-        p.family=if i==0 && !main.is_empty() {main.clone()} else if craft || scene11_vehicle(actor) { "machine" } else {compose9_family(w)}
+        p.family=if i==0 && !main.is_empty() {main.clone()} else if damage || target && brief_has(w,"crushes|smashes|breaks|shatters") {"impact"}
+            else if target && brief_has(w,"taps|raps") {"impact"}
+            else if industrial_walker(w) {"steps"}
+            else if actor=="cupboard" && brief_has(w,"opens|open|creaks|shuts|closes|slams") {"machine"}
+            else if craft || scene11_vehicle(actor) { "machine" } else {compose9_family(w)}
         if prior is .Some(j) {
             if brief_has(w,"fade away|fades away|fade out|fades out|dies away|recedes|disappears|gets louder|gets quieter") {p.family=r.events[j].family.clone()}
         }
         if scene11_animal(actor) && brief_has(w,"barks|barking|growls|snorts|howls|chirps|calls|caws|moos|bleats|whinnies|meows|squeals|clucks|hoots|purrs|croak|croaks|cries|buzzes|hisses") && !craft {p.family="creature"}
         if scene11_animal(actor) && brief_has(w,"its hooves|its paws|trots|gallops|walks|steps") && !brief_has(w,"barks|snorts|growls|howls|chirps") {p.family="steps"}
+        if scene11_animal(actor) && brief_has(w,"lands|landing") && !brief_has(w,"flaps|flies|takes off") {p.family="impact"}
+        if industrial_machine(w) && industrial_walker(w) && !damage {p.family="steps"}
         if actor.is_empty() {actor=p.family.clone();named=p.family.clone();p.implied=true}
+        if routed && !(catalog && i==0) {
+            p.family=task.family.clone()
+            if material_action {p.notes.push("Object action · ${task.job}")}
+            else {p.notes.push("Designed action · ${task.job}")}
+        }
         p.kind=actor.clone()
         p.actor=named.clone()
         p.state=scene11_state(w)
+        if task.job.starts_with("state-") && routed && !(catalog && i==0) {p.state=state17_end(task.job)}
+        if damage {p.state="broken"}
         if !carried && p.state=="released" && !craft && p.family=="machine" {
             p.passenger=scene11_passenger(w,actor)
         }
@@ -350,6 +444,11 @@ priv fn scene11_cast(mut r:SceneReading,main:str,catalog:bool) {
         }
         p.words=move w
         p.weight=phrase10_duration(p.family,p.words)
+        if task.ms>0 {p.weight=task.ms}
+        if !p.library.is_empty() {
+            let reserve=std.num.clamp(sound.model_frames(p.library,41)/48+180,720u64,6000u64)
+            p.weight=std.num.min(12000u64,reserve*std.num.max(1u64,compose9_count(p.words)))
+        }
         p.bed=brief_has(p.words,"throughout|continuously|continuous|continues|keep playing|all the way|entire scene|whole scene|in the background|keeps falling|keeps running|never stops") ||
             (p.state=="idle" || p.state=="carrying" && brief_has(p.words,"helicopter|chopper|plane|aircraft|drone|ship|boat|truck|van")) && p.family=="machine" && !craft
         r.events[i]=move p

@@ -1,0 +1,120 @@
+/// Search and family focus belong to the view. A musician can look elsewhere
+/// without changing the playing print or putting an edit on the undo stack.
+namespace studio
+
+priv struct RackBrowser {
+    bank: Vec<cinema.RackVoice>
+    groups: Vec<Vec<u64>> = []
+    query: str = ""
+    family: u64 = 0
+    count: u64 = 0
+}
+
+priv fn rack_browser(voice: u64) -> RackBrowser {
+    let b = RackBrowser { bank: cinema.score_bank() }
+    rack_filter(mut b,"",voice)
+    move b
+}
+
+priv fn rack_index(b: RackBrowser, key: str) -> u64 {
+    for i in 0..b.bank.len() { if b.bank[i].key == key { return i } }
+    0
+}
+
+priv fn rack_filter(mut b: RackBrowser, query: str, voice: u64) {
+    b.query = query.clone()
+    b.groups.clear()
+    for _ in cinema.SCORE_FAMILIES { b.groups.push([]) }
+    b.count = 0
+    b.family = b.bank[voice].family
+    let words = forge_fold(query.trim()).split(" ")
+    for i in 0..b.bank.len() {
+        let v = b.bank[i]
+        let group = if v.family == 10 { "" } else { cinema.SCORE_FAMILIES[v.family].clone() }
+        let aliases = match v.family {
+            6 => "bells"
+            7 => "drums"
+            10 => match v.key { "soprano" | "alto" | "tenor" | "bass_chant" => "voice vocal choir", _ => "brass" }
+            _ => ""
+        }
+        let text = forge_fold("${i+1} ${v.name} ${v.key} $group $aliases")
+        let ok = for w in words { if !w.is_empty() && !text.contains(w) { break false } } else { true }
+        if !ok { continue }
+        if b.count == 0 || i == voice { b.family = v.family }
+        b.groups[v.family].push(i)
+        b.count += 1
+    }
+}
+
+priv fn rack_next_family(b: RackBrowser, previous: bool) -> u64 {
+    let n = b.groups.len()
+    for j in 1..n {
+        let k = (b.family + (if previous { n - j } else { j })) % n
+        if !b.groups[k].is_empty() { return k }
+    }
+    b.family
+}
+
+priv fn rack_next(b: RackBrowser, voice: u64, previous: bool) -> Option<u64> {
+    if b.count == 0 { return .None }
+    let group = b.groups[b.family]
+    for i in 0..group.len() {
+        if group[i] != voice { continue }
+        if previous && i > 0 { return .Some(group[i-1]) }
+        if !previous && i+1 < group.len() { return .Some(group[i+1]) }
+        let other = b.groups[rack_next_family(b,previous)]
+        return .Some(if previous { other[other.len()-1] } else { other[0] })
+    }
+    .Some(if previous { group[group.len()-1] } else { group[0] })
+}
+
+priv fn rackdesk_choose(mut d: RackDesk, voice: u64) {
+    if d.loaded || voice >= d.browser.bank.len() { return }
+    d.voice = voice
+    d.browser.family = d.browser.bank[voice].family
+    rackdesk_render(mut d)
+}
+
+priv fn rackdesk_field(field: Id, l: Layout, d: RackDesk) needs { Kit } {
+    let area = rackdesk_box(l, d, 15)
+    if area.w == 0.0 { Kit.hidden(field, true); return }
+    Kit.frame(field, row(area.x + 8.0, area.y + 5.0, area.w - 16.0, 20.0))
+    Kit.hidden(field, false)
+}
+
+priv fn rackdesk_query(mut d: RackDesk, field: Id) needs { Kit } {
+    let query = native_text(Kit.get_text(field))
+    if query == d.browser.query { return }
+    if query.len() > 96 { Kit.set_text(field, text_id(d.browser.query)); return }
+    for c in query.chars() {
+        if c < 32 || c == 127 { Kit.set_text(field, text_id(d.browser.query)); return }
+    }
+    rack_filter(mut d.browser,query,d.voice)
+}
+
+priv fn rackdesk_edit(app: Id, win: Id, e: Id, field: Id, l: Layout, mut d: RackDesk) -> bool needs { Kit } {
+    let editor = Kit.editor(field) ?? return false
+    let typ = Kit.event_type(e)
+    if typ == 1 && !inside(rackdesk_box(l,d,15),Kit.location(e).x,Kit.location(e).y) {
+        let _ = Kit.responder(win, .None)
+        rackdesk_query(mut d, field)
+        return false
+    }
+    if typ != 10 { Kit.dispatch(app,e); return true }
+    let k = Kit.key(e)
+    if (k == 53 || k == 36 || k == 76 || k == 125 || k == 126) && !Kit.marked(editor) {
+        let _ = Kit.responder(win, .None)
+        if k == 53 { Kit.set_text(field, text_id("")) }
+        rackdesk_query(mut d, field)
+        return k != 125 && k != 126
+    }
+    if Kit.modifiers(e) & 0x100000 != 0 {
+        if k == 9 { Kit.director_paste(editor,field) }
+        else if k == 0 { Kit.director_all(editor,field) }
+        else if k == 8 { Kit.director_copy(editor,field) }
+        else if k == 7 { Kit.director_cut(editor,field) }
+        else { Kit.dispatch(app,e) }
+    } else { Kit.dispatch(app,e) }
+    rackdesk_query(mut d, field)
+    true
+}

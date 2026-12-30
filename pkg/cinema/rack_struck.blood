@@ -1,0 +1,190 @@
+namespace cinema
+
+priv fn rack_struck_list() -> Vec<RackVoice> {
+    [
+        RackVoice { key: "grand_piano", name: "Concert grand" },
+        RackVoice { key: "felt_piano", name: "Felt upright" },
+        RackVoice { key: "harpsichord", name: "Harpsichord" },
+        RackVoice { key: "clavinet", name: "Clavinet" },
+        RackVoice { key: "tine_piano", name: "Tine piano" },
+        RackVoice { key: "reed_piano", name: "Reed piano" },
+        RackVoice { key: "celesta", name: "Celesta" },
+        RackVoice { key: "tonewheel", name: "Tonewheel" },
+        RackVoice { key: "pipe_organ", name: "Pipe organ" },
+        RackVoice { key: "harmonium", name: "Harmonium" },
+        RackVoice { key: "marimba", name: "Marimba" },
+        RackVoice { key: "xylophone", name: "Xylophone" },
+        RackVoice { key: "vibraphone", name: "Vibraphone" },
+        RackVoice { key: "glockenspiel", name: "Glockenspiel" },
+        RackVoice { key: "kalimba", name: "Kalimba" },
+        RackVoice { key: "steel_pan", name: "Steel pan" },
+        RackVoice { key: "handpan", name: "Handpan" },
+        RackVoice { key: "cathedral_bell", name: "Cathedral bell" },
+        RackVoice { key: "tubular_bells", name: "Tubular bells" },
+        RackVoice { key: "singing_bowl", name: "Singing bowl" },
+        RackVoice { key: "studio_kick", name: "Studio kick" },
+        RackVoice { key: "wire_snare", name: "Wire snare" },
+        RackVoice { key: "floor_tom", name: "Floor tom" },
+        RackVoice { key: "taiko", name: "Taiko" },
+        RackVoice { key: "tabla", name: "Tabla" },
+        RackVoice { key: "djembe", name: "Djembe" },
+        RackVoice { key: "conga", name: "Conga" },
+        RackVoice { key: "shaker", name: "Seed shaker" },
+        RackVoice { key: "ride", name: "Ride cymbal" },
+        RackVoice { key: "crash", name: "Crash cymbal" }
+    ]
+}
+
+// Scratch belongs to a single offline note. Every partial is a damped
+// rotation, accumulated in stereo before the damper and pickup stages.
+priv struct Strike {
+    frames: u64
+    samples: Vec<f32>
+    seed: u64
+    hz: f64
+    hard: f64
+    touch: f64
+    decay: f64
+    release: f64 = 0.04
+    drive: f64
+    // Signed contact position and force relative to the original voice.
+    position: f64 = 0.0
+    pressure: f64 = 0.0
+    attack: f64 = 1.0
+    noise: f64 = 1.0
+    lift: u64
+    pan_rate: f64 = 0.0
+    tremolo: f64 = 0.0
+    swing: f64 = 0.0
+}
+
+priv fn struck_mode(mut s: Strike, hz: f64, level: f64, tau: f64, rise: f64, pan: f64, phase: f64) {
+    if hz < 15.0 || hz >= 19000.0 || level.abs() < 0.00008 { return }
+    let w = hz * (std.f64.PI / 24000.0)
+    let fade = std.f64.exp(-1.0 / (48000.0 * tau))
+    let c = std.f64.cos(w) * fade
+    let d = std.f64.sin(w) * fade
+    let x = level * std.f64.cos(phase)
+    let y = level * std.f64.sin(phase)
+    let attack = 1.0f64
+    let a = std.f64.exp(-1.0 / (48000.0 * rise * s.attack))
+    let n = std.num.min(s.frames, (48000.0 * 12.0 * tau).to_u64())
+    let l = (1.0 - pan).to_f32()
+    let r = (1.0 + pan).to_f32()
+    for i in 0..n {
+        let v = (y * (1.0 - attack)).to_f32()
+        s.samples[2*i] += v * l
+        s.samples[2*i+1] += v * r
+        let next = x * c - y * d
+        y = x * d + y * c
+        x = next
+        if attack > 0.0000001 { attack *= a }
+    }
+}
+
+// Filtered mechanical noise. Changing velocity alters contact bandwidth,
+// excitation and the time taken to transfer energy to the body.
+priv fn struck_contact(mut s: Strike, hz: f64, gain: f64, rise: f64, tau: f64, pan: f64) {
+    let seed = s.seed
+    let bp = audio.CytomicSvf.new((hz * (0.5 + 0.62 * s.hard)).to_f32(), 0.84)
+    let a = std.f64.exp(-1.0 / (48000.0 * rise * s.attack))
+    let d = std.f64.exp(-1.0 / (48000.0 * tau))
+    let env = gain * (0.45 + 0.70 * s.touch) * s.noise
+    let attack = 1.0f64
+    let n = std.num.min(s.frames, (48000.0 * 10.0 * tau).to_u64())
+    for i in 0..n {
+        let x = bp.step(.BandPass, audio.rng_bipolar(mut s.seed))
+        let v = x * (env * (1.0 - attack)).to_f32()
+        s.samples[2*i] += v * (1.0 - pan).to_f32()
+        s.samples[2*i+1] += v * (1.0 + pan).to_f32()
+        env *= d
+        if attack > 0.0000001 { attack *= a }
+    }
+    if s.position != 0.0 { s.seed = audio.hash_event_seed(seed,1,0) }
+}
+
+priv fn struck_mix(s: Strike, n: ScoreNote, expressive: bool, mut b: audio.Buffer) {
+    let r = std.f64.exp(-1.0 / (48000.0 * s.release * s.decay))
+    let damper = 1.0f64
+    let velocity = n.velocity.to_f64()
+    // Leave space for the louder side of post-pickup tremolo at the top
+    // of an expressive stroke. Retain the original unscaled legacy mix.
+    let gain = if expressive && s.swing > 0.0 {
+        velocity / (1.0 + (s.swing + 0.002)*velocity*velocity*velocity)
+    } else { velocity }
+    // A bounded score can end while a voice is still ringing.
+    let edge = std.num.min(1920u64, s.frames / 3)
+    let amount = s.drive.to_f32()
+    let pan_step = (s.pan_rate / 48000.0).to_f32()
+    let phase = audio.wrap01((n.at.to_f64() * s.pan_rate / 48000.0).to_f32())
+    for i in 1..s.frames-1 {
+        if i >= s.lift { damper *= r }
+        let x = std.num.min(1.0, (s.frames - 1 - i).to_f64() / edge.to_f64())
+        let m = if s.pan_rate > 0.0 { audio.fast_sin01(phase).to_f64() } else { 0.0 }
+        let g = gain * damper * x * x * (3.0 - 2.0*x) * (1.0 - (1.0 - m) * s.tremolo)
+        let at = 2*i
+        let left = struck_pickup(s.samples[at-2],s.samples[at],s.samples[at+2],amount)
+        let right = struck_pickup(s.samples[at-1],s.samples[at+1],s.samples[at+3],amount)
+        let k = 2*(n.at+i)
+        b.samples[k] += left * (g * (1.0 - m*s.swing)).to_f32()
+        b.samples[k+1] += right * (g * (1.0 + m*s.swing)).to_f32()
+        phase += pan_step
+        if phase >= 1.0 { phase -= 1.0 }
+    }
+}
+
+priv fn rack_struck(t: ScoreTrack, frames: u64) -> audio.Buffer {
+    let b = audio.Buffer.silent(audio.SR, frames)
+    let voices = rack_struck_list()
+    let k = 0u64
+    for i in 0..voices.len() { if t.instrument == voices[i].key { k = i; break } }
+    let expressive = t.articulation != "natural" || t.round_robin || t.dynamics > 0.0
+    for index in 0..t.notes.len() {
+        let n = t.notes[index]
+        let count = std.num.min(n.frames + 48000, frames - n.at)
+        if count < 3 { continue }
+        let s = Strike {
+            frames: count, samples: Vec.filled(2*count, 0.0f32), lift: n.frames,
+            seed: 0xC0935D + 5281 * n.at + 6829 * k + n.midi.to_u64(),
+            hz: audio.midi_to_hz(n.midi).to_f64(),
+            hard: 0.20 + 0.55 * n.velocity.to_f64() + 0.56 * t.bright.to_f64() - 0.19 * t.warm.to_f64(),
+            touch: n.velocity.to_f64() * (0.6 + 0.8 * t.punch.to_f64()),
+            decay: 1.48 - 0.8 * t.tight.to_f64(),
+            drive: 0.90 + 0.52 * t.grit.to_f64()
+        }
+        if expressive { struck_prepare(mut s, t, index, k) }
+        if k < 10 { struck_keys(mut s, k) }
+        else if k < 20 { struck_bars(mut s, k) }
+        else { struck_drums(mut s, k) }
+        if t.articulation == "short" { s.release = std.num.min(s.release, 0.036) }
+        struck_mix(s,n,expressive,mut b)
+    }
+    move b
+}
+
+// Closest General MIDI percussion substitutes for export.
+priv fn rack_struck_drum(key: str) -> u8 {
+    match key {
+        "studio_kick" => 36
+        "wire_snare" => 38
+        "floor_tom" => 41
+        "taiko" => 35
+        "tabla" => 60
+        "djembe" => 64
+        "conga" => 63
+        "shaker" => 70
+        "ride" => 51
+        "crash" => 49
+        _ => 0
+    }
+}
+// Sample the pickup at half-frame positions as well. The interpolation
+// and symmetric low-pass share taps, leaving the transient at its written
+// frame and reducing the foldback of bright attacks through saturation.
+@inline
+priv fn struck_pickup(previous: f32, x: f32, next: f32, drive: f32) -> f32 {
+    let mid = drive*0.5f32
+    let a = audio.tanh7((previous+x)*mid)
+    let b = audio.tanh7((x+next)*mid)
+    0.5f32*audio.tanh7(x*drive) + 0.25f32*(a+b)
+}

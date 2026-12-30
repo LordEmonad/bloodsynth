@@ -1,0 +1,213 @@
+/// One contact per cue. Compression, release, local radiation and the
+/// nearby reflected field share the same sample clock. Director schedules
+/// successive collisions. There is no embedded recording or trigger train.
+namespace sound
+
+// Short modes after deformation. The shell has much more loss than the
+// air cavity. Frequencies and design references are in docs/Physics21.md.
+priv fn contact21_mode(mut mono:Vec<f64>,at:u64,hz:f64,ms:f64,amp:f64) {
+    if hz>19400.0 {return}
+    let turn=TAU*hz/48000.0
+    let r=std.f64.exp(-6.908/(48.0*ms))
+    let a=2.0*r*std.f64.cos(turn)
+    let b=r*r
+    let u=0.0
+    let v=amp*std.f64.sin(turn)
+    for i in at..std.num.min(mono.len(),at+(48.0*ms).to_u64()) {
+        mono[i]+=v
+        let prev=v
+        v=a*v-b*u
+        u=prev
+    }
+}
+
+// Let q be the depth of local compression. For a ball full of air q is
+// close to a half sine. The displaced volume varies roughly as q squared.
+// Its second derivative gives one low, broad cycle of radiated pressure.
+priv fn ball21(mut mono:Vec<f64>,c:Cue,tune:f64,inflated:bool) {
+    let s=c.seed
+    let board=c.surface==1 || c.surface==15
+    let soft=c.surface==5 || c.surface==8 || c.surface==9 || c.surface==11
+    let coupling=if soft {0.39} else if board {0.9} else {1.0}
+    let edge=coupling*(0.26+0.92*c.color)*(0.4+0.75*c.force)
+    let loss=1.0-0.55*c.wetness
+    let time=if inflated {563.0} else {134.0/std.f64.pow(0.36+1.01*c.force,0.24)}
+    let duration=(time*(if soft {1.72} else if board {1.07} else {1.0})/tune).to_u64()
+    let at=14u64
+    let off=at+duration
+    let air=0.0
+    let grit=0.0
+    let knee=if inflated {22.0} else {7.0}
+    for j in 0..duration {
+        let u=j.to_f64()/duration.to_f64()
+        let pressure=if inflated {-std.f64.cos(TAU*u)} else {
+            // Solid rubber. The radiated stroke follows the derivative
+            // of a rounded Hertz-like load rather than a hollow cavity.
+            1.68*std.f64.cos(std.f64.PI*u)*std.f64.sqrt(std.num.max(0.0,std.f64.sin(std.f64.PI*u)))
+        }
+        let drive=std.num.min(1.0,std.num.min(j,duration-1-j).to_f64()/knee)
+        let x=gesture_noise(s,j+707)
+        air+=std.num.min(0.94,0.16+0.49*edge)*(x-air)
+        grit+=0.112*(air-grit)
+        let skin=1.52*std.f64.exp(-9.0*u)+0.67*std.f64.exp(-11.0*(1.0-u))
+        mono[at+j]+=drive*((1.0-0.22*u)*pressure+edge*(0.41+c.roughness)*skin*(air-grit))
+    }
+    // Tiny asperities hitting and then slipping across the growing
+    // contact patch. In a softer landing fewer projections reach it.
+    let grains=(7.0+19.0*edge).to_u64()
+    for j in 0..grains {
+        let u=(1.0+gesture_noise(s,j+246))*0.5
+        let x=u*u
+        let t=at+((if j%4==0 {1.0-x} else {x})*duration.to_f64()).to_u64()
+        let f=std.num.min(12930.0,(2730.0+1830.0*gesture_noise(s,j+292))*tune)
+        let amp=(if inflated {0.13} else {0.083})*edge*c.roughness*(1.6-u)
+        contact21_mode(mut mono,t,f,4.9+1.9*u,amp*gesture_noise(s,j+326))
+    }
+    // Floor vibration and proximity of the microphone to the surface.
+    let scale=if inflated {1.0} else {1.87}
+    let floor=if board {1.34} else if soft {0.73} else {1.0}
+    let ring=(if board {142.0} else if soft {68.0} else {110.0})*loss
+    let kick=if board {0.127} else if soft {0.061} else {0.095}
+    contact21_mode(mut mono,at+26,106.0*floor*scale,ring,kick)
+    contact21_mode(mut mono,at+75,179.0*floor*scale,ring*0.72,-0.42*kick)
+    contact21_mode(mut mono,at+88,254.0*floor*scale,ring*0.51,0.31*kick)
+    if !inflated {
+        contact21_mode(mut mono,at+5,684.0*tune,23.0,0.29*edge)
+        contact21_mode(mut mono,off,555.0*tune,48.0,-0.26*edge)
+        contact21_mode(mut mono,off+3,1417.0*tune,32.0,0.076*edge)
+        let phase=0.0
+        for j in 0..1824 {
+            let t=j.to_f64()/48.0
+            phase+=TAU*(357.0+281.0*std.f64.exp(-t*0.29))*tune/48000.0
+            mono[off+j]+=0.34*edge*std.f64.exp(-0.18*t)*std.f64.sin(phase)
+        }
+        return
+    }
+    let shell=[410.0f64,564.0,616.0]
+    for j in 0..shell.len() {
+        let freq=shell[j]*tune*(1.0+0.02*gesture_noise(s,j+155))
+        let weight=[0.162f64,0.073,0.039][j]*edge
+        contact21_mode(mut mono,at+4+j*6,freq,23.0*loss,weight)
+        contact21_mode(mut mono,off+j*3,0.99*freq,35.0*loss,-0.61*weight)
+    }
+    // As the ball recovers its spherical shape it becomes a much more
+    // efficient resonator. Keep the cavity pitch stable across a run.
+    let cavity=[973.0f64,1578.0,2111.0,2129.0,2651.0,2786.0,3260.0,3934.0,4550.0]
+    for j in 0..cavity.len() {
+        let freq=cavity[j]*tune
+        let point=0.78+0.21*gesture_noise(s,j+380)
+        let level=[0.065f64,0.027,0.024,0.015,0.013,0.011,0.009,0.005,0.004][j]*edge*point
+        let ms=loss*(186.0+32.0*gesture_noise(s,j+410))/(1.0+0.18*j.to_f64())
+        contact21_mode(mut mono,off+5+j*7,freq,ms,level)
+        contact21_mode(mut mono,at+6+j*4,freq*1.025,22.0,-0.83*level)
+    }
+    let slip=0.0
+    let phase=0.0
+    let chirp=(1.0+0.19*gesture_noise(s,210))*tune
+    for j in 0..1550 {
+        let t=j.to_f64()/48.0
+        let x=gesture_noise(s,j+4525)
+        slip+=0.26*(x-slip)
+        let a=std.f64.exp(-0.14*t)
+        phase+=TAU*(1207.0+697.0*a+288.0*slip)*chirp/48000.0
+        mono[off+j]+=edge*a*(0.41*slip+0.099*std.f64.sin(phase))
+    }
+}
+
+// Pressure front followed by membrane breakup. Short packets at the
+// moving tear fronts partly coincide. Which packets coincide and their
+// effective bandwidth depend on the seed, tension and material controls.
+priv fn pop21(mut mono:Vec<f64>,c:Cue,tune:f64) {
+    let seed=c.seed
+    let at=28u64
+    let span=(122.0/tune).to_u64()
+    let edge=(0.29+0.79*c.color)*(0.51+0.64*c.force)
+    let rise=0.0
+    for i in 0..(span+28) {
+        let front=if i<span {1.0-2.0*i.to_f64()/span.to_f64()} else {0.0}
+        rise+=0.49*(front-rise)
+        mono[at+i]+=1.45*rise
+    }
+    contact21_mode(mut mono,at+4,608.0*tune,4.0,0.27)
+    contact21_mode(mut mono,at+span,731.0*tune,4.0,-0.12)
+    contact21_mode(mut mono,at+span/2,167.0*tune,29.0,-0.68)
+    for j in 0..27 {
+        let u=(j.to_f64()+0.48*gesture_noise(seed,j+51)+0.51)/27.0
+        let t=at+(u*u*412.0/tune).to_u64()
+        let f=(3190.0+850.0*gesture_noise(seed,j+100))*std.f64.sqrt(tune)
+        let amp=0.16*edge*gesture_noise(seed,j+200)*(1.0-0.66*u)
+        contact21_mode(mut mono,t,f,3.2+3.1*u,amp)
+        contact21_mode(mut mono,t+5,0.46*f,4.7+2.0*u,-amp*0.91)
+    }
+    let air=0.0
+    let low=0.0
+    for i in 0..2700 {
+        let t=i.to_f64()/48.0
+        air+=std.num.min(0.83,0.27+0.28*edge)*(gesture_noise(seed,i+1000)-air)
+        low+=0.17*(air-low)
+        let env=std.f64.exp(-0.34*t)+0.57*std.f64.exp(-0.122*t)
+        mono[at+i]+=(air-0.32*low)*edge*(1.46+0.83*c.roughness)*env
+    }
+}
+
+// Early returns from the surrounding boundaries, followed by a dense
+// nonrepeating scatter. Distinct arrivals avoid feedback comb tones on
+// the short, high-crest-factor sources. Reuse a warmer far-field pulse.
+priv fn impact21_space(dry:[f64],mut out:Vec<f32>,c:Cue,start:u64,pop:bool,limit:u64) {
+    let reflection=if c.environment>0 || c.room>0.1 {0.32} else {1.0}
+    let early=[369u64,598,1049,1465,1757,2211,2789]
+    let amp=[0.19f64,0.12,0.15,0.1,0.09,0.071,0.055]
+    let gain=(if pop {1.17} else {1.04})*(0.38+0.82*c.force)
+    let end=std.num.min(limit,start+c.length)
+    let near=Vec.filled<f64>(std.num.min(dry.len,end),0.0)
+    let far=Vec.with_capacity<f64>(3264)
+    let hp=0.0
+    let wall=0.0
+    for i in 0..near.len() {
+        hp+=0.0019*(dry[i]-hp)
+        near[i]=dry[i]-hp
+        wall+=0.24*(near[i]-wall)
+        if i<3264 {far.push(wall*world_curve((3264-i).to_f64()/720.0))}
+    }
+    let taper=std.num.min(1728.0,limit.to_f64()*0.15)
+    let rt=if pop {0.68} else {1.05}
+    for ch in 0..2 {
+        let field=Vec.filled<f64>(end,0.0)
+        for j in 0..early.len() {
+            let side=if ch==j%2 {1.0} else {0.68}
+            let lag=if ch==j%2 {0u64} else {7u64+j*2}
+            let at=if pop {early[j]*2/3} else {early[j]}
+            at+=lag+std.rand.splitmix_word(c.seed,j+225)%29
+            if at>=end {break}
+            for i in 0..std.num.min(near.len(),end-at) {field[at+i]+=amp[j]*side*near[i]*(if pop {0.71} else {1.0})}
+        }
+        let t=if pop {600u64} else {1350u64}
+        while t<end {
+            let h=std.rand.splitmix_word(c.seed^(777+ch),t)
+            let amp=(if pop {0.063} else {0.097})*std.f64.exp(-6.91*t.to_f64()/(48000.0*rt))*gesture_noise(h,117)
+            for i in 0..std.num.min(far.len(),end-t) {field[t+i]+=amp*far[i]}
+            t+=13+h%57
+        }
+        for i in start..end {
+            let x=if i<near.len() {near[i]} else {0.0}
+            let edge=world_curve(i.to_f64()/12.0)*world_curve((limit-1-i).to_f64()/taper)
+            let y=gain*(x+reflection*field[i])
+            out[2*(i-start)+ch]=(edge*y/std.f64.sqrt(1.0+y*y)).to_f32()
+        }
+    }
+}
+
+priv fn impact21(c:Cue,id:u64,start:u64,total:u64)->audio.Buffer {
+    let out=Vec.filled<f32>(2*c.length,0.0)
+    let limit=std.num.min(total,gesture_frames(id))
+    if start<limit {
+        let speed=std.f64.pow(2.0,(c.pitch-0.5)*1.93+(0.5-c.scale)*1.38)
+        let tune=speed*(1.0+gesture_noise(c.seed,911)*(if id==30 {0.072} else {0.007}))
+        let direct=Vec.filled<f64>(14208,0.0)
+        if id==30 {pop21(mut direct,c,tune)}
+        else {ball21(mut direct,c,tune,id==28)}
+        impact21_space(direct.view_of(),mut out,c,start,id==30,limit)
+        cinema.position(mut out[0..(2*c.length)],c.pan,1.0)
+    }
+    audio.Buffer {sample_rate:48000,samples:move out}
+}

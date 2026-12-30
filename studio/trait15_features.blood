@@ -1,0 +1,51 @@
+/// Gain-independent features shared by the local trainer and candidate
+/// listener. No file identity, language, tags, seed or gain enter this vector.
+namespace studio
+
+priv fn trait15_features(samples:[f32])->Vec<f64> {
+    if samples.len<1920 || samples.len>1152000 || samples.len%2!=0 {return []}
+    let .Some(p)=listening_print(samples) else {return []}
+    if p.silent || p.bands.len()!=8 || p.envelope.len()!=16 {return []}
+    let v=sound.profile10_measure(samples)
+    if v.width==0 {return []}
+    let x=Vec.new<f64>()
+    for band in p.bands {x.push(std.f64.ln(0.00001+band))}
+    let high=0.0
+    let change=0.0
+    let prior=0.0
+    for e in p.envelope {
+        high=std.num.max(high,e)
+        change+=(e-prior).abs()
+        prior=e
+    }
+    for n in [p.roughness,p.harshness,p.ring,p.repetition,p.punch,p.tail,
+        v.density,v.bass,v.air,v.center,high,change] {x.push(n)}
+    for n in [p.centroid_hz,p.rolloff_hz,p.attack_ms,p.decay_ms,
+        v.width.to_f64()/48.0,v.rise.to_f64()/48.0,v.pulses.to_f64(),
+        p.transients.to_f64()*48000.0/v.width.to_f64()] {x.push(std.f64.ln(1.0+n))}
+    for e in x {if !e.is_finite() {return []}}
+    x
+}
+
+// Development-only output. No projects, microphone or external files.
+// Never use derived cuts as independent examples. Deduplicate by source ID.
+priv fn trait15_examples() ->u8 needs {std.sys.Stdio} fails {std.sys.IoError} {
+    if sound.field12_size()==0 {return 2}
+    let seen=Map.new<str,bool>()
+    for key in sound.field8_names() {
+        if !key.starts_with("field.a.") && !key.starts_with("field.x.") {continue}
+        let m=sound.field8_meta(key)
+        if m.id==0 || m.frames<960 || m.frames>576000 || m.tags.contains("by3") {continue}
+        if key.starts_with("field.x.") && !m.tags.contains(" cc0") {continue}
+        let tokens=key.split("-")
+        let id=tokens[tokens.len()-1].clone()
+        if seen.contains(id) {continue}
+        let .Some(sheet)=model7_sheet(key,41) else {continue}
+        let .Some(a)=sound.layer(spot_cue(sheet.cues[0]),[]) else {continue}
+        let x=trait15_features(a.samples.view_of())
+        if x.len()!=28 {continue}
+        seen.insert(id.clone(),true)
+        std.sys.Stdio.write_out("$id\t${m.tags}\t${std.json.encode(x)}\n")?
+    }
+    0
+}

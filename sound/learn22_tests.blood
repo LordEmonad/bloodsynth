@@ -1,0 +1,60 @@
+namespace sound
+
+test "Learn22 state tables have complete, supported phase distributions" {
+    for f in 0..6 {
+        let bank=learned22(f)
+        let n=[94u64,81,144,44,16,188][f]
+        assert bank.len()==32*(529+32+n)
+        for i in 0..bank.len() {
+            let b=bank.byte(i)
+            assert b>=37 && b<=126 && b!=92
+        }
+        for t in 0..n {
+            let sum=0.0
+            for j in 0..32 {sum+=code22(bank,32*(529+32+t)+j)}
+            assert sum>0.0
+        }
+    }
+}
+
+test "Learn22 page synthesis and extreme controls preserve the absolute sample clock" {
+    let keys=gesture_keys()
+    for f in 0..6 {
+        for edge in [0.0f64,1.0] {
+            let c=Cue {sound:keys[f+37].clone(),length:75000,force:edge,roughness:edge,
+                pitch:edge,scale:1.0-edge,color:edge,wetness:edge,seed:189}
+            let .Some(all)=layer(c,[]) else {assert false;return}
+            assert all.all_finite() && field_energy(all,0,9000)>0.00001
+            for first in [117u64,4999,14057,44822,72501] {
+                let p=c.clone()
+                p.length=2031
+                p.seed=23
+                let .Some(page)=layer(p,[],first,c.seed,c.length) else {assert false;return}
+                for i in 0..2*p.length {assert all.samples[2*first+i]==page.samples[i]}
+            }
+            c.length=128
+            let .Some(last)=layer(c,[],999999999872,c.seed,1000000000000) else {assert false;return}
+            assert last.all_finite()
+        }
+    }
+}
+
+test "Learn22 continuous keys, finite one shots and independent edits" {
+    for f in 0..6 {
+        let c=Cue {sound:gesture_keys()[f+37].clone(),length:108000,seed:41}
+        let .Some(a)=layer(c,[]) else {assert false;return}
+        let tail=field_energy(a,96000,108000)
+        if f==4 {assert tail>0.001} else {assert tail==0.0}
+        for k in 0..6 {
+            let edit=c.clone()
+            if k==0 {edit.pitch=0.2}
+            else if k==1 {edit.color=0.15}
+            else if k==2 {edit.force=0.33}
+            else if k==3 {edit.scale=0.75}
+            else if k==4 {edit.roughness=0.88}
+            else {edit.wetness=0.75}
+            let .Some(b)=layer(edit,[]) else {assert false;return}
+            assert a.samples!=b.samples
+        }
+    }
+}

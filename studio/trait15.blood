@@ -1,0 +1,58 @@
+/// Text-conditioned ranking, never a proof that a sound matches. A closed
+/// vocabulary of source tags projects measured stereo audio into tag scores.
+/// Use this only between safe alternatives for the same requested event.
+namespace studio
+
+priv struct TagReview15 {
+    loss:f64=0.0
+    note:str=""
+}
+
+priv fn trait15_query(words:str)->Vec<str> {
+    if words.is_empty() || words.len()>3000 || scene11_negation(words) ||
+        brief_has(words,"avoid|except|rather than|anything but|instead of|unlike|excluding|minus|only silence") {return []}
+    let names=Vec.new<str>()
+    for group in trait15_groups() {
+        if !brief_has(words,group) {continue}
+        let key=group.split("|")[0].clone()
+        // A source under a surface or obstacle should not be encouraged
+        // to sound like that obstacle. Keep literal action subjects.
+        if key=="door" && brief_has(words,"behind|through|outside|next to|beside") && !brief_has(words,"slams|opens|creaks|shuts|closes|knocking|knocks") {continue}
+        if key=="car" && brief_has(words,"rain|windshield|car roof|car door|horn|car keys") {continue}
+        if key=="train" && brief_has(words,"horn|whistle") {continue}
+        if key=="running" && brief_has(words,"motor|water|engine|shower|tap|sink|fan") {continue}
+        if key=="glass" && brief_has(words,"into a glass|in a glass|glass of") {continue}
+        names.push(move key)
+        // A composite render with many named sources is outside the
+        // training distribution. Individual event windows are scored instead.
+        if names.len()>3 {return []}
+    }
+    names
+}
+
+priv fn trait15_evaluate(samples:[f32],tags:Vec<str>)->TagReview15 {
+    if tags.is_empty() || tags.len()>3 {return TagReview15 {}}
+    let x=trait15_features(samples)
+    if x.len()!=28 {return TagReview15 {}}
+    let mean=trait15_center()
+    let scale=trait15_scale()
+    for j in 0..28 {
+        let v=std.num.clamp((x[j]-mean[j])*scale[j],-3.0,3.0)
+        x[j]=v
+        x.push(v*v-1.0)
+    }
+    let sum=0.0f64
+    for key in tags {
+        let w=trait15_row(key)
+        if w.len()!=x.len() {return TagReview15 {}}
+        let value=0.0f64
+        for j in 0..x.len() {value+=x[j]*w[j]}
+        if !value.is_finite() {return TagReview15 {}}
+        sum+=std.num.clamp(value,-2.0,2.0)
+    }
+    let z=sum/tags.len().to_f64()
+    let words=std.text.join(tags," + ")
+    // Capped influence. A loudness, exclusion or forbidden edit failure
+    // cannot be paid for by improving this score.
+    TagReview15 {loss:(2.0-z)*0.13,note:"Learned sound traits · $words · relative fit ${short_number(z)} (−2 to 2)"}
+}

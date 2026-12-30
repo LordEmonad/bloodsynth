@@ -1,0 +1,73 @@
+namespace cinema
+
+test "Rack expression: legacy JSON, bad mode or out-of-bounds depth" {
+    let raw = r#"{"schema":1,"frames":24000,"tracks":[{"name":"Piano","instrument":"grand_piano","notes":[{"at":0,"frames":12500}]}]}"#
+    let f = std.json.decode<ScoreFile>(raw)?
+    let t = f.tracks[0]
+    assert t.articulation=="natural" && !t.round_robin && t.dynamics==0.0
+    let old = f.render()?.master
+    f.tracks[0].articulation = "legato"
+    assert (try f.validate()) is .Err(.Track)
+    f.tracks[0].articulation = "soft"
+    f.tracks[0].dynamics = 1.01
+    assert (try f.validate()) is .Err(.Track)
+    f.tracks[0].dynamics = 0.65
+    assert f.render()?.master.samples != old.samples
+}
+
+test "Rack expression: all four strokes follow actual note times including mixed grids" {
+    let t = ScoreTrack { name: "Stroke", instrument: "wire_snare", round_robin: true, grid: ".x.x",
+        notes: [ScoreNote {at:12000,frames:42240},ScoreNote {at:0,frames:42240}] }
+    assert rack_pick(t,0) == rack_pick(t,4) && rack_pick(t,1) != rack_pick(t,3)
+    for key in ["wire_snare","rim"] {
+        t.instrument = key.clone()
+        let f = ScoreFile { schema: 1, frames: 72000, tracks:[t.clone()] }
+        let old = std.json.encode(f)
+        let print = f.render()?.master
+        assert std.json.encode(f) == old
+        f.tracks[0].grid = ""
+        f.tracks[0].notes = []
+        for j in 0..4 { f.tracks[0].notes.push(ScoreNote {at:j*6000,frames:42240}) }
+        assert print.samples == f.render()?.master.samples
+        f.tracks[0].round_robin = false
+        assert print.samples != f.render()?.master.samples
+    }
+}
+
+test "Rack expression: every instrument supports articulation, dynamics and repeatable round robin" {
+    for v in score_bank() {
+        let f = ScoreFile {schema: 1,frames:19500,tracks:[ScoreTrack {
+            name:v.key.clone(), instrument:v.key.clone(), notes: [
+                ScoreNote {at:490,frames:16800,midi:v.pitch.to_f32(),velocity:0.78}
+            ]
+        }]}
+        let fixed = f.render()?.master
+        f.tracks[0].dynamics = 0.65
+        let sensitive = f.render()?.master
+        assert fixed.samples != sensitive.samples
+        f.tracks[0].round_robin = true
+        let natural = f.render()?.master
+        assert sensitive.samples != natural.samples
+        assert natural.samples == f.render()?.master.samples
+        let takes: Vec<audio.Buffer> = [move natural]
+        for mode in ["short","accent","soft"] {
+            f.tracks[0].articulation = mode.clone()
+            let b = f.render()?.master
+            for other in takes { assert b.samples != other.samples }
+            for j in 0..980 { assert b.samples[j] == 0.0 }
+            takes.push(move b)
+        }
+    }
+}
+
+test "Rack expression: original kit and resonators choke before the next separated attack" {
+    for k in ["kick","hat","open_hat","clap","rim","metal","wood","bell","membrane","glass_hit"] {
+        let t = ScoreTrack { name:"Separated", instrument:k.clone(), articulation:"short",
+            notes:[ScoreNote {at:18000,frames:12000},ScoreNote {at:0,frames:12000}] }
+        let b = ScoreFile {schema:1,frames:32000,tracks:[move t]}.render()?.master
+        let peak = 0.0f32
+        for i in 8000..17952 { assert b.samples[2*i] == 0.0 && b.samples[2*i+1] == 0.0 }
+        for i in 18000..24000 { peak = std.num.max(peak,b.samples[2*i].abs()) }
+        assert peak > 0.0001
+    }
+}

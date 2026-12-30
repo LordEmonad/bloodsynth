@@ -1,0 +1,129 @@
+/// Research only. Fit from explicitly supplied, rated RoomLog files.
+/// Never reads default paths, free-text notes, version labels or source IDs
+/// for features. This binary has no playback or model installation path.
+namespace studio
+
+priv struct Verdict20 {
+    x:Vec<f64>
+    good:bool
+    prompt:str
+}
+
+priv fn verdict20_rows(log:str,dir:str)->Option<Vec<Verdict20>> needs {std.sys.Fs} {
+    let txt=std.sys.Fs.read_text(log) ?? return .None
+    let state=std.json.decode<RoomLog>(txt) ?? return .None
+    if !room20_valid(state) {return .None}
+    let rows=Vec.new<Verdict20>()
+    for p in state.trials {
+        let text=brief_words(p.prompt)
+        let aim=rank16_query(text)
+        let linked=brief_has(text,"and|then|followed|until|while|after|before|as|finally|next")
+        for c in p.clips {
+            if c.file.is_empty() || c.rating==0 {continue}
+            let raw=std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir,c.file),24000000) ?? return .None
+            let buf=audio.decode_wav(raw.view_of()) ?? return .None
+            let pcm=buf.samples.view_of()
+            if pcm.len<1920 || pcm.len>1152000 || pcm.len%2!=0 {return .None}
+            let hearing=rank16_hear(pcm,aim)
+            let score=if hearing.note.is_empty() {0.0} else {2.0-hearing.loss/0.13}
+            let levels=Vec.new<f64>()
+            let peak=0.0f64
+            let i=0u64
+            while i<pcm.len {
+                let energy=0.0f64
+                let end=std.num.min(i+1920,pcm.len)
+                for j in i..end {
+                    let v=pcm[j].to_f64()
+                    if !v.is_finite() {return .None}
+                    energy+=v*v
+                }
+                energy/=(end-i).to_f64()
+                peak=std.num.max(peak,energy)
+                levels.push(energy)
+                i=end
+            }
+            let active=0.0f64
+            let quiet=0.0f64
+            let longest=0.0f64
+            for energy in levels {
+                if energy>peak*0.001 {
+                    active+=1.0
+                    quiet=0.0
+                } else {
+                    quiet+=1.0
+                    longest=std.num.max(longest,quiet)
+                }
+            }
+            let n=levels.len().to_f64()
+            let x:Vec<f64>=[1.0,std.num.min(2.5,text.len().to_f64()/48.0),
+                if linked {1.0} else {0.0},if rank16_active(aim) {1.0} else {0.0},
+                score,active/n,longest/n,std.f64.ln(1.0+active/50.0)]
+            rows.push(Verdict20 {x:move x,good:c.rating>=4,prompt:text.clone()})
+        }
+    }
+    .Some(move rows)
+}
+
+priv fn verdict20_predict(x:Vec<f64>,w:Vec<f64>)->f64 {
+    let z=0.0f64
+    for i in 0..w.len() {z+=w[i]*x[i]}
+    1.0/(1.0+std.f64.exp(-std.num.clamp(z,-32.0,32.0)))
+}
+
+priv fn verdict20_fit(train:Vec<Verdict20>,width:u64)->Vec<f64> {
+    let w=Vec.filled<f64>(width,0.0)
+    for step in 0..480 {
+        let grad=Vec.filled<f64>(width,0.0)
+        for row in train {
+            let err=(if row.good {1.0} else {0.0})-verdict20_predict(row.x,w)
+            for j in 0..width {grad[j]+=err*row.x[j]}
+        }
+        for j in 0..width {
+            let penalty=if j==0 {0.0} else {0.0125*w[j]}
+            w[j]+=0.72*(grad[j]/train.len().to_f64()-penalty)
+        }
+    }
+    w
+}
+
+priv fn verdict20_eval(rows:Vec<Verdict20>,w:Vec<f64>) needs {std.sys.Stdio} {
+    let pos=Vec.new<f64>()
+    let neg=Vec.new<f64>()
+    let loss=0.0f64
+    for row in rows {
+        let p=verdict20_predict(row.x,w)
+        let delta=p-if row.good {1.0} else {0.0}
+        loss+=delta*delta
+        if row.good {pos.push(p)} else {neg.push(p)}
+    }
+    let wins=0.0f64
+    for a in pos {
+        for b in neg {
+            if a>b {wins+=1.0} else if a==b {wins+=0.5}
+        }
+    }
+    let auc=if pos.is_empty() || neg.is_empty() {-1.0} else {wins/(pos.len()*neg.len()).to_f64()}
+    std.sys.Stdio.eprintln("width ${w.len()} · test ${rows.len()} · positive ${pos.len()} · AUC $auc · Brier ${loss/rows.len().to_f64()} · weights ${std.json.encode(w)}")
+}
+
+pub fn main()->u8 {
+    provide {std.sys.Host} {
+        let a=std.os.args()
+        if a.len()!=4 {return 1}
+        let train=verdict20_rows(a[0],a[1]) ?? return 2
+        let held=verdict20_rows(a[2],a[3]) ?? return 3
+        if train.len()<24 || held.len()<8 {return 4}
+        let pos=0u64
+        for r in train {
+            if r.good {pos+=1}
+            for t in held {if r.prompt==t.prompt {return 5}}
+        }
+        if pos==0 || pos==train.len() {return 6}
+        std.sys.Stdio.eprintln("Fit ${train.len()} · positive $pos")
+        for width in [1u64,4,8] {
+            let w=verdict20_fit(train,width)
+            verdict20_eval(held,w)
+        }
+        0
+    }
+}

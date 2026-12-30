@@ -1,0 +1,129 @@
+/// Join a completed independent review to the private randomization key.
+/// No ratings or free text are shipped with the listening app.
+namespace report21
+
+priv struct Stats {
+    n:u64=0
+    old:u64=0
+    fresh:u64=0
+    high_old:u64=0
+    high_new:u64=0
+    low_old:u64=0
+    low_new:u64=0
+    win:u64=0
+    loss:u64=0
+    tie:u64=0
+    neither:u64=0
+    same:u64=0
+    rejected:u64=0
+}
+
+priv fn read21(path:str)->Option<Map<str,u64>> needs {std.sys.Fs} {
+    let txt=std.sys.Fs.read_text(path) ?? return .None
+    let scores=Map.new<str,u64>()
+    for row in txt.trim().lines() {
+        let fields=row.split("\t")
+        if fields.len()<3 || scores.contains(fields[0]) || fields[2].is_empty() {return .None}
+        let score=std.num.parse_u64(fields[1]) ?? return .None
+        if score<1 || score>5 {return .None}
+        scores.insert(fields[0].clone(),score)
+    }
+    .Some(move scores)
+}
+
+priv fn summarize(key:str,scores:Map<str,u64>)->Option<str> {
+    let answer="group\tpairs\tidentical\toldSum\tnewSum\told4plus\tnew4plus\told1or2\tnew1or2\twins\tlosses\tties\tbothBad\tsameBothBad\n"
+    let detail="source\tseed\tpair\told\tnew\tdisposition\n"
+    let rows=key.trim().lines()
+    let current=if key.contains("\t0.20.0\t") {"0.20.0"} else {"0.19.0"}
+    if rows.len()%2!=1 {return .None}
+    let seen=Set.new<str>()
+    for group in ["D","V","H","S"] {
+        let tally=Stats {}
+        for i in 0..(rows.len()/2) {
+            let a=rows[1+i*2].split("\t")
+            let b=rows[2+i*2].split("\t")
+            if a.len()<6 || b.len()<6 || a[0]!=b[0] || a[1]!=b[1] {return .None}
+            if !a[1].starts_with(group) {continue}
+            let same=a[5]=="Both versions"
+            // For the all-request tally a missing render is a failure.
+            // Do not create a listener score for an unavailable file.
+            if a[4].is_empty() && (same || b[4].is_empty()) {return .None}
+            let x=if a[4].is_empty() {1u64} else {scores.get(a[4]) ?? return .None}
+            let y=if same {x} else if b[4].is_empty() {1u64} else {scores.get(b[4]) ?? return .None}
+            if !a[4].is_empty() {seen.insert(a[4].clone())}
+            if !same && !b[4].is_empty() {seen.insert(b[4].clone())}
+            let old=if a[5]==current {y} else {x}
+            let fresh=if a[5]==current {x} else {y}
+            tally.n+=1
+            tally.old+=old
+            tally.fresh+=fresh
+            if old>=4 {tally.high_old+=1}
+            if fresh>=4 {tally.high_new+=1}
+            if old<=2 {tally.low_old+=1}
+            if fresh<=2 {tally.low_new+=1}
+            let outcome=if same {
+                tally.same+=1
+                if old<=2 {tally.rejected+=1}
+                "identical"
+            } else if old<=2 && fresh<=2 {
+                tally.neither+=1
+                "both weak"
+            } else if fresh>old {
+                tally.win+=1
+                "win"
+            } else if fresh<old {
+                tally.loss+=1
+                "loss"
+            } else {
+                tally.tie+=1
+                "tie"
+            }
+            detail.push("${a[1]}\t${a[2]}\t${a[0]}\t$old\t$fresh\t$outcome\n")
+        }
+        if tally.n>0 {
+            let t=tally
+            answer.push("$group\t${t.n}\t${t.same}\t${t.old}\t${t.fresh}\t${t.high_old}\t${t.high_new}\t${t.low_old}\t${t.low_new}\t${t.win}\t${t.loss}\t${t.tie}\t${t.neither}\t${t.rejected}\n")
+        }
+    }
+    if seen.len()!=scores.len() {return .None}
+    answer.push("\n$detail")
+    .Some(move answer)
+}
+
+// Aggregate the three ordinal judgments per anonymous clip before the
+// pair comparison. Repeated seeds remain in their own groups.
+priv fn panel21(key:str,a:Map<str,u64>,b:Map<str,u64>,c:Map<str,u64>)->Option<Map<str,u64>> {
+    let values=Map.new<str,u64>()
+    for row in key.trim().lines() {
+        let f=row.split("\t")
+        if f.len()!=9 {return .None}
+        if f[0]=="pair" || f[4].is_empty() {continue}
+        let name=f[4]
+        let x=a.get(name) ?? return .None
+        let y=b.get(name) ?? return .None
+        let z=c.get(name) ?? return .None
+        let middle=x+y+z-std.num.min(x,std.num.min(y,z))-std.num.max(x,std.num.max(y,z))
+        if values.contains(name) {return .None}
+        values.insert(name.clone(),middle)
+    }
+    if a.len()!=values.len() || b.len()!=values.len() || c.len()!=values.len() {return .None}
+    .Some(move values)
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=2 && args.len()!=4 {return 2}
+        let scores=read21(args[1]) ?? return 3
+        let key=std.sys.Fs.read_text(args[0]) ?? return 4
+        if args.len()==4 {
+            let b=read21(args[2]) ?? return 3
+            let c=read21(args[3]) ?? return 3
+            scores=panel21(key,scores,b,c) ?? return 5
+        }
+        let report=summarize(key,scores) ?? return 5
+        std.sys.Stdio.write_out(report)?
+        0
+    }
+}
