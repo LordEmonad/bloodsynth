@@ -21,6 +21,12 @@ Project Director starts from a snapshot. The [worker](../studio/pilot_work.blood
 
 Local plans and typed offline briefs work without an account. [Named providers](Director-providers.md) and [audio endpoints](Director-model.md) have separate data boundaries. Treat project notes, audio, logs and provider output as private.
 
+## Platforms
+
+The Mac app and the [Linux command line](../README.md#build-the-command-line-on-linux) use the same entry point. [app/platform.blood](../app/platform.blood) lists the commands Linux refuses. Put a new window, device or picture call behind `std.os.target() is .MacOs` where the command is dispatched. The compiler drops that branch elsewhere, so the Linux link has no Apple framework symbols. Do not add stand-in symbols.
+
+[studio/platform.blood](../studio/platform.blood) holds the connected-model refusal and the base folder for private test files. Use `SCRATCH` in new studio tests in place of `/private/tmp`. The Linux checks are the `cinema`, `sound` and `studio` commands under [Verify the build](../README.md#verify-the-build), plus `blood test bloodsynth --engine native --release -k Platform`.
+
 ## Hosts and release checks
 
 The [AU](../au), [VST3](../vst) and [CLAP](../clap) packages implement separate host interfaces for the shared synth. Keep voice state per instance. Exercise MIDI offsets, automation, tempo changes, silence, transport stops, state restore and window lifetimes at the host boundary.

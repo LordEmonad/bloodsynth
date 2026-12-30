@@ -109,13 +109,21 @@ priv fn audition25_server(move arg:Peer25)->bool needs {std.sys.Net,std.sys.Cloc
 
 test "Audition25 real local HTTP renders, critiques, compares and safely keeps drafts on faults" {
     provide {std.sys.Host,Kit,std.sys.Threads.Live} {
-        let scratch=std.r#test.TempDir.new_in("/private/tmp","bs-audio25")?
+        let scratch=std.r#test.TempDir.new_in(SCRATCH,"bs-audio25")?
         defer std.r#test.TempDir.close_quiet(move scratch)
         let doc=LoadedStudio {s:initial(),work:Workspace {}}
         doc.work.desks.session_cues=.Some(cue_model())
         doc.work.pilot.push(PilotMemo {brief:"private-prior-brief",note:"private-answer",listen:"cues",steps:[],level: -18.0})
         let raw=project_bytes(doc.s,doc.work,doc.audio) ?? {assert false;return}
         let req=PilotRequest {brief:"Three basketball bounces on concrete.",provider:"audio",audition:true,focus:"take"}
+        if !connected_models() {
+            // Linux has no Foundation transport. Require the refusal, no request and no local fallback.
+            let report=PilotReport {}
+            assert pilot_make(raw.view_of(),scratch.path(),req,mut report)==CONNECTED_REFUSAL
+            assert report.choices.is_empty() && !std.sys.Fs.exists("${scratch.path()}/1/Preview.wav")?
+            assert model_post("http://127.0.0.1:9/v1/chat/completions","FixtureKey","{}",1.0)==(false,CONNECTED_REFUSAL)
+            return
+        }
         provide {std.sys.Env.Test} {
             for mode in ["accept","approve","disconnect","invalid","stale","bad-source"] {
                 let dir="${scratch.path()}/$mode"

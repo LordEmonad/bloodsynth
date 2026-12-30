@@ -136,6 +136,34 @@ open target/Bloodsynth.app
 
 The local developer bundle has no distribution signing or notarization. The ignored `.toolchain` directory can hold a private compiler installation. A fresh clone can use a matching Blood installation on PATH. The project has no sibling checkout requirement.
 
+## Build the command line on Linux
+
+The offline command line and local Director also build on x86-64 Linux. This is experimental. The studio, live audio and MIDI, picture decoding, AU, VST3, CLAP and connected AI models need the Mac build. Those commands name the missing feature and exit with status 1.
+
+Install Clang 16 or newer, lld and curl. On Debian 13 use `sudo apt install clang lld curl`. The processor must support x86-64-v3. The C library must provide `arc4random`, which glibc added in 2.36. Run from the root of a fresh checkout.
+
+```sh
+(
+  set -eu
+  mkdir -p .toolchain/bin target
+  archive=.toolchain/blood-0.0.23-linux-x86_64.tar.gz
+  curl --fail --show-error --location --retry 3 --proto '=https' --tlsv1.2 \
+    https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz \
+    --output "$archive"
+  printf '%s  %s\n' 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a "$archive" | sha256sum -c -
+  tar -xzf "$archive" -C .toolchain/bin
+  export PATH="$PWD/.toolchain/bin:$PATH" BLOOD_OFFLINE=1
+  export BLOOD_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/bloodsynth/blood-0.0.23"
+  mkdir -p -m 700 "$BLOOD_CACHE_DIR"
+  if [ ! -d sound/records12 ]; then blood run --release tools/pack12.blood -- prepare; fi
+  blood build bloodsynth.main --release -o target/bloodsynth
+  target/bloodsynth --version
+  target/bloodsynth director new "A glass pane shatters in three seconds" target/MyGlass --seed 41 --passes 6
+)
+```
+
+The sound is written to `target/MyGlass/Take.wav`. Many tests outside the commands listed in [Platform](docs/Architecture.md#platforms) still create folders under `/private/tmp` and fail on Linux.
+
 ## Verify the build
 
 Run these checks on any edition. The [Mac Core workflow](.github/workflows/mac-core.yml) also tests the Rack and local reviews, renders all eight examples, reproduces the two Director takes and audits the packaged app. It has no recording packs or account credentials.
