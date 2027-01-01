@@ -2,9 +2,11 @@
 
 Windows 10/11 x64 developer preview, Core 0.23.0. This unsigned build runs offline and contains no private recording banks.
 
+[Get the MSI and portable ZIPs](https://github.com/LordEmonad/bloodsynth/releases/tag/windows-0.23.0-preview.1) · [Build from source](https://github.com/LordEmonad/bloodsynth/blob/windows-0.23.0-preview.1/docs/Windows-build.md)
+
 ## Install
 
-Close your DAW and Bloodsynth before installing or upgrading. Open **Bloodsynth-Windows-x64.msi**. In the feature tree choose which items to install. For a VST3-only installation, set Studio and CLAP to unavailable. Reopen your DAW and rescan plug-ins.
+If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft x64 Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). Close your DAW and Bloodsynth before installing or upgrading. Open **Bloodsynth-Windows-x64.msi**. In the feature tree choose which items to install. For a VST3-only installation, set Studio and CLAP to unavailable. Reopen your DAW and rescan plug-ins.
 
 | Component | Location |
 | --- | --- |
@@ -18,6 +20,8 @@ You can also unzip the portable build and run the executable directly. For manua
 Open **Bloodsynth Studio** from Start. Search for Rhodes, select Rhodes Mk I and click a key or use A W S E D F T G Y H U J K. Z and X change the octave. Use Panic to clear held notes. Select your own MIDI input to start receiving notes. **Refresh devices** returns to default playback with MIDI off.
 
 Use **New take** to render an offline brief. Select a layer, adjust timing or gain, then play the mix or solo the selected layer. **Revise** applies the next instruction to the current scene. **Export WAV** writes the last rendered preview. **Save as** writes a new .bloodstudio file. Use **Save patch** for a .vstpreset with the current instrument controls. Choose a fresh name for each export. Plug-ins use host audio and MIDI.
+
+The **Timeline** menu adds redo, duplicate, delete, frame nudges at 24 fps, pan, duration, tone, room and fades. The **Rack sequence** menu edits the project’s 16 steps, pitch, tempo, length and articulation. Select a Rack sound first. Cycle through silent, soft and full steps and then choose **Play pattern**. The **File** menu exports MIDI and cue sheets. **Forge** adjusts the eight macros and duration. Imported scores remain separate from the scratch Rack pattern.
 
 Use Installed apps to modify or remove Bloodsynth Core. Installer-owned files are separate from projects and user recordings. Keep projects outside the installation directories. A DAW restart is required to replace loaded modules.
 

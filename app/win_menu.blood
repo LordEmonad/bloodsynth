@@ -1,0 +1,128 @@
+/// Native Studio commands. Keep the same scratch Rack sketch in the
+/// desktop projection and the Mac project codec.
+namespace bloodsynth
+
+priv fn menu_item(menu:u64,id:u64,text:str) needs {Desktop} {
+    let _=Desktop.append_menu(menu,0,id,utf(text).view_of())
+}
+
+priv fn submenu(menu:u64,text:str)->u64 needs {Desktop} {
+    let child=Desktop.popup()
+    let _=Desktop.append_menu(menu,16,child,utf(text).view_of())
+    child
+}
+
+priv const MACROS:[str;8]=["Tone","Drive","Width","Phase modulation","Noise","Echo","Space","Motion depth"]
+
+priv fn windows_menu(h:u64) needs {Desktop} {
+    let menu=Desktop.menu()
+    let file=submenu(menu,"&File")
+    menu_item(file,14,"&Open project or media…")
+    menu_item(file,15,"&Save project as…")
+    menu_item(file,16,"Export &WAV…")
+    menu_item(file,20,"Bounce &stems…")
+    menu_item(file,300,"Export cues as &JSON…")
+    menu_item(file,301,"Export Rack &MIDI…")
+    let cues=submenu(menu,"&Timeline")
+    menu_item(cues,3,"&Undo")
+    menu_item(cues,302,"&Redo")
+    let labels=["Duplicate layer","Delete layer","Pan left","Pan right","Shorten 100 ms","Extend 100 ms","Darker","Brighter","Drier","More room","Fade in 50 ms","Fade out 50 ms","Remove fades","Move earlier 1 frame (24 fps)","Move later 1 frame (24 fps)"]
+    for i in 0..labels.len {menu_item(cues,310+i,labels[i])}
+    let rack=submenu(menu,"&Rack sequence")
+    menu_item(rack,330,"&Play pattern")
+    let steps=submenu(rack,"Steps  /  cycle off, soft, full")
+    for i in 0..16 {menu_item(steps,340+i,"Step ${i+1}")}
+    menu_item(rack,331,"Pitch down")
+    menu_item(rack,332,"Pitch up")
+    menu_item(rack,333,"Slower  −5 BPM")
+    menu_item(rack,334,"Faster  +5 BPM")
+    menu_item(rack,335,"Shorter  −50 ms")
+    menu_item(rack,336,"Longer  +50 ms")
+    let touch=submenu(rack,"Articulation")
+    for i in 0..4 {menu_item(touch,360+i,["Natural","Short","Accent","Soft"][i])}
+    let forge=submenu(menu,"&Forge")
+    menu_item(forge,11,"&Play patch")
+    menu_item(forge,380,"Reset selected patch")
+    menu_item(forge,381,"Shorter  −100 ms")
+    menu_item(forge,382,"Longer  +100 ms")
+    for i in 0..8 {
+        let lane=submenu(forge,MACROS[i])
+        menu_item(lane,400+2*i,"Decrease  −5%")
+        menu_item(lane,401+2*i,"Increase  +5%")
+    }
+    let _=Desktop.set_menu(h,menu)
+}
+
+priv fn edit_layer(mut s:WinSession,id:u64,index:u64)->str needs {Desktop} {
+    let next=s.desk.sheet.clone()
+    if index>=next.cues.len() {return "Choose a cue first"}
+    let cue=next.cues[index].clone()
+    let selected=index
+    if id==310 {
+        cue.id="Layer-${std.sync.next_unique_id()}"
+        selected=next.cues.len()
+        next.cues.push(move cue)
+    } else if id==311 {
+        if next.cues.len()==1 {return "Keep at least one layer"}
+        let _=next.cues.remove(index) ?? return "Cue unavailable"
+        selected=std.num.min(index,next.cues.len()-1)
+    } else {
+        if id==312 || id==313 {
+            cue.pan=std.num.clamp(cue.pan+(if id==312 {-0.1} else {0.1}),-1.0,1.0)
+            if cue.sound.starts_with("field.") {cue.field_pan=.Some(true)}
+        }
+        if id==314 && cue.length>4800 {cue.length-=4800}
+        if id==315 {cue.length+=4800}
+        if id==316 || id==317 {cue.color=std.num.clamp(cue.color+(if id==316 {-0.05} else {0.05}),0.0,1.0)}
+        if id==318 || id==319 {cue.room=std.num.clamp(cue.room+(if id==318 {-0.05} else {0.05}),0.0,1.0)}
+        if id==320 {cue.fade_in=2400}
+        if id==321 {cue.fade_out=2400}
+        if id==322 {cue.fade_in=0;cue.fade_out=0}
+        if id==323 || id==324 {
+            let t=cue.at.samples() ?? return "Invalid cue position"
+            cue.at=session.Time {ticks:t+(if id==323 {-2000} else {2000}),scale:48000}
+        }
+        next.cues[index]=move cue
+    }
+    if !studio.spot_valid(next) {return "Edit would exceed the cue limits"}
+    remember_sheet(mut s)
+    s.desk.sheet=move next
+    s.preview.clear()
+    list_cues(s,selected)
+    let c=s.desk.sheet.cues[selected]
+    "Layer ${selected+1}   ·   ${c.length/48} ms   ·   pan ${(c.pan*100.0).to_i64()}   ·   color ${(c.color*100.0).to_u64()}%   ·   room ${(c.room*100.0).to_u64()}%"
+}
+
+priv fn desktop_rack(mut s:WinSession,id:u64) -> str needs {Desktop,vst.Native,std.Unsafe,std.sys.Fs,AudioWin} {
+    let key=vst.patch_key(s.instrument)
+    if key==vst.SHAPE_KEY {return "Select a Rack sound first"}
+    s.desk.voice=key&65535
+    s.desk.finish=(key>>16)&65535
+    if id==301 {
+        let midi=studio.desktop_midi(s.desk) ?? return "Add at least one step"
+        let path=dialog_win(s.h,true,"mid")
+        if path.is_empty() {return "Export cancelled"}
+        studio.write_new_file(path,midi.view_of()) ?? return "Choose an unused MIDI filename"
+        return "Exported $path"
+    }
+    if id==330 {
+        s.preview=studio.desktop_pattern(s.desk) ?? return "Add a step or check the pattern"
+        return if preview_pcm(s) {"Playing the Rack pattern"} else {"No audio preview available"}
+    }
+    let r=s.desk.pattern.clone()
+    if id==331 && r.pitch>24 {r.pitch-=1}
+    if id==332 && r.pitch<96 {r.pitch+=1}
+    if id==333 {r.tempo=std.num.max(45u64,r.tempo-5)}
+    if id==334 {r.tempo=std.num.min(240u64,r.tempo+5)}
+    if id==335 {r.length_ms=std.num.max(50u64,r.length_ms-50)}
+    if id==336 {r.length_ms=std.num.min(3000u64,r.length_ms+50)}
+    if id>=340 && id<356 {r.steps[id-340]=(r.steps[id-340]+1)%3}
+    if id>=360 && id<=363 {r.articulation=["natural","short","accent","soft"][id-360].clone()}
+    let pattern=""
+    for step in r.steps {pattern.push(if step==0 {"· "} else if step==1 {"o "} else {"X "})}
+    let status="$pattern    MIDI ${r.pitch}  ·  ${r.tempo} BPM  ·  ${r.length_ms} ms  ·  ${r.articulation}"
+    s.desk.pattern=move r
+    s.dirty=true
+    s.preview.clear()
+    status
+}

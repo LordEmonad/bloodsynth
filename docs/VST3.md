@@ -1,12 +1,14 @@
-# Bloodsynth VST3 for Apple silicon
+# Bloodsynth VST3
 
-**0.4.0 · Build 19 · Experimental · macOS 15 or later**
+**0.4.0 · Build 19 · Mac · Experimental · macOS 15 or later**
+
+The [Windows x64 preview](Windows.md) uses the same Rack and Shape controls. Select **VST3** in the Windows installer and rescan `%LOCALAPPDATA%\Programs\Common\VST3` in a 64-bit Windows host. The build and measurement notes below describe the Apple silicon version.
 
 Play **all 1,708 Rack choices** and the original twelve Shape presets in one 24-voice stereo instrument. Leave only **VST3** checked in the [Mac development installer](Installer.md). Studio and external packs are optional. The host supplies the audio device, timing and MIDI. The instrument starts silent.
 
 ## Play it
 
-1. Open a native Apple silicon VST3 host. Create a MIDI or instrument track, insert **Bloodsynth** and open its editor. If necessary, rescan `~/Library/Audio/Plug-Ins/VST3/`. Enable input monitoring for a live MIDI keyboard.
+1. Open a native VST3 host. Create a MIDI or instrument track, insert **Bloodsynth** and open its editor. On Mac, rescan `~/Library/Audio/Plug-Ins/VST3/`. Enable input monitoring for a live MIDI keyboard.
 2. Search **Rhodes** and select **Rhodes Mk I**. Use the family menu to narrow the results, then use the arrows to change pages. Typing or changing pages keeps your current instrument. Clear the search and choose **All families** for the whole list.
 3. Play your MIDI keyboard, draw notes in the piano roll or click the on-screen keys. The octave starts at C4 (MIDI 60). The key strip and output meter show activity. Click **Panic** to silence every voice.
 4. If your DAW sends computer-key events to the focused plug-in, hold **A W S E D F T G Y H U J K** for the chromatic notes from C to C. Use **Z** and **X** to change octave. Leave the search field before playing. Hosts may reserve these keys. For recording, send MIDI through the DAW. The editor keys audition sound internally.

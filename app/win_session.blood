@@ -7,6 +7,7 @@ priv struct WinSession {
     temp:str
     base:str=""
     desk:studio.DesktopProject
+    redo:Vec<studio.FoleySheet> = []
     undo:Vec<studio.FoleySheet>=[]
     preview:Vec<f32>=[]
     movie:bool=false
@@ -27,7 +28,8 @@ priv fn list_cues(s:WinSession,selected:u64) needs {Desktop} {
 }
 
 priv fn remember_sheet(mut s:WinSession) {
-    if s.undo.len()>=32 {let _=try s.undo.remove(0)}
+    s.redo.clear()
+    if s.undo.len()>=32 {let _=s.undo.remove(0) ?? return}
     s.undo.push(s.desk.sheet.clone())
     s.dirty=true
 }
@@ -79,10 +81,10 @@ priv fn load_file(mut s:WinSession,path:str)->str needs {Desktop,vst.Native,vst.
         let _=movie_command("window bloodpicture state show")
         return "Picture attached. Play mix starts the picture from zero."
     }
+    if !discard_changes(s) {return "Open cancelled"}
     if lower.ends_with(".json") {
         let sheet=studio.director_snapshot(path) ?? return "Expected a Bloodsynth cue sheet"
-        s.desk.sheet=move sheet
-        s.desk.root=std.path.parent(path) ?? "."
+        s.desk=studio.DesktopProject {sheet:move sheet,root:std.path.parent(path) ?? "."}
         s.base=""
     } else {
         let desk=studio.desktop_open(path,"${s.temp}/Media") ?? return "Could not read the project or its media"
@@ -95,6 +97,7 @@ priv fn load_file(mut s:WinSession,path:str)->str needs {Desktop,vst.Native,vst.
         s.desk=move desk
         s.base=path.clone()
     }
+    s.redo.clear()
     s.undo.clear()
     s.preview.clear()
     s.dirty=false
@@ -121,12 +124,23 @@ priv fn win_action(mut s:WinSession,id:u64)->str needs {Desktop,AudioWin,vst.Nat
         list_cues(s,if id==1 {0} else {layer})
         return "${result.info.title}   ·   ${s.desk.sheet.cues.len()} layers   ·   Play mix to listen"
     }
-    if id==3 {
-        let sheet=s.undo.pop() ?? return "No earlier take"
+    if id==300 {
+        if !studio.spot_valid(s.desk.sheet) {return "Create a take first"}
+        let file=dialog_win(h,true,"json")
+        if file.is_empty() {return "Export cancelled"}
+        studio.write_new_file(file,std.bytes.of_str(std.json.encode_pretty(s.desk.sheet))) ?? return "Choose an unused cue sheet filename"
+        return "Exported $file   ·   Keep linked recordings beside the sheet"
+    }
+    if id>=310 && id<=324 {return edit_layer(mut s,id,layer)}
+    if id==301 || (id>=330 && id<=363) {return desktop_rack(mut s,id)}
+    if id==3 || id==302 {
+        let sheet=if id==3 {s.undo.pop() ?? return "No earlier take"} else {s.redo.pop() ?? return "No later take"}
+        if id==3 {s.redo.push(s.desk.sheet.clone())} else {s.undo.push(s.desk.sheet.clone())}
+        s.dirty=true
         s.desk.sheet=move sheet
         s.preview.clear()
         list_cues(s,0)
-        return "Restored the previous take"
+        return if id==3 {"Restored the previous take"} else {"Restored the next take"}
     }
     if id>=4 && id<=7 {
         if layer>=s.desk.sheet.cues.len() {return "Choose a cue first"}
@@ -157,18 +171,26 @@ priv fn win_action(mut s:WinSession,id:u64)->str needs {Desktop,AudioWin,vst.Nat
         if s.movie {let _=movie_command("stop bloodpicture")}
         return "Stopped"
     }
-    if (id>=11 && id<=13) || id==103 {
+    if (id>=11 && id<=13) || id==103 || (id>=380 && id<=415) {
         let index=pick(h,103)
         let f=studio.forge_preset(index) ?? return "Choose a patch"
-        if s.desk.forge is .Some(prior) {if prior.slot==index {f=prior.clone()}}
+        if s.desk.forge is .Some(prior) {if id!=380 && prior.slot==index {f=prior.clone()}}
         if id==12 && f.note>24 {f.note-=1}
         if id==13 && f.note<96 {f.note+=1}
+        if id==381 {f.duration_ms=std.num.max(100u64,f.duration_ms-100)}
+        if id==382 {f.duration_ms=std.num.min(8000u64,f.duration_ms+100)}
+        let label="${f.duration_ms} ms"
+        if id>=400 {
+            let lane=(id-400)/2
+            f.macros[lane]=std.num.clamp(f.macros[lane]+(if id%2==0 {-0.05} else {0.05}),0.0,1.0)
+            label="${MACROS[lane]}  ${(f.macros[lane]*100.0+0.5).to_u64()}%"
+        }
         let note=f.note
         s.preview=studio.forge_render(f) ?? return "Unable to synthesize this patch"
         s.desk.forge=.Some(move f)
         s.dirty=true
         if id==11 && !preview_pcm(s) {return "No audio preview available"}
-        return "${studio.forge_name(index)}   ·   MIDI $note"
+        return "${studio.forge_name(index)}   ·   MIDI $note   ·   $label"
     }
     if id==14 || id==17 || id==19 {
         let file=dialog_win(h,false,"")
