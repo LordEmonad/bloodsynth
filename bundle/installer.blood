@@ -1,0 +1,397 @@
+/// Build a script-free, current-user Mac Installer. No install or registration
+/// occurs here. All commands have fixed executable names and separate arguments.
+namespace bundle
+
+priv const WORK:str = "target/Installer.noindex"
+priv const DEST:str = "target/Bloodsynth.pkg"
+
+priv struct Item {
+    key:str
+    suffix:str
+    folder:str
+    identity:str
+    version:str
+    build:str
+    title:str
+    detail:str
+}
+
+priv fn components()->Vec<Item> {
+    let audio = "Library/Audio/Plug-Ins"
+    [
+        Item {key:"studio",suffix:"app",folder:"Applications",identity:"local.bloodsynth.studio",
+            version:"0.23.0",build:"45",title:"Bloodsynth Studio · Core 0.23.0",
+            detail:"Standalone app, build 45. Uncheck this item to keep your existing Studio app and recording packs."},
+        Item {key:"au",suffix:"component",folder:"$audio/Components",identity:"local.bloodsynth.instrument.au",
+            version:"0.3.0",build:"18",title:"Audio Unit (AU) · 0.3.0",
+            detail:"Use the 12 Shape synth presets in Logic Pro or GarageBand. The full Rack is available in VST3 and Studio."},
+        Item {key:"vst3",suffix:"vst3",folder:"$audio/VST3",identity:"local.bloodsynth.vst3",
+            version:"0.4.0",build:"19",title:"VST3 · 0.4.0",
+            detail:"Play all 1,708 Rack sounds and 12 Shape presets on a MIDI track. Search, tweak and play with up to 24 voices. No Studio app required."},
+        Item {key:"clap",suffix:"clap",folder:"$audio/CLAP",identity:"local.bloodsynth.clap",
+            version:"0.3.0",build:"18",title:"CLAP · 0.3.0",
+            detail:"Use the 12 Shape synth presets in Bitwig Studio or another CLAP host. The full Rack is available in VST3 and Studio."}
+    ]
+}
+
+priv fn bundle_name(item:Item)->str { "Bloodsynth.${item.suffix}" }
+priv fn receipt(item:Item)->str { "local.bloodsynth.pkg.${item.key}" }
+
+priv fn distribution()->str {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Bloodsynth</title>
+  <options customize="always" hostArchitectures="arm64" require-scripts="false"/>
+  <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+  <volume-check><allowed-os-versions><os-version min="15.0"/></allowed-os-versions></volume-check>
+  <welcome file="Welcome.html" mime-type="text/html"/>
+  <conclusion file="Finish.html" mime-type="text/html"/>
+  <choices-outline>
+"#
+    let items=components()
+    for item in items { xml.push("    <line choice=\"${item.key}\"/>\n") }
+    xml.push("  </choices-outline>\n")
+    for item in items {
+        let key=item.key
+        let id=receipt(item)
+        xml.push("  <choice id=\"$key\" title=\"${item.title}\" description=\"${item.detail}\" start_visible=\"true\" start_enabled=\"true\" start_selected=\"true\">\n")
+        xml.push("    <pkg-ref id=\"$id\"/>\n  </choice>\n")
+        xml.push("  <pkg-ref id=\"$id\" version=\"${item.version}\" onConclusion=\"none\">#$key.pkg</pkg-ref>\n")
+    }
+    xml.push("</installer-gui-script>\n")
+    move xml
+}
+
+priv fn policy(item:Item)->str {
+    // A plug-in update must not follow a relocated development copy.
+    let template=r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><array><dict>
+  <key>RootRelativeBundlePath</key><string>@BUNDLE@</string>
+  <key>BundleIsRelocatable</key><false/>
+  <key>BundleIsVersionChecked</key><true/>
+  <key>BundleHasStrictIdentifier</key><true/>
+  <key>BundleOverwriteAction</key><string>upgrade</string>
+</dict></array></plist>
+"#
+    template.replace("@BUNDLE@",bundle_name(item))
+}
+
+priv fn page(content:str)->str {
+    let html=r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><style>
+body{font:13px -apple-system,Helvetica,sans-serif;line-height:1.35;margin:8px}
+h1{font-size:22px;margin:5px 0 9px}p{margin:8px 0}
+small{font-size:11px;font-weight:bold;color:#d74235;letter-spacing:1px}
+ul,ol{margin:8px 0;padding-left:19px}li{margin-bottom:4px}
+</style></head><body><small>BLOODSYNTH &nbsp; / &nbsp; APPLE SILICON</small>
+@BODY@
+</body></html>
+"#
+    html.replace("@BODY@",content)
+}
+
+priv fn welcome()->str {
+    page(r#"<h1>Choose what to install</h1>
+<p>Save your work and quit Bloodsynth and your DAW. All four items are selected for your account.</p>
+<p><b>Already have Studio?</b> Uncheck <b>Bloodsynth Studio</b> to keep it. This installer includes Core 0.23.0 (build 45) without recording packs.</p>
+<p><b>Want only the Rack in a DAW?</b> Leave just VST3 checked.</p>
+<ul><li><b>VST3</b> · 1,708 Rack sounds and 12 Shape presets</li>
+<li><b>Audio Unit</b> · 12 Shape presets for Logic or GarageBand</li>
+<li><b>CLAP</b> · 12 Shape presets for CLAP hosts</li></ul>
+<p>Selected items can replace earlier copies.</p>"#)
+}
+
+priv fn finish()->str {
+    page(r#"<h1>Play your first note</h1>
+<ol><li>Reopen your DAW and add a <b>software instrument or MIDI track</b>.</li>
+<li>Choose <b>Bloodsynth</b> as the instrument. In Logic or GarageBand, look under AU Instruments.</li>
+<li>In VST3, search the Rack for <b>Rhodes</b>. In any format, try the <b>Night choir</b> preset. Play your MIDI keyboard or use the piano roll.</li></ol>
+<p>Missing the instrument? Run the Apple silicon version of your DAW, enable the format you installed and rescan plug-ins.</p>
+<p><b>Installed Studio?</b> Open Bloodsynth in your home Applications folder. Export a WAV to use a Director scene in your session.</p>"#)
+}
+
+priv fn write_plan(dir:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all("$dir/pages")?
+    std.sys.write_text("$dir/Distribution.xml",distribution())?
+    std.sys.write_text("$dir/pages/Welcome.html",welcome())?
+    std.sys.write_text("$dir/pages/Finish.html",finish())?
+    for item in components(){
+        std.sys.write_text("$dir/${item.key}.plist",policy(item))?
+    }
+}
+
+priv fn matches_info(item:Item,xml:str)->bool {
+    xml.contains("<key>CFBundleIdentifier</key><string>${item.identity}</string>") &&
+    xml.contains("<key>CFBundleExecutable</key><string>Bloodsynth</string>") &&
+    xml.contains("<key>CFBundleVersion</key><string>${item.build}</string>") &&
+    xml.contains("<key>CFBundleShortVersionString</key><string>${item.version}</string>") &&
+    xml.contains("<key>LSMinimumSystemVersion</key><string>15.0</string>")
+}
+
+priv fn exec(app:str,args:Vec<str>)->Option<str> needs {std.sys.Process,std.sys.Stdio} {
+    let command=std.sys.command(app)
+    for arg in args {std.sys.arg(mut command,arg)}
+    let result=std.sys.Process.run_status(command) ?? {
+        std.sys.Stdio.eprintln("Could not start $app.")
+        return .None
+    }
+    if result.status!=(std.sys.Exit.Code {code:0u8}) {
+        std.sys.Stdio.eprintln("Failed running $app ${std.text.join(args," ")}\n${result.stderr}\n${result.stdout}")
+        return .None
+    }
+    .Some(result.stdout.clone())
+}
+
+priv fn run(app:str,args:Vec<str>)->bool needs {std.sys.Process,std.sys.Stdio} {
+    !exec(app,args).is_none()
+}
+
+priv fn native_build()->bool needs {std.sys.Process,std.sys.Stdio,std.sys.Fs} fails {std.sys.IoError} {
+    let compiler=exec("blood",["--version"]) ?? return false
+    if compiler.trim()!="blood 0.0.23 (#d1b78d0b, store vintage #ce5d0f30)" {
+        std.sys.Stdio.eprintln("Use the pinned Mac compiler and standard store from README.md.")
+        return false
+    }
+    if !std.sys.Fs.exists("sound/records12")? && !run("blood",["run","--release","tools/pack12.blood","--","prepare"]) {return false}
+    std.sys.Stdio.eprintln("Building Bloodsynth Core and the three instruments…")
+    if !run("blood",["build","bloodsynth.main","--release","-o","target/bloodsynth"]) ||
+        !run("blood",["build","bundle.main","--release","-o","target/bundle"]) ||
+        !run("target/bundle",[]) {return false}
+    for name in ["au","vst","clap"] {
+        let tool=if name=="au" {"target/au-host"} else {"target/${name}bundle"}
+        if !run("blood",["build","$name.main","--release","-o",tool.clone()]) {return false}
+        let args:Vec<str>=["BLOOD_DIRECT_LD=0"]
+        if name!="vst" {
+            if !run(tool,["--entry"]){return false}
+            let flags=if name=="clap" {"target/clap-entry.o,-exported_symbol,_clap_entry"} else {"target/au-entry.o"}
+            args.push("CCC_OVERRIDE_OPTIONS=#+-Wl,$flags")
+        }
+        for arg in ["blood","build",name.clone(),"--release","--lto","off","--emit","cdylib","-o","target/$name.dylib"] {
+            args.push(arg.clone())
+        }
+        if !run("/usr/bin/env",args) || !run(tool,if name=="vst" {[]} else {["--bundle"]}) {return false}
+    }
+    for item in components(){
+        let path="target/${bundle_name(item)}"
+        if !run("/usr/bin/codesign",["--force","--sign","-",path.clone()]) {return false}
+    }
+    true
+}
+
+@derive(Copy,std.Json)
+priv struct Edition { recordings:u64, cuts:u64 }
+
+priv fn core(raw:str)->bool {
+    let info=std.json.decode<Edition>(raw) ?? return false
+    info.recordings==0 && info.cuts==0
+}
+
+priv fn payload_ok(root:str,item:Item)->bool needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let contents="$root/Contents"
+    let info=std.sys.Fs.read_text("$contents/Info.plist") ?? return false
+    if !matches_info(item,info) {return false}
+    let resources="$contents/Resources"
+    for name in ["Bloodsynth/LICENSE","Blood/LICENSE","Blood/THIRD-PARTY-NOTICES.md","Blood/UNICODE-LICENSE.txt"] {
+        if std.sys.Fs.stat("$resources/Licenses/$name")?.len==0 {return false}
+    }
+    if item.key=="vst3" {
+        if std.sys.Fs.list("$resources/Presets")?.len()!=12 {return false}
+        for name in ["VST3.md","Licenses/BloodSound/LICENSE","Licenses/BloodSound/THIRD-PARTY-NOTICES.md",
+            "Licenses/Library/Credits.md","Licenses/Bloodshot/LICENSE"] {
+            if std.sys.Fs.stat("$resources/$name")?.len==0 {return false}
+        }
+    }
+    if !run("/usr/bin/plutil",["-lint","$contents/Info.plist"]) ||
+       !run("/usr/bin/codesign",["--verify","--strict",root.clone()]) ||
+       !run("/usr/bin/lipo",["$contents/MacOS/Bloodsynth","-verify_arch","arm64"]) {return false}
+    if item.key=="studio" {
+        for name in ["Bloodsynth.icns","Help/Start.md","Help/Installer.md","Help/Blood Sound Catalog.csv",
+            "Licenses/Bloodshot/LICENSE","Licenses/BloodSound/LICENSE","Licenses/BloodSound/THIRD-PARTY-NOTICES.md"] {
+            if std.sys.Fs.stat("$resources/$name")?.len==0 {return false}
+        }
+        let rack=exec("$contents/MacOS/Bloodsynth",["score","instruments"]) ?? return false
+        let names=std.json.decode<Vec<str>>(rack) ?? return false
+        if names.len()!=1708 {
+            std.sys.Stdio.eprintln("Studio Core 0.23.0 requires the full 1,708-choice Rack.")
+            return false
+        }
+        let edition=exec("$contents/MacOS/Bloodsynth",["sound","edition"]) ?? return false
+        if !core(edition) {
+            std.sys.Stdio.eprintln("Installer requires Core without any recording packs.")
+            return false
+        }
+    }
+    true
+}
+
+priv fn package_item(item:Item)->bool needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let key=item.key
+    let name=bundle_name(item)
+    let root="$WORK/payload-$key"
+    let destination="$root/$name"
+    // Fixed, separate roots. Never package the target directory or its siblings.
+    std.sys.Fs.make_dir_all(root)?
+    if std.sys.Fs.lstat("target/$name")?.kind!=.Dir ||
+        !run("/usr/bin/ditto",["target/$name/.",destination.clone()]) ||
+        !payload_ok(destination,item)? {return false}
+    let plist="$WORK/$key.plist"
+    if !run("/usr/bin/plutil",["-lint",plist.clone()]) {return false}
+    run("/usr/bin/pkgbuild",["--root",root.clone(),"--component-plist",plist.clone(),
+        "--identifier",receipt(item),"--version",item.version.clone(),"--install-location","/${item.folder}",
+        "--ownership","recommended","$WORK/$key.pkg"])
+}
+
+priv fn xml_check(path:str,query:str)->bool needs {std.sys.Process,std.sys.Stdio} {
+    let answer=exec("/usr/bin/xmllint",["--nonet","--xpath","boolean($query)",path.clone()]) ?? return false
+    if answer.trim()=="true" {return true}
+    std.sys.Stdio.eprintln("Unexpected metadata in $path. Expected $query")
+    false
+}
+
+priv fn component_query(item:Item)->str {
+    let id=item.identity
+    let query="/pkg-info[@identifier='${receipt(item)}' and @version='${item.version}'"
+    query.push(" and @install-location='/${item.folder}' and @relocatable='false' and not(relocate/*) and not(scripts)")
+    query.push(" and count(bundle)=1 and bundle[@id='$id' and @path='./${bundle_name(item)}'")
+    query.push(" and @CFBundleShortVersionString='${item.version}' and @CFBundleVersion='${item.build}']")
+    for tag in ["bundle-version","strict-identifier","upgrade-bundle"] {
+        query.push(" and $tag/bundle[@id='$id']")
+    }
+    query.push("]")
+    move query
+}
+
+// The low four bits follow the component order. Leave selected items alone so
+// the preview also proves that changing one checkbox doesn't clear the others.
+priv fn choice_changes(mask:u64)->str {
+    let xml="<plist version=\"1.0\"><array>"
+    let bit=1u64
+    for item in components() {
+        if (mask & bit)==0 {
+            xml.push("<dict><key>choiceIdentifier</key><string>${item.key}</string>")
+            xml.push("<key>choiceAttribute</key><string>selected</string><key>attributeSetting</key><integer>0</integer></dict>")
+        }
+        bit*=2
+    }
+    xml.push("</array></plist>")
+    move xml
+}
+
+priv fn choices_query(mask:u64)->str {
+    let query="count(/plist/array/dict)=12"
+    let bit=1u64
+    for item in components() {
+        let active=if (mask & bit)==0 {"0"} else {"1"}
+        let row=" and /plist/array/dict[string='${item.key}' and "
+        query.push("${row}string='visible' and true]")
+        query.push("${row}string='enabled' and true]")
+        query.push("${row}string='selected' and integer=$active]")
+        bit*=2
+    }
+    move query
+}
+
+// Only read Installer's previews. Never invoke an install or apply changes.
+priv fn verify_choices(product:str)->bool needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let tool="/usr/sbin/installer"
+    let domain=exec(tool,["-pkg",product.clone(),"-dominfo"]) ?? return false
+    if domain.trim()!="CurrentUserHomeDirectory" {
+        std.sys.Stdio.eprintln("Unexpected installation domains: $domain")
+        return false
+    }
+    for mask in 1..=15u64 {
+        let args:Vec<str>=["-pkg",product.clone(),"-target","CurrentUserHomeDirectory"]
+        if mask==15 {
+            args.push("-showChoiceChangesXML")
+        } else {
+            let changes="$WORK/changes-$mask.plist"
+            std.sys.write_text(changes,choice_changes(mask))?
+            args.push("-showChoicesAfterApplyingChangesXML")
+            args.push(move changes)
+        }
+        let response=exec(tool,args) ?? return false
+        let file="$WORK/choices-$mask.plist"
+        std.sys.write_text(file,response)?
+        if !xml_check(file,choices_query(mask)) {return false}
+    }
+    true
+}
+
+priv fn package_all()->bool needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    for item in components(){
+        if !package_item(item)? {
+            std.sys.Stdio.eprintln("Could not verify and package ${bundle_name(item)}.")
+            return false
+        }
+    }
+    let product="$WORK/Bloodsynth.pkg"
+    if !run("/usr/bin/productbuild",["--distribution","$WORK/Distribution.xml","--resources","$WORK/pages",
+        "--package-path",WORK,product.clone()]) {return false}
+    // Inspect the product without running Installer or changing the user's Library.
+    let unpacked="$WORK/expanded"
+    if !run("/usr/sbin/pkgutil",["--expand-full",product.clone(),unpacked.clone()]) {return false}
+    if !xml_check("$unpacked/Distribution","/installer-gui-script[options[@hostArchitectures='arm64' and @require-scripts='false' and @customize='always'] and volume-check/allowed-os-versions/os-version[@min='15.0'] and not(script) and count(choice)=4]") ||
+        !run("/usr/bin/diff",["-qr","$WORK/pages","$unpacked/Resources"]) {return false}
+    for item in components(){
+        let pkg="$unpacked/${item.key}.pkg"
+        if !xml_check("$pkg/PackageInfo",component_query(item)) ||
+            std.sys.Fs.exists("$pkg/Scripts")? ||
+            !run("/usr/bin/diff",["-qr","$WORK/payload-${item.key}","$pkg/Payload"]) ||
+            !run("/usr/bin/codesign",["--verify","--strict","$pkg/Payload/${bundle_name(item)}"]) {
+            std.sys.Stdio.eprintln("The completed installer failed the ${item.key} payload check.")
+            return false
+        }
+    }
+    if !verify_choices(product)? || occupied(DEST)? {return false}
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(product),std.path.OsPath.from_str(DEST))?
+    true
+}
+
+// A dangling symlink is still an occupied path.
+priv fn occupied(path:str)->bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    let _=std.sys.Fs.lstat(path) catch {
+        std.sys.IoError {kind:std.sys.IoKind.NotFound,..} => return false,
+        _ => ?,
+    }
+    true
+}
+
+priv fn fresh_build()->bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    for item in components() {
+        if occupied("target/${bundle_name(item)}")? {return false}
+    }
+    for file in ["bloodsynth","bundle","au-host","au-entry.o","au.dylib","vstbundle","vst.dylib","clapbundle","clap-entry.o","clap.dylib"] {
+        if occupied("target/$file")? {return false}
+    }
+    true
+}
+
+priv fn installer(args:Vec<str>)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    if args.len()!=1 || (args[0]!="installer" && args[0]!="package" && args[0]!="preview"){
+        std.sys.Stdio.eprintln("Run blood run --release bundle.main -- installer | package | preview")
+        return 2
+    }
+    let mode=args[0]
+    if mode!="preview" {
+        let os=exec("/usr/bin/uname",["-sm"]) ?? return 1
+        if os.trim()!="Darwin arm64" {
+            std.sys.Stdio.eprintln("Build the installer on an Apple silicon Mac. Use preview to inspect choices elsewhere.")
+            return 1
+        }
+    }
+    let dir=if mode=="preview" {"target/Installer-preview.noindex"} else {WORK}
+    if (occupied("target")? && std.sys.Fs.lstat("target")?.kind!=.Dir) ||
+        occupied(dir)? || (mode!="preview" && occupied(DEST)?) || (mode=="installer" && !fresh_build()?) {
+        std.sys.Stdio.eprintln("Existing build found. Use a fresh checkout so your bundles and previous installer stay intact.")
+        return 1
+    }
+    write_plan(dir)?
+    if mode=="preview" {
+        std.sys.Stdio.write_out("Installer preview only. See $dir/Distribution.xml and pages/.\n")?
+        return 0
+    }
+    if mode=="installer" && !native_build()? {return 1}
+    if !package_all()? {return 1}
+    std.sys.Stdio.write_out("Verified $DEST. Local development package only. Sign and notarize before distribution.\n")?
+    0
+}

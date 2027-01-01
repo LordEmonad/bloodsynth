@@ -2,7 +2,9 @@
 
 **Sound design, Foley and scoring for Apple silicon Macs** · 0.23.0 · Build 45 · Pre-alpha · macOS 15+
 
-**[1,708 Rack choices](docs/Score.md#browse-the-rack) · [67 generated gestures](docs/Synthesis27.md) · [8 playable examples](docs/Showcase.md)**
+**Studio** · [1,708 Rack choices](docs/Score.md#browse-the-rack) · [67 generated gestures](docs/Synthesis27.md) · [8 playable examples](docs/Showcase.md)
+
+**[Bloodsynth VST3](docs/VST3.md)** · All 1,708 Rack choices · 12 Shape presets · 24 voices · [Mac installer and format guide](#use-bloodsynth-in-a-daw)
 
 > Rain on a copper roof while a dog barks twice behind a closed door. Total duration 8 seconds.
 
@@ -25,7 +27,7 @@ Bloodsynth turns a brief into sound you can edit. Ask Director to move the secon
 - Click **FX off** for 62 finishes. Compare the same sound in a dry booth, a concert hall and a spring reverb.
 - [Browse every new preset](docs/Blood%20Sound%20Catalog.csv) or [use Sound Lab](docs/Blood%20Sound.md) for voice cleanup, synthesized speech and effects.
 
-The previous 113 slots keep their order and score keys. The count includes alternate settings and kit slots that share a sound. The new bank lives in the standalone Rack and the score CLI.
+The previous 113 slots keep their order and score keys. The count includes alternate settings and kit slots that share a sound. The same bank is available in Studio, the score CLI and VST3.
 
 ## Try a first scene
 
@@ -74,6 +76,21 @@ The standalone Mac app is the focus of this pre-alpha. The app, engine, tests an
 The [farm and spacecraft test](docs/Build-27.md#farm-and-spacecraft-test) produced 120 seconds of audio with 166 editable layers in about six seconds on one M3 Pro run. The report includes the exact prompt and listening notes.
 
 </details>
+
+## Use Bloodsynth in a DAW
+
+**Want only the VST3?** Open a trusted local build of `Bloodsynth.pkg`, leave **VST3** checked and deselect the other three items. This also keeps an existing Studio app and its recording packs intact. Reopen your DAW, load **Bloodsynth** on an instrument track and open its editor. Search for **Rhodes**, select **Rhodes Mk I** and play a MIDI note or click a key.
+
+| Choose | For |
+| --- | --- |
+| [VST3 0.4.0](docs/VST3.md) | **Full Rack + Shape** in VST3 hosts such as Ableton Live, FL Studio, Cubase or REAPER |
+| [Audio Unit 0.3.0](docs/AU.md) | 12 Shape presets in Logic Pro or GarageBand |
+| [CLAP 0.3.0](docs/CLAP.md) | 12 Shape presets in Bitwig Studio or another CLAP host |
+| Studio Core 0.23.0 | Standalone Rack, Director, projects, layers and WAV export |
+
+**VST3** lets you search all 89 families, play up to 24 voices and shape the sound as you play. Use MIDI, the piano roll, the on-screen keys or computer keys when the host passes them through. Select a finish for any of the 1,595 Blood Sound entries. VST3 prepares notes from the Studio models when you choose a sound and transposes them for live performance. Pitch, dynamics and tails can differ from a Studio render. Use Studio to export a precise scene or mix.
+
+**Pre-alpha · Apple silicon · macOS 15+**. The [installer guide](docs/Installer.md) covers building and testing locally. A signed, notarized public download is pending. Windows, Intel Mac and Linux plug-ins are unavailable. The host names above are format examples. See [VST3 checks](docs/VST3.md#build-and-verify) and [build 18 results](docs/Plugin-030.md).
 
 ## Build the Mac app
 

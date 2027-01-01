@@ -13,6 +13,8 @@ priv extern service Native {
 }
 
 priv extern service Host {
+    @indirect priv fn ask(f:u64,obj:u64,iid:u64,mut dest:u64)->i32
+    @indirect priv fn dirty(f:u64,obj:u64,flag:u8)->i32
     @indirect priv fn refs(f: u64, obj: u64) -> u32
     @indirect priv fn gesture(f: u64, obj: u64, id: u32) -> i32
     @indirect priv fn edit(f: u64, obj: u64, id: u32, x: f64) -> i32
@@ -32,11 +34,16 @@ priv const SILENT: u64 = 568
 priv const PLAYING: u64 = 576
 priv const SCRATCH: u64 = 1920
 priv const PARAM: u64 = 640
-priv const BANK: u64 = 2048
+priv const KEYS_DOWN:u64 = 1872
+priv const PANIC_COUNT:u64 = 1888
+priv const PREVIEW_NOTE:u64 = 1880
+priv const EDITOR_IFACE:u64 = 2048
+priv const BANK: u64 = 2688
 priv const LIMIT: u64 = 65536
 priv const MAX_POINTS: u64 = 8192
 priv fn heads(p: u64) -> u64 { p + BANK + std.mem.size_of<resonance.Synth>() }
 priv fn points(p: u64) -> u64 { heads(p) + LIMIT * 4 }
+priv fn player_slot(p:u64)->u64 { points(p)+MAX_POINTS*24 }
 
 priv fn word(p: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read() }
 priv fn put(p: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).write(value) }
@@ -85,11 +92,19 @@ pub fn factory() -> u64 {
 }
 
 priv fn create(kind: u64) -> u64 needs { Native, Vtable, std.Unsafe } {
-    let p = Native.alloc(1, if kind == 1 { points(0) + MAX_POINTS * 24 } else { BANK })
+    let p = Native.alloc(1, if kind == 1 { player_slot(0)+std.mem.size_of<Player>() } else { BANK })
     if p == 0 { return 0 }
     put(p + KIND, kind)
     put(p + REFS, 1)
     bind_tables(p, kind)
+    if kind==1 {
+        // VST3 single-component mode. Controller and processor share one
+        // lifetime, never an address across processes or instances.
+        bind_tables(p+EDITOR_IFACE,2)
+        put(p+EDITOR_IFACE+8,p)
+        put(p+EDITOR_IFACE+24,p)
+        std.ffi.MutPtr.from_raw<Player>(player_slot(p)).write(player())
+    }
     if kind != 0 {
         for i in 0..PARAMS { set_value(p, i, initial_value(i)) }
     }
@@ -112,6 +127,8 @@ priv fn find_interface(p: u64, iid: u64) -> u64 needs { std.Unsafe } {
     }
     if a == 0x22888DDB156E45AE && b == 0x8358B34808190625 { return p }
     if kind == 1 {
+        if a == 0xDCD7BBE37742448D && b == 0xA874AACC979C759E {return p+EDITOR_IFACE}
+        if a == 0xDF0FF9F749B74669 && b == 0xB63AB7327ADBF5E5 {return p+EDITOR_IFACE+16}
         if a == 0xE831FF31F2D54301 && b == 0x928EBBEE25697802 { return p }
         if a == 0x42043F99B7DA453C && b == 0xA569E79D9AAEC33D { return p + 16 }
         if a == 0x2A654303EF764E3D && b == 0x95B5FE83730EF6D0 { return p + 32 }
@@ -132,7 +149,7 @@ priv fn info(index: i32, dest: u64, extended: bool) -> i32 needs { Native, std.U
     if extended {
         if index == 0 { ascii(dest + 120, "Instrument|Synth", false) }
         ascii(dest + 248, "Bloodsynth", false)
-        ascii(dest + 312, "0.3.0", false)
+        ascii(dest + 312, "0.4.0", false)
         ascii(dest + 376, "VST 3.8.0", false)
     }
     0

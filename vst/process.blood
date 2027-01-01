@@ -2,13 +2,19 @@
 /// process(). The linked lists and event scratch live in the instance.
 namespace vst
 
-priv fn reset_voices(p: u64) needs { std.Unsafe } {
+priv fn reset_voices(p: u64) needs { std.Unsafe,Native } {
     put(p + PLAYING, 0)
     if word(p + RATE) == 0 { return }
     let bank = std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK)
     let s = bank.read()
     s.panic()
     bank.write(move s)
+    std.ffi.MutPtr.from_raw<Player>(player_slot(p)).write(player())
+    Native.write(p+KEYS_DOWN,0,3)
+    Native.write(p+PREVIEW_NOTE,0,3)
+    Native.write(p+LEVEL,0,3)
+    Native.write(p+NOTES_LO,0,3)
+    Native.write(p+NOTES_HI,0,3)
 }
 
 priv fn patch_of(x: [f64]) -> resonance.VoicePatch {
@@ -28,7 +34,7 @@ priv fn controller_change(mut s: resonance.Synth, id: u64, x: f64) {
     } else { s.midi(0xb0 | ch, cc.to_u8(), byte) }
 }
 
-priv fn play_event(mut s: resonance.Synth, e: u64) needs { std.Unsafe } {
+priv fn play_event(mut s: resonance.Synth, mut r:Player, sound:u64, hz:u64, e: u64) needs { std.Unsafe } {
     if get32(e) != 0 { return }
     let fields = std.ffi.Ptr.from_raw<u16>(e)
     let kind = fields.read_at(9)
@@ -38,7 +44,45 @@ priv fn play_event(mut s: resonance.Synth, e: u64) needs { std.Unsafe } {
     let amount = std.ffi.Ptr.from_raw<f32>(e + (if kind == 0 { 32 } else { 28 })).read()
     let byte = (unit(amount.to_f64()) * 127.0 + 0.5).to_u8()
     let status = if kind == 0 { 0x90u8 } else if kind == 1 { 0x80u8 } else { 0xa0u8 }
-    s.midi(status | ch.to_u8(), key.to_u8(), byte)
+    if kind!=3 {
+        let slot=2*ch.to_u64()+key.to_u64()/64
+        let bit=1u64<<(key.to_u64()%64)
+        if kind==0 && amount>0.0f32 {r.pressed[slot]|=bit}
+        else {r.pressed[slot]&=std.u64.MAX-bit}
+    }
+    if sound!=0 {rack_event(mut r,sound,ch.to_u64(),key.to_u64(),kind.to_u64(),unit(amount.to_f64()),hz)}
+    else {s.midi(status | ch.to_u8(), key.to_u8(), byte)}
+}
+
+priv fn play_keys(p:u64,mut s:resonance.Synth,mut r:Player,sound:u64,hz:u64) needs {Native,std.Unsafe} {
+    let held=Native.read(p+KEYS_DOWN,2)
+    for i in 0..13 {
+        let bit=1u64<<i
+        if (held & bit)==(r.keys & bit) && held>>32==r.keys>>32 {continue}
+        if r.keys & bit != 0 {
+            let key=(r.keys>>32)+i
+            if sound==0 {s.midi(0x8f,key.to_u8(),0)} else {rack_event(mut r,sound,15,key,1,0.0,hz)}
+        }
+        if held & bit != 0 {
+            let key=(held>>32)+i
+            if sound==0 {s.midi(0x9f,key.to_u8(),99)} else {rack_event(mut r,sound,15,key,0,0.78,hz)}
+        }
+    }
+    r.keys=held
+    let click=Native.read(p+PREVIEW_NOTE,2)
+    if click!=r.preview {
+        if r.timeout>0 {
+            if sound==0 {s.midi(0x8e,r.audition.to_u8(),0)} else {rack_event(mut r,sound,14,r.audition,1,0.0,hz)}
+        }
+        r.preview=click
+        r.timeout=0
+        if click!=0 {
+            r.audition=click&127
+            r.timeout=hz*3/4
+            if sound==0 {s.midi(0x9e,r.audition.to_u8(),100)}
+            else {rack_event(mut r,sound,14,r.audition,0,0.79,hz)}
+        }
+    }
 }
 
 // Queue pointer identity is host-owned. Copy only bounded scalar points.
@@ -155,6 +199,21 @@ priv fn render(p: u64, data: u64) -> i32 needs { Native, Host, std.Unsafe } {
     let loaded = false
     let bank = std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK)
     let s = bank.read()
+    let state=std.ffi.MutPtr.from_raw<Player>(player_slot(p))
+    let r=state.read()
+    let sound=pin_rack(p)
+    defer Native.write(p+RACK_READER,0,5)
+    let hz=word(p+RATE)
+    let panic_count=Native.read(p+PANIC_COUNT,2)
+    if panic_count!=r.panic_count {silence(mut r);s.panic();r.panic_count=panic_count}
+    let patch=if sound==0 {STATE_TAG} else {word(sound)}
+    if r.patch!=patch {
+        let prior=r.patch
+        silence(mut r)
+        s.panic()
+        r.patch=patch
+        if prior!=0 {r.fade=96}
+    }
     let controls = [0.0f64; 9]
     let slope = [0.0f64; 9]
     let target = [0.0f64; 9]
@@ -165,14 +224,16 @@ priv fn render(p: u64, data: u64) -> i32 needs { Native, Host, std.Unsafe } {
     let timeline = word(data + 72)
     if timeline != 0 {
         let playing = get32(timeline) & 2 != 0
-        if !playing && word(p + PLAYING) != 0 { s.panic() }
+        if !playing && word(p + PLAYING) != 0 { s.panic();silence(mut r) }
         put(p + PLAYING, if playing { 1 } else { 0 })
     }
     let beat = beat_at(timeline, word(p + RATE))
     let muted = word(p + SILENT) != 0
     let quiet = true
+    let peak=0.0
     if total < 0 || total > 4096 { ok = false }
-    if word(p + SILENT + 16) != 0 { s.panic() }
+    if word(p + SILENT + 16) != 0 { s.panic();silence(mut r) }
+    else if frames>0 {play_keys(p,mut s,mut r,sound,hz)}
     for t in 0..span {
         let next = get32(heads(p) + 4 * t)
         let changed = false
@@ -191,7 +252,16 @@ priv fn render(p: u64, data: u64) -> i32 needs { Native, Host, std.Unsafe } {
                     set_value(p, id, x)
                     if id < 6 { changed = true }
                 }
-            } else { controller_change(mut s, id, x) }
+            } else {
+                let ch=(id-PUBLIC)/CONTROLLERS.len
+                let cc=CONTROLLERS[(id-PUBLIC)%CONTROLLERS.len]
+                if cc==120 || cc==123 {
+                    if ch==0 {r.pressed=[0u64;32]}
+                    else {r.pressed[2*ch]=0;r.pressed[2*ch+1]=0}
+                }
+                if sound!=0 {rack_control(mut r,id,x)}
+                else {controller_change(mut s,id,x)}
+            }
             next = get32(slot)
         }
         if ramps > 0 {
@@ -215,20 +285,45 @@ priv fn render(p: u64, data: u64) -> i32 needs { Native, Host, std.Unsafe } {
             let at = get32(scratch + 4)
             if at < 0 || at.to_u64() >= span || at.to_u64() < t { ok = false; break }
             if at.to_u64() > t { break }
-            play_event(mut s, scratch)
+            play_event(mut s,mut r,sound,hz,scratch)
             cursor += 1
             loaded = false
         }
-        if !ok && cursor != -1 { s.panic(); cursor = -1 }
+        if !ok && cursor != -1 { s.panic();silence(mut r); cursor = -1 }
         if frames == 0 { break }
-        let pair = s.frame()
+        if r.timeout>0 {
+            r.timeout-=1
+            if r.timeout==0 {
+                if sound==0 {s.midi(0x8e,r.audition.to_u8(),0)} else {rack_event(mut r,sound,14,r.audition,1,0.0,hz)}
+            }
+        }
+        let pair = if sound==0 {s.frame()} else {sample_rack(mut r,sound,hz,controls)}
         let gain = if muted || controls[8] >= 0.5 { 0.0 } else { controls[6] * pulse(beat, controls[7], t) }
-        let a = pair.left.to_f64() * gain
-        let b = pair.right.to_f64() * gain
+        let a=pair.left.to_f64()
+        let b=pair.right.to_f64()
+        if r.fade>0 {
+            let mix=r.fade.to_f64()/96.0
+            a+=(r.tail_l-a)*mix
+            b+=(r.tail_r-b)*mix
+            r.fade-=1
+        } else {r.tail_l=a;r.tail_r=b}
+        a*=gain
+        b*=gain
         if a != 0.0 || b != 0.0 { quiet = false }
+        peak=std.num.max(peak,std.num.max(a.abs(),b.abs()))
         write_sample(out, t, a, b)
     }
     bank.write(move s)
+    let lo=0u64
+    let hi=0u64
+    for i in 0..16 {lo|=r.pressed[2*i];hi|=r.pressed[2*i+1]}
+    if r.timeout>0 {
+        if r.audition<64 {lo|=1u64<<r.audition} else {hi|=1u64<<(r.audition-64)}
+    }
+    Native.write(p+NOTES_LO,lo,3)
+    Native.write(p+NOTES_HI,hi,3)
+    state.write(move r)
+    Native.write(p+LEVEL,peak.to_bits(),3)
     if out.bus != 0 { put(out.bus + 8, if quiet { 3 } else { 0 }) }
     0
 }

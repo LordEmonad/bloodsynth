@@ -1,0 +1,96 @@
+namespace bundle
+
+test "Installer keeps four choices independent and enabled" {
+    let items=components()
+    let xml=distribution()
+    assert items.len()==4
+    for item in items {
+        assert xml.split("<line choice=\"${item.key}\"/>").len()==2
+        assert xml.split("id=\"${receipt(item)}\"").len()==3
+        assert xml.contains(">#${item.key}.pkg</pkg-ref>")
+        assert xml.contains("title=\"${item.title}\"")
+    }
+    assert xml.split("start_selected=\"true\"").len()==5
+    assert xml.split("start_enabled=\"true\"").len()==5
+    assert xml.contains("customize=\"always\"")
+}
+
+test "Installer targets only the user account and appropriate DAW folders" {
+    let xml=distribution()
+    assert xml.contains("enable_anywhere=\"false\" enable_currentUserHome=\"true\" enable_localSystem=\"false\"")
+    assert xml.contains("hostArchitectures=\"arm64\"") && xml.contains("os-version min=\"15.0\"")
+    assert !xml.contains("<script") && xml.contains("require-scripts=\"false\"")
+    let layout=["Applications/Bloodsynth.app","Library/Audio/Plug-Ins/Components/Bloodsynth.component",
+        "Library/Audio/Plug-Ins/VST3/Bloodsynth.vst3","Library/Audio/Plug-Ins/CLAP/Bloodsynth.clap"]
+    let items=components()
+    for i in 0..4u64 {
+        assert "${items[i].folder}/${bundle_name(items[i])}"==layout[i]
+        let xml_item=policy(items[i])
+        assert xml_item.contains("BundleIsRelocatable</key><false/>")
+        assert xml_item.contains("BundleIsVersionChecked</key><true/>")
+        assert xml_item.contains("BundleHasStrictIdentifier</key><true/>")
+        assert xml_item.contains("<string>${bundle_name(items[i])}</string>")
+    }
+}
+
+test "Installer rejects wrong component identity or stale metadata" {
+    let sample=r#"<key>CFBundleIdentifier</key><string>local.bloodsynth.vst3</string>
+<key>CFBundleExecutable</key><string>Bloodsynth</string>
+<key>CFBundleVersion</key><string>19</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>"#
+    let items=components()
+    assert matches_info(items[2],sample)
+    assert !matches_info(items[1],sample)
+    assert !matches_info(items[2],sample.replace(">19<",">18<"))
+    assert !matches_info(items[2],sample.replace(">Bloodsynth<",">Other<"))
+    assert !matches_info(items[2],sample.replace(">15.0<",">14.0<"))
+}
+
+test "Installer accepts only the Core edition with no recorded cuts" {
+    assert core(r#"{"recordings":0,"cuts":0,"models":2820}"#)
+    assert !core(r#"{"recordings":1,"cuts":0}"#)
+    assert !core(r#"{"recordings":0,"cuts":2}"#)
+    assert !core(r#"{"recordings":0}"#)
+    assert !core("invalid")
+}
+
+test "Installer matches the current Studio bundle" {
+    assert matches_info(components()[0],manifest())
+    let studio=components()[0]
+    assert welcome().contains("Core ${studio.version} (build ${studio.build})")
+    assert welcome().contains("Uncheck") && studio.title.contains(studio.version)
+    assert finish().contains("Night choir")
+    assert welcome().contains("1,708") && components()[2].detail.contains("1,708")
+}
+
+test "Installer previews every nonempty combination without selecting extra items" {
+    let items=components()
+    for mask in 1..=15u64 {
+        let xml=choice_changes(mask)
+        let query=choices_query(mask)
+        let bit=1u64
+        let count=0u64
+        for item in items {
+            let off=(mask & bit)==0
+            let expected=if off {"0"} else {"1"}
+            if off { count+=1 }
+            assert xml.contains("<string>${item.key}</string>")==off
+            assert query.contains("string='${item.key}' and string='selected' and integer=$expected]")
+            bit*=2
+        }
+        assert xml.split("<integer>0</integer>").len()==count+1
+        assert !xml.contains("<integer>1</integer>")
+    }
+}
+
+test "Installer requires version and identity enforcement in each built component" {
+    for item in components() {
+        let query=component_query(item)
+        assert query.contains("bundle-version/bundle[@id='${item.identity}']")
+        assert query.contains("strict-identifier/bundle[@id='${item.identity}']")
+        assert query.contains("upgrade-bundle/bundle[@id='${item.identity}']")
+        assert query.contains("@relocatable='false'") && query.contains("not(relocate/*)")
+        assert query.contains("@CFBundleVersion='${item.build}'") && query.contains("not(scripts)")
+    }
+}

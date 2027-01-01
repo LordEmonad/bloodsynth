@@ -1,8 +1,8 @@
-# Bloodsynth 0.21.0 · Core Mac pre-alpha
+# Bloodsynth 0.23.0 · Core Mac pre-alpha
 
 Start with [Your first sound](Welcome-0120.md), [the ten-minute test](Alpha.md) or [the recording edition guide](Edition-0120.md). Read the [Build 43 checks](Build-43.md) before opening new projects in an older app. Offline Director is in early development. Complex instructions can benefit from an [optional connected model](Director-providers.md).
 
-[Build 21](Build-21.md) · [Explore](Director-060.md) · [Blind lab](Lab-050.md) · [Direct by listening](Director-040.md) · [Rack and Mix](Workspace-030.md) · [Revise one sound](Director-030.md) · [Try Panel](Sound-030.md) · [Instrument plug-ins](Plugin-030.md)
+[Build 21](Build-21.md) · [Explore](Director-060.md) · [Blind lab](Lab-050.md) · [Direct by listening](Director-040.md) · [Rack and Mix](Workspace-030.md) · [Revise one sound](Director-030.md) · [Try Panel](Sound-030.md) · [Instrument plug-ins](Installer.md)
 
 For Apple silicon on macOS 15 or later. Sound starts on. Nothing plays on launch. Start at a comfortable listening level. Preview buttons use the default output even while the instrument is muted. No account or microphone is needed for local sound design.
 
@@ -22,6 +22,8 @@ For a build from source, use `target/bloodsynth project example target/Glasshous
 
 - [Studio](Studio.md) covers the instrument and keyboard shortcuts. [Projects](Projects.md) covers recovery and Finish. Keep a backup when switching builds.
 - [Cues and Director](Director.md) covers layer edits. [Recipes](Director-operations.md) explains the three examples. [Accounts](Director-providers.md) and [audio requests](Director-model.md) are optional.
-- [Integration](Integration.md) covers MIDI and file transfer. The [Audio Unit](AU.md), [VST3](VST3.md) and [CLAP](CLAP.md) instruments ship separately under **Plug-Ins**. Start with a disposable DAW session.
+- [Integration](Integration.md) covers MIDI and file transfer. The [Audio Unit](AU.md), [VST3](VST3.md) and [CLAP](CLAP.md) instruments are optional. Start with a disposable DAW session.
 
-This is a locally signed preview. No installer changes your plug-in folders. Live provider quality, physical controllers, use in specific DAWs and long sessions need testing. If something fails, record the version, Mac and host, sample rate, steps, expected result and actual result. Keep recordings, project files, credentials and provider logs private.
+The [Mac installer](Installer.md) includes Core 0.23.0 (build 45), VST3 0.4.0 (build 19) with all 1,708 Rack choices, and AU and CLAP 0.3.0 (build 18) with the 12 Shape presets. To keep an existing app or recording edition, uncheck **Bloodsynth Studio**. Choose AU for Logic Pro or GarageBand, VST3 for a VST3 host, or CLAP for a CLAP host. Reopen your DAW, add Bloodsynth on a software instrument track and play a MIDI note. Use a plug-in rescan if needed.
+
+This is a locally signed preview. The standalone app leaves your plug-in folders alone. Live provider quality, physical controllers, use in specific DAWs and long sessions need testing. If something fails, record the version, Mac and host, sample rate, steps, expected result and actual result. Keep recordings, project files, credentials and provider logs private.

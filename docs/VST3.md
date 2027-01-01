@@ -1,15 +1,38 @@
 # Bloodsynth VST3 for Apple silicon
 
-**[Developer build 0.3.0, build 18](Plugin-030.md)** · One instrument track, sixteen MIDI channels, stereo output. The plug-in plays the same [24-voice engine](Voices.md) as live keys in Shape. It starts silent. The host controls playback, sample rate and audio routing. Opening the plug-in does not start a standalone audio device.
+**0.4.0 · Build 19 · Experimental · macOS 15 or later**
+
+Play **all 1,708 Rack choices** and the original twelve Shape presets in one 24-voice stereo instrument. Leave only **VST3** checked in the [Mac development installer](Installer.md). Studio and external packs are optional. The host supplies the audio device, timing and MIDI. The instrument starts silent.
 
 ## Play it
 
-1. In a native Apple silicon VST3 host, scan the folder containing `Bloodsynth.vst3` if the host accepts custom locations. The conventional user location is `~/Library/Audio/Plug-Ins/VST3/`. The build leaves the plug-in in `target` and does not change the installed plug-ins.
-2. Insert **Bloodsynth** as an instrument. Open the plug-in editor or use the host’s parameter panel. The initial sound is Brass relay. Try **Engine** for Subtractive, Wavetable, Additive or FM / PM. Shape the note with **Color**, **Motion**, **Drive**, **Release** and **Spread**. **Output** sets the level and **Bypass** silences the instrument.
-3. Hold a note while the project plays and raise **Beat pulse**. The gain peaks on quarter notes and reaches its minimum halfway through each beat. At full depth the minimum is zero. Loop or seek to hear the phase follow the host playhead. A stop transition clears playing voices and allows fresh live input. If tempo or musical position is unavailable, pulse is inactive.
-4. Choose **Load preset** in the editor. Each of twelve sounds changes the engine and five timbre controls while preserving output, beat pulse and bypass. To load a preset file instead, use Finder’s **Show Package Contents** on the plug-in and open `Contents/Resources/Presets`. The twelve `.vstpreset` files include Night choir, Copper tine and Bent bell. Use a host that imports VST3 presets. These files can be copied out of the bundle. Keep the signed bundle itself unchanged.
+1. Open a native Apple silicon VST3 host. Create a MIDI or instrument track, insert **Bloodsynth** and open its editor. If necessary, rescan `~/Library/Audio/Plug-Ins/VST3/`. Enable input monitoring for a live MIDI keyboard.
+2. Search **Rhodes** and select **Rhodes Mk I**. Use the family menu to narrow the results, then use the arrows to change pages. Typing or changing pages keeps your current instrument. Clear the search and choose **All families** for the whole list.
+3. Play your MIDI keyboard, draw notes in the piano roll or click the on-screen keys. The octave starts at C4 (MIDI 60). The key strip and output meter show activity. Click **Panic** to silence every voice.
+4. If your DAW sends computer-key events to the focused plug-in, hold **A W S E D F T G Y H U J K** for the chromatic notes from C to C. Use **Z** and **X** to change octave. Leave the search field before playing. Hosts may reserve these keys. For recording, send MIDI through the DAW. The editor keys audition sound internally.
+5. Try **Dry booth** or another finish on any of the 1,595 Blood Sound choices. **FX off** keeps the source dry. Slots 1–113 have no finish selector. Use **Shape synth presets** for the twelve live synth patches. Choose any Rack row to return.
+6. Save and reopen a test session. Each instance stores its own instrument, finish and nine controls. Browsing, held notes and preview keys are temporary. The original 80-byte Shape states and twelve bundled `.vstpreset` files remain readable.
 
-The 580 × 374 point Cocoa editor embeds in the host’s NSView. It sends parameter gestures to the host and reflects automation and state changes in each attached view. Session state covers the nine named parameters. Standalone Cues, Director, sample layers and effects stay in the app. Use the app’s rendered WAVs for those sounds.
+## Shape the sound
+
+| Control | In the Rack |
+| --- | --- |
+| Attack | Instant, Soft, Bloom and Swell set the rise time. This uses the original Engine automation lane. In Shape, it selects Subtractive, Wavetable, Additive or FM / PM. |
+| Color and Motion | Open the filter and increase vibrato. |
+| Drive and Spread | Adjust saturation, stereo width and note placement. |
+| Release | Change the fade after key-up. Hits play through the initial transient. |
+| Output and Bypass | Set final level or silence the instrument. |
+| Beat pulse | Raise the depth during playback for a quarter-note pulse. It follows the host playhead through seeks and loops. It needs valid tempo and musical position. |
+
+The 920 × 614 point Cocoa editor shows the selected source, octave and output activity. Parameter gestures go to the host. Sound and finish are saved as project state. They are selected in the editor, outside the audio callback. Switching sounds ends the previous voices and may briefly pause the editor while the new sound is prepared.
+
+## What the Rack plays
+
+The browser reads the same ordered [score bank](../pkg/cinema/rack_bank.blood) as Studio. It contains 89 families including alternate settings and kit slots with shared sources. A slot can represent a single hit. Select one sound per instance and layer instances on separate tracks.
+
+On selection, the [Rack builder](../vst/rack_bank.blood) renders 2.5-second stereo notes at 48 kHz in memory with the Studio score renderer. It prepares three pitch zones for 352 entries and one for 1,356, including hits and effects. The graph shows the reference note before live controls. The [voice player](../vst/rack_play.blood) transposes the nearest prepared note, responds to velocity and expression, and crossfades selected sustaining families while held. Preparing notes this way keeps synthesis jobs and file access out of the audio callback.
+
+Pitch extremes, dynamics, repeated hits and long effects can sound different from rendering each note separately in Studio. Short sources can decay while held. Use Studio for exact score renders, Director, recording layers and the standalone mix. The plug-in includes no recording packs.
 
 ## Performance and automation
 
@@ -23,12 +46,14 @@ Use the [project toolchain](../README.md) from the repository root. The [package
 
 ```sh
 mkdir -p target
-blood test vst/plugin_tests.blood --engine native
-blood test vst/plugin_tests.blood --engine native --release
-blood build vst --release --lto off --emit cdylib -o target/vst.dylib
+blood test vst --engine native
+blood test vst --engine native --release
+BLOOD_DIRECT_LD=0 blood build vst --release --lto off --emit cdylib -o target/vst.dylib
 blood build vst.main --release -o target/vstbundle
 target/vstbundle
 target/vstbundle --editor-check
+target/vstbundle --editor-preview
+target/vstbundle --rack-check 1 1708
 plutil -lint target/Bloodsynth.vst3/Contents/Info.plist
 cmp target/vst.dylib target/Bloodsynth.vst3/Contents/MacOS/Bloodsynth
 codesign --force --sign - target/Bloodsynth.vst3
@@ -43,14 +68,10 @@ validator "$PWD/target/Bloodsynth.vst3"
 pluginval --strictness-level 10 --random-seed 4091 --validate "$PWD/target/Bloodsynth.vst3"
 ```
 
-### Local checks on build 13
+The editor preview uses a native offscreen host and writes a new `target/Bloodsynth-VST3.png`. Move an existing image first. It checks the controller attached to the processor, search, family filtering, paging, finish selection, keyboard events, audio output and display feedback. The range check renders each slot with finishes off. It requires finite, non-silent output in the first second of every zone. It does not measure musical quality.
 
-| Check | Result |
-| --- | --- |
-| Native Blood fixtures | 7 passed in debug and 7 in release. Included instance isolation and rejection of a missing channel before consuming events. Included guarded stereo buffers, sample-offset note events, a reference gain ramp, transport stop, negative preroll, overflow, all 144 controller mappings, invalid state rejection, class lifetimes and the 12 generated presets. |
-| Cocoa editor | Two offscreen views mirrored all twelve starting sounds, a slider and host parameter updates over three lifecycles. The test counted 219 balanced gestures through a reentrant component handler. |
-| Render budget | Synthetic 32-bit and 64-bit host calls passed the zero Blood heap allocation and zero buffer copy budget in the tested body. |
-| Steinberg SDK 3.8.1 build 84 validator | 47 passed, 0 failed. Both precision runs logged rejected sample rates of 1,234.568, 12,345.678, 22,050, 384,000 and 1,234,567.8 Hz. These are outside the supported range. |
-| Tracktion pluginval 1.0.4 | Level 10 passed with seed 4091 at 44.1, 48 and 96 kHz, block sizes 64–1,024. Included opening the editor during playback, editor automation, state restoration, thread checks and fuzzing. The SDK validator ran separately. |
+### Local checks on build 19
 
-Validation used the local Mac bundle with its twelve presets. These are automated, offline tests. Specific DAW sessions, import behavior in each host, physical controllers, audio-thread first-entry allocation, deadline performance and listening quality still require separate checks.
+- The Rack scan exercised 1,708 ordered slots and 2,412 zones. The editor check exercised two simultaneous views and 219 balanced parameter gestures.
+- [Native tests](../vst/rack_tests.blood) cover MIDI frame offsets, stereo float and double processing, key holds, sustain, pitch bend, voice stealing, panic, instance isolation, safe sound replacement and short stream transfers. Synthetic host calls use a zero Blood heap allocation and buffer copy budget.
+- Automated validation cannot establish real DAW discovery, project compatibility, physical MIDI latency or sound quality. Verify those with a disposable session before using this build on a project. See the [earlier Shape checks](Plugin-030.md) for build 18.

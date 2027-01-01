@@ -1,0 +1,193 @@
+/// Audio-thread-only voices. No sample allocation, file I/O, synthesis jobs
+/// or host-owned data here. Positions are fractional frames at 48 kHz.
+namespace vst
+
+@derive(Copy)
+@repr(C)
+priv struct RackNote {
+    age:u64=0
+    channel:u64=0
+    key:u64=0
+    zone:u64=0
+    phase:f64=0.0
+    speed:f64=1.0
+    strength:f64=0.0
+    env:f64=0.0
+    pressure:f64=0.0
+    down:bool=false
+    released:u64=0
+    pan:f64=0.0
+}
+@derive(Copy)
+@repr(C)
+priv struct Touch {
+    bend:f64=1.0
+    expression:f64=1.0
+    wheel:f64=0.0
+    after:f64=0.0
+    slide:f64=0.5
+    pedal:bool=false
+}
+@derive(Copy)
+@repr(C)
+priv struct Player {
+    notes:[RackNote;24]
+    input:[Touch;16]
+    serial:u64=0
+    patch:u64=0
+    vibrato:f64=0.0
+    left:f64=0.0
+    right:f64=0.0
+    tail_l:f64=0.0
+    tail_r:f64=0.0
+    fade:u64=0
+    keys:u64=0
+    panic_count:u64=0
+    preview:u64=0
+    audition:u64=0
+    timeout:u64=0
+    pressed:[u64;32]=[0u64;32]
+}
+
+priv fn player()->Player {
+    Player {notes:[RackNote {};24], input:[Touch {};16]}
+}
+
+priv fn silence(mut r:Player) {
+    for i in 0..24 {r.notes[i].age=0}
+    for i in 0..16 {r.input[i]=Touch {}}
+    r.left=0.0
+    r.right=0.0
+    r.fade=0
+    r.timeout=0
+    r.keys=0
+    r.pressed=[0u64;32]
+}
+
+priv fn strike(mut r:Player, bank:u64, channel:u64, note:u64, velocity:f64, hz:u64) needs {std.Unsafe} {
+    if bank==0 || hz==0 {return}
+    let chosen=0u64
+    for i in 0..24 {
+        let v=r.notes[i]
+        if v.age==0 {chosen=i;break}
+        let a=r.notes[chosen]
+        if (a.down && !v.down) || (a.down==v.down && v.age<a.age) {chosen=i}
+    }
+    let zone=0u64
+    let transpose=256.0
+    for i in 0..word(bank+24) {
+        let root=word(zone_pointer(bank,i))
+        let d=note.to_f64()-root.to_f64()
+        if d.abs()<transpose.abs() {transpose=d;zone=i}
+    }
+    let address=zone_pointer(bank,zone)
+    let step=48000.0/hz.to_f64()*std.f64.exp(transpose*0.05776226504666211)
+    r.serial+=1
+    r.notes[chosen]=RackNote {age:r.serial, channel, key:note, down:true, zone,
+        phase:word(address+8).to_f64(), speed:step, strength:velocity*(0.64+0.36*velocity),
+        pan:((note%7).to_f64()-3.0)*0.055}
+}
+
+priv fn rack_event(mut r:Player,bank:u64,channel:u64,key:u64,kind:u64,x:f64,hz:u64) needs {std.Unsafe} {
+    if kind==0 && x>0.0 {strike(mut r,bank,channel,key,x,hz);return}
+    for i in 0..24 {
+        if r.notes[i].age==0 || r.notes[i].key!=key || r.notes[i].channel!=channel {continue}
+        if kind==3 {r.notes[i].pressure=x} else {r.notes[i].down=false}
+    }
+}
+
+priv fn rack_control(mut r:Player,id:u64,x:f64) {
+    let n=id-PUBLIC
+    let ch=n/CONTROLLERS.len
+    if ch>=16 {return}
+    let cc=CONTROLLERS[n%CONTROLLERS.len]
+    if cc==1 {r.input[ch].wheel=x}
+    else if cc==11 {r.input[ch].expression=x}
+    else if cc==64 {r.input[ch].pedal=x>=0.5}
+    else if cc==74 {r.input[ch].slide=x}
+    else if cc==128 {r.input[ch].after=x}
+    else if cc==129 {
+        let span=if ch==0 {2.0} else {48.0}
+        r.input[ch].bend=std.f64.exp((2.0*x-1.0)*span*0.05776226504666211)
+    } else if cc==121 {r.input[ch]=Touch {}}
+    else if cc==120 {silence(mut r)}
+    else if cc==123 {
+        for i in 0..24 {if ch==0 || r.notes[i].channel==ch {r.notes[i].down=false}}
+    }
+}
+
+priv fn lookup(wave:std.ffi.Ptr<f32>, pos:f64, side:u64)->f64 needs {std.Unsafe} {
+    let at=pos.to_u64()
+    let x=pos-at.to_f64()
+    let i=2*at+side
+    let a=wave.read_at(if i<2 {i} else {i-2}).to_f64()
+    let b=wave.read_at(i).to_f64()
+    let c=wave.read_at(i+2).to_f64()
+    let d=wave.read_at(i+4).to_f64()
+    b+0.5*x*(c-a+x*(2.0*a-5.0*b+4.0*c-d+x*(3.0*(b-c)+d-a)))
+}
+
+priv fn soft(x:f64,drive:f64)->f64 {
+    let v=x*(1.0+drive)
+    v/(1.0+v.abs()*0.88)
+}
+
+priv fn sample_rack(mut r:Player,bank:u64,hz:u64,x:[f64])->resonance.Stereo needs {std.Unsafe} {
+    if hz==0 {return resonance.Stereo {left:0.0,right:0.0}}
+    let rate=hz.to_f64()
+    let master=r.input[0]
+    let kind=word(bank+16)
+    let shape=(x[0]*3.0+0.5).to_u64()
+    let rise=match shape { 1=>0.025,2=>0.090,3=>0.32,_=>0.001 }
+    let attack=1.0/(rate*rise)
+    let release=1.0-1.0/(rate*(0.006+0.55*x[4]*x[4]))
+    r.vibrato+=31.4159265359/rate
+    if r.vibrato>6.28318530718 {r.vibrato-=6.28318530718}
+    let wobble=std.f64.sin(r.vibrato)
+    let l=0.0
+    let h=0.0
+    for i in 0..24 {
+        if r.notes[i].age==0 {continue}
+        let ch=r.notes[i].channel
+        let input=r.input[ch]
+        let held=r.notes[i].down || master.pedal || input.pedal
+        let pos=r.notes[i].phase
+        if pos>=RACK_FRAMES.to_f64()-3.0 {r.notes[i].age=0;continue}
+        // A heavily transposed one-shot must not ring for minutes after
+        // release. Let the natural transient through before the release ramp.
+        if !held {r.notes[i].released+=1}
+        if held || (kind==1 && r.notes[i].released<hz*2) {r.notes[i].env=std.num.min(1.0,r.notes[i].env+attack)}
+        else {
+            r.notes[i].env*=release
+            if r.notes[i].env<0.00003 {r.notes[i].age=0;continue}
+        }
+        let wave=std.ffi.Ptr.from_raw<f32>(zone_pointer(bank,r.notes[i].zone)+64)
+        let a=lookup(wave,pos,0)
+        let b=lookup(wave,pos,1)
+        // Join matching portions of a held performance with a 250 ms overlap.
+        if kind==2 && pos>=72000.0 && pos<84000.0 {
+            let mix=(pos-72000.0)/12000.0
+            a+=(lookup(wave,pos-42000.0,0)-a)*mix
+            b+=(lookup(wave,pos-42000.0,1)-b)*mix
+        }
+        let pressure=std.num.max(r.notes[i].pressure,std.num.max(master.after,input.after))
+        let expression=if ch==0 {master.expression} else {master.expression*input.expression}
+        let gain=r.notes[i].strength*r.notes[i].env*expression*(1.0+0.28*pressure+0.20*(input.slide-0.5))
+        let pan=r.notes[i].pan*x[5]
+        l+=a*gain*(1.0-pan)
+        h+=b*gain*(1.0+pan)
+        let bend=if ch==0 {master.bend} else {master.bend*input.bend}
+        let depth=0.007*x[2]*x[2]+0.025*std.num.max(master.wheel,input.wheel)
+        let step=std.num.clamp(r.notes[i].speed*bend*(1.0+depth*wobble),0.015625,64.0)
+        r.notes[i].phase+=step
+        if kind==2 && r.notes[i].phase>=84000.0 {r.notes[i].phase-=42000.0}
+    }
+    let mid=0.5*(l+h)
+    let side=(l-h)*(0.25+0.75*x[5])
+    let filter=std.num.min(1.0,(0.032+1.48*x[1]*x[1])*48000.0/rate)
+    r.left+=filter*(mid+side-r.left)
+    r.right+=filter*(mid-side-r.right)
+    if r.left.abs()<1e-12 {r.left=0.0}
+    if r.right.abs()<1e-12 {r.right=0.0}
+    resonance.Stereo {left:soft(r.left,x[3]*x[3]*3.0).to_f32(),right:soft(r.right,x[3]*x[3]*3.0).to_f32()}
+}

@@ -1,6 +1,8 @@
 # Bloodsynth instruments · 0.3.0 build 18
 
-Private Apple silicon developer bundles for [Audio Unit v2](AU.md), [VST3](VST3.md) and [CLAP](CLAP.md). The three formats retain their previous instrument identifiers, parameter numbering and state formats. Each provides a stereo 24-voice synth with twelve presets. Projects, recordings, Director, and standalone effect chains stay in the app. The standalone installer leaves the plug-ins alone.
+This page records build 18. The [current VST3](VST3.md) adds all 1,708 Rack choices in build 19. AU and CLAP remain at build 18.
+
+Apple silicon developer bundles for [Audio Unit v2](AU.md), [VST3](VST3.md) and [CLAP](CLAP.md). The three formats retain their previous instrument identifiers, parameter numbering and state formats. Each provides a stereo 24-voice synth with twelve presets. Projects, recordings, Director, and standalone effect chains stay in the app. The [Mac installer](Installer.md) offers the three instruments independently of Studio.
 
 ## What changed
 

@@ -172,6 +172,7 @@ pub fn describe_two(_obj: u64, index: i32, dest: u64) -> i32 {
 @c_fn("bsv_initialize")
 pub fn initialize(obj: u64, _context: u64) -> i32 {
     provide { Native, std.Unsafe } {
+        if owner(obj)!=obj {return 0}
         if word(obj + INITIAL) != 0 { return 1 }
         put(obj + INITIAL, 1)
         0
@@ -181,7 +182,8 @@ pub fn initialize(obj: u64, _context: u64) -> i32 {
 @c_fn("bsv_terminate")
 pub fn terminate(obj: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        if word(obj + KIND) == 2 {
+        if owner(obj)!=obj {return 0}
+        if word(obj + KIND) == 2 || word(obj+KIND)==1 {
             provide { Host } { replace_handler(obj, 0) }
         }
         put(obj + INITIAL, 0)
@@ -193,8 +195,8 @@ pub fn terminate(obj: u64) -> i32 {
 pub fn controller(_obj: u64, dest: u64) -> i32 {
     provide { Native, std.Unsafe } {
         if dest == 0 { return 2 }
-        uid(dest, CLASS, CONTROLS)
-        0
+        uid(dest, 0, 0)
+        3
     }
 }
 
@@ -249,9 +251,10 @@ pub fn active(obj: u64, on: u8) -> i32 {
 @c_fn("bsv_load")
 pub fn load(obj: u64, stream: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        let result = provide { Host } { stream_state(obj, stream, true) }
-        if result == 0 && word(obj + KIND) == 2 {
-            provide { Ui } { refresh_all(obj) }
+        let p=owner(obj)
+        let result = provide { Host } { stream_state(p, stream, true) }
+        if result == 0 {
+            provide { Ui } { refresh_all(p) }
         }
         result
     }
@@ -261,7 +264,7 @@ pub fn load(obj: u64, stream: u64) -> i32 {
 pub fn save(obj: u64, stream: u64) -> i32 {
     provide { Native, std.Unsafe } {
         provide { Host } {
-            stream_state(obj, stream, false)
+            stream_state(owner(obj), stream, false)
         }
     }
 }
@@ -305,6 +308,7 @@ pub fn setup(obj: u64, cfg: u64) -> i32 {
         put(p + RATE, (rate + 0.5).to_u64())
         put(p + BLOCK, frames.to_u64())
         std.ffi.MutPtr.from_raw<resonance.Synth>(p + BANK).write(resonance.Synth.new(word(p + RATE)))
+        std.ffi.MutPtr.from_raw<Player>(player_slot(p)).write(player())
         0
     }
 }
@@ -384,7 +388,7 @@ pub fn to_normal(_obj: u64, id: u32, x: f64) -> f64 {
 @c_fn("bsv_get_value")
 pub fn get_value(obj: u64, id: u32) -> f64 {
     provide { Native, std.Unsafe } {
-        if id.to_u64() >= PARAMS { 0.0 } else { value(obj, id.to_u64()) }
+        if id.to_u64() >= PARAMS { 0.0 } else { value(owner(obj), id.to_u64()) }
     }
 }
 
@@ -392,9 +396,10 @@ pub fn get_value(obj: u64, id: u32) -> f64 {
 pub fn change(obj: u64, id: u32, x: f64) -> i32 {
     provide { Native, std.Unsafe } {
         if id.to_u64() >= PARAMS || !x.is_finite() { return 2 }
-        set_value(obj, id.to_u64(), unit(x))
+        let p=owner(obj)
+        set_value(p, id.to_u64(), unit(x))
         if id.to_u64() < PUBLIC {
-            provide { Ui } { refresh_all(obj) }
+            provide { Ui } { refresh_all(p) }
         }
         0
     }
@@ -403,7 +408,7 @@ pub fn change(obj: u64, id: u32, x: f64) -> i32 {
 @c_fn("bsv_handler")
 pub fn handler(obj: u64, next: u64) -> i32 {
     provide { std.Unsafe } {
-        provide { Host } { replace_handler(obj, next) }
+        provide { Host } { replace_handler(owner(obj), next) }
         0
     }
 }
@@ -412,7 +417,7 @@ pub fn handler(obj: u64, next: u64) -> i32 {
 pub fn view(obj: u64, name: u64) -> u64 {
     provide { Vtable, ViewApi, Native, std.Unsafe } {
         if !literal(name, "editor") { return 0 }
-        make_view(obj)
+        make_view(owner(obj))
     }
 }
 

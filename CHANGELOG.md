@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased · VST3 0.4.0 (build 19) and Mac installer
+
+- Added a [Mac installer build](docs/Installer.md) with independent choices for Studio Core, VST3, Audio Unit and CLAP. A VST3-only installation needs no standalone app.
+- [VST3](docs/VST3.md) adds 1,708 searchable Rack choices, 62 finishes for the Blood Sound bank, an audition keyboard, source waveform and output meter. Play up to 24 voices from prepared notes with MIDI and host automation. Sessions save the Rack slot, finish and controls.
+- The twelve live Shape presets remain available in all three formats. AU and CLAP stay at 0.3.0 (build 18). Director stays in Studio.
+- Local builds target Apple silicon on macOS 15 or later. Public signing, notarization and installed DAW trials remain open.
+
 ## 0.23.0 · Core Mac pre-alpha · Build 45
 
 - Added [1,595 Blood Sound presets](docs/Blood%20Sound%20Catalog.csv) to the 113 existing Rack slots. Search all eight sections with ⌘F. Large families have page controls.

@@ -1,5 +1,7 @@
 # Bloodsynth macOS bundle
 
+For one package with separate Studio, Audio Unit, VST3 and CLAP choices, follow [the installer build](../docs/Installer.md#make-a-development-installer) in a fresh checkout. The commands below build Studio alone.
+
 Run these commands from the repository root using the [pinned Blood toolchain](../README.md).
 
 ```sh

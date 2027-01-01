@@ -8,8 +8,8 @@ priv fn manifest() -> str {
 <key>CFBundleName</key><string>Bloodsynth</string>
 <key>CFBundleExecutable</key><string>Bloodsynth</string>
 <key>CFBundlePackageType</key><string>BNDL</string>
-<key>CFBundleVersion</key><string>18</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>19</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 </dict></plist>"#
 }
@@ -40,10 +40,50 @@ priv fn preset_file(mode: u64, variant: u64) -> std.bytes.Bytes {
     bytes
 }
 
+// Exercise the same voice allocator, interpolation, envelope and filter as
+// the audio callback. Check every prepared zone independently.
+priv fn audible(sound:u64)->bool needs {std.Unsafe} {
+    let controls=[0.0f64,0.61,0.64,0.48,0.37,0.24,0.85,0.0,0.0]
+    for i in 0..word(sound+24) {
+        let r=player()
+        strike(mut r,sound,0,word(zone_pointer(sound,i)),0.82,48000)
+        if r.notes[0].zone!=i {return false}
+        let peak=0.0f32
+        for _ in 0..48000 {
+            let x=sample_rack(mut r,sound,48000,controls)
+            if !x.left.is_finite() || !x.right.is_finite() {return false}
+            peak=std.num.max(peak,std.num.max(x.left.abs(),x.right.abs()))
+        }
+        if peak<0.0001f32 {return false}
+    }
+    true
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len()==1 && args[0]=="--editor-preview" {return if editor_preview() {0} else {1}}
         if !args.is_empty() {
+            if args.len()==3 && args[0]=="--rack-check" {
+                let begin=std.num.parse_u64(args[1]) ?? return 2
+                let end=std.num.parse_u64(args[2]) ?? return 2
+                if begin==0 || begin>end || end>RACK_COUNT {return 2}
+                provide {Native,std.Unsafe} {
+                    let keys=cinema.score_bank()
+                    for i in begin..=end {
+                        let sound=prepare_rack(rack_key(i,0))
+                        if sound==0 {std.sys.Stdio.eprintln("Failed $i ${keys[i-1].key}");return 1}
+                        if !audible(sound) {
+                            Native.drop(sound)
+                            std.sys.Stdio.eprintln("Playback failed $i ${keys[i-1].key}")
+                            return 1
+                        }
+                        std.sys.Stdio.write_out("$i\t${keys[i-1].key}\t${word(sound+24)}\n")?
+                        Native.drop(sound)
+                    }
+                }
+                return 0
+            }
             if args.len() != 1 || args[0] != "--editor-check" { return 2u8 }
             if !editor_check() { return 1u8 }
             std.sys.Stdio.write_out("VST3 Cocoa editor passed. Two views and 219 balanced host gestures.\n")?
@@ -66,6 +106,18 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if std.sys.Fs.copy_file_with("docs/licenses/blood/$name", "$dest/$name", std.sys.CopyOptions {})? == 0 { return 1u8 }
         }
         let presets = "$target/Resources/Presets"
+        for group in ["BloodSound","Bloodshot","Library"] {
+            std.sys.Fs.make_dir_all("$target/Resources/Licenses/$group")?
+        }
+        let licenses="$target/Resources/Licenses"
+        for name in ["LICENSE","THIRD-PARTY-NOTICES.md"] {
+            if std.sys.Fs.copy_file_with("pkg/sounds/$name","$licenses/BloodSound/$name",std.sys.CopyOptions {})?==0 {return 1}
+        }
+        if std.sys.Fs.copy_file_with("docs/licenses/bloodshot/LICENSE","$licenses/Bloodshot/LICENSE",std.sys.CopyOptions {})?==0 {return 1}
+        for name in ["Earshot","Credits","ImpactMat","Phya","foleykit-LICENSE","foleykit-LICENSE-SOUNDS","sfxwright-LICENSE","plinkfx-LICENSE","plinkfx-LICENSE-SOUNDS","stk-LICENSE","engine-sound-synth-LICENSE","8bit-sfx-LICENSE","glorb-LICENSE","sfxforge-LICENSE"] {
+            if std.sys.Fs.copy_file_with("docs/licenses/library/$name.md","$licenses/Library/$name.md",std.sys.CopyOptions {})?==0 {return 1}
+        }
+        if std.sys.Fs.copy_file_with("docs/VST3.md","$target/Resources/VST3.md",std.sys.CopyOptions {})?==0 {return 1}
         std.sys.Fs.make_dir_all(presets)?
         for mode in 0..4 {
             for variant in 0..3 {

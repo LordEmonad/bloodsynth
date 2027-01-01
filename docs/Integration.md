@@ -1,6 +1,6 @@
-# Bloodsynth for Mac · 0.3.0
+# Bloodsynth for Mac · DAW integration
 
-Read the [build 18 plug-in checks](Plugin-030.md) before using an instrument in a session. The standalone app and the plug-ins install separately.
+The [Mac installer](Installer.md) lets you choose Studio, VST3, Audio Unit and CLAP independently. Leave only **VST3** selected for a standalone plug-in with all 1,708 Rack choices and the twelve Shape presets. The [VST3 guide](VST3.md) explains live playback from prepared notes. AU and CLAP offer the twelve Shape presets. Use Studio to render a Director scene or a specific mix.
 
 ## Try a handoff in a minute
 
@@ -44,7 +44,7 @@ Open **P** for Shape. **Enable keys** starts the electronic voice engine on your
 
 ## Use the plug-ins
 
-The developer archive includes [Audio Unit v2](AU.md), [VST3](VST3.md) and [CLAP](CLAP.md) instruments for Apple silicon. No files are installed by the standalone application. Each plug-in runs the 24-voice synth in the host with twelve starting sounds. Open the plug-in editor or the host’s parameter list. The AU view depends on host support. Hold a note during playback and raise **Beat pulse** to hear quarter-note modulation follow host position and tempo. The DAW owns scheduling and automation. The standalone app and the three plug-ins do not share a live transport or project state.
+The developer archive includes [Audio Unit v2](AU.md), [VST3](VST3.md) and [CLAP](CLAP.md) instruments for Apple silicon. No files are installed by the standalone application. All three formats play up to 24 voices. Open the VST3 editor for the full Rack. Open the plug-in editor or the host’s parameter list. The AU view depends on host support. Hold a note during playback and raise **Beat pulse** to hear quarter-note modulation follow host position and tempo. The DAW owns scheduling and automation. The standalone app and the three plug-ins do not share a live transport or project state.
 
 ## Send the layers to Bloodshot
 

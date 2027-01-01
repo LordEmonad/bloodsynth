@@ -1,0 +1,125 @@
+/// Render real Studio performances off the audio thread. Each instance keeps
+/// only its current instrument. Zero selects the original live Shape synth.
+namespace vst
+
+priv const RACK_COUNT: u64 = 1708
+priv const RACK_TAG: u64 = 0x4253520200000000
+priv const RACK_POINTER: u64 = 608
+priv const RACK_READER: u64 = 616
+priv const RACK_OLD: u64 = 624
+priv const RACK_FRAMES: u64 = 120000
+priv const ZONE_BYTES: u64 = RACK_FRAMES * 8 + 64
+
+priv fn rack_key(slot: u64, fx: u64) -> u64 {
+    if slot == 0 { STATE_TAG } else { RACK_TAG | (fx << 16) | slot }
+}
+
+priv fn rack_valid(key: u64) -> bool {
+    if key == STATE_TAG { return true }
+    let slot = key & 65535
+    let fx = (key >> 16) & 65535
+    slot > 0 && slot <= RACK_COUNT && fx < cinema.finish_count() &&
+        (slot > 113 || fx == 0) && key == rack_key(slot,fx)
+}
+
+priv fn identity(p: u64) -> u64 needs { Native, std.Unsafe } {
+    let ptr = Native.read(p + RACK_POINTER,5)
+    if ptr == 0 { STATE_TAG } else { word(ptr) }
+}
+
+priv fn rack_hit(family: u64) -> bool {
+    family == 1 || family == 7 || (family >= 25 && family < 46) ||
+        (family >= 55 && family < 69) || family >= 74
+}
+
+priv fn rack_sustain(family: u64) -> bool {
+    family == 0 || family == 2 || family == 4 || (family >= 8 && family <= 14) ||
+        (family >= 16 && family <= 18) || family == 20 || family == 21 ||
+        family == 24 || (family >= 48 && family < 55) || family == 69 ||
+        family == 71 || family == 72
+}
+
+priv fn zone_pointer(bank: u64, i: u64) -> u64 { bank + 64 + ZONE_BYTES * i }
+
+priv fn prepare_zone(dest:u64, voice:cinema.RackVoice, pitch:u64, fx:u64) -> bool needs {std.Unsafe} {
+    let note=cinema.ScoreNote {at:0, frames:90000, midi:pitch.to_f32(), velocity:0.86}
+    let track=cinema.ScoreTrack {name:"Rack", instrument:voice.key.clone(), notes:[note], finish:.Some(fx)}
+    let file=cinema.ScoreFile {schema:1, frames:RACK_FRAMES, gain_db:0.0, tracks:[move track]}
+    let audio=file.render() ?? return false
+    let samples=audio.master.samples.view_of()
+    if samples.len!=RACK_FRAMES*2 {return false}
+    let peak=0.0f32
+    for v in samples {peak=std.num.max(peak,v.abs())}
+    if peak<0.000001f32 {return false}
+    let start=0u64
+    while start<9600 && samples[start*2].abs()+samples[start*2+1].abs()<peak*0.0002f32 {start+=1}
+    let gain=0.47f32/peak
+    let wave=std.ffi.MutPtr.from_raw<f32>(dest+64)
+    for j in 0..RACK_FRAMES {
+        let ramp=std.num.min(1.0f32,(RACK_FRAMES-j).to_f32()/480.0f32)
+        wave.write_at(2*j,samples[2*j]*gain*ramp)
+        wave.write_at(2*j+1,samples[2*j+1]*gain*ramp)
+    }
+    put(dest,pitch)
+    put(dest+8,start)
+    true
+}
+
+priv fn prepare_rack(key:u64)->u64 needs {Native,std.Unsafe} {
+    if key==STATE_TAG || !rack_valid(key) {return 0}
+    let bank=cinema.score_bank()
+    if bank.len()!=RACK_COUNT {return 0}
+    let v=bank[(key & 65535)-1]
+    let fx=(key >> 16) & 65535
+    let hit=rack_hit(v.family) || v.key=="drum"
+    let count=if hit {1u64} else {3u64}
+    let snapshot=Native.alloc(1,64+ZONE_BYTES*count)
+    if snapshot==0 {return 0}
+    put(snapshot,key)
+    put(snapshot+8,v.pitch)
+    put(snapshot+16,if hit {1} else if rack_sustain(v.family) {2} else {0})
+    if !prepare_zone(zone_pointer(snapshot,0),v,v.pitch,fx) {Native.drop(snapshot);return 0}
+    let ready=1u64
+    if !hit {
+        for pitch in [std.num.max(v.pitch,28u64)-12,std.num.min(114u64,v.pitch+12)] {
+            if prepare_zone(zone_pointer(snapshot,ready),v,pitch,fx) {ready+=1}
+        }
+    }
+    put(snapshot+24,ready)
+    snapshot
+}
+
+// Single main-thread writer, single audio reader. Publish before inspecting
+// the hazard. At most one old snapshot can still be held by the current block.
+priv fn select_rack(p:u64,key:u64)->bool needs {Native,std.Unsafe} {
+    if !rack_valid(key) {return false}
+    if identity(p)==key {return true}
+    let next=prepare_rack(key)
+    if next==0 && key!=STATE_TAG {return false}
+    let old=Native.read(p+RACK_POINTER,5)
+    Native.write(p+RACK_POINTER,next,5)
+    let held=Native.read(p+RACK_READER,5)
+    let retired=word(p+RACK_OLD)
+    if retired!=0 && retired!=held {Native.drop(retired);put(p+RACK_OLD,0)}
+    if old!=0 {
+        if old==held {put(p+RACK_OLD,old)} else {Native.drop(old)}
+    }
+    true
+}
+
+priv fn free_rack(p:u64) needs {Native,std.Unsafe} {
+    let ptr=Native.read(p+RACK_POINTER,5)
+    let old=word(p+RACK_OLD)
+    if ptr!=0 {Native.drop(ptr)}
+    if old!=0 {Native.drop(old)}
+}
+
+priv fn pin_rack(p:u64)->u64 needs {Native} {
+    for _ in 0..3 {
+        let ptr=Native.read(p+RACK_POINTER,5)
+        Native.write(p+RACK_READER,ptr,5)
+        if Native.read(p+RACK_POINTER,5)==ptr {return ptr}
+    }
+    Native.write(p+RACK_READER,0,5)
+    0
+}

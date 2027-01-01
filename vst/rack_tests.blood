@@ -1,0 +1,115 @@
+namespace vst
+
+test "Rack preparation uses real Studio zones, all sections and valid identifiers" {
+    provide { Native,std.Unsafe } {
+        for slot in [1u64,5,24,114,366,858,1290,1500,1708] {
+            let key=rack_key(slot,0)
+            let ptr=prepare_rack(key)
+            assert ptr!=0
+            assert word(ptr)==key && word(ptr+24)>=1 && word(ptr+24)<=3
+            Native.drop(ptr)
+        }
+        assert !rack_valid(RACK_TAG) && !rack_valid(rack_key(1709,0))
+        assert !rack_valid(rack_key(113,1)) && !rack_valid(rack_key(1708,63))
+    }
+}
+
+test "Rack MIDI frame offsets, keyboard chords, panic and per-instance state survive stream recall" {
+    provide {Native, Vtable, Mock, std.Unsafe} {
+        for bits in [0i32,1i32] {
+            let p=create(1)
+            let other=create(1)
+            let b=Native.alloc(1,4096)
+            assert p!=0 && other!=0 && b!=0
+            defer {let _=release(p)}
+            defer {let _=release(other)}
+            defer Native.drop(b)
+            let cfg=b+640
+            put32(cfg+4,bits)
+            put32(cfg+8,128)
+            put(cfg+16,48000.0f64.to_bits())
+            assert setup(p+16,cfg)==0 && setup(other+16,cfg)==0
+            mock_block(b,bits)
+            let key=rack_key(115,3)
+            assert select_rack(p,key)
+            assert identity(other)==STATE_TAG
+            let stream=b+768
+            put(stream,stream+16)
+            put(stream+40,Mock.stream().raw())
+            put(stream+48,Mock.stream().raw())
+            put32(stream+56,7)
+            set_value(p,6,0.75)
+            assert save(p,stream)==0
+            put(stream+8,1)
+            assert load(other,stream)==0 && identity(other)==key && value(other,6)==0.75
+            assert Native.read(p+RACK_POINTER,5)!=Native.read(other+RACK_POINTER,5)
+            put(stream+64,rack_key(1709,0))
+            assert load(other,stream)!=0 && identity(other)==key
+            put(stream+64,STATE_TAG)
+            assert load(other,stream)==0 && identity(other)==STATE_TAG
+            provide {Host} {
+                put(b+56,b+128)
+                assert budget_render(p,b)==0
+                put(b+56,0)
+                let peak=0.0
+                for j in 0..16 {
+                    if j!=0 {assert budget_render(p,b)==0}
+                    for i in 0..128 {
+                        let x=if bits==0 {std.ffi.Ptr.from_raw<f32>(b+1024).read_at(i).to_f64()}
+                            else {std.ffi.Ptr.from_raw<f64>(b+1024).read_at(i)}
+                        assert x.is_finite() && x.abs()<1.0
+                        if j==0 && i<32 {assert x==0.0}
+                        peak=std.num.max(peak,x.abs())
+                    }
+                }
+                assert peak>0.001 && Native.read(p+RACK_READER,5)==0
+                Native.write(p+PANIC_COUNT,1,3)
+                assert budget_render(p,b)==0 && word(b+88)==3
+                Native.write(p+KEYS_DOWN,(60u64<<32)|17,3)
+                assert budget_render(p,b)==0
+                let r=std.ffi.Ptr.from_raw<Player>(player_slot(p)).read()
+                assert r.notes[0].key==60 && r.notes[1].key==64 && r.notes[1].down
+                Native.write(p+KEYS_DOWN,0,3)
+                assert budget_render(p,b)==0
+                assert !std.ffi.Ptr.from_raw<Player>(player_slot(p)).read().notes[1].down
+                Native.write(p+PREVIEW_NOTE,256+60,3)
+                assert budget_render(p,b)==0
+                assert std.ffi.Ptr.from_raw<Player>(player_slot(p)).read().timeout==36000-128
+                assert budget_render(other,b)==0 && word(b+88)==3
+            }
+            let held=pin_rack(p)
+            assert select_rack(p,rack_key(1708,0)) && select_rack(p,STATE_TAG)
+            assert word(p+RACK_OLD)==held && word(held)==key
+            Native.write(p+RACK_READER,0,5)
+            assert select_rack(p,rack_key(5,0)) && word(p+RACK_OLD)==0
+        }
+    }
+}
+
+test "Rack voices obey the pedal, modulation, pressure, note release and the 24 voice ceiling" {
+    provide {Native,std.Unsafe} {
+        let bank=prepare_rack(rack_key(1,0))
+        assert bank!=0 && word(bank+16)==2
+        defer Native.drop(bank)
+        let r=player()
+        let x=[0.0f64,0.6,0.0,0.3,0.0,0.4,1.0,0.0,0.0]
+        strike(mut r,bank,1,60,0.9,48000)
+        rack_control(mut r,PUBLIC+2,1.0)
+        rack_control(mut r,PUBLIC+9+5,0.625)
+        rack_event(mut r,bank,1,60,3,0.72,48000)
+        rack_event(mut r,bank,1,60,1,0.0,48000)
+        assert r.notes[0].pressure==0.72 && !r.notes[0].down
+        let at=r.notes[0].phase
+        let _=sample_rack(mut r,bank,48000,x)
+        assert (r.notes[0].phase-at-r.notes[0].speed*2.0).abs()<0.00001
+        for _ in 0..96000 {let _=sample_rack(mut r,bank,48000,x)}
+        assert r.notes[0].env==1.0 && r.notes[0].phase<84000.0
+        rack_control(mut r,PUBLIC+2,0.0)
+        for _ in 0..4096 {let _=sample_rack(mut r,bank,48000,x)}
+        assert r.notes[0].age==0
+        for i in 0..25 {strike(mut r,bank,1,48+i,0.8,44100)}
+        assert r.notes[0].key==72 && r.notes[23].key==71
+        rack_control(mut r,PUBLIC+6,1.0)
+        for i in 0..24 {assert r.notes[i].age==0}
+    }
+}

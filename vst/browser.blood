@@ -1,0 +1,278 @@
+/// Per-view browsing state, with a shared sound selection per plug-in instance.
+/// Filtering, paging and changing family do not change the playing instrument.
+namespace vst
+
+priv const SHOWN:u64=816
+priv const MODE_TITLE:u64=824
+priv const PATCH_TITLE:u64=832
+priv const PAGE:u64=840
+priv const FOUND:u64=848
+priv const PAGE_TITLE:u64=856
+priv const OCTAVE:u64=864
+priv const OCTAVE_TITLE:u64=872
+priv const FAMILY_LABEL:u64=880
+priv const BROWSER:u64=1024
+priv const ROW_DATA:u64=1488
+priv const ROW_LIGHT:u64=1600
+priv const ROW_COUNT:u64=12
+priv const KEY_NAMES:str="AWSEDFTGYHUJK"
+
+priv fn widget(p:u64,tag:u64)->Obj needs {std.Unsafe} {obj(p+BROWSER+tag*8)}
+
+priv fn control(p:u64,tag:u64,button:Obj,desc:str) needs {Ui,std.Unsafe} {
+    put(p+BROWSER+8*tag,button.raw)
+    Ui.tag(button,tag)
+    Ui.accessibility(button,title(desc))
+    Ui.target(button,.Some(obj(p+TARGET)))
+    Ui.action(button,Ui.selector(c"adjustBloodsynthVST:"))
+    Ui.add(obj(p+WINDOW),button)
+    Ui.release(button)
+}
+
+priv fn button(p:u64,id:u64,s:str,move rect:Rect)->Obj needs {Ui,std.Unsafe} {
+    let b=Ui.frame(Ui.alloc(Ui.button()),move rect)
+    Ui.caption(b,title(s))
+    control(p,id,b,s)
+    b
+}
+
+priv fn strip(view:Obj,move rect:Rect,color:Obj) needs {Ui} {
+    let bg=label(view,"",move rect)
+    Ui.background(bg,color)
+    Ui.draws(bg,true)
+}
+
+priv fn update_octave(p:u64,base:u64) needs {Ui,Native,std.Unsafe} {
+    put(p+OCTAVE,base)
+    Native.write(word(p+PARENT)+KEYS_DOWN,0,3)
+    Ui.set_text(obj(p+OCTAVE_TITLE),title("C${base/12-1}"))
+}
+
+priv fn create_browser(p:u64,root:Obj,accent:Obj) needs {Ui,Native,std.Unsafe} {
+    put(p+SHOWN,0)
+    put(p+PAGE,0)
+    let dim=Ui.rgb(Ui.color(),0.68,0.68,0.75,1.0)
+    let panel=Ui.rgb(Ui.color(),0.126,0.119,0.154,1.0)
+    strip(root,box(0.0,0.0,300.0,614.0),panel)
+    let heading=label(root,"Rack",box(18.0,565.0,105.0,32.0))
+    Ui.typeface(heading,Ui.bold(Ui.font(),22.0))
+    let total=label(root,"1,708 sounds",box(172.0,567.0,113.0,23.0))
+    Ui.align(total,2)
+    Ui.ink(total,dim)
+    let search=Ui.frame(Ui.alloc(Ui.search()),box(16.0,529.0,268.0,27.0))
+    Ui.placeholder(search,title("Search sounds or families"))
+    Ui.immediate(search,true)
+    control(p,10,search,"Search all Rack sounds")
+    let families=Ui.popup(Ui.alloc(Ui.menu()),box(13.0,492.0,274.0,28.0),false)
+    Ui.item(families,title("All families"))
+    for i in 0..cinema.SCORE_FAMILIES.len {
+        Ui.item(families,title("${i+1}   ${cinema.SCORE_FAMILIES[i]}"))
+    }
+    control(p,11,families,"Filter by family")
+    let selected=Ui.rgb(Ui.color(),0.29,0.15,0.20,1.0)
+    for i in 0..ROW_COUNT {
+        let y=456.0-i.to_f64()*35.0
+        let layer=Ui.frame(Ui.alloc(Ui.view()),box(14.0,y,271.0,31.0))
+        Ui.add(root,layer)
+        Ui.release(layer)
+        strip(layer,box(0.0,0.0,271.0,31.0),selected)
+        strip(layer,box(0.0,0.0,3.0,31.0),accent)
+        put(p+ROW_LIGHT+8*i,layer.raw)
+        let b=button(p,16+i,"",box(23.0,y,260.0,31.0))
+        Ui.border(b,false)
+        Ui.align(b,0)
+    }
+    let _=button(p,12,"‹",box(11.0,16.0,52.0,30.0))
+    let _=button(p,13,"›",box(235.0,16.0,52.0,30.0))
+    let footer=label(root,"",box(66.0,19.0,168.0,22.0))
+    Ui.align(footer,1)
+    Ui.ink(footer,dim)
+    put(p+PAGE_TITLE,footer.raw)
+    strip(root,box(326.0,151.0,568.0,1.0),track_color())
+    let heading2=label(root,"KEYBOARD",box(324.0,112.0,102.0,19.0))
+    Ui.typeface(heading2,Ui.bold(Ui.font(),11.0))
+    Ui.ink(heading2,accent)
+    let hint=label(root,"Click to play     ·     Z / X  octave",box(416.0,111.0,246.0,21.0))
+    Ui.ink(hint,dim)
+    let effects=Ui.popup(Ui.alloc(Ui.menu()),box(566.0,398.0,191.0,27.0),false)
+    for i in 0..cinema.finish_count() {Ui.item(effects,title(cinema.finish_label(i)))}
+    control(p,14,effects,"Rack finish")
+    let lower=button(p,15,"−",box(691.0,109.0,41.0,31.0))
+    let upper=button(p,28,"+",box(780.0,109.0,41.0,31.0))
+    Ui.tip(lower,title("Octave down (Z)"))
+    Ui.tip(upper,title("Octave up (X)"))
+    let oct=label(root,"",box(737.0,112.0,38.0,21.0))
+    Ui.align(oct,1)
+    put(p+OCTAVE_TITLE,oct.raw)
+    update_octave(p,60)
+    let panic=button(p,29,"Panic",box(831.0,109.0,63.0,31.0))
+    Ui.tip(panic,title("Stop all notes"))
+    Ui.accessibility(panic,title("Stop all notes"))
+    let ivory=Ui.rgb(Ui.color(),0.92,0.91,0.95,1.0)
+    let black=Ui.rgb(Ui.color(),0.052,0.048,0.070,1.0)
+    for pass in 0..2u64 {
+        let white=0u64
+        for i in 0..13u64 {
+            let sharp=i==1 || i==3 || i==6 || i==8 || i==10
+            if sharp==(pass==1) {
+                let x=326.0+white.to_f64()*71.0-(if sharp {19.0} else {0.0})
+                let w=if sharp {38.0} else {69.0}
+                let y=if sharp {54.0} else {21.0}
+                let h=if sharp {44.0} else {77.0}
+                put(p+KEY_CAP+8*i,block(root,box(x,y,w,h),cap_color(i,false)).raw)
+                let name=KEY_NAMES[i..i+1].clone()
+                let key=label(root,name,box(x,y+3.0,w,19.0))
+                Ui.ink(key,if sharp {ivory} else {black})
+                Ui.align(key,1)
+                let b=button(p,30+i,"",box(x,y,w,h))
+                Ui.border(b,false)
+                Ui.accessibility(b,title("Play key $name"))
+            }
+            if !sharp {white+=1}
+        }
+    }
+}
+
+priv fn matches(v:cinema.RackVoice,words:Vec<str>)->bool {
+    let index="${v.name} ${v.key} ${cinema.SCORE_FAMILIES[v.family]}".lower().replace("_"," ")
+    for word in words {if !word.is_empty() && !index.contains(word) {return false}}
+    true
+}
+
+priv fn browse(p:u64) needs {Ui,std.Unsafe} {
+    let family=Ui.selected(widget(p,11))
+    let raw=Ui.utf8(Ui.get_text(widget(p,10))) ?? return
+    let text=raw.to_str() ?? return
+    let words=text.trim().lower().replace("_"," ").split(" ")
+    let bank=cinema.score_bank()
+    let hits=Vec.new<u64>()
+    for i in 0..bank.len() {
+        let v=bank[i]
+        if family!=0 && v.family+1!=family {continue}
+        if text.is_empty() || matches(v,words) {hits.push(i)}
+    }
+    let offset=if word(p+PAGE)<hits.len() {word(p+PAGE)} else {0u64}
+    put(p+PAGE,offset)
+    put(p+FOUND,hits.len())
+    for i in 0..ROW_COUNT {
+        let b=widget(p,16+i)
+        let at=offset+i
+        Ui.hidden(b,at>=hits.len())
+        let light=obj(p+ROW_LIGHT+8*i)
+        Ui.hidden(light,true)
+        if at>=hits.len() {put(p+ROW_DATA+i*8,0);continue}
+        let j=hits[at]
+        let v=bank[j]
+        let active=word(p+SHOWN)!=STATE_TAG && (word(p+SHOWN)&65535)==j+1
+        Ui.hidden(light,!active)
+        Ui.caption(b,title(v.name.replace(" · BS","")))
+        Ui.typeface(b,Ui.bold(Ui.font(),if active {14.0} else {12.5}))
+        Ui.tip(b,title("${j+1} · ${v.name} · ${cinema.SCORE_FAMILIES[v.family]}"))
+        Ui.accessibility(b,title(v.name))
+        put(p+ROW_DATA+8*i,j+1)
+    }
+    let end=std.num.min(offset+ROW_COUNT,hits.len())
+    let count=if hits.is_empty() {"No matches"} else {"${offset+1}–$end  of  ${hits.len()}"}
+    Ui.set_text(obj(p+PAGE_TITLE),title(count))
+    Ui.enabled(widget(p,12),offset>0)
+    Ui.enabled(widget(p,13),end<hits.len())
+}
+
+priv fn update_rack(p:u64,key:u64) needs {Ui,Native,std.Unsafe} {
+    put(p+920,0)
+    let opening=word(p+SHOWN)==0
+    put(p+SHOWN,key)
+    let shape=key==STATE_TAG
+    let slot=if shape {0u64} else {key&65535}
+    let mode=obj(p+WIDGETS)
+    Ui.clear(mode)
+    Ui.set_text(obj(p+MODE_TITLE),title(if shape {"Engine"} else {"Attack"}))
+    for i in 0..4u64 {
+        let attacks=["Instant","Soft","Bloom","Swell"]
+        Ui.item(mode,title(if shape {param_text(0,i.to_f64()/3.0)} else {attacks[i]}))
+    }
+    let bank=cinema.score_bank()
+    if opening && !shape {put(p+PAGE,(slot-1)/ROW_COUNT*ROW_COUNT)}
+    let sound=if shape {"Shape synth"} else {bank[slot-1].name.replace(" · BS","")}
+    let desc=if shape {"Choose a Rack sound or a Shape preset"} else {
+        let v=bank[slot-1]
+        "${cinema.SCORE_FAMILIES[v.family]}   ·   Rack $slot   ·   MIDI ${v.pitch}"
+    }
+    Ui.set_text(obj(p+PATCH_TITLE),title(sound))
+    Ui.typeface(obj(p+PATCH_TITLE),Ui.bold(Ui.font(),if sound.len()>21 {16.0} else {23.0}))
+    Ui.tip(obj(p+PATCH_TITLE),title(sound))
+    Ui.set_text(obj(p+FAMILY_LABEL),title(desc))
+    Ui.select(widget(p,14),if shape {0} else {(key>>16)&65535})
+    Ui.enabled(widget(p,14),slot>113)
+    if !shape {draw_scope(p)}
+    browse(p)
+}
+
+priv fn choose(c:u64,key:u64) needs {Native,Host,std.Unsafe} {
+    if !select_rack(c,key) {return}
+    // Non-parameter state. Ask an IComponentHandler2 host to mark the edit.
+    let h=word(c+HANDLER)
+    if h==0 || method(h,0)==0 {return}
+    let id=Native.alloc(1,16)
+    if id==0 {return}
+    defer Native.drop(id)
+    uid(id,0xF040B4B3A36045EC,0xABCDC045B4D5A2CC)
+    let handler=0u64
+    if Host.ask(method(h,0),h,id,mut handler)==0 && handler!=0 {
+        let _=Host.dirty(method(handler,3),handler,1)
+        let _=Host.refs(method(handler,2),handler)
+    }
+}
+
+priv fn browser_action(p:u64,c:u64,i:u64) needs {Native,Ui,Host,std.Unsafe} {
+    if i==10 || i==11 {
+        put(p+PAGE,0)
+        browse(p)
+    } else if i==12 || i==13 {
+        let offset=word(p+PAGE)
+        if i==12 && offset>=ROW_COUNT {put(p+PAGE,offset-ROW_COUNT)}
+        if i==13 && offset+ROW_COUNT<word(p+FOUND) {put(p+PAGE,offset+ROW_COUNT)}
+        browse(p)
+    } else if i==14 {
+        let key=identity(c)
+        if key!=STATE_TAG {choose(c,rack_key(key&65535,Ui.selected(widget(p,14))))}
+    } else if i==15 || i==28 {
+        let base=word(p+OCTAVE)
+        if i==15 && base>=24 {update_octave(p,base-12)}
+        if i==28 && base<108 {update_octave(p,base+12)}
+    } else if i>=16 && i<28 {
+        if Ui.window_of(widget(p,10)) is .Some(win) {let _=Ui.focus(win,.None)}
+        let slot=word(p+ROW_DATA+8*(i-16))
+        if slot!=0 {choose(c,rack_key(slot,0))}
+    } else if i==29 {
+        Native.write(c+KEYS_DOWN,0,3)
+        Native.write(c+PREVIEW_NOTE,0,3)
+        let _=Native.plus(c+PANIC_COUNT,1,4)
+    } else if i>=30 && i<43 {
+        let stamp=(Native.read(c+PREVIEW_NOTE,2)>>8)+1
+        Native.write(c+PREVIEW_NOTE,(stamp<<8)|(word(p+OCTAVE)+i-30),3)
+    }
+}
+
+priv fn piano_key(p:u64,key:u16,mods:i16,down:bool)->i32 needs {Native,Ui,std.Unsafe} {
+    if word(p+WINDOW)==0 {return 1}
+    if down && (mods!=0 || !Ui.typing(widget(p,10)).is_none()) {return 1}
+    let c=word(p+PARENT)
+    let k=if key>=97 && key<=122 {key-32} else {key}
+    if k==90 || k==88 {
+        let base=word(p+OCTAVE)
+        if down && k==90 && base>=24 {update_octave(p,base-12)}
+        if down && k==88 && base<108 {update_octave(p,base+12)}
+        return 0
+    }
+    for i in 0..13u64 {
+        if KEY_NAMES.byte(i).to_u16()!=k {continue}
+        let held=Native.read(c+KEYS_DOWN,2)&65535
+        let bit=1u64<<i
+        let next=if down {held|bit} else {held & (65535-bit)}
+        Native.write(c+KEYS_DOWN,(word(p+OCTAVE)<<32)|next,3)
+        lights(p)
+        return 0
+    }
+    1
+}

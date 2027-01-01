@@ -1,0 +1,207 @@
+/// AppKit-only display. Render the selected source once on the main thread.
+/// Never hold a source pointer between edits. The level meter reads one word.
+namespace vst
+
+priv const SCOPE:u64=888
+priv const TIMER:u64=896
+priv const METER:u64=904
+priv const FILL:u64=1704
+priv const HANDLE:u64=1776
+priv const KEY_CAP:u64=1856
+priv const LAST_KEYS:u64=1968
+priv const LEVEL:u64=1896
+priv const NOTES_LO:u64=1904
+priv const NOTES_HI:u64=1912
+
+@derive(Copy)
+@repr(C)
+priv struct Size { w:f64,h:f64 }
+
+priv fn block(view:Obj,move rect:Rect,color:Obj)->Obj needs {Ui} {
+    let o=label(view,"",move rect)
+    Ui.background(o,color)
+    Ui.draws(o,true)
+    o
+}
+
+priv fn red()->Obj needs {Ui} {Ui.rgb(Ui.color(),1.0,0.30,0.39,1.0)}
+priv fn gray()->Obj needs {Ui} {Ui.rgb(Ui.color(),0.65,0.66,0.73,1.0)}
+priv fn track_color()->Obj needs {Ui} {Ui.rgb(Ui.color(),0.21,0.21,0.255,1.0)}
+priv fn cap_color(i:u64,lit:bool)->Obj needs {Ui} {
+    if lit {return red()}
+    if i==1 || i==3 || i==6 || i==8 || i==10 {return Ui.rgb(Ui.color(),0.052,0.048,0.070,1.0)}
+    Ui.rgb(Ui.color(),0.91,0.91,0.94,1.0)
+}
+
+priv fn bar_y(i:u64)->f64 { 390.0-32.0*i.to_f64() }
+
+priv fn set_bar(p:u64,i:u64,x:f64) needs {Ui,std.Unsafe} {
+    let y=bar_y(i)
+    let w=380.0*x
+    Ui.size(obj(p+FILL+i*8),box(128.0,y+9.0,w,4.0))
+    Ui.size(obj(p+HANDLE+i*8),box(123.0+w,y+3.0,10.0,16.0))
+}
+
+priv fn build_bar(p:u64,view:Obj,i:u64)->Obj needs {Ui,std.Unsafe} {
+    let y=bar_y(i)
+    let _=label(view,name_of(i),box(24.0,y,97.0,21.0))
+    let val=label(view,"",box(514.0,y,82.0,21.0))
+    Ui.align(val,2)
+    Ui.ink(val,Ui.rgb(Ui.color(),0.86,0.86,0.91,1.0))
+    put(p+LABELS+8*i,val.raw)
+    strip(view,box(128.0,y+9.0,380.0,4.0),track_color())
+    let fill=block(view,box(128.0,y+9.0,1.0,4.0),red())
+    put(p+FILL+8*i,fill.raw)
+    let handle=block(view,box(128.0,y+3.0,10.0,16.0),cap_color(0,false))
+    put(p+HANDLE+8*i,handle.raw)
+    // Keep AppKit's continuous drag tracking and native accessibility.
+    let slider=Ui.frame(Ui.alloc(Ui.slider()),box(118.0,y,400.0,23.0))
+    Ui.max(slider,1.0)
+    Ui.track(slider,red())
+    Ui.alpha(slider,0.08)
+    Ui.continuous(slider,true)
+    slider
+}
+
+priv fn build_display(p:u64,view:Obj) needs {Ui,std.Unsafe} {
+    let bars=[6.0f64,14.0,24.0,12.0,32.0,18.0,8.0]
+    for i in 0..7 {
+        strip(view,box(26.0+i.to_f64()*5.0,581.0-bars[i]/2.0,3.0,bars[i]),red())
+    }
+    let brand=label(view,"Bloodsynth",box(70.0,562.0,183.0,36.0))
+    Ui.typeface(brand,Ui.bold(Ui.font(),24.0))
+    let midi=label(view,"OUT",box(240.0,569.0,36.0,19.0))
+    Ui.ink(midi,gray())
+    Ui.typeface(midi,Ui.bold(Ui.font(),10.0))
+    strip(view,box(272.0,579.0,74.0,4.0),track_color())
+    put(p+METER,block(view,box(272.0,579.0,0.0,4.0),red()).raw)
+    strip(view,box(26.0,447.0,568.0,100.0),Ui.rgb(Ui.color(),0.112,0.106,0.142,1.0))
+    strip(view,box(26.0,447.0,3.0,100.0),red())
+    let patch=label(view,"",box(44.0,491.0,274.0,37.0))
+    Ui.typeface(patch,Ui.bold(Ui.font(),23.0))
+    put(p+PATCH_TITLE,patch.raw)
+    let family=label(view,"",box(44.0,467.0,276.0,22.0))
+    Ui.ink(family,gray())
+    put(p+FAMILY_LABEL,family.raw)
+    let graph=Ui.frame(Ui.alloc(Ui.image_view()),box(324.0,462.0,256.0,70.0))
+    Ui.add(view,graph)
+    Ui.release(graph)
+    put(p+SCOPE,graph.raw)
+}
+
+priv fn draw_scope(p:u64) needs {Ui,Native,std.Unsafe} {
+    let c=word(p+PARENT)
+    let sound=Native.read(c+RACK_POINTER,5)
+    let image=Ui.canvas(Ui.alloc(Ui.image()),Size {w:256.0,h:70.0})
+    defer Ui.release(image)
+    let peaks=[0.0f64;256]
+    let energy=[0.0f64;256]
+    let high=0.00001
+    if sound!=0 {
+        let wave=std.ffi.Ptr.from_raw<f32>(zone_pointer(sound,0)+64)
+        for i in 0..RACK_FRAMES {
+            let l=wave.read_at(2*i).abs()
+            let r=wave.read_at(2*i+1).abs()
+            let slot=i*256/RACK_FRAMES
+            peaks[slot]=std.num.max(peaks[slot],std.num.max(l,r).to_f64())
+            energy[slot]+=(l*l+r*r).to_f64()
+            high=std.num.max(high,peaks[slot])
+        }
+    } else {
+        let preview=resonance.Synth.new(48000)
+        let controls=[0.0f64;9]
+        for i in 0..6 {controls[i]=value(c,i)}
+        preview.patch(patch_of(controls))
+        preview.midi(144,60,99)
+        for _ in 0..1200 {let _=preview.frame()}
+        for i in 0..256 {
+            let x=preview.frame().left.to_f64()
+            peaks[i]=x
+            high=std.num.max(high,x.abs())
+        }
+    }
+    Ui.begin_draw(image)
+    let path=Ui.path()
+    Ui.fill(track_color())
+    for i in 0..17 {Ui.paint(path,box(i.to_f64()*16.0,3.0,0.5,64.0))}
+    for i in 0..5 {Ui.paint(path,box(0.0,3.0+i.to_f64()*16.0,256.0,0.5))}
+    let last=35.0
+    for i in 0..256 {
+        let x=i.to_f64()
+        let height=31.0*peaks[i]/high
+        Ui.fill(Ui.rgb(Ui.color(),1.0,0.24+x/780.0,0.35+x/1200.0,1.0))
+        if sound==0 {
+            let y=35.0+height
+            Ui.paint(path,box(x,std.num.min(y,last),1.0,1.5+(y-last).abs()))
+            last=y
+        } else {
+            Ui.paint(path,box(x,34.5-height,0.5,1.0+height*2.0))
+            let body=31.0*std.f64.sqrt(energy[i]*128.0/RACK_FRAMES.to_f64())/high
+            Ui.paint(path,box(x,34.5-body,1.0,1.0+body*2.0))
+        }
+    }
+    Ui.end_draw(image)
+    Ui.display(obj(p+SCOPE),image)
+}
+
+priv fn lights(p:u64) needs {Ui,Native,std.Unsafe} {
+    let c=word(p+PARENT)
+    let keys=Native.read(c+KEYS_DOWN,2)
+    let bits=if keys>>32==word(p+OCTAVE) {keys&65535} else {0u64}
+    let lo=Native.read(c+NOTES_LO,2)
+    let hi=Native.read(c+NOTES_HI,2)
+    for i in 0..13 {
+        let n=word(p+OCTAVE)+i
+        let mask=if n<64 {lo} else {hi}
+        if mask&(1u64<<(n%64))!=0 {bits|=1u64<<i}
+    }
+    let difference=bits^word(p+LAST_KEYS)
+    if difference==0 {return}
+    for i in 0..13 {
+        if difference&(1u64<<i)!=0 {Ui.background(obj(p+KEY_CAP+8*i),cap_color(i,bits&(1u64<<i)!=0))}
+    }
+    put(p+LAST_KEYS,bits)
+}
+
+@c_fn("bsv_meter")
+pub fn meter(receiver:Obj,_cmd:Obj,_timer:Obj) {
+    provide {Ui,Native,std.Unsafe} {
+        let p=word(Ui.extra(receiver))
+        if p==0 || word(p+WINDOW)==0 {return}
+        let x=std.f64.from_bits(Native.read(word(p+PARENT)+LEVEL,2))
+        let old=std.f64.from_bits(word(p+912))
+        let next=std.num.max(unit(x),old*0.80)
+        let level=if next<0.001 {0.0} else {next}
+        if old!=level {
+            put(p+912,level.to_bits())
+            Ui.size(obj(p+METER),box(272.0,579.0,74.0*std.f64.sqrt(level),4.0))
+        }
+        lights(p)
+    }
+}
+
+// Show the exact preset until edited. Cache the last displayed patch so a
+// host update to output, pulse or bypass does not redraw the source.
+priv fn shape_display(p:u64) needs {Ui,Native,std.Unsafe} {
+    let c=word(p+PARENT)
+    let changed=word(p+920)==0
+    for i in 0..6 {
+        let slot=p+928+8*i
+        let bits=value(c,i).to_bits()
+        if bits!=word(slot) {put(slot,bits);changed=true}
+    }
+    if !changed {return}
+    put(p+920,1)
+    let mode=(value(c,0)*3.0+0.5).to_u64()
+    let name="Custom Shape"
+    for i in 0..3 {
+        let v=resonance.voice_preset(mode,i)
+        let values=[v.color,v.motion,v.drive,v.release,v.spread]
+        let same=true
+        for j in 0..5 {if (value(c,j+1)-values[j]).abs()>0.00001 {same=false}}
+        if same {name=resonance.voice_name(mode,i);break}
+    }
+    Ui.set_text(obj(p+PATCH_TITLE),title(name))
+    Ui.set_text(obj(p+FAMILY_LABEL),title("Shape    ·    ${param_text(0,value(c,0))}"))
+    draw_scope(p)
+}

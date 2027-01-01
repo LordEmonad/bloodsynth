@@ -3,7 +3,7 @@
 /// non-owning and accessed only by VST3 UI callbacks.
 namespace vst
 
-priv const HANDLER: u64 = 584
+priv const HANDLER: u64 = 600
 priv const FIRST_VIEW: u64 = 592
 priv const PARENT: u64 = 584
 priv const NEXT_VIEW: u64 = 592
@@ -15,6 +15,7 @@ priv extern service ViewApi {
     @c_symbol("bsv_gui_removed") priv fn removed() -> std.ffi.CFn<fn(u64) -> i32>
     @c_symbol("bsv_gui_wheel") priv fn wheel() -> std.ffi.CFn<fn(u64, f32) -> i32>
     @c_symbol("bsv_gui_key") priv fn key() -> std.ffi.CFn<fn(u64, u16, i16, i16) -> i32>
+    @c_symbol("bsv_key_up") priv fn up() -> std.ffi.CFn<fn(u64, u16, i16, i16) -> i32>
     @c_symbol("bsv_gui_size") priv fn size() -> std.ffi.CFn<fn(u64, u64) -> i32>
     @c_symbol("bsv_gui_on_size") priv fn on_size() -> std.ffi.CFn<fn(u64, u64) -> i32>
     @c_symbol("bsv_gui_focus") priv fn focus() -> std.ffi.CFn<fn(u64, u8) -> i32>
@@ -41,7 +42,10 @@ priv fn replace_handler(c: u64, next: u64) needs { std.Unsafe, Host } {
 priv fn drop_owner(p: u64) -> u32 needs { Native, Host, std.Unsafe } {
     let old = Native.minus(p + REFS, 1, 4)
     if old == 1 {
-        if word(p + KIND) == 2 { replace_handler(p, 0) }
+        if word(p + KIND) == 2 || word(p+KIND)==1 {
+            replace_handler(p, 0)
+            free_rack(p)
+        }
         Native.drop(p)
     }
     (old - 1).to_u32()
@@ -56,12 +60,12 @@ priv fn refresh_all(c: u64) needs { Ui, Native, std.Unsafe } {
 }
 
 priv fn make_view(c: u64) -> u64 needs { Vtable, ViewApi, Native, std.Unsafe } {
-    let p = Native.alloc(1, 1024)
+    let p = Native.alloc(1, 2048)
     if p == 0 { return 0 }
     bind(p, 0, [
         Vtable.query().raw(), Vtable.retain().raw(), ViewApi.close().raw(),
         ViewApi.supports().raw(), ViewApi.attached().raw(), ViewApi.removed().raw(),
-        ViewApi.wheel().raw(), ViewApi.key().raw(), ViewApi.key().raw(),
+        ViewApi.wheel().raw(), ViewApi.key().raw(), ViewApi.up().raw(),
         ViewApi.size().raw(), ViewApi.on_size().raw(), ViewApi.focus().raw(),
         ViewApi.frame().raw(), ViewApi.resizable().raw(), ViewApi.constraint().raw()
     ])
@@ -122,8 +126,13 @@ pub fn gui_wheel(_p: u64, _distance: f32) -> i32 {
 }
 
 @c_fn("bsv_gui_key")
-pub fn gui_key(_p: u64, _key: u16, _code: i16, _mods: i16) -> i32 {
-    1
+pub fn gui_key(p: u64, key: u16, _code: i16, mods: i16) -> i32 {
+    provide { Native,Ui,std.Unsafe } {piano_key(p,key,mods,true)}
+}
+
+@c_fn("bsv_key_up")
+pub fn key_up(p:u64,key:u16,_code:i16,mods:i16)->i32 {
+    provide { Native,Ui,std.Unsafe } {piano_key(p,key,mods,false)}
 }
 
 @c_fn("bsv_gui_size")
@@ -149,6 +158,7 @@ pub fn gui_on_size(_p: u64, r: u64) -> i32 {
 
 @c_fn("bsv_gui_focus")
 pub fn gui_focus(_p: u64, _focused: u8) -> i32 {
+    provide {Native,std.Unsafe} {if _focused==0 {Native.write(word(_p+PARENT)+KEYS_DOWN,0,3)}}
     0
 }
 

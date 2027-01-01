@@ -1,0 +1,93 @@
+/// Exercise the VST3 processor's own editor in an offscreen AppKit host.
+/// This never registers the VST3, opens audio devices or replaces an image.
+namespace vst
+
+priv extern service Preview {
+    @objc_class("NSWindow") priv fn window_class()->Obj
+    @objc("initWithContentRect:styleMask:backing:defer:") priv fn window(w:Obj,move rect:Rect,style:u64,backing:u64,delayed:bool)->Option<Obj>
+    @objc("contentView") priv fn content(w:Obj)->Obj
+    @objc("hitTest:") priv fn hit(v:Obj,move point:Size)->Option<Obj>
+    @objc("setReleasedWhenClosed:") priv fn release_on_close(w:Obj,on:bool)
+    @objc("close") priv fn close(w:Obj)
+    @objc("bitmapImageRepForCachingDisplayInRect:") priv fn bitmap(v:Obj,move rect:Rect)->Option<Obj>
+    @objc("cacheDisplayInRect:toBitmapImageRep:") priv fn capture(v:Obj,move rect:Rect,rep:Obj)
+    @objc("representationUsingType:properties:") priv fn png(rep:Obj,kind:u64,properties:Obj)->Option<Obj>
+    @objc("writeToURL:options:error:") priv fn save(data:Obj,url:Obj,options:u64,error:Option<std.ffi.Ptr<u8>>)->bool
+    @objc_class("NSURL") priv fn url_class()->Obj
+    @objc("fileURLWithPath:") priv fn url(k:Obj,name:Obj)->Obj
+    @objc_class("NSDictionary") priv fn dict_class()->Obj
+    @objc("dictionary") priv fn empty(k:Obj)->Obj
+}
+
+@c_fn("bsv_preview")
+pub fn editor_preview()->bool {
+    provide { Native,Ui,Vtable,ViewApi,Preview,std.Unsafe } {
+        let file="target/Bloodsynth-VST3.png"
+        let pool=Ui.pool()
+        defer Ui.drain(pool)
+        let _=Ui.shared(Ui.app())
+        let area=box(0.0,0.0,WIDTH.to_f64(),HEIGHT.to_f64())
+        let win=Preview.window(Ui.alloc(Preview.window_class()),area,0,2,false) ?? return false
+        Preview.release_on_close(win,false)
+        defer Ui.release(win)
+        defer Preview.close(win)
+        let parent=Preview.content(win)
+        let c=create(1)
+        if c==0 {return false}
+        defer {let _=release(c)}
+        let memory=Native.alloc(1,96)
+        if memory==0 {return false}
+        defer Native.drop(memory)
+        uid(memory,0xDCD7BBE37742448D,0xA874AACC979C759E)
+        if query(c,memory,memory+16)!=0 {return false}
+        let controller=word(memory+16)
+        defer {let _=release(controller)}
+        ascii(memory+32,"editor",false)
+        ascii(memory+64,"NSView",false)
+        let v=view(controller,memory+32)
+        if v==0 {return false}
+        defer {let _=gui_close(v)}
+        if gui_attached(v,parent.raw,memory+64)!=0 {return false}
+        let hit=Preview.hit(parent,Size {w:600.0,h:369.0}) ?? return false
+        if hit.raw!=word(v+WIDGETS+8) {return false}
+        let audio=Native.alloc(1,4096)
+        if audio==0 {return false}
+        defer Native.drop(audio)
+        put32(audio+648,128)
+        put(audio+656,48000.0f64.to_bits())
+        if setup(c+16,audio+640)!=0 {return false}
+        put32(audio+8,128)
+        put32(audio+16,1)
+        put(audio+32,audio+80)
+        put32(audio+80,2)
+        put(audio+96,audio+104)
+        put(audio+104,audio+1024)
+        put(audio+112,audio+2304)
+        let sel=Ui.selector(c"adjustBloodsynthVST:")
+        let t=obj(v+TARGET)
+        let search=widget(v,10)
+        Ui.set_text(search,title("rhodes"))
+        if !Ui.send(search,sel,t) || word(v+FOUND)==0 {return false}
+        if !Ui.send(widget(v,16),sel,t) || identity(c)==STATE_TAG {return false}
+        Ui.set_text(search,title(""))
+        Ui.select(widget(v,11),15)
+        if !Ui.send(widget(v,11),sel,t) || word(v+ROW_DATA)!=114 {return false}
+        if !Ui.send(widget(v,17),sel,t) || identity(c)!=rack_key(115,0) {return false}
+        Ui.select(widget(v,14),3)
+        if !Ui.send(widget(v,14),sel,t) || identity(c)!=rack_key(115,3) {return false}
+        Ui.select(widget(v,11),0)
+        if !Ui.send(widget(v,11),sel,t) {return false}
+        for _ in 0..9 {if !Ui.send(widget(v,13),sel,t) {return false}}
+        if word(v+ROW_DATA+6*8)!=115 {return false}
+        if gui_key(v,97,0,0)!=0 || Native.read(c+KEYS_DOWN,2)&1==0 {return false}
+        if key_up(v,97,0,0)!=0 || Native.read(c+KEYS_DOWN,2)&1!=0 {return false}
+        if !Ui.send(widget(v,30),sel,t) || Native.read(c+PREVIEW_NOTE,2)&127!=60 {return false}
+        for _ in 0..12 {if process(c+16,audio)!=0 {return false}}
+        meter(t,t,t)
+        if word(v+LAST_KEYS)!=1 || word(v+912)==0 {return false}
+        let bitmap=Preview.bitmap(parent,area) ?? return false
+        Preview.capture(parent,area,bitmap)
+        let data=Preview.png(bitmap,4,Preview.empty(Preview.dict_class())) ?? return false
+        Preview.save(data,Preview.url(Preview.url_class(),title(file)),2,.None)
+    }
+}
