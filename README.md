@@ -1,4 +1,4 @@
-<p align="center"><img src="https://raw.githubusercontent.com/LordEmonad/bloodsynth/44df97739854e0ff2a39ff6016f528a4dafe613d/docs/bloodsynth.svg" width="64" alt=""></p>
+<p align="center"><img src="https://raw.githubusercontent.com/LordEmonad/bloodsynth/39436ff5fdc284f611c0286833390baca146065e/docs/bloodsynth.png" width="64" alt=""></p>
 
 <h1 align="center">Bloodsynth</h1>
 
