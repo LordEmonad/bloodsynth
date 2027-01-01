@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/bloodsynth.svg" width="64" alt=""></p>
+<p align="center"><img src="docs/bloodsynth.png" width="64" alt=""></p>
 
 <h1 align="center">Bloodsynth</h1>
 
