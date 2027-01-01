@@ -1,0 +1,165 @@
+/// Native top-level Studio window. Dispatch edits on the UI thread from
+/// the message loop. No borrowed Blood objects escape into a WNDPROC.
+namespace bloodsynth
+
+priv extern service Desktop {
+    priv fn create(ex:u32,@ptr cls:[u16],@ptr label:[u16],style:u32,x:i32,y:i32,w:i32,h:i32,parent:u64,id:u64,module:u64,param:u64)->u64 = "CreateWindowExW"
+    priv fn subclass(hwnd:u64,proc:u64,id:u64,data:u64)->i32 = "SetWindowSubclass"
+    @c_symbol("bs_window") priv fn window()->std.ffi.CFn<fn(u64,u32,u64,u64,u64,u64)->u64>
+    priv fn default(hwnd:u64,msg:u32,w:u64,l:u64)->u64 = "DefSubclassProc"
+    priv fn post(hwnd:u64,msg:u32,w:u64,l:u64)->i32 = "PostMessageW"
+    priv fn get(@ptr mut msg:[u64],hwnd:u64,min:u32,max:u32)->i32 = "GetMessageW"
+    priv fn translate(@ptr msg:[u64])->i32 = "TranslateMessage"
+    priv fn dispatch(@ptr msg:[u64])->u64 = "DispatchMessageW"
+    priv fn quit(code:i32) = "PostQuitMessage"
+    priv fn show(hwnd:u64,how:i32)->i32 = "ShowWindow"
+    priv fn destroy(hwnd:u64)->i32 = "DestroyWindow"
+    priv fn control(hwnd:u64,id:i32)->u64 = "GetDlgItem"
+    priv fn send(hwnd:u64,msg:u32,w:u64,l:u64)->u64 = "SendMessageW"
+    priv fn string(hwnd:u64,msg:u32,w:u64,@ptr text:[u16])->u64 = "SendMessageW"
+    priv fn read(hwnd:u64,@ptr mut text:[u16],count:i32)->i32 = "GetWindowTextW"
+    priv fn write(hwnd:u64,@ptr text:[u16])->i32 = "SetWindowTextW"
+    priv fn stock(id:i32)->u64 = "GetStockObject"
+    priv fn background(dc:u64,color:u32)->u32 = "SetBkColor"
+    priv fn ink(dc:u64,color:u32)->u32 = "SetTextColor"
+    priv fn tint(dc:u64,color:u32)->u32 = "SetDCBrushColor"
+    priv fn open(@ptr mut file:[u64])->i32 = "GetOpenFileNameW"
+    priv fn save(@ptr mut file:[u64])->i32 = "GetSaveFileNameW"
+    priv fn drag(hwnd:u64,on:i32) = "DragAcceptFiles"
+    priv fn file(drop:u64,index:u32,@ptr mut name:[u16],size:u32)->u32 = "DragQueryFileW"
+    priv fn finish(drop:u64) = "DragFinish"
+    priv fn play(@ptr name:[u16],h:u64,flags:u32)->i32 = "PlaySoundW"
+    priv fn stop(name:u64,h:u64,flags:u32)->i32 = "PlaySoundW"
+    priv fn media(@ptr text:[u16],buf:u64,n:u32,cb:u64)->u32 = "mciSendStringW"
+    priv fn confirm(hwnd:u64,@ptr text:[u16],@ptr title:[u16],flags:u32)->i32 = "MessageBoxW"
+    priv fn console()->u64 = "GetConsoleWindow"
+    priv fn processes(@ptr mut ids:[u32],n:u32)->u32 = "GetConsoleProcessList"
+    priv fn timer(h:u64,id:u64,ms:u32,proc:u64)->u64 = "SetTimer"
+}
+
+@c_fn("bs_window")
+pub fn window_proc(h:u64,msg:u32,w:u64,l:u64,_id:u64,_data:u64)->u64 {
+    if !(std.os.target() is .Windows) {return 0}
+    provide {Desktop} {
+        if msg==273 || msg==563 || msg==275 || msg==16 {
+            let _=Desktop.post(h,32768+msg,w,l)
+            return 0
+        }
+        if msg==2 {Desktop.quit(0)}
+        if msg==312 || msg==310 {
+            let _=Desktop.background(w,0x292024)
+            let _=Desktop.ink(w,0xfaf7fa)
+            let _=Desktop.tint(w,0x292024)
+            return Desktop.stock(18)
+        }
+        Desktop.default(h,msg,w,l)
+    }
+}
+
+priv fn utf(s:str)->Vec<u16> {std.sys.utf8_to_utf16_nul(s)}
+
+priv fn child_win(h:u64,id:i32,cls:str,s:str,style:u32,x:i32,y:i32,w:i32,height:i32)->u64 needs {Desktop} {
+    let control=Desktop.create(0,utf(cls).view_of(),utf(s).view_of(),0x50000000|style,x,y,w,height,h,id.to_u64(),0,0)
+    let _=Desktop.send(control,48,Desktop.stock(17),0)
+    control
+}
+
+priv fn widget_text(h:u64,id:i32,s:str) needs {Desktop} {
+    let _=Desktop.write(Desktop.control(h,id),utf(s).view_of())
+}
+
+priv fn get_text(h:u64,id:i32)->str needs {Desktop} {
+    let raw=[0u16;4096]
+    let n=Desktop.read(Desktop.control(h,id),mut raw,4096)
+    std.utf16.utf16_to_utf8_lossy(raw[0..n.to_u64()])
+}
+
+priv fn combo(h:u64,id:i32,s:str) needs {Desktop} {
+    let _=Desktop.string(Desktop.control(h,id),323,0,utf(s).view_of())
+}
+priv fn pick(h:u64,id:i32)->u64 needs {Desktop} {Desktop.send(Desktop.control(h,id),327,0,0)}
+priv fn select_item(h:u64,id:i32,index:u64) needs {Desktop} {let _=Desktop.send(Desktop.control(h,id),334,index,0)}
+
+priv fn button_win(h:u64,id:i32,s:str,x:i32,y:i32,w:i32) needs {Desktop} {
+    let _=child_win(h,id,"BUTTON",s,65536,x,y,w,28)
+}
+
+priv fn desktop_setup(h:u64) needs {Desktop,AudioWin} {
+    let _=child_win(h,201,"STATIC","   DIRECTOR     /     OFFLINE",0x200,934,12,302,28)
+    let _=child_win(h,101,"EDIT","Rain on a copper roof while a dog barks twice behind a closed door. Total duration 8 seconds.",0xa11044,934,45,302,77)
+    button_win(h,1,"New take",934,129,96)
+    button_win(h,2,"Revise",1037,129,96)
+    button_win(h,3,"Undo",1140,129,96)
+    let _=child_win(h,202,"STATIC","   CUES     /     TIMELINE",0x200,934,168,302,28)
+    let _=child_win(h,102,"LISTBOX","",0xa10101,934,201,302,121)
+    button_win(h,4,"−100 ms",934,327,72)
+    button_win(h,5,"+100 ms",1011,327,72)
+    button_win(h,6,"−1 dB",1088,327,72)
+    button_win(h,7,"+1 dB",1165,327,71)
+    button_win(h,8,"Play mix",934,361,96)
+    button_win(h,9,"Solo",1037,361,96)
+    button_win(h,10,"Stop",1140,361,96)
+    let _=child_win(h,203,"STATIC","   FORGE     /     1,000 PATCHES",0x200,934,401,302,28)
+    let _=child_win(h,103,"COMBOBOX","",0x210203,934,435,302,330)
+    for i in 0..studio.FORGE_COUNT {combo(h,103,"${i+1}   ${studio.forge_name(i)}")}
+    select_item(h,103,0)
+    button_win(h,11,"Play patch",934,466,96)
+    button_win(h,12,"Pitch −",1037,466,96)
+    button_win(h,13,"Pitch +",1140,466,96)
+    let _=child_win(h,204,"STATIC","   AUDIO OUT     /     MIDI IN",0x200,934,504,302,28)
+    let _=child_win(h,104,"COMBOBOX","",0x210203,934,538,302,200)
+    let _=child_win(h,105,"COMBOBOX","",0x210203,934,570,302,200)
+    devices_win(h)
+    button_win(h,14,"Open…",12,628,89)
+    button_win(h,15,"Save as…",106,628,89)
+    button_win(h,16,"Export WAV…",200,628,109)
+    button_win(h,17,"Picture…",314,628,89)
+    button_win(h,18,"Save patch…",408,628,110)
+    button_win(h,19,"Open patch…",523,628,110)
+    button_win(h,20,"Bounce stems…",638,628,121)
+    button_win(h,21,"Refresh devices",764,628,144)
+    let _=child_win(h,106,"STATIC","   Ready   ·   Drop a .bloodstudio project, cue sheet or WAV to open",0x200,12,667,1224,29)
+    let _=child_win(h,107,"COMBOBOX","",0x210203,934,628,193,310)
+    for name in studio.render_signals() {combo(h,107,name)}
+    select_item(h,107,0)
+    button_win(h,22,"Play desk",1132,628,104)
+    Desktop.drag(h,1)
+}
+
+priv fn devices_win(h:u64) needs {Desktop,AudioWin} {
+    for id in [104i32,105] {
+        let _=Desktop.send(Desktop.control(h,id),331,0,0)
+        combo(h,id,if id==104 {"Default output"} else {"MIDI input off"})
+        let n=if id==104 {AudioWin.outputs()} else {AudioWin.inputs()}
+        for i in 0..n.to_u64() {combo(h,id,device_name(i,id==105))}
+        select_item(h,id,0)
+    }
+}
+
+priv fn path_string(p:u64)->str needs {std.Unsafe} {
+    let units=Vec.new<u16>()
+    for i in 0..32768 {
+        let u=std.ffi.Ptr.from_raw<u16>(p).read_at(i)
+        if u==0 {break}
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of()).replace("\\","/")
+}
+
+priv fn dialog_win(h:u64,save:bool,suffix:str)->str needs {AudioWin,Desktop,std.Unsafe} {
+    let buf=AudioWin.alloc(1,66048)
+    if buf==0 {return ""}
+    defer AudioWin.free(buf)
+    let ext=utf(suffix)
+    for i in 0..ext.len() {std.ffi.MutPtr.from_raw<u16>(buf+65536).write_at(i,ext[i])}
+    let file=[0u64;19]
+    file[0]=152
+    file[1]=h
+    file[6]=buf
+    file[7]=32768
+    // OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST.
+    file[12]=if save {0x80808} else {0x81808}
+    if save {file[13]=buf+65536}
+    let ok=if save {Desktop.save(mut file)} else {Desktop.open(mut file)}
+    if ok==0 {""} else {path_string(buf)}
+}

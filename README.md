@@ -1,6 +1,28 @@
-# Bloodsynth
+<p align="center"><img src="docs/bloodsynth.svg" width="64" alt=""></p>
 
-**Sound design, Foley and scoring for Apple silicon Macs** · 0.23.0 · Build 45 · Pre-alpha · macOS 15+
+<h1 align="center">Bloodsynth</h1>
+
+<p align="center"><strong>Design sounds, play instruments and score scenes.</strong><br>
+Written in <strong>Blood</strong> · 1,708 Rack sounds · 24 voices · Offline Director</p>
+
+<p align="center">
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64.msi"><img src="docs/download-windows.svg" width="268" alt="Download for Windows x64 (preview MSI)"></a>
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/vst3-0.4.0-mac/Bloodsynth.pkg"><img src="docs/download-mac.svg" width="268" alt="Download for Mac with Apple silicon, macOS 15 or later (PKG)"></a>
+</p>
+
+<p align="center">
+  <a href="docs/Windows.md">Windows guide</a> &nbsp;·&nbsp;
+  <a href="docs/Installer.md">Mac guide</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64.zip">Portable Windows ZIP</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases">Release notes</a>
+</p>
+<p align="center">
+  Plug-ins only &nbsp;·&nbsp; <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64-VST3.zip">Windows VST3</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64-CLAP.zip">Windows CLAP</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/vst3-0.4.0-mac/Bloodsynth-VST3-only.zip">Mac VST3</a>
+</p>
+
+**Developer previews** · Both installers let you choose components. The unsigned [Windows preview](docs/Windows.md#preview-limits) includes the playable Rack, CLAP, VST3 and a smaller Studio editor. The [Apple silicon build](docs/Installer.md) includes the full Mac Studio and Audio Unit.
 
 **Studio** · [1,708 Rack choices](docs/Score.md#browse-the-rack) · [67 generated gestures](docs/Synthesis27.md) · [8 playable examples](docs/Showcase.md)
 
@@ -90,7 +112,7 @@ The [farm and spacecraft test](docs/Build-27.md#farm-and-spacecraft-test) produc
 
 **VST3** lets you search all 89 families, play up to 24 voices and shape the sound as you play. Use MIDI, the piano roll, the on-screen keys or computer keys when the host passes them through. Select a finish for any of the 1,595 Blood Sound entries. VST3 prepares notes from the Studio models when you choose a sound and transposes them for live performance. Pitch, dynamics and tails can differ from a Studio render. Use Studio to export a precise scene or mix.
 
-**Pre-alpha · Apple silicon · macOS 15+**. The [installer guide](docs/Installer.md) covers building and testing locally. A signed, notarized public download is pending. Windows, Intel Mac and Linux plug-ins are unavailable. The host names above are format examples. See [VST3 checks](docs/VST3.md#build-and-verify) and [build 18 results](docs/Plugin-030.md).
+**Pre-alpha · Apple silicon · macOS 15+**. The [installer guide](docs/Installer.md) covers building and testing locally. A signed, notarized public download is pending. See [Windows](docs/Windows.md) for the x64 preview. Intel Mac and Linux plug-ins are unavailable. The host names above are format examples. See [VST3 checks](docs/VST3.md#build-and-verify) and [build 18 results](docs/Plugin-030.md).
 
 ## Build the Mac app
 
@@ -159,7 +181,7 @@ The local developer bundle has no distribution signing or notarization. The igno
 
 ## Build the command line on Linux
 
-The offline command line and local Director also build on x86-64 Linux. This is experimental. The studio, live audio and MIDI, picture decoding, AU, VST3, CLAP and connected AI models need the Mac build. Those commands name the missing feature and exit with status 1.
+The offline command line and local Director also build on x86-64 Linux. This is experimental. Studio, live audio and MIDI, picture decoding, plug-ins and connected AI models are unavailable on Linux. Those commands name the missing feature and exit with status 1.
 
 Install Clang 16 or newer, lld and curl. On Debian 13 use `sudo apt install clang lld curl`. The processor must support x86-64-v3. The C library must provide `arc4random`, which glibc added in 2.36. Run from the root of a fresh checkout.
 

@@ -1,0 +1,223 @@
+namespace bloodsynth
+
+priv struct WinSession {
+    h:u64
+    instrument:u64
+    live:u64=0
+    temp:str
+    base:str=""
+    desk:studio.DesktopProject
+    undo:Vec<studio.FoleySheet>=[]
+    preview:Vec<f32>=[]
+    movie:bool=false
+    dirty:bool=false
+}
+
+priv fn show_status(s:WinSession,text:str) needs {Desktop} {widget_text(s.h,106,"   $text")}
+
+priv fn list_cues(s:WinSession,selected:u64) needs {Desktop} {
+    let list=Desktop.control(s.h,102)
+    let _=Desktop.send(list,388,0,0)
+    for cue in s.desk.sheet.cues {
+        let ms=(cue.at.samples() ?? 0)/48
+        let text="$ms ms   ·   ${cue.sound}   ·   ${cue.gain_db.to_i64()} dB"
+        let _=Desktop.string(list,384,0,utf(text).view_of())
+    }
+    let _=Desktop.send(list,390,selected,0)
+}
+
+priv fn remember_sheet(mut s:WinSession) {
+    if s.undo.len()>=32 {let _=try s.undo.remove(0)}
+    s.undo.push(s.desk.sheet.clone())
+    s.dirty=true
+}
+
+priv fn preview_pcm(s:WinSession)->bool needs {std.sys.Fs,Desktop} {
+    if s.preview.is_empty() || s.preview.len()>2*studio.RENDER_MAX_FRAMES {return false}
+    let _=Desktop.stop(0,0,0)
+    let path="${s.temp}/Preview.wav"
+    let n=s.preview.len().to_u32()*2
+    let b=std.bytes.Bytes.with_capacity(n.to_u64()+44)
+    b.push_str("RIFF")
+    b.push_u32_le(n+36)
+    b.push_str("WAVEfmt ")
+    for x in [16u32,0x20001,48000,192000,0x100004] {b.push_u32_le(x)}
+    b.push_str("data")
+    b.push_u32_le(n)
+    for sample in s.preview {
+        let v=(unit_audio(sample.to_f64())*32767.0).to_i32()
+        b.push_u16_le(((v+65536)%65536).to_u16())
+    }
+    std.sys.Fs.write(path,std.bytes.Bytes.into_vec(move b)) ?? return false
+    if s.movie {let _=movie_command("play bloodpicture from 0")}
+    Desktop.play(utf(path).view_of(),0,0x20003)!=0
+}
+
+priv fn movie_command(command:str)->bool needs {Desktop} {
+    Desktop.media(utf(command).view_of(),0,0,0)==0
+}
+
+priv fn load_file(mut s:WinSession,path:str)->str needs {Desktop,vst.Native,vst.Ui,std.sys.Fs,std.Unsafe} {
+    if path.is_empty() {return "Open cancelled"}
+    let lower=path.lower()
+    if lower.ends_with(".wav") {
+        let wave=pcm_read(path) ?? return "Cannot open this WAV"
+        s.preview=studio.lab_input(wave) ?? return "Cannot decode this WAV"
+        return if preview_pcm(s) {"Playing $path"} else {"Audio preview unavailable"}
+    }
+    if lower.ends_with(".vstpreset") || lower.ends_with(".bspreset") {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,1048576) ?? return "Cannot read preset"
+        if !vst.read_patch(s.instrument,bytes.view_of()) {return "Invalid or unsupported Bloodsynth preset"}
+        vst.refresh_panel(s.instrument)
+        return "Loaded $path"
+    }
+    if lower.ends_with(".mp4") || lower.ends_with(".avi") || lower.ends_with(".mov") || lower.ends_with(".wmv") {
+        if s.movie {let _=movie_command("close bloodpicture");s.movie=false}
+        if path.contains("\"") || !movie_command("open \"$path\" type mpegvideo alias bloodpicture") {return "The installed Windows decoder cannot open this picture"}
+        s.movie=true
+        let _=movie_command("setaudio bloodpicture off")
+        let _=movie_command("window bloodpicture state show")
+        return "Picture attached. Play mix starts the picture from zero."
+    }
+    if lower.ends_with(".json") {
+        let sheet=studio.director_snapshot(path) ?? return "Expected a Bloodsynth cue sheet"
+        s.desk.sheet=move sheet
+        s.desk.root=std.path.parent(path) ?? "."
+        s.base=""
+    } else {
+        let desk=studio.desktop_open(path,"${s.temp}/Media") ?? return "Could not read the project or its media"
+        if desk.voice>0 {
+            let key=0x4253520200000000u64|(desk.finish<<16)|desk.voice
+            if !vst.restore(s.instrument,key) {return "The selected Rack sound is unavailable"}
+            vst.refresh_panel(s.instrument)
+        }
+        if desk.forge is .Some(f) {select_item(s.h,103,f.slot)}
+        s.desk=move desk
+        s.base=path.clone()
+    }
+    s.undo.clear()
+    s.preview.clear()
+    s.dirty=false
+    list_cues(s,0)
+    "Opened $path"
+}
+
+priv fn win_action(mut s:WinSession,id:u64)->str needs {Desktop,AudioWin,vst.Native,vst.Ui,studio.Kit,std.Unsafe,std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let h=s.h
+    let c=s.instrument
+    let layer=Desktop.send(Desktop.control(h,102),392,0,0)
+    if id==1 || id==2 {
+        let brief=get_text(h,101)
+        if brief.trim().is_empty() {return "Enter a brief first"}
+        if id==2 && layer>=s.desk.sheet.cues.len() {return "Select a cue to revise"}
+        let request=studio.Direction {brief,mode:if id==1 {"create"} else {"edit"},
+            sheet:if id==1 {studio.spot_example()} else {s.desk.sheet.clone()},
+            root:s.desk.root.clone(),selected:if id==1 {0} else {layer},passes:6}
+        let result=studio.direct(request)
+        if result.samples.is_empty() {return result.info.message.clone()}
+        remember_sheet(mut s)
+        s.desk.sheet=move result.sheet
+        s.preview=move result.samples
+        list_cues(s,if id==1 {0} else {layer})
+        return "${result.info.title}   ·   ${s.desk.sheet.cues.len()} layers   ·   Play mix to listen"
+    }
+    if id==3 {
+        let sheet=s.undo.pop() ?? return "No earlier take"
+        s.desk.sheet=move sheet
+        s.preview.clear()
+        list_cues(s,0)
+        return "Restored the previous take"
+    }
+    if id>=4 && id<=7 {
+        if layer>=s.desk.sheet.cues.len() {return "Choose a cue first"}
+        let next=s.desk.sheet.clone()
+        if id<=5 {
+            let pos=next.cues[layer].at.samples() ?? return "Invalid media time"
+            next.cues[layer].at=session.Time {ticks:pos+(if id==4 {-4800} else {4800}),scale:48000}
+        } else {next.cues[layer].gain_db+=if id==6 {-1.0} else {1.0}}
+        if !studio.spot_valid(next) {return "That edit falls outside the cue limits"}
+        remember_sheet(mut s)
+        s.desk.sheet=move next
+        s.preview.clear()
+        list_cues(s,layer)
+        return "Updated cue ${layer+1}"
+    }
+    if id==8 || id==9 {
+        let sheet=s.desk.sheet.clone()
+        if id==9 {
+            if layer>=sheet.cues.len() {return "Choose a cue first"}
+            sheet.cues=[sheet.cues[layer].clone()]
+        }
+        s.preview=studio.director_replay(sheet,s.desk.root) ?? return "Cannot render this sheet. Check linked media."
+        return if preview_pcm(s) {"Playing ${s.preview.len()/2} frames"} else {"No audio preview available"}
+    }
+    if id==10 {
+        vst.panic(c)
+        let _=Desktop.stop(0,0,0)
+        if s.movie {let _=movie_command("stop bloodpicture")}
+        return "Stopped"
+    }
+    if (id>=11 && id<=13) || id==103 {
+        let index=pick(h,103)
+        let f=studio.forge_preset(index) ?? return "Choose a patch"
+        if s.desk.forge is .Some(prior) {if prior.slot==index {f=prior.clone()}}
+        if id==12 && f.note>24 {f.note-=1}
+        if id==13 && f.note<96 {f.note+=1}
+        let note=f.note
+        s.preview=studio.forge_render(f) ?? return "Unable to synthesize this patch"
+        s.desk.forge=.Some(move f)
+        s.dirty=true
+        if id==11 && !preview_pcm(s) {return "No audio preview available"}
+        return "${studio.forge_name(index)}   ·   MIDI $note"
+    }
+    if id==14 || id==17 || id==19 {
+        let file=dialog_win(h,false,"")
+        return load_file(mut s,file)
+    }
+    if id==15 || id==20 {
+        let file=dialog_win(h,true,"bloodstudio")
+        if file.is_empty() {return "Save cancelled"}
+        let key=vst.patch_key(c)
+        if key!=vst.SHAPE_KEY {s.desk.voice=key&65535;s.desk.finish=(key>>16)&65535}
+        if !studio.desktop_save(file,s.base,"${s.temp}/Media",s.desk) {return "Could not save. Choose a new filename and check media."}
+        s.base=file.clone()
+        s.dirty=false
+        if id==20 {
+            if !studio.studio_bounce(file,"$file.stems") {return "Project saved. Could not render every stem."}
+            return "Bounced $file.stems"
+        }
+        return "Saved $file"
+    }
+    if id==16 || id==18 {
+        let bytes=Vec.new<u8>()
+        if id==16 {
+            if s.preview.is_empty() {s.preview=studio.director_replay(s.desk.sheet,s.desk.root) ?? return "Create a take or play a desk first"}
+            bytes=resonance.stereo_wave(s.preview.view_of(),48000) ?? return "No rendered audio"
+        } else {bytes=vst.write_patch(c)}
+        let file=dialog_win(h,true,if id==16 {"wav"} else {"vstpreset"})
+        if file.is_empty() {return "Export cancelled"}
+        studio.write_new_file(file,bytes.view_of()) ?? return "Could not export. Choose an unused filename."
+        return "Exported $file"
+    }
+    if id==21 || id==104 || id==105 {
+        stop_live(s.live)
+        vst.panic(c)
+        if id==21 {devices_win(h)}
+        let midi=pick(h,105)
+        s.live=start_live(c,pick(h,104),midi)
+        if s.live==0 {return "Audio output unavailable. Choose another output or refresh devices."}
+        if midi!=0 && win_word(s.live+48)==0 {return "MIDI input unavailable. Check the selected device."}
+        return "Live output ready   ·   48 kHz stereo"
+    }
+    if id==22 {
+        if s.base.is_empty() {return "Open or save a project first"}
+        let index=pick(h,107)
+        let names=studio.render_signals()
+        if index>=names.len() {return "Select a desk"}
+        let signal=studio.render_signal(names[index]) ?? return "Unknown desk"
+        let audio=studio.render_project(s.base,signal) ?? return "No signal on that desk in the saved project"
+        s.preview=move audio.samples
+        return if preview_pcm(s) {"Playing saved ${names[index]}"} else {"Audio preview unavailable"}
+    }
+    ""
+}

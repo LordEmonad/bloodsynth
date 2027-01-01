@@ -1,0 +1,154 @@
+/// Format-neutral instance API for the standalone window and CLAP. No
+/// host vtable is installed here. A nonzero edits pointer is a queue of nine
+/// aligned 64-bit CLAP parameter words owned by the caller.
+namespace vst
+
+priv const EDIT_QUEUE:u64=2016
+pub const SHAPE_KEY:u64=STATE_TAG
+
+pub fn instrument(edits:u64)->u64 needs {Native,std.Unsafe} {
+    let c=Native.alloc(1,player_slot(0)+std.mem.size_of<Player>())
+    if c==0 {return 0}
+    put(c+REFS,1)
+    put(c+KIND,1)
+    put(c+EDIT_QUEUE,edits)
+    for i in 0..PUBLIC {set_value(c,i,initial_value(i))}
+    std.ffi.MutPtr.from_raw<Player>(player_slot(c)).write(player())
+    c
+}
+
+pub fn dispose(c:u64) needs {Native,Ui,std.Unsafe} {
+    if c==0 {return}
+    close_panel(c)
+    free_rack(c)
+    Native.drop(c)
+}
+
+pub fn open_panel(c:u64,parent:u64)->bool needs {Native,Ui,std.Unsafe} {
+    if parent==0 || word(c+FIRST_VIEW)!=0 {return false}
+    let p=Native.alloc(1,2048)
+    if p==0 {return false}
+    put(p+PARENT,c)
+    put(c+FIRST_VIEW,p)
+    if std.os.target() is .Windows {
+        if win_create(p,parent) {return true}
+    } else if std.os.target() is .MacOs {
+        if create_editor(p) {
+            Ui.add(Obj {raw:parent},obj(p+WINDOW))
+            Ui.hidden(obj(p+WINDOW),false)
+            return true
+        }
+    }
+    close_panel(c)
+    false
+}
+
+pub fn show_panel(c:u64,on:bool)->bool needs {Ui,std.Unsafe} {
+    let p=word(c+FIRST_VIEW)
+    if p==0 || word(p+WINDOW)==0 {return false}
+    if std.os.target() is .Windows {let _=Ui.visible(word(p+WINDOW),if on {5} else {0})}
+    else if std.os.target() is .MacOs {Ui.hidden(obj(p+WINDOW),!on)}
+    true
+}
+
+pub fn close_panel(c:u64) needs {Native,Ui,std.Unsafe} {
+    let p=word(c+FIRST_VIEW)
+    if p==0 {return}
+    put(c+FIRST_VIEW,0)
+    destroy_editor(p)
+    Native.drop(p)
+}
+
+pub fn refresh_panel(c:u64) needs {Native,Ui,std.Unsafe} {refresh_all(c)}
+pub fn patch_key(c:u64)->u64 needs {Native,std.Unsafe} {identity(c)}
+pub fn restore(c:u64,key:u64)->bool needs {Native,std.Unsafe} {select_rack(c,key)}
+pub fn parameter_set(c:u64,i:u64,x:f64) needs {Native} {if i<PUBLIC {set_value(c,i,unit(x))}}
+pub fn parameter_get(c:u64,i:u64)->f64 needs {Native} {if i<PUBLIC {value(c,i)} else {0.0}}
+
+@derive(Copy)
+pub struct Performance {
+    priv voices:Player
+    priv sound:u64
+    priv rate:u64
+    priv controls:[f64;9]
+    priv peak:f64=0.0
+}
+
+pub fn begin_block(c:u64,hz:u64,mut synth:resonance.Synth)->Performance needs {Native,std.Unsafe} {
+    let sound=pin_rack(c)
+    let r=std.ffi.Ptr.from_raw<Player>(player_slot(c)).read()
+    let panic=Native.read(c+PANIC_COUNT,2)
+    let key=if sound==0 {STATE_TAG} else {word(sound)}
+    if key!=r.patch || panic!=r.panic_count {
+        silence(mut r)
+        synth.panic()
+        r.patch=key
+        r.panic_count=panic
+    }
+    play_keys(c,mut synth,mut r,sound,hz)
+    let controls=[0.0f64;9]
+    for i in 0..PUBLIC {controls[i]=value(c,i)}
+    Performance {voices:move r,sound,rate:hz,controls}
+}
+
+pub fn Performance.change(mut b:Performance,i:u64,x:f64) {
+    if i<PUBLIC {b.controls[i]=unit(x)}
+}
+
+pub fn Performance.reset(mut b:Performance) {silence(mut b.voices)}
+pub fn panic(c:u64) needs {Native} {
+    Native.write(c+KEYS_DOWN,0,3)
+    Native.write(c+PREVIEW_NOTE,0,3)
+    let _=Native.plus(c+PANIC_COUNT,1,4)
+}
+
+pub fn Performance.midi(mut b:Performance,mut synth:resonance.Synth,status:u8,d1:u8,d2:u8) needs {std.Unsafe} {
+    if d1>127 || d2>127 {return}
+    let ch=(status&15).to_u64()
+    let op=status&240
+    let key=d1.to_u64()
+    if op==144 || op==128 || op==160 {
+        let kind=if op==144 && d2!=0 {0u64} else if op==160 {3u64} else {1u64}
+        let at=ch*2+key/64
+        let mask=1u64<<(key%64)
+        if kind==0 {b.voices.pressed[at]|=mask}
+        if kind==1 {b.voices.pressed[at]&=std.u64.MAX-mask}
+        if b.sound!=0 {rack_event(mut b.voices,b.sound,ch,key,kind,d2.to_f64()/127.0,b.rate)}
+    } else if op==176 || op==208 || op==224 {
+        let cc=if op==208 {128i16} else if op==224 {129i16} else {d1.to_i16()}
+        let x=if op==208 {d1.to_f64()/127.0} else if op==224 {(key+128*d2.to_u64()).to_f64()/16383.0} else {d2.to_f64()/127.0}
+        for i in 0..CONTROLLERS.len {
+            if cc==CONTROLLERS[i] {rack_control(mut b.voices,PUBLIC+ch*CONTROLLERS.len+i,x)}
+        }
+    }
+    if b.sound==0 {synth.midi(status,d1,d2)}
+}
+
+pub fn Performance.preview(mut b:Performance,mut synth:resonance.Synth) needs {std.Unsafe} {
+    if b.voices.timeout==0 {return}
+    b.voices.timeout-=1
+    if b.voices.timeout==0 {
+        if b.sound==0 {synth.midi(0x8e,b.voices.audition.to_u8(),0)}
+        else {rack_event(mut b.voices,b.sound,14,b.voices.audition,1,0.0,b.rate)}
+    }
+}
+
+pub fn Performance.is_rack(b:Performance)->bool {b.sound!=0}
+pub fn Performance.rack_frame(mut b:Performance)->resonance.Stereo needs {std.Unsafe} {
+    sample_rack(mut b.voices,b.sound,b.rate,b.controls)
+}
+
+pub fn Performance.measure(mut b:Performance,left:f64,right:f64) {
+    b.peak=std.num.max(b.peak,std.num.max(left.abs(),right.abs()))
+}
+
+pub fn end_block(c:u64,move b:Performance) needs {Native,std.Unsafe} {
+    let lo=0u64
+    let hi=0u64
+    for i in 0..16 {lo|=b.voices.pressed[2*i];hi|=b.voices.pressed[2*i+1]}
+    Native.write(c+NOTES_LO,lo,3)
+    Native.write(c+NOTES_HI,hi,3)
+    Native.write(c+LEVEL,b.peak.to_bits(),3)
+    std.ffi.MutPtr.from_raw<Player>(player_slot(c)).write(move b.voices)
+    Native.write(c+RACK_READER,0,5)
+}

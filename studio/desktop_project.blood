@@ -1,0 +1,49 @@
+/// Portable projection of the existing Studio document. Keep the other
+/// desks, embedded media, history and routing when editing a Mac project.
+namespace studio
+
+pub struct DesktopProject {
+    pub sheet:FoleySheet
+    pub root:str=""
+    pub voice:u64=0
+    pub finish:u64=0
+    pub forge:Option<ForgePatch> = .None
+}
+
+pub fn desktop_open(path:str,cache:str)->Option<DesktopProject> needs {std.sys.Fs} {
+    let doc=project_read(path,cache) ?? return .None
+    let d=doc.work.desks
+    let result=DesktopProject {sheet:FoleySheet {frames:144000,cues:[]}}
+    if d.session_cues is .Some(c) {result.sheet=c.sheet.clone();result.root=c.root.clone()}
+    if d.rack_state is .Some(r) {result.voice=r.voice+1;result.finish=r.finish}
+    if d.forge is .Some(f) {result.forge=.Some(f.book.patch.clone())}
+    .Some(move result)
+}
+
+pub fn desktop_save(file:str,base:str,cache:str,edits:DesktopProject) -> bool needs {std.sys.Fs} {
+    let doc=if base.is_empty() {LoadedStudio {s:initial(),work:Workspace {}}} else {project_read(base,cache) ?? return false}
+    if !edits.sheet.cues.is_empty() {
+        let c=std.mem.replace(mut doc.work.desks.session_cues,Option<CueDesk>.None) ?? cue_model()
+        c.sheet=edits.sheet.clone()
+        c.root=edits.root.clone()
+        c.selected=std.num.min(c.selected,c.sheet.cues.len()-1)
+        if c.head>=c.sheet.frames {c.head=0}
+        retain_layout(mut c)
+        c.layout=game_layout(c.sheet,c.layout) ?? return false
+        doc.work.desks.session_cues=.Some(move c)
+    }
+    if edits.voice>0 {
+        let rack=std.mem.replace(mut doc.work.desks.rack_state,Option<RackDesk>.None) ?? rackdesk_model()
+        rack.voice=edits.voice-1
+        rack.finish=edits.finish
+        doc.work.desks.rack_state=.Some(move rack)
+    }
+    if edits.forge is .Some(patch) {
+        let f=std.mem.replace(mut doc.work.desks.forge,Option<Forge>.None) ?? forge_model()
+        if std.json.encode(f.book.patch)!=std.json.encode(patch) {forge_load(mut f,patch.clone())}
+        doc.work.desks.forge=.Some(move f)
+    }
+    let bytes=project_bytes(doc.s,doc.work,doc.audio) ?? return false
+    if project_decode(bytes.view_of(),"",true).is_none() {return false}
+    shot_save_file(file,bytes.view_of())
+}

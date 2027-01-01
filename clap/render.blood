@@ -9,7 +9,7 @@ priv struct Beat {
     acceleration: f64 = 0.0
 }
 
-priv fn beat_at(p: u64, transport: u64, mut s: resonance.Synth, mut rate: Converter) -> Beat needs { Native, std.Unsafe } {
+priv fn beat_at(p: u64, transport: u64, mut s: resonance.Synth, mut rate: Converter) -> Beat needs { Native, std.Unsafe, vst.Native } {
     if transport == 0 { return Beat {} }
     let flags = get32(transport + 16)
     if flags & 16 == 0 {
@@ -27,18 +27,18 @@ priv fn beat_at(p: u64, transport: u64, mut s: resonance.Synth, mut rate: Conver
     Beat { phase: pos - std.f64.floor(pos), step: bpm / scale, acceleration: inc / scale }
 }
 
-priv fn sync_editor(p: u64) needs { Native, Host, std.Unsafe } {
+priv fn sync_editor(p: u64) needs { Native, Host, std.Unsafe, vst.Native } {
     if Native.read(p + LIVE, 2) == 0 || Native.exchange(p + NEEDS_SYNC, 1, 4) != 0 { return }
     let host = word(p + HOST)
     if host != 0 && word(host + 80) != 0 { Host.notify(word(host + 80), host) }
 }
 
-priv fn patch(p: u64) -> resonance.VoicePatch needs { Native } {
+priv fn patch(p: u64) -> resonance.VoicePatch needs { Native, vst.Native } {
     resonance.VoicePatch { mode: value(p, 0).to_u64(), color: value(p, 1), motion: value(p, 2),
         drive: value(p, 3), release: value(p, 4), spread: value(p, 5) }
 }
 
-priv fn incoming(p: u64, event: u64) -> bool needs { Native, std.Unsafe } {
+priv fn incoming(p: u64, event: u64) -> bool needs { Native, std.Unsafe, vst.Native } {
     if get32(event) < 56 || get16(event + 8) != 0 || get16(event + 10) != 5 { return false }
     let id = get32(event + 16).to_u64()
     let x = std.f64.from_bits(word(event + 48))
@@ -49,7 +49,7 @@ priv fn incoming(p: u64, event: u64) -> bool needs { Native, std.Unsafe } {
 
 // Each UI edit is a self-contained gesture. The audio thread is the sole
 // producer of the host output list during process and flush.
-priv fn send_edits(p: u64, out: u64) needs { Native, Host, std.Unsafe } {
+priv fn send_edits(p: u64, out: u64) needs { Native, Host, std.Unsafe, vst.Native } {
     let event = p + EVENT
     for i in 0..9 {
         let pending = Native.exchange(p + EDITS + i * 8, 0, 4)
@@ -71,7 +71,7 @@ priv fn send_edits(p: u64, out: u64) needs { Native, Host, std.Unsafe } {
     }
 }
 
-priv fn flush_parameters(p: u64, list: u64, out: u64) needs { Host, Native, std.Unsafe } {
+priv fn flush_parameters(p: u64, list: u64, out: u64) needs { Host, Native, std.Unsafe, vst.Native } {
     let changed = false
     if list != 0 {
         let n = std.num.min(8192u64, Host.count(word(list + 8), list).to_u64())
@@ -84,7 +84,7 @@ priv fn flush_parameters(p: u64, list: u64, out: u64) needs { Host, Native, std.
     if changed { sync_editor(p) }
 }
 
-priv fn render(p: u64, block: u64) -> i32 needs { Native, Host, std.Unsafe } {
+priv fn render(p: u64, block: u64) -> i32 needs { Native, Host, std.Unsafe, vst.Native } {
     if block == 0 || word(p + RUNNING) == 0 || get32(block + 44) != 1 { return 0 }
     let frames = get32(block + 8).to_u64()
     let bus = word(block + 32)
@@ -105,7 +105,11 @@ priv fn render(p: u64, block: u64) -> i32 needs { Native, Host, std.Unsafe } {
     let conversion = converter(p)
     let rate = conversion.read()
     s.patch(patch(p))
+    let c=word(p+INSTRUMENT)
+    let live=vst.begin_block(c,word(p+RATE),mut s)
+    let playing=word(p+PLAYING)
     let beat = beat_at(p, word(block + 16), mut s, mut rate)
+    if playing!=0 && word(p+PLAYING)==0 {live.reset()}
     let i = 0u32
     let event = 0u64
     let bad = count > 8192
@@ -124,10 +128,14 @@ priv fn render(p: u64, block: u64) -> i32 needs { Native, Host, std.Unsafe } {
                 let kind = get16(event + 10)
                 if kind == 10 && get32(event) >= 21 && get16(event + 16) == 0 {
                     let m = std.ffi.Ptr.from_raw<u8>(event + 18)
-                    s.midi(m.read(), m.read_at(1), m.read_at(2))
+                    live.midi(mut s,m.read(),m.read_at(1),m.read_at(2))
                 } else if kind == 9 && get32(event) >= 56 {
+                    let was=word(p+PLAYING)
                     beat = beat_at(p, event, mut s, mut rate)
+                    if was!=0 && word(p+PLAYING)==0 {live.reset()}
                 } else if kind == 5 && incoming(p, event) {
+                    let id=get32(event+16).to_u64()
+                    live.change(id,value(p,id)/max_value(id))
                     s.patch(patch(p))
                     gain = value(p, 6)
                     depth = value(p, 7)
@@ -138,14 +146,16 @@ priv fn render(p: u64, block: u64) -> i32 needs { Native, Host, std.Unsafe } {
             i += 1
             event = 0
         }
-        if bad { s.panic(); clear_history(mut rate); bad = false; i = count }
+        if bad { live.reset();s.panic(); clear_history(mut rate); bad = false; i = count }
         let amp = if mute { 0.0 } else if beat.step == 0.0 || depth == 0.0 { gain }
             else { gain * (1.0 - depth * 0.5 * (1.0 - std.f64.cos(6.283185307179586 * beat.phase))) }
         beat.phase += beat.step
         beat.step += beat.acceleration
-        let pair = if rate.factor == 1 { s.frame() } else { convert(mut rate, mut s) }
+        live.preview(mut s)
+        let pair = if live.is_rack() {live.rack_frame()} else if rate.factor == 1 { s.frame() } else { convert(mut rate, mut s) }
         let l = pair.left.to_f64() * amp
         let r = pair.right.to_f64() * amp
+        live.measure(l,r)
         if wide {
             std.ffi.MutPtr.from_raw<f64>(a).write_at(t, l)
             std.ffi.MutPtr.from_raw<f64>(b).write_at(t, r)
@@ -154,6 +164,7 @@ priv fn render(p: u64, block: u64) -> i32 needs { Native, Host, std.Unsafe } {
             std.ffi.MutPtr.from_raw<f32>(b).write_at(t, r.to_f32())
         }
     }
+    vst.end_block(c,move live)
     ptr.write(move s)
     conversion.write(move rate)
     if changed { sync_editor(p) }

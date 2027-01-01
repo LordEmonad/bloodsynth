@@ -32,6 +32,11 @@ priv fn manifest_ok(contents: str) -> bool {
 /// Only the literal Blood audio batch patterns are expected. Preserve the
 /// strict wildcard denial everywhere else, including FFI symbol names.
 priv fn approved_batches(dir: str, text: str) -> str {
+    // Only the reviewed Windows system imports, static atomic runtime and
+    // data-only CLAP entry archive are permitted. All C sources stay denied.
+    if dir == "./app" {return text.replace(r#"windows: Link {libs:["winmm","atomic","user32","comctl32","comdlg32","shell32","gdi32"]}"#,"")}
+    if dir == "./vst" {return text.replace(r#"windows: Link { libs: ["atomic", "user32", "gdi32", "comctl32"] }"#,"")}
+    if dir == "./clap" {return text.replace(r#"windows: Link {libs:["clapdata","atomic"]}"#,"")}
     // These exact AppKit selector literals contain the reserved manifest
     // word "source". Keep source fields and every other spelling forbidden.
     if dir == "./studio" {
@@ -66,11 +71,24 @@ priv fn scan(dir: str, depth: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } f
     for entry in std.sys.Fs.list(dir)? {
         let name = entry.name
         let file = "$dir/$name"
+        if depth==0 && name==".git" && entry.kind==.File {continue}
         if entry.kind == .Dir {
-            if depth == 0 && (name == ".git" || name == ".blood" || name == ".toolchain" || name == "target") {
+            if depth == 0 && (name == ".git" || name == ".blood" || name == ".toolchain" || name == ".wix" || name == "target") {
                 continue
             }
             if !scan(file, depth + 1)? { pass = false }
+        } else if entry.kind==.File && file.ends_with(".svg") {
+            let expected=match file {
+                "./docs/bloodsynth.svg"=>"f9eea1684d8935ceee0789bf22d7fce0e7349a4b0a86b03861f40e6f91fa2e06"
+                "./docs/download-mac.svg"=>"5abd56b1a3ea55baaad6cf820b972e73951d6682a0644ef81f82e203d05fb465"
+                "./docs/download-windows.svg"=>"ab063114312fb0e4cb80e4f7ae7b68f05c2abb48b73586f0a2074b7aff306e24"
+                _=>""
+            }
+            let raw=std.sys.Fs.read_regular_bounded_nofollow(file,4096)?
+            if std.enc.hex_32(std.crypto.sha256(raw.view_of()))!=expected {
+                std.sys.Stdio.eprintln("audit refused unreviewed vector artwork $file")
+                pass=false
+            }
         } else if entry.kind == .File && file == "./fixtures/Director0100/Briefs.tsv" {
             let raw = std.sys.Fs.read_regular_bounded_nofollow(file,160000)?
             if std.enc.hex_32(std.hash.blake3(raw.view_of())) != "074017b6a9471cc044f4a51876606729f484e184166f9a587f90ba9bdf72eb34" {

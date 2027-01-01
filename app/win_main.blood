@@ -1,0 +1,87 @@
+namespace bloodsynth
+
+priv fn discard_changes(s:WinSession)->bool needs {Desktop} {
+    !s.dirty || Desktop.confirm(s.h,utf("Discard unsaved changes?").view_of(),utf("Bloodsynth Studio").view_of(),292)==6
+}
+
+priv fn windows_session(arg:str)->u8 needs {Desktop,AudioWin,vst.Native,vst.Ui,studio.Kit,std.Unsafe,std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let smoke=arg=="--smoke" || arg=="--director-check"
+    if !smoke {
+        let ids=[0u32;4]
+        if Desktop.processes(mut ids,4)==1 {let _=Desktop.show(Desktop.console(),0)}
+    }
+    let (pid,key)=std.sys.Fs.temp_seed("Studio")
+    let temp=std.path.join(std.sys.temp_dir(),"Bloodsynth-$pid-$key").replace("\\","/")
+    std.sys.Fs.create_dir_mode(temp,448) ?? return 2
+    defer {let _=try std.sys.Fs.remove_tree(temp)}
+    let h=Desktop.create(0,utf("#32770").view_of(),utf("Bloodsynth Studio   /   Core   ·   Windows preview").view_of(),
+        0x02ca0000,30,32,1268,754,0,0,0,0)
+    if h==0 {return 3}
+    defer {let _=Desktop.destroy(h)}
+    if Desktop.subclass(h,Desktop.window().raw(),1,0)==0 {return 4}
+    desktop_setup(h)
+    let c=vst.instrument(0)
+    if c==0 {return 5}
+    defer vst.dispose(c)
+    if !vst.open_panel(c,h) {return 6}
+    let s=WinSession {h,instrument:c,temp:temp.clone(),desk:studio.DesktopProject {sheet:studio.FoleySheet {frames:144000,cues:[]}}}
+    if smoke {
+        if !vst.restore(c,0x4253520200000073) {return 7}
+        vst.refresh_panel(c)
+        if !vst.read_patch(c,vst.write_patch(c).view_of()) {return 8}
+        if arg=="--director-check" {
+            let _=win_action(mut s,1)
+            if s.preview.is_empty() || s.desk.sheet.cues.is_empty() {return 9}
+            s.desk.voice=115
+            if !studio.desktop_save("$temp/音.bloodstudio","",temp,s.desk) {return 10}
+            let saved=studio.desktop_open("$temp/音.bloodstudio",temp) ?? return 11
+            if saved.voice!=115 || std.json.encode(saved.sheet)!=std.json.encode(s.desk.sheet) {return 12}
+        }
+        return 0
+    }
+    s.live=start_live(c,0,0)
+    if s.live==0 {show_status(s,"Live audio unavailable. Select an output to retry.")}
+    if arg.ends_with(".bloodstudio") {
+        let result=load_file(mut s,arg.replace("\\","/"))
+        show_status(s,result)
+    }
+    let _=Desktop.timer(h,1,1000,0)
+    let _=Desktop.show(h,5)
+    let msg=[0u64;8]
+    while Desktop.get(mut msg,0,0,0)>0 {
+        let code=msg[1]&0xffffffff
+        if msg[0]==h && code==32784 {
+            if discard_changes(s) {break}
+        } else if msg[0]==h && code==33043 {
+            if s.live!=0 && AudioWin.load(s.live+56,2)!=0 {
+                stop_live(s.live)
+                s.live=0
+                show_status(s,"Output disconnected. Refresh devices to restart.")
+            }
+        } else if msg[0]==h && code==33331 {
+            let name=[0u16;32768]
+            let n=Desktop.file(msg[2],0,mut name,32768)
+            Desktop.finish(msg[2])
+            if n>0 && n<32768 && discard_changes(s) {
+                let path=std.utf16.utf16_to_utf8_lossy(name[0..n.to_u64()]).replace("\\","/")
+                let result=load_file(mut s,path)
+                show_status(s,result)
+            }
+        } else if msg[0]==h && code==33041 {
+            let id=msg[2]&65535
+            let action=msg[2]>>16
+            if (id>=1 && id<=22 && action==0) || (id>=103 && id<=105 && action==1) {
+                if id==14 && !discard_changes(s) {continue}
+                let result=win_action(mut s,id)
+                if !result.is_empty() {show_status(s,result)}
+            }
+        } else {
+            let _=Desktop.translate(msg)
+            let _=Desktop.dispatch(msg)
+        }
+    }
+    stop_live(s.live)
+    let _=Desktop.stop(0,0,0)
+    if s.movie {let _=movie_command("close bloodpicture")}
+    0
+}

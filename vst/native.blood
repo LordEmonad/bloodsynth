@@ -1,8 +1,9 @@
-/// Private macOS arm64 ABI. Every public object is an interface pointer and
+/// 64-bit VST3 ABI. Every public object is an interface pointer and
 /// its owner pointer, followed by fixed vtables and instance-private storage.
 namespace vst
 
-priv extern service Native {
+pub extern service Native {
+    priv fn pin(flags:u32,address:u64,mut module:u64)->i32 = "GetModuleHandleExW"
     priv fn alloc(n: u64, size: u64) -> u64 = "calloc"
     priv fn drop(p: u64) = "free"
     priv fn zero(p: u64, value: i32, size: u64) -> u64 = "memset"
@@ -60,6 +61,44 @@ priv fn ascii(p: u64, s: str, wide: bool) needs { std.Unsafe } {
     }
 }
 
+// Steinberg uses COM HRESULTs and little-endian GUID fields on Windows.
+// Only the first 4/2/2 bytes change order. The trailing 8 are opaque.
+priv const INVALID:i32 = if std.os.windows() {-2147024809} else {2}
+priv const NO_INTERFACE:i32 = if std.os.windows() {-2147467262} else {-1}
+priv const OUT_OF_MEMORY:i32 = if std.os.windows() {-2147024882} else {6}
+priv const NOT_IMPLEMENTED:i32 = if std.os.windows() {-2147467263} else {3}
+priv const PLATFORM:str = if std.os.windows() {"HWND"} else {"NSView"}
+
+priv fn guid_index(i:u64)->u64 {
+    if !std.os.windows() {return i}
+    if i<4 {3-i} else if i<6 {9-i} else {13-i}
+}
+
+priv fn guid_head(p:u64)->u64 needs {std.Unsafe} {
+    let a=0u64
+    let bytes=std.ffi.Ptr.from_raw<u8>(p)
+    for i in 0..8 {a=(a<<8)|bytes.read_at(guid_index(i)).to_u64()}
+    a
+}
+
+@export("InitDll")
+pub fn init_dll()->bool {
+    provide {Native,Vtable} {keep_module()}
+}
+
+// Blood 0.0.23 installs a process-lifetime fiber-local destructor. Windows
+// must not unload its code while a DAW thread could still run that callback.
+priv fn keep_module()->bool needs {Native,Vtable} {
+    if std.os.target() is .Windows {
+        let module=0u64
+        return Native.pin(5,Vtable.query().raw(),mut module)!=0
+    }
+    true
+}
+
+@export("ExitDll")
+pub fn exit_dll()->bool {true}
+
 // FUIDs are byte strings and need not start on word boundaries.
 priv fn uid64(p: u64) -> u64 needs { std.Unsafe } {
     let bytes = std.ffi.Ptr.from_raw<u8>(p)
@@ -71,7 +110,7 @@ priv fn uid64(p: u64) -> u64 needs { std.Unsafe } {
 priv fn uid(p: u64, a: u64, b: u64) needs { std.Unsafe } {
     let bytes = std.ffi.MutPtr.from_raw<u8>(p)
     for i in 0..8 {
-        bytes.write_at(i, ((a >> (56 - 8 * i)) & 255).to_u8())
+        bytes.write_at(guid_index(i), ((a >> (56 - 8 * i)) & 255).to_u8())
         bytes.write_at(i + 8, ((b >> (56 - 8 * i)) & 255).to_u8())
     }
 }
@@ -88,7 +127,7 @@ pub fn leave() -> bool { true }
 
 @export("GetPluginFactory")
 pub fn factory() -> u64 {
-    provide { Native, Vtable, std.Unsafe } { create(0) }
+    provide { Native, Vtable, std.Unsafe } { if keep_module() {create(0)} else {0} }
 }
 
 priv fn create(kind: u64) -> u64 needs { Native, Vtable, std.Unsafe } {
@@ -113,7 +152,7 @@ priv fn create(kind: u64) -> u64 needs { Native, Vtable, std.Unsafe } {
 
 priv fn find_interface(p: u64, iid: u64) -> u64 needs { std.Unsafe } {
     let kind = word(p + KIND)
-    let a = uid64(iid)
+    let a = guid_head(iid)
     let b = uid64(iid + 8)
     if a == 0 && b == 0xC000000000000046 { return p }
     if kind == 3 {
@@ -140,7 +179,7 @@ priv fn find_interface(p: u64, iid: u64) -> u64 needs { std.Unsafe } {
 }
 
 priv fn info(index: i32, dest: u64, extended: bool) -> i32 needs { Native, std.Unsafe } {
-    if dest == 0 || index < 0 || index >= 2 { return 2 }
+    if dest == 0 || index < 0 || index >= 2 { return INVALID }
     let _ = Native.zero(dest, 0, if extended { 440 } else { 116 })
     uid(dest, CLASS, if index == 0 { VOICE } else { CONTROLS })
     put32(dest + 16, 2147483647)

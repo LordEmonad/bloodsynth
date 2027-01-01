@@ -19,7 +19,42 @@ priv struct Obj { priv raw: u64 }
 @repr(C)
 priv struct Rect { x: f64, y: f64, w: f64, h: f64 }
 
-priv extern service Ui {
+pub extern service Ui {
+    priv fn create_win(ex:u32,@ptr cls:[u16],@ptr text:[u16],style:u32,x:i32,y:i32,w:i32,h:i32,parent:u64,id:u64,module:u64,param:u64)->u64 = "CreateWindowExW"
+    priv fn subclass(hwnd:u64,cb:u64,id:u64,data:u64)->i32 = "SetWindowSubclass"
+    priv fn remove_sub(hwnd:u64,cb:u64,id:u64)->i32 = "RemoveWindowSubclass"
+    priv fn default_proc(hwnd:u64,msg:u32,w:u64,l:u64)->u64 = "DefSubclassProc"
+    @c_symbol("bsv_win_proc") priv fn win_proc()->std.ffi.CFn<fn(u64,u32,u64,u64,u64,u64)->u64>
+    priv fn destroy_win(hwnd:u64)->i32 = "DestroyWindow"
+    priv fn visible(hwnd:u64,flag:i32)->i32 = "ShowWindow"
+    priv fn enabled_win(hwnd:u64,flag:i32)->i32 = "EnableWindow"
+    priv fn read_text(hwnd:u64,@ptr mut text:[u16],limit:i32)->i32 = "GetWindowTextW"
+    priv fn write_text(hwnd:u64,@ptr text:[u16])->i32 = "SetWindowTextW"
+    priv fn message(hwnd:u64,msg:u32,w:u64,l:u64)->u64 = "SendMessageW"
+    priv fn send_text(hwnd:u64,msg:u32,w:u64,@ptr text:[u16])->u64 = "SendMessageW"
+    priv fn repaint(hwnd:u64,rect:u64,erase:i32)->i32 = "InvalidateRect"
+    priv fn set_focus(hwnd:u64)->u64 = "SetFocus"
+    priv fn get_focus()->u64 = "GetFocus"
+    priv fn key_state(key:i32)->i16 = "GetKeyState"
+    priv fn capture(hwnd:u64)->u64 = "SetCapture"
+    priv fn release_capture()->i32 = "ReleaseCapture"
+    priv fn begin(hwnd:u64,@ptr mut ps:[u64])->u64 = "BeginPaint"
+    priv fn end(hwnd:u64,@ptr ps:[u64])->i32 = "EndPaint"
+    priv fn brush(color:u32)->u64 = "CreateSolidBrush"
+    priv fn fill_rect(dc:u64,@ptr rect:[i32],brush:u64)->i32 = "FillRect"
+    priv fn delete_gdi(h:u64)->i32 = "DeleteObject"
+    priv fn win_font(height:i32,width:i32,esc:i32,rot:i32,weight:i32,it:u32,ul:u32,st:u32,cs:u32,outp:u32,clip:u32,quality:u32,pitch:u32,@ptr name:[u16])->u64 = "CreateFontW"
+    priv fn select_gdi(dc:u64,h:u64)->u64 = "SelectObject"
+    priv fn color_text(dc:u64,color:u32)->u32 = "SetTextColor"
+    priv fn transparent(dc:u64,mode:i32)->i32 = "SetBkMode"
+    priv fn draw_text(dc:u64,@ptr text:[u16],len:i32,@ptr mut rect:[i32],flags:u32)->i32 = "DrawTextW"
+    priv fn timer_win(hwnd:u64,id:u64,ms:u32,cb:u64)->u64 = "SetTimer"
+    priv fn stop_timer(hwnd:u64,id:u64)->i32 = "KillTimer"
+    priv fn buffer(dc:u64)->u64 = "CreateCompatibleDC"
+    priv fn bitmap_win(dc:u64,w:i32,h:i32)->u64 = "CreateCompatibleBitmap"
+    priv fn drop_dc(dc:u64)->i32 = "DeleteDC"
+    priv fn blit(dc:u64,x:i32,y:i32,w:i32,h:i32,src:u64,a:i32,b:i32,op:u32)->i32 = "BitBlt"
+
     @objc_class("NSImage") priv fn image()->Obj
     @objc_class("NSImageView") priv fn image_view()->Obj
     @objc_class("NSBezierPath") priv fn path()->Obj
@@ -125,6 +160,7 @@ priv fn label(view: Obj, s: str, move rect: Rect) -> Obj needs { Ui } {
 
 priv fn refresh(p: u64) needs { Native, Ui, std.Unsafe } {
     if word(p + WINDOW) == 0 { return }
+    if std.os.target() is .Windows {win_refresh(p);return}
     let key=identity(word(p+PARENT))
     if key!=word(p+SHOWN) {update_rack(p,key)}
     for i in 0..9 {
@@ -151,7 +187,15 @@ priv fn name_of(i: u64) -> str {
 priv fn stage(c: u64, i: u64, x: f64) needs { Native, Host, std.Unsafe } {
     if i >= PUBLIC || !x.is_finite() { return }
     let h = word(c + HANDLER)
-    if h == 0 { set_value(c, i, unit(x)); return }
+    if h == 0 {
+        set_value(c,i,unit(x))
+        let edits=word(c+EDIT_QUEUE)
+        if edits!=0 {
+            let plain=if i==0 {(unit(x)*3.0+0.5).to_u64().to_f64()} else {unit(x)}
+            Native.write(edits+i*8,plain.to_bits()+1,3)
+        }
+        return
+    }
     let _ = Host.refs(method(h, 1), h)
     let id = i.to_u32()
     if Host.gesture(method(h, 3), h, id) == 0 {
@@ -166,6 +210,7 @@ priv fn stage(c: u64, i: u64, x: f64) needs { Native, Host, std.Unsafe } {
 @c_fn("bsv_adjust")
 pub fn adjust(receiver: Obj, _cmd: Obj, sender: Obj) {
     provide { Ui, Native, std.Unsafe } {
+        if !(std.os.target() is .MacOs) {return}
         let p = word(Ui.extra(receiver))
         if p == 0 { return }
         let c = word(p + PARENT)
@@ -192,6 +237,7 @@ pub fn adjust(receiver: Obj, _cmd: Obj, sender: Obj) {
 
 priv fn destroy_editor(p: u64) needs { Native, Ui, std.Unsafe } {
     if word(p + WINDOW) == 0 { return }
+    if std.os.target() is .Windows {win_destroy(p);return}
     Ui.cancel(obj(p+TIMER))
     put(p+TIMER,0)
     for i in 0..10 { Ui.target(obj(p + WIDGETS + 8 * i), .None) }

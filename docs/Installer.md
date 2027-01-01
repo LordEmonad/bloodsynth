@@ -1,7 +1,7 @@
 # Play Bloodsynth in your DAW
 
 **Apple silicon · macOS 15 or later · Experimental**
-This repository provides a [local build recipe](#make-a-development-installer). A signed and notarized public installer is still pending. These plug-ins require a native Apple silicon host. There are no Windows, Intel Mac or Linux plug-in builds here.
+This repository provides a [local build recipe](#make-a-development-installer). A signed and notarized public installer is still pending. These plug-ins require a native Apple silicon host. The [Windows x64 preview](Windows.md) has its own installer. Intel Mac and Linux plug-ins are unavailable.
 
 **Want just the VST3?** Open a trusted local build of `Bloodsynth.pkg` and leave only **VST3** checked. Studio is optional. Uncheck **Bloodsynth Studio** to preserve a current app, including a recording edition with the same build number.
 

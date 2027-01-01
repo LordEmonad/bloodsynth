@@ -118,6 +118,7 @@ priv fn direction_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env
     if !studio.design_valid(if r.family.is_empty() { "impact" } else { r.family.clone() },
         if r.intent.is_empty() { "realistic" } else { r.intent.clone() }) { fail .Option }
     let root = if listen { "" } else { args[pos - 1].clone() }
+    if std.os.target() is .Windows {root=root.replace("\\","/")}
     if !listen && (root.is_empty() || (std.sys.Fs.exists(root) ?? true)) { fail .Option }
     let first_seed = r.seed
     let path = std.path.parent(root) ?? "."
@@ -162,6 +163,13 @@ priv fn direction_command(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env
         if snapshot != take.samples { fail .Option }
         if i > 0 { receipt.push(",\n") }
         receipt.push(std.json.encode_pretty(take.info))
+    }
+    // Windows cannot replace an existing directory. MoveFileW publishes the
+    // entire staged tree in one operation and fails if another writer won.
+    if std.os.target() is .Windows {
+        if studio.Kit.publish(std.sys.utf8_to_utf16_nul(staged).view_of(), std.sys.utf8_to_utf16_nul(root).view_of()) == 0 { fail .Option }
+        created = false
+        return if count == 1 { receipt } else { "[$receipt]" }
     }
     std.sys.Fs.create_dir_mode(root, 448u32) ?? fail .Option
     std.sys.Fs.rename_os(std.path.OsPath.from_str(staged), std.path.OsPath.from_str(root)) catch { _ => {

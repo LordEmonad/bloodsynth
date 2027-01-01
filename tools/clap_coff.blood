@@ -1,0 +1,47 @@
+/// Windows equivalent of clap/main.blood's Mach-O data object. Only the
+/// entry record, linker export directive and three local ADDR64 relocations.
+/// llvm-lib archives the object so tests can provide their own entry symbol.
+namespace clap_coff
+
+priv fn entry()->Vec<u8> {
+    let b=std.bytes.Bytes.new()
+    let directive=" /EXPORT:clap_entry,DATA "
+    let rel=100u32+1024+directive.len().to_u32()
+    let sym=rel+30
+    // IMAGE_FILE_HEADER and two IMAGE_SECTION_HEADERs
+    for x in [0x00028664u32,0,sym,4,0] {b.push_u32_le(x)}
+    b.push_str(".data")
+    for _ in 0..3 {b.push_byte(0)}
+    for x in [0u32,0,1024,100,rel,0,3,0xc0400040] {b.push_u32_le(x)}
+    b.push_str(".drectve")
+    for x in [0u32,0,directive.len().to_u32(),1124,0,0,0,0x00100a00] {b.push_u32_le(x)}
+    assert b.len()==100
+    for x in [1u32,2,11] {b.push_u32_le(x)}
+    while b.len()<1124 {b.push_byte(0)}
+    b.push_str(directive)
+    for i in 1..4 {
+        b.push_u32_le((8+8*i).to_u32())
+        b.push_u32_le(i.to_u32())
+        b.push_u16_le(1)
+    }
+    let names=["clap_entry","bsclap_init","bsclap_deinit","bsclap_factory"]
+    let offset=4u32
+    for i in 0..4 {
+        b.push_u32_le(0)
+        b.push_u32_le(offset)
+        b.push_u32_le(0)
+        b.push_u32_le(if i==0 {1} else {0x00200000})
+        b.push_u16_le(2)
+        offset+=names[i].len().to_u32()+1
+    }
+    b.push_u32_le(offset)
+    for name in names {b.push_str(name);b.push_byte(0)}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn main()->u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        std.sys.Fs.write("target/clap-entry.obj",entry())?
+        0
+    }
+}

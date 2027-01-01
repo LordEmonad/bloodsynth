@@ -1,7 +1,9 @@
-/// Apple silicon CLAP 1.2.11. The data symbol's first 40 bytes form
+/// 64-bit CLAP 1.2.11. The data symbol's first 40 bytes form
 /// clap_plugin_entry. The remaining storage holds only module metadata.
 namespace clap
 
+priv const INSTRUMENT:u64=960
+priv const GUI_API:str=if std.os.windows() {"win32"} else {"cocoa"}
 priv const PLUGIN_ID: str = "local.bloodsynth.instrument"
 priv const HOST: u64 = 96
 priv const READY: u64 = 104
@@ -26,6 +28,7 @@ priv const LIVE: u64 = 624
 priv const BANK: u64 = 1024
 
 priv extern service Native {
+    priv fn pin(flags:u32,address:u64,mut module:u64)->i32 = "GetModuleHandleExW"
     priv fn alloc(n: u64, size: u64) -> u64 = "calloc"
     priv fn drop(p: u64) = "free"
     priv fn clear(p: u64, value: i32, n: u64) -> u64 = "memset"
@@ -96,8 +99,13 @@ priv fn metadata(b: u64) needs { Api, std.Unsafe } {
 
 @export("bsclap_init")
 pub fn init(_path: u64) -> bool {
-    provide { Entry, Api, Native, std.Unsafe } {
+    provide { Entry, Api, Native, std.Unsafe, vst.Native } {
         let b = Entry.storage().raw()
+        // Keep Blood's fiber-local destructor mapped until process exit.
+        if std.os.target() is .Windows {
+            let module=0u64
+            if Native.pin(5,b,mut module)==0 {return false}
+        }
         if Native.inc(b + 992, 1, 4) == 0 { metadata(b) }
         true
     }
@@ -105,7 +113,7 @@ pub fn init(_path: u64) -> bool {
 
 @export("bsclap_deinit")
 pub fn deinit() {
-    provide { Entry, Native } {
+    provide { Entry, Native, vst.Native } {
         let p = Entry.storage().raw() + 992
         if Native.read(p, 2) > 0 { let _ = Native.dec(p, 1, 4) }
     }
@@ -113,13 +121,13 @@ pub fn deinit() {
 
 @export("bsclap_factory")
 pub fn factory(id: u64) -> u64 {
-    provide { Entry, Native, std.Unsafe } {
+    provide { Entry, Native, std.Unsafe, vst.Native } {
         let b = Entry.storage().raw()
         if Native.read(b + 992, 2) > 0 && address(id, "clap.plugin-factory") { b + 40 } else { 0 }
     }
 }
 
-priv fn instance(factory: u64, host: u64, id: u64) -> u64 needs { Api, Native, std.Unsafe } {
+priv fn instance(factory: u64, host: u64, id: u64) -> u64 needs { Api, Native, std.Unsafe, vst.Native } {
     if host == 0 || get32(host) < 1 || !address(id, PLUGIN_ID) { return 0 }
     let p = Native.alloc(1, BANK + std.mem.size_of<resonance.Synth>() + std.mem.size_of<Converter>() + 1024)
     if p == 0 { return 0 }

@@ -1,6 +1,16 @@
 /// Assemble the developer bundle. Signing is a separate release step.
 namespace vst
 
+priv fn copy_resource(src:str,dest:str)->u64 needs {std.sys.Fs} fails {std.sys.IoError} {
+    if std.os.target() is .Windows {
+        let bytes=std.sys.Fs.read(src)?
+        let n=bytes.len()
+        std.sys.Fs.write(dest,bytes)?
+        return n
+    }
+    std.sys.Fs.copy_file_with(src,dest,std.sys.CopyOptions {})?
+}
+
 priv fn manifest() -> str {
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -62,7 +72,7 @@ priv fn audible(sound:u64)->bool needs {std.Unsafe} {
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len()==1 && args[0]=="--editor-preview" {return if editor_preview() {0} else {1}}
+        if std.os.target() is .MacOs && args.len()==1 && args[0]=="--editor-preview" {return if editor_preview() {0} else {1}}
         if !args.is_empty() {
             if args.len()==3 && args[0]=="--rack-check" {
                 let begin=std.num.parse_u64(args[1]) ?? return 2
@@ -85,25 +95,28 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 return 0
             }
             if args.len() != 1 || args[0] != "--editor-check" { return 2u8 }
+            if std.os.target() is .Windows { return if win_check() {0} else {1} }
             if !editor_check() { return 1u8 }
             std.sys.Stdio.write_out("VST3 Cocoa editor passed. Two views and 219 balanced host gestures.\n")?
             return 0u8
         }
         let target = "target/Bloodsynth.vst3/Contents"
-        let exe = "target/vst.dylib"
+        let arch=if std.os.windows() {"x86_64-win"} else {"MacOS"}
+        let binary=if std.os.windows() {"Bloodsynth.vst3"} else {"Bloodsynth"}
+        let exe = if std.os.windows() {"target/vst.dll"} else {"target/vst.dylib"}
         if !std.sys.Fs.exists(exe)? || std.sys.Fs.stat(exe)?.len == 0 {
-            std.sys.Stdio.eprintln("Build vst into target/vst.dylib first.")
+            std.sys.Stdio.eprintln("Build vst into $exe first.")
             return 1u8
         }
-        std.sys.Fs.make_dir_all("$target/MacOS")?
-        if std.sys.Fs.copy_file_with(exe, "$target/MacOS/Bloodsynth", std.sys.CopyOptions {})? == 0 { return 1u8 }
+        std.sys.Fs.make_dir_all("$target/$arch")?
+        if copy_resource(exe,"$target/$arch/$binary")? == 0 { return 1u8 }
         let own = "$target/Resources/Licenses/Bloodsynth"
         std.sys.Fs.make_dir_all(own)?
-        if std.sys.Fs.copy_file_with("LICENSE", "$own/LICENSE", std.sys.CopyOptions {})? == 0 { return 1u8 }
+        if copy_resource("LICENSE","$own/LICENSE")? == 0 { return 1u8 }
         let dest = "$target/Resources/Licenses/Blood"
         std.sys.Fs.make_dir_all(dest)?
         for name in ["LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"] {
-            if std.sys.Fs.copy_file_with("docs/licenses/blood/$name", "$dest/$name", std.sys.CopyOptions {})? == 0 { return 1u8 }
+            if copy_resource("docs/licenses/blood/$name","$dest/$name")? == 0 { return 1u8 }
         }
         let presets = "$target/Resources/Presets"
         for group in ["BloodSound","Bloodshot","Library"] {
@@ -111,13 +124,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         }
         let licenses="$target/Resources/Licenses"
         for name in ["LICENSE","THIRD-PARTY-NOTICES.md"] {
-            if std.sys.Fs.copy_file_with("pkg/sounds/$name","$licenses/BloodSound/$name",std.sys.CopyOptions {})?==0 {return 1}
+            if copy_resource("pkg/sounds/$name","$licenses/BloodSound/$name")?==0 {return 1}
         }
-        if std.sys.Fs.copy_file_with("docs/licenses/bloodshot/LICENSE","$licenses/Bloodshot/LICENSE",std.sys.CopyOptions {})?==0 {return 1}
+        if copy_resource("docs/licenses/bloodshot/LICENSE","$licenses/Bloodshot/LICENSE")?==0 {return 1}
         for name in ["Earshot","Credits","ImpactMat","Phya","foleykit-LICENSE","foleykit-LICENSE-SOUNDS","sfxwright-LICENSE","plinkfx-LICENSE","plinkfx-LICENSE-SOUNDS","stk-LICENSE","engine-sound-synth-LICENSE","8bit-sfx-LICENSE","glorb-LICENSE","sfxforge-LICENSE"] {
-            if std.sys.Fs.copy_file_with("docs/licenses/library/$name.md","$licenses/Library/$name.md",std.sys.CopyOptions {})?==0 {return 1}
+            if copy_resource("docs/licenses/library/$name.md","$licenses/Library/$name.md")?==0 {return 1}
         }
-        if std.sys.Fs.copy_file_with("docs/VST3.md","$target/Resources/VST3.md",std.sys.CopyOptions {})?==0 {return 1}
+        if copy_resource("docs/VST3.md","$target/Resources/VST3.md")?==0 {return 1}
         std.sys.Fs.make_dir_all(presets)?
         for mode in 0..4 {
             for variant in 0..3 {
@@ -126,8 +139,40 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 std.sys.Fs.write("$presets/$name.vstpreset", std.bytes.Bytes.into_vec(move preset))?
             }
         }
-        std.sys.write_text("$target/Info.plist", manifest())?
+        if std.os.macos() {std.sys.write_text("$target/Info.plist", manifest())?}
         std.sys.Stdio.write_out("Created target/Bloodsynth.vst3\n")?
         0u8
     }
+}
+
+// Use the same fixed-width component and controller records as the factory
+// presets. All numbers are little-endian, regardless of host GUID layout.
+pub fn write_patch(c:u64)->Vec<u8> needs {Native,std.Unsafe} {
+    let source=preset_file(0,0)
+    let b=std.bytes.Bytes.into_vec(move source)
+    for start in [48u64,128] {
+        for i in 0..10 {
+            let bits=if i==0 {identity(c)} else {value(c,i-1).to_bits()}
+            for j in 0..8 {b[start+i*8+j]=((bits>>(8*j))&255).to_u8()}
+        }
+    }
+    b
+}
+
+pub fn read_patch(c:u64,b:[u8])->bool needs {Native,std.Unsafe} {
+    if b.len!=256 {return false}
+    let base=preset_file(0,0)
+    let reference=base.view_of()
+    for i in 0..256 {
+        if (i<48 || i>=208) && b[i]!=reference[i] {return false}
+    }
+    let key=std.bytes.load_u64_le(b,48)
+    if !rack_valid(key) {return false}
+    for i in 0..PUBLIC {
+        let x=std.f64.from_bits(std.bytes.load_u64_le(b,56+i*8))
+        if !x.is_finite() || x<0.0 || x>1.0 {return false}
+    }
+    if !select_rack(c,key) {return false}
+    for i in 0..PUBLIC {set_value(c,i,std.f64.from_bits(std.bytes.load_u64_le(b,56+i*8)))}
+    true
 }
