@@ -1,0 +1,89 @@
+/// Adapter for the upstream standalone Playable engines. Never called on the audio thread.
+namespace sounds
+
+priv fn host_take<P:Playable>(move p:P,tl:Timeline,dur:f64,seed:u64) -> AudioBuffer fails { SoundError } {
+    let st=Stream.open(move p, StreamSpec {rate:SampleRate.studio(),seed}) catch {
+        RateError {..} => fail sound_err("Invalid studio rate")
+    }
+    st.bounce(tl,dur).audio
+}
+
+pub fn host_studio(group:u64,i:u64,notes:[SynthNote],dur:f64,seed:u64,bpm:f32) -> AudioBuffer fails {SoundError} {
+    let rate=SampleRate.studio()
+    let spec=CatalogRenderSpec {rate,seed,bpm}
+    let tl=syr_build_catalog_tl("jazz_grand",notes,[],dur)
+    if group==32 {
+        if i==1 || i==2 {
+            let inst=StudioModalGrand.new(if i==1 {StudioModalGrand.default_spec()} else {StudioModalGrand.recital_spec()})
+            let k=inst.knobs()
+            return host_keyed(move inst,k,tl,dur,spec,0.0)?
+        }
+        if i==3 {let inst=StudioWaveguideGrand.new(StudioWaveguideGrand.default_spec()); let k=inst.knobs(); return host_keyed(move inst,k,tl,dur,spec,0.0)?}
+        if i==4 || i==5 {
+            let inst=StudioFeltUpright.new(if i==4 {StudioFeltUpright.default_spec()} else {StudioFeltUpright.intimate_spec()})
+            let k=inst.knobs()
+            return host_keyed(move inst,k,tl,dur,spec,0.0)?
+        }
+        if i==6 || i==7 {
+            let inst=FeltGrand.new(if i==6 {FeltGrand.default_spec()} else {FeltGrand.intimate_spec()})
+            let k=inst.knobs()
+            return host_keyed(move inst,k,tl,dur,spec,0.0)?
+        }
+        let inst=FastJazzGrand.new()
+        let k=inst.knobs()
+        return host_keyed(move inst,k,tl,dur,spec,0.0)?
+    }
+    if group==33 {
+        if i<2 {return host_take(TinePiano.new(if i==0 {TinePiano.default_spec()} else {TinePiano.suitcase_spec()}),tl,dur,seed)?}
+        return host_take(ReedPiano.new(if i==2 {ReedPiano.default_spec()} else {ReedPiano.vintage_spec()}),tl,dur,seed)?
+    }
+    if group==34 {
+        if i<7 {
+            let modes:[ScannerMode;7]=[.Off,.Vibrato1,.Vibrato2,.Vibrato3,.Chorus1,.Chorus2,.Chorus3]
+            return host_take(DrawbarOrgan.new(DrawbarOrganSpec {}.with_scanner(modes[i])),tl,dur,seed)?
+        }
+        if i<9 {return host_take(ConcertPipeOrgan.new(if i==7 {ConcertPipeOrganSpec {}} else {ConcertPipeOrganSpec.plenum()}),tl,dur,seed)?}
+        if i<11 {return host_take(ConcertAccordion.new(if i==9 {ConcertAccordionSpec {}} else {ConcertAccordionSpec.concert_close()}),tl,dur,seed)?}
+        if i<13 {return host_take(StreetBarrelOrgan.new(if i==11 {StreetBarrelOrganSpec {}} else {StreetBarrelOrganSpec.street()}),tl,dur,seed)?}
+        let hs=match i {13=>ConcertHarpsichordSpec {},14=>ConcertHarpsichordSpec.french(),15=>ConcertHarpsichordSpec.flemish(),_=>ConcertHarpsichordSpec.lute_stop()}
+        return host_take(ConcertHarpsichord.new(hs),tl,dur,seed)?
+    }
+    if group==35 {
+        if i>=6 {return host_take(AcousticWireBank.new(i==7),tl,dur,seed)?}
+        let guitar=AcousticGuitar.new(AcousticSpec {nylon:i>=3,contact:match i%3 {0=>.Flatpick,1=>.Flesh,_=>.Nail}})
+        let dry=host_take(move guitar,tl,dur,seed)?
+        let room=if i>=3 {AcousticStudioSpec.nylon()} else {AcousticStudioSpec.steel()}
+        return acoustic_polish(dry,room) catch {RateError {..}=>fail sound_err("guitar rate")}
+    }
+    if group==36 {
+        let rig=match i {
+            0=>ElectricRigSpec.rhythm_center(),1=>ElectricRigSpec.rhythm_left(),2=>ElectricRigSpec.rhythm_right(),
+            3=>ElectricRigSpec.lead(),4=>ElectricRigSpec.clean(),5=>ElectricRigSpec.coil_guitar(),
+            6=>ElectricRigSpec.coil_crunch(),7=>ElectricRigSpec.classic_high_gain(),_=>ElectricRigSpec.lead_metal()
+        }
+        return render_electric_rig(move rig,tl,dur,rate,seed)?
+    }
+    if i<6 {
+        let bass=match i {0=>ElectricBassSpec.di_pick(),1=>ElectricBassSpec.di_finger(),2=>ElectricBassSpec.picked_dry(),3=>ElectricBassSpec.picked_prod(),4=>ElectricBassSpec.fuzz_bass(),_=>ElectricBassSpec.finger()}
+        return render_electric_bass(move bass,tl,dur,rate,seed)?
+    }
+    let bass=match i {6=>DoubleBassSpec.prod(),7=>DoubleBassSpec.close_jazz(false),_=>DoubleBassSpec.hall(false)}
+    render_double_bass(tl,dur,bass,rate,seed,bpm.to_f64(),0.0)?
+}
+
+pub fn host_thunder(dur:f64,seed:u64) -> AudioBuffer {
+    let r=RainThunderFoley.new(RainConfig { intensity:0.0,drop_gain:0.0,wind:0.0 })
+    let rate=SampleRate.studio()
+    r.prepare(rate,seed)
+    r.trigger_thunder(0.1,1.0,0.0,dur.to_f32())
+    let buf=AudioBuffer.silent(48000,rate.frames(dur))
+    let blk=StereoBlock {}
+    let pos=0u64
+    while pos<buf.frames() {
+        let n=std.num.min(QUANTUM,buf.frames()-pos)
+        r.process(ProcessContext {frame:pos,lo:0,hi:n},mut blk)
+        for i in 0..n {buf.samples[(pos+i)*2]=blk.l[i];buf.samples[(pos+i)*2+1]=blk.r[i]}
+        pos+=n
+    }
+    move buf
+}

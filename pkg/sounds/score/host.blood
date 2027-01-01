@@ -1,0 +1,93 @@
+/// Host extensions to expose existing engine recipes without a dependency on stage charts.
+namespace sounds
+
+priv fn host_cello() -> PresetBank fails { SoundError } {
+    let eng = Engine.new(catalog_patch("bowed_cello")?)
+
+    let tasto = eng.snapshot_preset("Warm Tasto")
+    tasto.set("exc.tilt_db", -8.0)
+    tasto.set("exc.breath_db", -4.0)
+    tasto.set("exc.attack_ms", 120.0)
+    tasto.set("exc.vib_cents", 17.0)
+    tasto.set("fx.1.hall.mix", 0.24)
+
+    let pont = eng.snapshot_preset("Sul Ponticello")
+    pont.set("exc.tilt_db", 11.0)
+    pont.set("exc.breath_db", 7.0)
+    pont.set("exc.drift", 2.0)
+    pont.set("exc.vib_cents", 6.0)
+    pont.set("fx.1.hall.mix", 0.28)
+
+    let flaut = eng.snapshot_preset("Airy Flautando")
+    flaut.set("exc.tilt_db", -6.0)
+    flaut.set("exc.breath_db", 11.0)
+    flaut.set("exc.attack_ms", 190.0)
+    flaut.set("exc.vib_cents", 9.0)
+    flaut.set("fx.1.hall.mix", 0.44)
+
+    let heavy = eng.snapshot_preset("Heavy Rosin")
+    heavy.set("exc.tilt_db", 4.0)
+    heavy.set("exc.breath_db", 6.0)
+    heavy.set("exc.accent_db", 1.0)
+    heavy.set("exc.growl", 0.12)
+    heavy.set("exc.vib_cents", 20.0)
+    heavy.set("fx.0.comp.thresh_db", -22.0)
+    heavy.set("fx.1.hall.mix", 0.26)
+
+    let bank = PresetBank.new()
+    bank.push(move tasto)
+    bank.push(move pont)
+    bank.push(move flaut)
+    bank.push(move heavy)
+    bank.set_corners(0u32, 1u32, 2u32, 3u32)
+
+    bank
+}
+
+pub fn host_render(group:u64, slot:u64, notes:[SynthNote], dur:f64, seed:u64, bpm:f32) -> AudioBuffer fails {SoundError} {
+    let rate = SampleRate.studio()
+    let spec = CatalogRenderSpec { rate, seed, bpm }
+    let base = if group==8 && slot>=8 { "bowed_cello" } else if group==9 { "high_gain_guitar" } else { "jazz_grand" }
+    let tl = syr_build_catalog_tl(base,notes,[],dur)
+    if group==8 {
+        if slot>=8 {
+            let eng = Engine.new(catalog_patch("bowed_cello")?)
+            eng.load_bank(host_cello()?)
+            if !eng.recall((slot-8).to_u32(),0.0) { fail sound_err("cello preset") }
+            return cat_bounce(move eng,tl,dur,rate,seed,bpm)?
+        }
+        return match slot {
+            0 => host_keyed(WaveguideGrand.new(),PhysKnobs.nominal(),tl,dur,spec,0.0)?
+            1 => host_keyed(ModalGrand.new(),PhysKnobs.concert(),tl,dur,spec,0.0)?
+            2 => host_keyed(FeltUpright.new(),PhysKnobs.felt_intimate(),tl,dur,spec,0.0)?
+            3 => host_keyed(FeltUpright.new(),PhysKnobs.felt_midnight(),tl,dur,spec,0.0)?
+            4 => host_keyed(WaveguideGrand.new(),PhysKnobs.giant_20ft(),tl,dur,spec,0.0)?
+            5 => host_keyed(RhodesMk1.new(),PhysKnobs.suitcase(),tl,dur,spec,0.0)?
+            6 => host_keyed(RhodesMk1.new(),PhysKnobs.jazz_rhodes(),tl,dur,spec,0.0)?
+            _ => host_keyed(Wurlitzer200.new(),PhysKnobs.wurli_vibrato(),tl,dur,spec,0.0)?
+        }
+    }
+    if group==9 {
+        let gs = if slot==0 { MetalGuitarSpec.di() } else { MetalGuitarSpec.rhythm_dark() }
+        if slot>=2 {
+            gs=MetalGuitarSpec.rhythm()
+            gs.amp.voicing = match (slot-2)/4 { 0=>.Crunch,1=>.ClassicThrash,2=>.ModernHighGain,_=>.BassBiAmp }
+            gs.amp.cab = match (slot-2)%4 { 0=>.Bypass,1=>.Closed4x12Bright,2=>.Closed4x12Dark,_=>.Sealed8x10Bass }
+        }
+        return render_metal_guitar_with(gs,tl,dur,spec,0.0)?
+    }
+    let styles:[HornStyle;10] = [.IntimateHarmon,.CoolBallad,.WarmSubtone,.ModalLead,.LyricAlto,.BopLine,.Pastoral,.Heroic,.FolkDance,.Cantabile]
+    let ids = ["muted_trumpet","trumpet","tenor_sax","trumpet","alto_sax","tenor_sax","concert_flute","french_horn","clarinet","trumpet"]
+    let phrasing = HornPlayerSpec.for_style(styles[slot])
+    phrasing.seed=seed
+    let line = Vec.new<PhraseNote>()
+    for n in notes { line.push(PhraseNote {at_s:n.at_s,dur_s:n.dur_s,key:n.midi.round().to_u8(),vel:n.vel,beat_pos:n.at_s*bpm.to_f64()/60.0}) }
+    let part = Timeline.new()
+    let _ = HornPlayer.perform_notes(phrasing,line.view_of(),mut part)
+    catalog_render(ids[slot],part,dur,spec)?
+}
+
+priv fn host_keyed<T:KeyedInstrument>(move inst:T, k:PhysKnobs, tl:Timeline, dur:f64, spec:CatalogRenderSpec, cents:f64) -> AudioBuffer fails {SoundError} {
+    inst.set_knobs(k)
+    cat_render_legacy(move inst,k,tl,dur,spec,cents)?
+}

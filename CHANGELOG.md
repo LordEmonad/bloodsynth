@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.23.0 · Core Mac pre-alpha · Build 45
+
+- Added [1,595 Blood Sound presets](docs/Blood%20Sound%20Catalog.csv) to the 113 existing Rack slots. Search all eight sections with ⌘F. Large families have page controls.
+- Added 62 optional finishes to Blood Sound tracks. Projects and scores retain the selected finish.
+- Included the [Sound Lab CLI](docs/Blood%20Sound.md) for processing WAVs, synthesizing speech and rendering procedural effects.
+- Preserved the Linux command-line changes from the previous revision.
+
 ## 0.21.0 · Core Mac pre-alpha · Build 43
 
 **Director is experimental.** Offline mode can miss instructions, mistime events or pick the wrong sound. For complex briefs, try a [connected AI model](docs/Director-providers.md) to help plan and revise the layers. Listen before applying edits in either mode.

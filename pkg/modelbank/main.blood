@@ -1,0 +1,373 @@
+/// The order is persistent in Rack projects. Append new groups, never reshuffle them.
+namespace modelbank
+
+pub const GROUPS: [str; 75] = [
+    "Pianos", "Keyboards", "Strings", "Horns", "Woodwinds", "Mallets", "Textures", "Synths",
+    "Presets","Amp & cab","Phrasing",
+    "Studio tight", "Jazz brush", "Jazz stick", "Punchy funk", "Electronic", "Cinematic",
+    "Hyper tight", "Orchestral", "Chamber folk", "Metal", "Hit models","Metal hits","Brushes","Score pads",
+    "Switches", "Tactile", "Impacts", "Whooshes", "Foley kit","Hardware","Spring",
+    "Grands","Electric","Concert","Acoustic","Guitar rigs","Bass rigs","Choir","Personas","Textures II",
+    "Blasts","Collisions","Shatter","Liquids","Steps","Cloth","Machines","Ambience","Weather","Keycaps","Touch","Air","Body","Farts",
+    "Bowed","Plucked","Brass & sax","Reeds & air","Mallets II","Percussion II",
+    "Dry kit","Produced","Metal mix","Punk","Acoustic kit","Brush mix","Sticks mix","Tight mix","Funk mix","Hyper mix","Cinema mix","Electro mix","Orch mix","Folk mix"
+]
+
+pub struct Voice {
+    pub key: str
+    pub name: str
+    pub group: u64
+    pub slot: u64 = 0
+    pub pitch: u64 = 57
+    pub drum: u8 = 0
+}
+
+priv const TAPS: [sounds.TactilePreset; 18] = [
+    .UiClick, .Detent, .ToggleOn, .ToggleOff, .LockLatch, .Shutter, .PopBubble, .PopIn, .PopOut,
+    .WoodTap, .GlassTap, .MetalTap, .SoftThud, .PaperSlide, .SubDrop, .MicroRiser, .BgrepThock, .TabSwitch
+]
+
+priv fn add(mut list: Vec<Voice>, group: u64, slot: u64, key: str, name: str) {
+    list.push(Voice { key: "bs_$key", name: name.clone(), group, slot })
+}
+
+pub fn voices() -> Vec<Voice> {
+    let list = Vec.with_capacity<Voice>(1595)
+    let instruments = sounds.all_instrument_entries()
+    for g in 0..8u64 {
+        for e in instruments {
+            if e.id=="close_grand" || e.family=="Voices" {continue}
+            let family: u64 = match e.family {
+                "Pianos" => 0, "Keys" => 1, "Strings" => 2, "Horns" => 3, "Woodwinds" => 4,
+                "Mallets" => 5, "Synths" => 7, _ => 6
+            }
+            if family == g {
+                list.push(Voice { key: "bs_${e.id}", name: e.label.clone(), group: g,
+                    pitch: sounds.catalog_probe_midi(e.id).to_u64() })
+            }
+        }
+    }
+    let variants = ["Nominal Grand","Concert Modal","Intimate Felt","Midnight Felt","Giant 20ft","Suitcase","Jazz Rhodes","Wurli Vibrato",
+        "Warm Tasto","Sul Ponticello","Airy Flautando","Heavy Rosin"]
+    for i in 0..12u64 {
+        list.push(Voice {group:8,slot:i,name:variants[i].clone(),key:"bs_preset_${variants[i].lower().replace(" ","_")}",pitch:if i<8 {60} else {50}})
+    }
+    let amps = ["Guitar DI","Dark Rhythm","Crunch Direct","Crunch Bright","Crunch Dark","Crunch 8x10",
+        "Thrash Direct","Thrash Bright","Thrash Dark","Thrash 8x10","Modern Direct","Modern Bright","Modern Dark","Modern 8x10",
+        "Bi-Amp Direct","Bi-Amp Bright","Bi-Amp Dark","Bi-Amp 8x10"]
+    for i in 0..18u64 {
+        list.push(Voice {group:9,slot:i,name:amps[i].clone(),key:"bs_amp_${amps[i].lower().replace(" ","_").replace("-","_")}",pitch:48})
+    }
+    let horns = ["Intimate Harmon","Cool Ballad","Warm Subtone","Modal Lead","Lyric Alto","Bop Line","Pastoral","Heroic","Folk Dance","Cantabile"]
+    for i in 0..10u64 { add(mut list,10,i,"phrase_${horns[i].lower().replace(" ","_")}",horns[i]) }
+    let styles = sounds.drum_kit_styles_all()
+    let pieces = sounds.drum_pieces_all()
+    for i in 0..styles.len() {
+        for j in 0..pieces.len() {
+            let p = pieces[j]
+            list.push(Voice { key: "bs_${styles[i].name()}_${p.name()}", name: p.label(),
+                group: 11+i, slot: j, drum: p.gm_midi() })
+        }
+    }
+    let hits = sounds.hit_models_all()
+    for i in 0..hits.len() {
+        let key = hits[i].name()
+        add(mut list,21,i,"hit_$key",key.replace("_"," "))
+    }
+    let metal = ["kick", "snare1", "snare2", "cross", "tom hi", "tom mid", "tom lo", "hat tight", "hat closed", "hat half", "hat open", "hat pedal", "ride", "ride bell", "crash1", "crash2", "splash", "china"]
+    for i in 0..18u64 { add(mut list,22,i,"v2_${metal[i].replace(" ","_")}","Metal ${metal[i]}") }
+    let brushes = ["Stir","Sweep","Flutter","Dig"]
+    for i in 0..4u64 { add(mut list,23,i,"brush_${brushes[i].lower()}","Wire ${brushes[i]}") }
+    let pads = ["Kick","Closed Hat","Open Hat","Rim","Clap","Flip","Lock","Switch","Ratchet","Tick","Slide","Wave","Thock","Shutter","Swoosh","Roll","Tension Riser"]
+    for i in 0..17u64 { add(mut list,24,i,"pad_${pads[i].lower().replace(" ","_")}","Pad ${pads[i]}") }
+    let switches = ["Black Ink","Cream","Holy Panda","Box Navy","Topre","MX Brown","Alpaca","MX Blue","SFX Kit","Laptop Scissor"]
+    for i in 0..10u64 {
+        add(mut list,25,i,"switch_${sounds.SwitchPreset.from_u16(i.to_u16()).name()}",switches[i])
+    }
+    let taps = ["UI Click","Detent","Toggle On","Toggle Off","Lock Latch","Shutter","Pop Bubble","Pop In","Pop Out",
+        "Wood Tap","Glass Tap","Metal Tap","Soft Thud","Paper Slide","Sub Drop","Micro Riser","Bgrep Thock","Tab Switch"]
+    for i in 0..18u64 { add(mut list,26+i/9,i,"tap_${taps[i].lower().replace(" ","_")}",taps[i]) }
+    let air = ["Whoosh","Swish","Zip","Swipe","Reverse Whoosh","Bgrep Motion","Silk Cloth","Whip Snap","Deep Sub Pass","Glass Sweep"]
+    for i in 0..10u64 { add(mut list,28,i,"air_${sounds.WhooshPreset.from_u16(i.to_u16()).name()}",air[i]) }
+    let kit = ["Mech Tick","Flip Punch","Lock Thud","Tab Switch","Dial Ratchet","Bar Slide","Bar Wave",
+        "Thock","Shutter","Swoosh","Dial Roll","Click","Room Air"]
+    for i in 0..13u64 { add(mut list,29,i,"kit_${kit[i].lower().replace(" ","_")}",kit[i]) }
+    let more = ["Snap Latch","Full Impact","Mouse Down","Hand Snap","Clip","Gear Ratchet","Slider","Card Touch","Bass Rumble"]
+    for i in 0..9u64 { add(mut list,30,i,"hardware_${more[i].lower().replace(" ","_")}",more[i]) }
+    for i in 0..10u64 { add(mut list,31,i,"spring_${sounds.WhooshPreset.from_u16(i.to_u16()).name()}","Spring ${air[i]}") }
+    expand(mut list)
+    stage_bank(mut list)
+    move list
+}
+
+@derive(Copy)
+pub struct Note {
+    pub at: u64 = 0
+    pub gate: u64
+    pub midi: f32
+    pub vel: f32
+    pub glide_ms: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Settings {
+    pub finish: u64 = 0
+    pub seed: u64 = 1
+    pub bpm: f32 = 120.0
+    pub warm: f32 = 0.65
+    pub grit: f32 = 0.25
+    pub bright: f32 = 0.55
+}
+
+priv fn foley(v: Voice, notes: [Note], frames: u64, seed: u64) -> sounds.AudioBuffer fails { sounds.SoundError } {
+    if v.group == 29 {
+        let clip = sounds.KitBank.procedural().slot(v.slot)?
+        let out = sounds.AudioBuffer.silent(48000,frames)
+        for n in notes {
+            let count = std.num.min(clip.frames(),std.num.min(frames-n.at,n.gate+4800))
+            for i in 0..count*2 {
+                let fade = std.num.min(1.0f32,(count-i/2).to_f32()/240.0f32)
+                out.samples[n.at*2+i] += clip.samples[i]*n.vel*fade
+            }
+        }
+        return move out
+    }
+    let tl = sounds.SfxTimeline { cues: [], total_frames: frames }
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let at = n.at.to_f64()/48000.0
+        let tag = (i+1).to_u32()
+        let variant = v.slot.to_u16()
+        let size = std.num.clamp(0.5f32+(57.0f32-n.midi)/60.0f32,0.0f32,1.0f32)
+        if v.group == 25 {
+            let cap: u16 = match n.midi.to_u64()%12 { 0 => 1, 1 => 2, 2 => 3, _ => 0 }
+            tl.push(sounds.SfxCue { frame: n.at, variant, sub_id: cap, vel: n.vel, seed_tag: tag })
+            tl.push(sounds.SfxCue { frame: n.at+std.num.min(n.gate,9600), variant, sub_id: cap,
+                vel: n.vel*0.65f32, seed_tag: tag+10007, is_release: true })
+        } else if v.group == 30 {
+            let slots = [1u16,4,12,14,15,17,19,21,22]
+            tl.push(sounds.SfxCue { frame:n.at,variant:slots[v.slot],vel:n.vel,size,seed_tag:tag,dur_s:n.gate.to_f32()/48000.0f32 })
+        } else if v.group == 31 {
+            let cue = sounds.WhooshSynth.from_spring(at.to_f32(),120.0f32+size*780.0f32,36.0,0.9,n.vel,variant,-0.75,0.75,tag)
+            tl.push(cue)
+        } else if v.group == 28 {
+            let dur = std.num.clamp(n.gate.to_f32()/48000.0f32,0.02f32,8.0f32)
+            let cue = sounds.WhooshSynth.cue_at_peak(dur*0.5f32,dur,0.5,variant,n.vel,size,-0.65,0.65,tag)
+            cue.frame = n.at
+            tl.push(cue)
+        } else {
+            tl.push(TAPS[v.slot].cue_sized(at,n.vel,0.0,size,tag))
+        }
+    }
+    tl.sort()
+    if v.group == 25 {
+        let keys = sounds.MechKeyboard.new()
+        return sounds.render_sfx_timeline(mut keys,tl,seed)
+    }
+    if v.group == 28 || v.group == 31 {
+        let air = sounds.WhooshSynth.new()
+        return sounds.render_sfx_timeline(mut air,tl,seed)
+    }
+    let tap = sounds.TactileSynth.new()
+    sounds.render_sfx_timeline(mut tap,tl,seed)
+}
+
+priv fn synth(v: Voice, notes: [Note], frames: u64, cfg: Settings) -> sounds.AudioBuffer fails { sounds.SoundError } {
+    let dur = frames.to_f64()/48000.0
+    let rate = sounds.SampleRate.studio()
+    if v.group>=55 {return stage_render(v,notes,frames,cfg)?}
+    if v.group>=32 {return expanded_render(v,notes,frames,cfg)?}
+    if v.group < 11 {
+        let seq = Vec.new<sounds.SynthNote>()
+        for n in notes {
+            seq.push(sounds.SynthNote { at_s: n.at.to_f64()/48000.0, dur_s: n.gate.to_f64()/48000.0,
+                midi: n.midi, vel: n.vel, glide_ms: n.glide_ms })
+        }
+        if v.group>=8 { return sounds.host_render(v.group,v.slot,seq.view_of(),dur,cfg.seed,cfg.bpm)? }
+        return sounds.render_instrument_notes(v.key[3..v.key.len()],seq.view_of(),[],dur,
+            sounds.SynthRenderSpec { rate, seed: cfg.seed, bpm: cfg.bpm, warm: cfg.warm, grit: cfg.grit, bright: cfg.bright })?
+    }
+    if v.group < 21 {
+        let style = sounds.drum_kit_styles_all()[v.group-11]
+        let piece = sounds.drum_pieces_all()[v.slot]
+        let hits = Vec.new<sounds.DrumHit>()
+        for n in notes {
+            hits.push(sounds.DrumHit { at_s: n.at.to_f64()/48000.0, piece, vel: n.vel,
+                pitch_st: std.num.clamp(n.midi-57.0f32,-24.0f32,24.0f32), decay: n.gate.to_f32()/42240.0f32 })
+        }
+        return sounds.render_drum_kit(hits.view_of(),dur,rate,sounds.DrumKitSpec { style, seed: cfg.seed })
+    }
+    if v.group<=24 { return percussion(v,notes,frames,cfg)? }
+    foley(v,notes,frames,cfg.seed)?
+}
+
+/// Offline only. Preserve dynamics, attenuating peaks only when necessary.
+pub fn render(v: Voice, notes: [Note], frames: u64, cfg: Settings) -> Vec<f32> fails { sounds.SoundError } {
+    if frames < 64 || frames > 6336000 || notes.len()>2048 { fail sounds.sound_err("model span") }
+    let first=frames
+    for n in notes {
+        first=std.num.min(first,n.at)
+        if n.at >= frames || n.gate == 0 || n.gate>frames-n.at || !(n.midi>=0.0 && n.midi<=127.0)
+            || !(n.vel>0.0 && n.vel<=1.25) { fail sounds.sound_err("model event") }
+    }
+    let b = finish(synth(v,notes,frames,cfg)?,cfg.finish)?
+    if b.frames()!=frames || b.sample_rate!=48000 { fail sounds.sound_err("bad buffer size") }
+    // Remove anti-denormal bias and any room or tape noise before the first cue.
+    for i in 0..first*2 { b.samples[i]=0.0 }
+    let peak = 0.0f32
+    for x in b.samples {
+        if !std.f32.is_finite(x) { fail sounds.sound_err("nonfinite signal") }
+        peak = std.num.max(peak,x.abs())
+    }
+    let gain = std.num.min(1.0f32,0.84f32/std.num.max(peak,0.0001f32))
+    for i in 0..frames {
+        let g = gain*std.num.min(1.0f32,(frames-i).to_f32()/192.0f32)
+        b.samples[i*2] *= g
+        b.samples[i*2+1] *= g
+    }
+    move b.samples
+}
+
+pub fn wav(v: Voice, midi: u64, ms: u64, intensity: u64, effect:u64=0) -> Vec<u8> fails { sounds.SoundError } {
+    if ms<40 || ms>8000 || midi>114 || intensity==0 || intensity>100 { fail sounds.sound_err("invalid controls") }
+    let gate = ms*48
+    let samples = render(v,[Note { gate, midi: midi.to_f32(), vel: intensity.to_f32()/100.0f32 }],gate+36000,Settings {finish:effect})?
+    sounds.encode_wav_i24(sounds.AudioBuffer { sample_rate: 48000, samples: move samples })
+}
+
+priv fn percussion(v:Voice, notes:[Note], frames:u64, cfg:Settings) -> sounds.AudioBuffer fails { sounds.SoundError } {
+    let rate=sounds.SampleRate.studio()
+    if v.group==23 {
+        let modes:[sounds.BrushMode;4]=[.Stir,.Sweep,.Flutter,.Dig]
+        let events=Vec.new<sounds.BrushGesture>()
+        for n in notes {
+            events.push(sounds.BrushGesture {at_s:n.at.to_f64()/48000.0,mode:modes[v.slot],pressure:n.vel,speed:n.midi/100.0f32})
+            events.push(sounds.BrushGesture {at_s:(n.at+n.gate).to_f64()/48000.0,mode:.Off})
+        }
+        return sounds.render_drum_kit_with_brushes([],events.view_of(),frames.to_f64()/48000.0,rate,
+            sounds.DrumKitSpec { style:.JazzBrush,seed:cfg.seed })
+    }
+    if v.group==24 {
+        let roles:[sounds.PadRole;16]=[.Kick,.ClosedHat,.OpenHat,.Rim,.Clap,.FoleyFlip,.FoleyLock,.FoleySwitch,
+            .FoleyRatchet,.FoleyTick,.FoleySlide,.FoleyWave,.FoleyThock,.FoleyShutter,.FoleySwoosh,.FoleyRoll]
+        let sc=sounds.Score.new(sounds.Groove.straight(cfg.bpm.to_f64()),sounds.Key.major(0),frames*1000000000/48000)
+        for n in notes {
+            let at=n.at*1000000000/48000
+            if v.slot==16 { sc.riser_ns(sounds.Rack.tension_riser(),at,at+n.gate*1000000000/48000,n.vel*18.0f32-21.0f32) }
+            else {
+                let rack=if v.slot<5 { sounds.Rack.braun_kit() } else { sounds.Rack.hardware_foley() }
+                sc.drum_hit_ns(rack,roles[v.slot],at,n.vel,n.midi-57.0f32,0.0)
+            }
+        }
+        return sc.bounce_raw(sounds.KitBank.procedural())
+    }
+    let out=sounds.AudioBuffer.silent(48000,frames)
+    let old=if v.group==21 { sounds.HitTable.of(sounds.hit_models_all()[v.slot]) } else { sounds.HitTable.empty() }
+    let new_hit=if v.group==22 { sounds.host_hit_v2(v.slot) } else { sounds.HitTableV2.empty() }
+    for i in 0..notes.len() {
+        let n=notes[i]
+        let dur=std.num.min(192000u64,std.num.min(frames-n.at,n.gate+9600)).to_f64()/48000.0
+        let hit=if v.group==21 { old.render(n.vel,dur,rate,cfg.seed ^ i) } else { new_hit.render(n.vel,dur,rate,cfg.seed ^ i,1.0) }
+        // The fitted-hit measurement renders prepend 20 ms of calibration silence.
+        // Discard it before mixing and clip to the remaining interleaved frames.
+        let lead=rate.frames(0.02)*2
+        let size=std.num.min(hit.samples.len().saturating_sub(lead), (frames-n.at)*2)
+        for j in 0..size {
+            out.samples[n.at*2+j]+=hit.samples[lead+j]*std.num.min(1.0f32,(size-j).to_f32()/480.0f32)
+        }
+    }
+    move out
+}
+
+pub const FINISHES:[str;63] = ["FX off", "30th Street", "Vanguard", "Dry booth", "Maida Vale", "Maida IR", "St Margaret", "Guildhall", "Heslington", "Ampex 300", "Ampex 350", "Clean 30 ips", "Wood jazz", "Ballad", "Wood club", "Intimate", "Ensemble", "Hall", "Sanctuary", "Stage", "H · Wood jazz", "H · Ballad", "H · Wood club", "H · Intimate", "H · Ensemble", "H · Hall", "H · Sanctuary", "H · Stage", "Plate", "Horn plate", "Snare plate", "Vocal plate", "Noir plate", "Warm tile", "Bright tile", "Plaster", "Wide halo", "Dual spring", "Triple spring", "Dark spring", "Short drip", "Clean desk", "Discrete", "Jazz desk", "Metal desk", "Air desk", "Tape 15", "Warm 15", "Tape 30", "Clear 30", "Live jazz", "Chamber", "Punch", "Acoustic", "Wood room", "Club room", "Big studio", "Chamber hall", "Stone room", "Tight drums", "Vari-Mu", "VCA glue", "Opto glue"]
+
+priv fn finish(move input:sounds.AudioBuffer, fx:u64) -> sounds.AudioBuffer fails {sounds.SoundError} {
+    if fx==0 { return move input }
+    if fx>=FINISHES.len { fail sounds.sound_err("unknown finish") }
+    if fx>=12 {return studio_finish(move input,fx)?}
+    if fx>=9 {
+        let spec=match fx { 9=>sounds.TapeSpec.ampex_300_15ips(),10=>sounds.TapeSpec.ampex_350_15ips_club(),_=>sounds.TapeSpec.clean_30ips() }
+        let tape=sounds.TapeMachine.new(spec)
+        return tape.process_buffer(input)
+    }
+    let spec=match fx { 1=>sounds.Room3dSpec.studio_30th(),2=>sounds.Room3dSpec.vanguard_club(),3=>sounds.Room3dSpec.dry_booth(),_=>sounds.Room3dSpec.maida_vale() }
+    let r=sounds.Room3d.new(spec)
+    r.prepare(sounds.SampleRate.studio(),[sounds.StageSource {}],
+        [sounds.StageMic {pan:-1.0,pos:sounds.Vec3 {x:-0.8,y:-1.4,z:1.6}},sounds.StageMic {pan:1.0,pos:sounds.Vec3 {x:0.8,y:-1.4,z:1.6}}])
+    if fx>=5 { r.set_measured_ir(sounds.MeasuredIr.all()[fx-5],1.0,0.0) }
+    let wet=r.render_stems([input.clone()],0.0)
+    if input.samples.len()!=wet.samples.len() { fail sounds.sound_err("room span") }
+    for i in 0..input.samples.len() { input.samples[i]=0.72f32*input.samples[i]+0.38f32*wet.samples[i] }
+    move input
+}
+
+test "Space and tape settings create distinct finite prints" {
+    let bank=voices()
+    let seen=Vec.new<Vec<f32>>()
+    for fx in 0..FINISHES.len {
+        let b=render(bank[0],[Note {gate:17000,midi:60.0,vel:0.8}],30000,Settings {finish:fx})?
+        for prev in seen { assert b!=prev }
+        seen.push(move b)
+    }
+    assert seen.len()==FINISHES.len
+}
+
+test "Fitted hits discard measurement pre-roll and fit the last scheduled frames" {
+    for v in voices() {
+        if v.group!=21 && v.group!=22 {continue}
+        let b=render(v,[Note {at:5020,gate:800,midi:57.0,vel:0.8}],5820,Settings {})?
+        assert b.len()==11640
+        for j in 0..10040 {assert b[j]==0.0}
+        let peak=0.0f32
+        for x in b {peak=std.num.max(peak,x.abs())}
+        assert peak>0.000001
+    }
+}
+
+priv fn studio_finish(move input:sounds.AudioBuffer, fx:u64) -> sounds.AudioBuffer fails {sounds.SoundError} {
+    if fx<28 {
+        let seats:[sounds.StageCapturePreset;8]=[.LargeWoodJazz,.LargeWoodBallad,.WoodClubJazz,.IntimateTimber,.ChamberEnsemble,.ConcertHall,.StoneSanctuary,.CleanStage]
+        let preset=seats[(fx-12)%8]
+        let c=if fx<20 {sounds.capture_for_preset(preset,sounds.SampleRate.studio(),[sounds.CaptureSeat {}])}
+              else {sounds.capture_hybrid_for_preset(preset,sounds.SampleRate.studio(),[sounds.CaptureSeat {}])}
+        return c.render_stems([move input],0.0)
+    }
+    if fx<33 {
+        let presets:[sounds.SteelPlatePreset;5]=[.Classic,.WarmHorn,.SnareTight,.BrightVocal,.DarkNoir]
+        let processor=sounds.SteelPlate.from_preset(presets[fx-28])
+        return processor.process_buffer(input)
+    }
+    if fx<37 {
+        let presets:[sounds.TileChamberPreset;4]=[.WarmBallad,.BrightTile,.IntimatePlaster,.WideHalo]
+        let processor=sounds.TileChamber.from_preset(presets[fx-33])
+        return processor.process_buffer(input)
+    }
+    if fx<41 {
+        let presets:[sounds.SpringTankPreset;4]=[.ClassicDual,.TripleLush,.DarkNoir,.ShortDrip]
+        let processor=sounds.SpringTank.from_preset(presets[fx-37])
+        return processor.process_buffer(input)
+    }
+    if fx<46 {
+        let presets:[sounds.ConsolePreset;5]=[.Clean,.WarmDiscrete,.JazzDesk,.MetalDesk,.AcousticAir]
+        let processor=sounds.ConsoleBus.from_preset(presets[fx-41])
+        return processor.process_buffer(input)
+    }
+    if fx<50 {
+        let presets:[sounds.TapePreset;4]=[.Tape15,.Tape15Warm,.Tape30,.Tape30Clean]
+        let processor=sounds.AnalogTape.from_preset(presets[fx-46])
+        return processor.process_buffer(input)
+    }
+    if fx<54 {
+        let presets:[sounds.MasterPreset;4]=[.JazzLive,.ChamberPure,.MetalPunch,.AcousticWarm]
+        let processor=sounds.MasterBus.from_preset(presets[fx-50])
+        return processor.process_buffer(input)
+    }
+    if fx<60 {
+        let presets:[sounds.HybridRoomPreset;6]=[.IntimateWoodRoom,.WoodClub,.LargeWoodStudio,.ChamberHall,.StoneSanctuary,.TightDrumRoom]
+        let processor=sounds.HybridRoom.from_preset(presets[fx-54])
+        return processor.process_buffer(input)
+    }
+    let spec=match fx {60=>sounds.GlueSpec.vari_mu_glue(),61=>sounds.GlueSpec.vca_glue(),_=>sounds.GlueSpec.opto_glue()}
+    let glue=sounds.GlueComp.new(spec)
+    glue.process_buffer(input)
+}

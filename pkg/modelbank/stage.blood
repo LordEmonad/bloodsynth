@@ -1,0 +1,58 @@
+namespace modelbank
+
+priv fn stage_bank(mut list:Vec<Voice>) {
+    let names=[
+        "Solo Violin","Solo Viola","Solo Cello","Stage Violin","Stage Viola","Stage Cello","String Section","Pizz. Section",
+        "Stage Mandolin","Concert Harp","Folk Harp","Stage Psaltery","Psaltery Spic","Jazz Guitar",
+        "Stage Trumpet","Stage Muted","Stage Tenor","Stage Alto","Stage Bari","Scream Sax","Stage French Horn","Stage Trombone","Stage Tuba",
+        "Stage Flute","Stage Piccolo","Stage Ocarina","Stage Recorder","Stage Oboe","Stage Clarinet","Stage Bassoon","Stage Harmonica",
+        "Stage Marimba","Stage Timpani","Stage Bells","Stage Celesta","Stage Glock","Stage Xylophone","Stage Chimes","Stage Vibraphone","Stage Kalimba","Stage Music Box","Comb Box",
+        "Stage Darbuka","Stage Open Tri","Stage Mute Tri","Stage Anvil","Stage Bell Tree","Stage Mark Tree","Stage Sleigh","Stage Ratchet","Stage Shaker","Stage Frame","Stage Conga","Stage Bongo","Stage Bass Drum","Stage Claves","Stage Block","Stage Tambourine","Stage Gong"]
+    let edges=[0u64,8,14,23,31,42,59]
+    let pitches=[67u64,57,48,67,57,48,60,60,67,60,60,62,62,57,62,62,55,60,48,67,50,48,38,67,79,72,72,64,60,48,60,60,43,65,72,79,67,72,60,67,72,72]
+    for g in 0..6u64 {
+        for i in edges[g]..edges[g+1] {
+            let name=names[i]
+            list.push(Voice {key:"bs_stage_${name.lower().replace(" ","_").replace(".","")}",name:name.clone(),group:55+g,slot:i-edges[g],pitch:if i<42 {pitches[i]} else {57}})
+        }
+    }
+    let pieces=sounds.drum_pieces_all()
+    for g in 61..75u64 {
+        for j in 0..pieces.len() {
+            let p=pieces[j]
+            list.push(Voice {key:"bs_mix_${GROUPS[g].lower().replace(" ","_")}_${p.name()}",name:p.label(),group:g,slot:j,drum:p.gm_midi()})
+        }
+    }
+}
+
+priv fn stage_render(v:Voice,notes:[Note],frames:u64,cfg:Settings) -> sounds.AudioBuffer fails {sounds.SoundError} {
+    let dur=frames.to_f64()/48000.0
+    let rate=sounds.SampleRate.studio()
+    if v.group<60 {
+        let seq=Vec.new<sounds.SynthNote>()
+        for n in notes {seq.push(sounds.SynthNote {at_s:n.at.to_f64()/48000.0,dur_s:n.gate.to_f64()/48000.0,midi:n.midi,vel:n.vel,glide_ms:n.glide_ms})}
+        return sounds.host_stage(v.group,v.slot,seq.view_of(),dur,cfg.seed)?
+    }
+    if v.group==60 {
+        let kinds:[sounds.PercKind;17]=[.Darbuka,.TriangleOpen,.TriangleMuted,.Anvil,.BellTree,.MarkTree,.SleighBells,.Ratchet,.Shaker,.FrameDrum,.Conga,.Bongo,.ConcertBass,.Claves,.Woodblock,.Tambourine,.Gong]
+        let hits=Vec.new<sounds.PercHit>()
+        for n in notes {hits.push(sounds.PercHit {at_s:n.at.to_f64()/48000.0,dur_s:n.gate.to_f64()/48000.0,kind:kinds[v.slot],vel:n.vel,tune:std.num.clamp(n.midi/57.0f32,0.5f32,2.0f32)})}
+        return sounds.render_perc(hits.view_of(),dur,rate,sounds.PercSpec {seed:cfg.seed})
+    }
+    let piece=sounds.drum_pieces_all()[v.slot]
+    let hits=Vec.new<sounds.DrumHit>()
+    for n in notes {hits.push(sounds.DrumHit {at_s:n.at.to_f64()/48000.0,piece,vel:n.vel,pitch_st:std.num.clamp(n.midi-57.0f32,-24.0f32,24.0f32),decay:n.gate.to_f32()/42240.0f32})}
+    if v.group<66 {
+        let mix:sounds.StudioDrumMix=match v.group {61=>.Dry,63=>.Metal,_=>.Produced}
+        let d=if v.group<=63 {sounds.StudioDrums.new(rate,mix,cfg.seed)} else {sounds.StudioDrums.with_config(rate,mix,cfg.seed,if v.group==64 {sounds.studio_drum_punk_config()} else {sounds.studio_drum_acoustic_config()})}
+        return d.render(hits.view_of(),dur)
+    }
+    if v.group<68 {
+        let style:sounds.DrumKitStyle=if v.group==66 {.JazzBrush} else {.JazzStick}
+        let d=sounds.JazzDrums.new(rate,style,cfg.seed,sounds.jazz_drum_stage_config(style))
+        return d.render(hits.view_of(),[],dur)
+    }
+    let styles:[sounds.DrumKitStyle;7]=[.StudioTight,.PunchyFunk,.HyperTight,.Cinematic,.Electronic,.Orchestral,.ChamberFolk]
+    let d=sounds.StyleDrums.new(rate,styles[v.group-68],cfg.seed)
+    d.render(hits.view_of(),dur)
+}

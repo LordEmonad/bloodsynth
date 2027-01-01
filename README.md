@@ -1,8 +1,8 @@
 # Bloodsynth
 
-**Sound design, Foley and scoring for Apple silicon Macs** · 0.21.0 · Build 43 · Pre-alpha · macOS 15+
+**Sound design, Foley and scoring for Apple silicon Macs** · 0.23.0 · Build 45 · Pre-alpha · macOS 15+
 
-**[113 Rack instruments](docs/Score.md#browse-the-rack) · [67 generated gestures](docs/Synthesis27.md) · [8 playable examples](docs/Showcase.md)**
+**[1,708 Rack choices](docs/Score.md#browse-the-rack) · [67 generated gestures](docs/Synthesis27.md) · [8 playable examples](docs/Showcase.md)**
 
 > Rain on a copper roof while a dog barks twice behind a closed door. Total duration 8 seconds.
 
@@ -19,9 +19,13 @@ Bloodsynth turns a brief into sound you can edit. Ask Director to move the secon
 
 ## New in this update
 
-- **Play the Rack.** Press **⌘2** and search with **⌘F** in Sketch. The 90 additions include felt piano, kalimba, bass clarinet, synth leads and pads. Existing projects keep the original 23 instrument slots.
-- **Shape a sound effect.** The gesture bank has grown by 39 voices since 0.12.0. Try the [door knocks, motor pass, iron latch and spinning coin](docs/Showcase.md) with editable timing and layers.
-- **Review a short effect with [Local ears](docs/Director-project.md#local-ears).** With a connected ChatGPT account, Director can share a brief and measurements, try local changes and ask the model for a revision. In this mode the audio stays on your Mac. You choose what to apply.
+[Blood Sound](https://github.com/anomalyco/blood-sound) adds **1,595 sounds and presets** to the Rack in Core. The expansion includes physically modeled instruments, choir voices, individual drum hits, alternate kit mixes and everyday Foley. No recording packs are needed.
+
+- Press **⌘2**, choose **Sketch** and use **⌘F** to find `close grand`, `scream sax`, `thunder` or `creamy thock`. Press **P** for the suggested pitch and **Space** to play.
+- Click **FX off** for 62 finishes. Compare the same sound in a dry booth, a concert hall and a spring reverb.
+- [Browse every new preset](docs/Blood%20Sound%20Catalog.csv) or [use Sound Lab](docs/Blood%20Sound.md) for voice cleanup, synthesized speech and effects.
+
+The previous 113 slots keep their order and score keys. The count includes alternate settings and kit slots that share a sound. The new bank lives in the standalone Rack and the score CLI.
 
 ## Try a first scene
 
@@ -58,7 +62,7 @@ The standalone Mac app is the focus of this pre-alpha. The app, engine, tests an
 <summary>Engine capabilities and tested limits</summary>
 
 
-| Area | Mac pre-alpha · 0.21.0 |
+| Area | Mac pre-alpha · 0.23.0 |
 | --- | --- |
 | [Local Director](docs/Scene-0110.md) | Long-scene pilot up to 48 actions and 300 seconds in one request of up to 3,000 UTF-8 bytes. Five families cover impacts, footsteps, machines, weather and creatures. |
 | [Library](docs/Edition-0120.md) | Core has 2,820 models, including 67 generated gestures. Optional private recording packs add Field performances and cuts. Director also exposes 82 built-in sounds. |
@@ -171,7 +175,7 @@ Run these checks on any edition. The [Mac Core workflow](.github/workflows/mac-c
 ```sh
 blood check
 blood lint
-blood test cinema --engine native --release -k Rack -k rack
+blood test cinema --engine native --release --timeout 500 -k Rack -k rack
 blood test bundle --engine native --release
 blood test sound --engine native --release -k Contacts27 -k Machine27 -k Fan27 -k Coin27 -k Bolt27 -k Motion
 blood test studio --engine native --release -k Planner27 -k Upgrade27 -k Ears26 -k Audition25 -k Physics11

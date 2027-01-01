@@ -2,13 +2,22 @@
 /// 23 slots exactly as shipped, and append new banks in a stable order.
 namespace cinema
 
-pub const SCORE_FAMILIES: [str; 14] = [
+pub const SCORE_FAMILIES: [str; 89] = [
     "Ensemble", "Beat kit", "Synth", "Resonators", "Chip", "Keys", "Mallets",
-    "Percussion", "Strings", "Winds", "Brass & Vox", "Bass", "Leads", "Pads"
+    "Percussion", "Strings", "Winds", "Brass & Vox", "Bass", "Leads", "Pads",
+    "Pianos", "Keyboards", "Strings", "Horns", "Woodwinds", "Mallets", "Textures", "Synths",
+    "Presets","Amp & cab","Phrasing",
+    "Studio tight", "Jazz brush", "Jazz stick", "Punchy funk", "Electronic", "Cinematic",
+    "Hyper tight", "Orchestral", "Chamber folk", "Metal", "Hit models","Metal hits","Brushes","Score pads",
+    "Switches", "Tactile", "Impacts", "Whooshes", "Foley kit","Hardware","Spring",
+    "Grands","Electric","Concert","Acoustic","Guitar rigs","Bass rigs","Choir","Personas","Textures II",
+    "Blasts","Collisions","Shatter","Liquids","Steps","Cloth","Machines","Ambience","Weather","Keycaps","Touch","Air","Body","Farts",
+    "Bowed","Plucked","Brass & sax","Reeds & air","Mallets II","Percussion II",
+    "Dry kit","Produced","Metal mix","Punk","Acoustic kit","Brush mix","Sticks mix","Tight mix","Funk mix","Hyper mix","Cinema mix","Electro mix","Orch mix","Folk mix"
 ]
 
 @derive(Copy, Eq)
-priv enum RackSource { Original, Struck, Acoustic, Electric }
+priv enum RackSource { Original, Struck, Acoustic, Electric, Modeled }
 
 pub struct RackVoice {
     pub key: str
@@ -32,6 +41,9 @@ priv fn rack_register(mut bank: Vec<RackVoice>, move voices: Vec<RackVoice>, bas
         bank.push(RackVoice { key: v.key.clone(), name: v.name.clone(), family, pitch, source })
     }
 }
+
+pub fn finish_label(i:u64) -> str { modelbank.FINISHES[i].clone() }
+pub fn finish_count() -> u64 { modelbank.FINISHES.len }
 
 pub fn score_bank() -> Vec<RackVoice> {
     let bank: Vec<RackVoice> = [
@@ -62,6 +74,11 @@ pub fn score_bank() -> Vec<RackVoice> {
     rack_register(mut bank, rack_struck_list(), 5, .Struck)
     rack_register(mut bank, rack_acoustic_list(), 8, .Acoustic)
     rack_register(mut bank, rack_electric_list(), 11, .Electric)
+    for v in modelbank.voices() {
+        let name = if v.drum != 0 { "${v.name} · ${modelbank.GROUPS[v.group]}" }
+            else if v.group >= 55 { "${v.name} · Stage" } else if v.group == 29 { "${v.name} · Kit" } else { "${v.name} · BS" }
+        bank.push(RackVoice { key:v.key.clone(), name, family:14+v.group, pitch:v.pitch, source:.Modeled })
+    }
     move bank
 }
 
@@ -73,6 +90,10 @@ pub fn score_instruments() -> Vec<str> {
 
 // Grid eligibility and MIDI channel 10 use exactly the same drum map.
 pub fn score_drum(key: str) -> u8 {
+    if key.starts_with("bs_") {
+        for v in modelbank.voices() { if v.key==key { return v.drum } }
+        return 0
+    }
     match key { "kick" => 36, "hat" => 42, "open_hat" => 46, "rim" => 37, "clap" => 39, _ => rack_struck_drum(key) }
 }
 
@@ -92,4 +113,37 @@ priv fn rack_grid(g: audio.Groove, mut t: ScoreTrack, lane: u64, frames: u64) {
         t.notes.push(ScoreNote { at, velocity, frames: std.num.min(42240u64, frames - at) })
     }
     t.grid = ""
+}
+
+priv fn rack_modeled(t: ScoreTrack, frames: u64, f: ScoreFile) -> audio.Buffer fails { ScoreFault } {
+    let events = Vec.new<modelbank.Note>()
+    for j in 0..t.notes.len() {
+        let n = t.notes[j]
+        let stroke = rack_stroke(t,j)
+        events.push(modelbank.Note { at:n.at, gate:stroke.gate, vel:stroke.velocity, midi:n.midi, glide_ms:n.glide_ms })
+    }
+    for v in modelbank.voices() {
+        if v.key != t.instrument { continue }
+        let samples = modelbank.render(v,events.view_of(),frames,modelbank.Settings { seed:f.seed,
+            finish:t.finish ?? 0, bpm:f.bpm.to_f32(), warm:t.warm, grit:t.grit, bright:t.bright }) ?? fail .Render
+        // A number of the physical models normalize each strike internally.
+        // Keep the Rack touch curve audible on those voices too. Smooth gain
+        // changes across repeated notes without stepping on a previous tail.
+        if t.round_robin || t.dynamics!=0.0 || t.articulation!="natural" {
+            let gain=1.0f32
+            for j in 0..t.notes.len() {
+                let hit=rack_stroke(t,j)
+                let target=1.0f32 + 0.30f32*hit.color
+                let end=if j+1<t.notes.len() { t.notes[j+1].at } else { frames }
+                if j==0 {gain=target}
+                for frame in t.notes[j].at..end {
+                    gain+=(target-gain)*0.025f32
+                    samples[frame*2]*=gain
+                    samples[frame*2+1]*=gain
+                }
+            }
+        }
+        return audio.Buffer { sample_rate:audio.SR, samples:move samples }
+    }
+    fail .Instrument
 }

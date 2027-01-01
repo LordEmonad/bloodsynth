@@ -6,6 +6,7 @@ priv struct RackBrowser {
     bank: Vec<cinema.RackVoice>
     groups: Vec<Vec<u64>> = []
     query: str = ""
+    offset: u64 = 0
     family: u64 = 0
     count: u64 = 0
 }
@@ -31,12 +32,24 @@ priv fn rack_filter(mut b: RackBrowser, query: str, voice: u64) {
     for i in 0..b.bank.len() {
         let v = b.bank[i]
         let group = if v.family == 10 { "" } else { cinema.SCORE_FAMILIES[v.family].clone() }
-        let aliases = match v.family {
+        let aliases = if v.family>=14 {
+            match rack_section(v.family) {
+                1 => if v.key=="bs_felt_grand" { "blood sound models piano" }
+                    else if v.family==22 { if v.pitch==50 { "blood sound models cello" } else { "blood sound models keys" } }
+                    else if v.family==23 { "blood sound models guitar amp cabinet" } else { "blood sound models" }
+                2 => "blood sound drums percussion kit"
+                4 => if v.family==46 { "blood sound studio keys piano" } else if v.family==47 { "blood sound studio keys" }
+                    else if v.family==52 || v.family==53 { "blood sound studio vocal voice" } else { "blood sound studio" }
+                6 => "blood sound stage"
+                7 => "blood sound drums kit kits"
+                _ => "blood sound foley sfx"
+            }
+        } else { match v.family {
             6 => "bells"
             7 => "drums"
             10 => match v.key { "soprano" | "alto" | "tenor" | "bass_chant" => "voice vocal choir", _ => "brass" }
             _ => ""
-        }
+        } }
         let text = forge_fold("${i+1} ${v.name} ${v.key} $group $aliases")
         let ok = for w in words { if !w.is_empty() && !text.contains(w) { break false } } else { true }
         if !ok { continue }
@@ -44,6 +57,7 @@ priv fn rack_filter(mut b: RackBrowser, query: str, voice: u64) {
         b.groups[v.family].push(i)
         b.count += 1
     }
+    rack_follow(mut b,voice)
 }
 
 priv fn rack_next_family(b: RackBrowser, previous: bool) -> u64 {
@@ -70,8 +84,10 @@ priv fn rack_next(b: RackBrowser, voice: u64, previous: bool) -> Option<u64> {
 
 priv fn rackdesk_choose(mut d: RackDesk, voice: u64) {
     if d.loaded || voice >= d.browser.bank.len() { return }
+    d.fx_open = false
     d.voice = voice
     d.browser.family = d.browser.bank[voice].family
+    rack_follow(mut d.browser,voice)
     rackdesk_render(mut d)
 }
 
@@ -117,4 +133,49 @@ priv fn rackdesk_edit(app: Id, win: Id, e: Id, field: Id, l: Layout, mut d: Rack
     } else { Kit.dispatch(app,e) }
     rackdesk_query(mut d, field)
     true
+}
+
+// The eight banks share a text search. Changing a bank never changes the print.
+priv const RACK_BREAKS: [u64;9] = [0,14,25,39,46,55,69,75,89]
+priv fn rack_section(family: u64) -> u64 {
+    if family < 14 { 0 } else if family < 25 { 1 } else if family < 39 { 2 } else if family < 46 { 3 } else if family < 55 { 4 } else if family < 69 { 5 } else if family<75 { 6 } else { 7 }
+}
+
+priv fn rack_first(b: RackBrowser, section: u64) -> Option<u64> {
+    for i in RACK_BREAKS[section]..RACK_BREAKS[section+1] {
+        if !b.groups[i].is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rack_follow(mut b: RackBrowser, voice: u64) {
+    b.offset = 0
+    let group = b.groups[b.family]
+    for i in 0..group.len() {
+        if group[i] == voice { b.offset = i/10*10; break }
+    }
+}
+
+priv fn rack_navigate(mut b: RackBrowser, id: u64, voice: u64) {
+    if id == 94 || id == 95 {
+        let n = b.groups[b.family].len()
+        if n <= 10 { return }
+        let pages = (n+9)/10
+        b.offset = ((b.offset/10 + (if id==94 { pages-1 } else { 1u64 }))%pages)*10
+        return
+    }
+    if (id>=96 && id<100) || id==92 || id==93 || id==88 || id==89 {
+        let .Some(first) = rack_first(b,if id<90 {id-82} else if id<94 {id-88} else {id-96}) else { return }
+        b.family = first
+    } else if id>=100 {
+        b.family = id-100
+    } else { b.family = rack_next_family(b,id==18) }
+    rack_follow(mut b,voice)
+}
+
+priv fn rack_short(name:str) -> str {
+    let parts=name.split(" · ")
+    if parts.len()>2 { return "Mug · ${parts[1]}" }
+    let s=parts[0]
+    s.replace("Orchestral ","Orch. ").replace("Rosewood ","").replace("Composed ","").replace("Cylinder ","")
 }

@@ -28,6 +28,7 @@ pub struct ScorePoint {
 pub struct ScoreTrack {
     pub name: str
     pub instrument: str
+    @std.Json(omit_empty) pub finish: Option<u64> = .None
     pub level_db: f32 = -6.0
     pub pan: f32 = 0.0
     pub send: f32 = 0.0
@@ -110,6 +111,7 @@ pub fn ScoreFile.validate(f: ScoreFile) -> ScorePlan fails { ScoreFault } {
         let k = t.instrument
         let prev = cues
         let source = rack_source(bank, k)?
+        if (t.finish ?? 0)>=finish_count() || ((t.finish ?? 0)!=0 && source!=.Modeled) { fail .Track }
         if t.name.is_empty() || t.name.len() > 64 || !score_range(t.level_db, -96.0, 12.0)
             || !score_range(t.pan, -1.0, 1.0) || !score_unit(t.send) || !score_unit(t.tight)
             || !rack_articulation(t.articulation) || !score_unit(t.dynamics)
@@ -142,7 +144,7 @@ pub fn ScoreFile.validate(f: ScoreFile) -> ScorePlan fails { ScoreFault } {
             if ch != 120 && (ch < 49 || ch > 57) { fail .Grid }
             let at = audio.ns_to_frame(score_grid_time(g, t, i, j), audio.SR)
             if at >= f.frames { fail .Grid }
-            if source == .Struck { work += std.num.min(42240u64, f.frames + f.tail - at) }
+            if source == .Struck || source == .Modeled { work += std.num.min(42240u64, f.frames + f.tail - at) }
             cues += 1
         }
         if cues == prev { fail .Track }
@@ -296,6 +298,7 @@ pub fn ScoreFile.render(f: ScoreFile) -> ScoreMix fails { ScoreFault } {
         if !t.grid.is_empty() { rack_grid(g,mut t,i,frames) }
         rack_order(mut t)
         let b = match rack_source(bank, t.instrument)? {
+            .Modeled => rack_modeled(t,frames,f)?
             .Original => score_track(g, t, frames)
             .Acoustic => rack_acoustic(t, frames)
             .Electric => rack_electric(t, frames)

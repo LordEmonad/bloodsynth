@@ -14,14 +14,16 @@ The 48 kHz stereo master and stems are 32-bit float. Leave headroom. The sample 
 
 ## Browse the Rack
 
-Press **⌘2** and choose **Sketch**. The left column shows 14 families. Pick one to browse its sounds without changing the current print. Click a sound, then press **Space** to listen. If you already have a loop running, choosing another sound keeps the loop moving.
+Press **⌘2** and choose **Sketch**. The Rack has 1,708 slots across 89 families. **Base** holds the previous 113 sounds. **Models**, **Drums**, **Foley**, **Studio**, **SFX**, **Stage** and **Kits** add 1,595 Blood Sound choices. Use the page arrows to move through longer families. Pick one to browse its sounds without changing the current print. Click a sound, then press **Space** to listen. If you already have a loop running, choosing another sound keeps the loop moving.
 
 - **⌘F** finds a name, family or score key. Try `piano`, `tape`, `flute` or `steel pan`. Use **↓** in the field to select a match. **Esc** in the field or **×** clears the search.
 - **[** and **]** browse families. **↑** and **↓** move through matching instruments, including those in other families. **B** shows or hides the bank.
 - **P** sets the selected sound to its suggested pitch. This helps when switching from bass to flute, for example. Selecting a sound keeps your existing pitch and pattern. Use **←** and **→** to fine-tune the pitch by semitones.
 - For a short comparison, choose **One hit**, select **Felt upright** and press **P**. Listen at 35% intensity, then at 85%. Try **Tine piano** at the same settings. For **Glass Garden** or **Tape Haze**, stretch Duration to two or three seconds to hear the motion.
 
-The 113 instruments include the original 23 in their previous order. The following 90 use local synthesis in every recording edition. The acoustic names describe modeled sounds. The new keys work in score JSON, Rack sketches, project recall, stems and Project Director's Rack operations. A saved project using the new keys requires a version with this bank.
+For Blood Sound tracks, click **FX off** to choose a finish. Click Back or press Escape to keep the current choice. Scores can also store an optional `finish` number from 0 to 62. See [Blood Sound](Blood%20Sound.md) for the complete mapping and the extra tools.
+
+The 113 Base instruments include the original 23 in their previous order. The following 90 use local synthesis in every recording edition. The acoustic names describe modeled sounds. The new keys work in score JSON, Rack sketches, project recall, stems and Project Director's Rack operations. A saved project using the new keys requires a version with this bank.
 
 | Family | Score keys |
 | --- | --- |

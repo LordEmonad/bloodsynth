@@ -1,0 +1,135 @@
+namespace modelbank
+
+priv fn studio_names(mut list: Vec<Voice>,g:u64,names:[str],pitch:u64) {
+    for i in 0..names.len() {
+        let key="bs_studio_${names[i].lower().replace(" ","_")}"
+        list.push(Voice {key,name:names[i].clone(),group:g,slot:i,pitch})
+    }
+}
+
+priv const PERSONAS:[sounds.VoicePersona;12]=[.Neutral,.Baritone,.Soprano,.BassoProfundo,.Giant,.Goblin,.Whisper,.Operatic,.ThroatSinger,.Sleepy,.Excited,.Deadpan]
+
+priv fn expand(mut list:Vec<Voice>) {
+    studio_names(mut list,32,["Close Grand","Studio Modal","Recital Modal","Studio Waveguide","Studio Upright","Intimate Upright","Studio Felt","Intimate Grand","Fast Jazz Grand"],60)
+    list[717].key="bs_close_grand"
+    studio_names(mut list,33,["Studio Tine","Suitcase Tine","Studio Reed","Vintage Reed"],60)
+    studio_names(mut list,34,["Drawbar Clean","Drawbar V1","Drawbar V2","Drawbar V3","Drawbar C1","Drawbar C2","Drawbar C3","Concert Pipe","Pipe Plenum","Musette","Close Accordion","Barrel Cabinet","Street Barrel","Concert Harpsi","French Harpsi","Flemish Harpsi","Lute Stop"],60)
+    studio_names(mut list,35,["Steel Pick","Steel Finger","Steel Nail","Nylon Pick","Nylon Finger","Nylon Nail","Wire Steel","Wire Nylon"],54)
+    studio_names(mut list,36,["Rhythm Center","Rhythm Left","Rhythm Right","Studio Lead","Clean Rig","Single Coil","Coil Crunch","Classic Gain","Metal Lead"],48)
+    studio_names(mut list,37,["Bass DI Pick","Bass DI Finger","Bass Dry Pick","Bass Pick Mix","Bass Fuzz Rig","Bass Finger Mix","Double Bass Mix","Close Jazz Bass","Hall Double Bass"],40)
+    let vocals=sounds.vocal_entries()
+    for i in 0..vocals.len() {
+        let e=vocals[i]
+        list.push(Voice {key:"bs_${e.id}",name:e.label.clone(),group:38,slot:i,pitch:if i==2 {69} else if i==5 || i==7 {45} else {57}})
+    }
+    for i in 0..PERSONAS.len {
+        let name=PERSONAS[i].name()
+        add(mut list,39,i,"persona_$name","Vox ${name.replace("_"," ")}")
+    }
+    let textures=sounds.texture_instrument_ids()
+    for i in 0..textures.len {add(mut list,40,i,"texture_${textures[i]}","TX ${textures[i].replace("_"," ")}")}
+    let fx=sounds.sfx_catalog()
+    for i in 0..fx.len() {
+        let item=fx[i]
+        let g:u64=match item.category {"explosion"=>41,"impact"=>42,"shatter"=>43,"liquid"=>44,"footstep"=>45,"cloth"=>46,"mech"=>47,"ambience"=>48,_=>0}
+        if g!=0 {add(mut list,g,i,"sfx_${item.id}",if item.id=="underwater" {"Underwater blast"} else {item.id.replace("_"," ")})}
+    }
+    studio_names(mut list,49,["Dying Embers","Cozy Hearth","Campfire","Wind Torch","Inferno","Roof Rain","Leaf Rain","Puddle Rain","Window Rain","Thunder"],57)
+    studio_names(mut list,50,["Creamy Thock","Crisp Tactile","Muted Silent","Classic Clicky","Deep Linear","Crisp Linear","Round Tactile","Sharp Tactile","Click Bar","Click Jacket","Soft Dome","Silent Damped","Scissor Board","Heavy Office"],57)
+    studio_names(mut list,51,["Touch Click","Touch On","Touch Off","Touch Lock","Touch Detent","Touch Wood","Touch Ceramic","Touch Glass","Touch Brass","Touch Stone","Touch Shutter","Touch Paper","Touch Cloth"],57)
+    studio_names(mut list,52,["Air Silk","Air Swish","Air Sub","Air Rush","Air Blade","Air Flyby"],57)
+    for i in 0..10u64 {
+        let id=sounds.BodyFoleyPreset.from_u16(i.to_u16()).id()
+        add(mut list,53,i,"body_$id",id.replace("_"," "))
+    }
+    for i in 0..12u64 {
+        let id=sounds.FartPreset.from_u16(i.to_u16()).id()
+        add(mut list,54,i,"fart_$id",id.replace("_"," "))
+    }
+}
+
+priv fn expanded_take(v:Voice,n:Note,frames:u64,seed:u64) -> sounds.AudioBuffer fails {sounds.SoundError} {
+    let rate=sounds.SampleRate.studio()
+    let i=v.slot
+    let dur=frames.to_f64()/48000.0
+    let gate=n.gate.to_f32()/48000.0f32
+    let size=std.num.clamp(0.5f32+(57.0f32-n.midi)/60.0f32,0.01f32,1.0f32)
+    if v.group==39 {
+        let spec=sounds.TalkSpec.for_persona(PERSONAS[i])
+        return sounds.sing_text("ah",[sounds.LyricNote {midi:n.midi,dur_s:gate,vel:n.vel}],spec,rate)
+    }
+    if v.group<49 {
+        let opt=sounds.SfxRenderOptions {vel:n.vel, size, seed, dur_s:dur.to_f32()}
+        return sounds.render_sfx_by_id(v.key[7..v.key.len()],opt,rate) ?? fail sounds.sound_err("missing effect")
+    }
+    if v.group==49 {
+        if i<5 {
+            let fires:[sounds.FirePreset;5]=[.DyingEmbers,.CozyHearth,.RoaringCampfire,.TorchWind,.RagingInferno]
+            return sounds.render_fire(rate,fires[i].config(),dur,seed)
+        }
+        if i==9 {return sounds.host_thunder(dur,seed)}
+        let surfaces:[sounds.RainSurface;4]=[.Roof,.Foliage,.StonePuddle,.Window]
+        let rain=if i==8 {sounds.rain_window_config()} else {sounds.RainConfig {surface:surfaces[i-5],intensity:n.vel,closeness:size}}
+        return sounds.render_rain(rate,rain,dur,seed)
+    }
+    if v.group==50 {
+        let profiles:[sounds.KeyboardProfile;4]=[.CreamyThock,.CrispTactile,.MutedSilent,.ClassicClicky]
+        let keys:[sounds.KeySwitchKind;10]=[.DeepLinear,.CrispLinear,.RoundedTactile,.SharpTactile,.ClickBar,.ClickJacket,.SoftDome,.SilentDamped,.LowProfileScissor,.HeavyOfficeBoard]
+        let key=if i<4 {profiles[i].switch_kind()} else {keys[i-4]}
+        let caps:[sounds.KeyCapRole;5]=[.Alpha,.Modifier,.Enter,.Backspace,.Space]
+        let kind=caps[(n.midi.to_u64()+3)%5]
+        let on=sounds.KeystrokeEvent {preset:key,kind,vel:n.vel,key_id:n.midi.to_u8()}
+        let off=sounds.KeystrokeEvent {preset:key,kind,vel:n.vel*0.6f32,key_id:n.midi.to_u8(),is_up:true,at_s:std.num.min(gate.to_f64(),0.16)}
+        let config=if i<4 {profiles[i].config()} else {sounds.KeyboardFoleyConfig {}}
+        return sounds.render_keyboard_foley(rate,config,[on,off],dur,seed)
+    }
+    if v.group==51 {
+        let taps:[sounds.TactileFoleyPreset;13]=[.UiClick,.ToggleOn,.ToggleOff,.LockLatch,.Detent,.WoodTap,.CeramicTap,.GlassTap,.BrassTap,.StoneTap,.Shutter,.PaperSlide,.ClothBrush]
+        return sounds.render_tactile_whoosh(rate,[sounds.TactileEvent {preset:taps[i],vel:n.vel,size}],[],dur,seed,0.0,0.05,1.0)
+    }
+    if v.group==52 {
+        let air:[sounds.WhooshFoleyPreset;6]=[.SilkCloth,.Swish,.DeepSubPass,.AirWhoosh,.BladeWhip,.HeavyFlyby]
+        return sounds.render_tactile_whoosh(rate,[],[sounds.WhooshCue {preset:air[i],vel:n.vel,size,dur_s:gate}],dur,seed,0.0,0.05,1.0)
+    }
+    if v.group==53 {
+        let inst=sounds.BodyFoley.new()
+        inst.prepare(rate)
+        let tl=sounds.SfxTimeline {total_frames:frames,cues:[sounds.BodyFoleyPreset.from_u16(i.to_u16()).cue(0.0,n.vel)]}
+        return sounds.render_sfx_timeline(mut inst,tl,seed)
+    }
+    let inst=sounds.FartSynth.new()
+    inst.prepare(rate)
+    let tl=sounds.SfxTimeline {total_frames:frames,cues:[sounds.FartPreset.from_u16(i.to_u16()).cue(0.0,n.vel)]}
+    sounds.render_sfx_timeline(mut inst,tl,seed)
+}
+
+priv fn expanded_render(v:Voice,notes:[Note],frames:u64,settings:Settings) -> sounds.AudioBuffer fails {sounds.SoundError} {
+    let dur=frames.to_f64()/48000.0
+    if v.group<=38 {
+        let seq=Vec.new<sounds.SynthNote>()
+        for n in notes {seq.push(sounds.SynthNote {at_s:n.at.to_f64()/48000.0,dur_s:n.gate.to_f64()/48000.0,midi:n.midi,vel:n.vel,glide_ms:n.glide_ms})}
+        if v.group==38 || (v.group==32 && v.slot==0) {
+            return sounds.render_instrument_notes(v.key[3..v.key.len()],seq.view_of(),[],dur,sounds.SynthRenderSpec {rate:sounds.SampleRate.studio(),seed:settings.seed,bpm:settings.bpm})?
+        }
+        return sounds.host_studio(v.group,v.slot,seq.view_of(),dur,settings.seed,settings.bpm)?
+    }
+    if v.group==40 {
+        let seq=Vec.new<sounds.TextureNote>()
+        for n in notes {seq.push(sounds.TextureNote {at_s:n.at.to_f64()/48000.0,dur_s:n.gate.to_f64()/48000.0,midi:n.midi,vel:n.vel})}
+        return sounds.render_texture_instrument(sounds.texture_instrument_ids()[v.slot],seq.view_of(),dur,sounds.TextureConfig {seed:settings.seed,warm:settings.warm,bright:settings.bright,grit:settings.grit})?
+    }
+    let out=sounds.AudioBuffer.silent(48000,frames)
+    for i in 0..notes.len() {
+        let n=notes[i]
+        let length=std.num.min(frames-n.at,n.gate+if v.group==49 || v.group==48 {2400u64} else {14400u64})
+        let part=expanded_take(v,n,length,settings.seed^i)?
+        let count=std.num.min(part.frames(),length)
+        let level=if v.group==49 {n.vel} else {1.0f32}
+        for j in 0..count {
+            let gain=level*std.num.min(1.0f32,(count-j).to_f32()/288.0f32)
+            out.samples[(n.at+j)*2]+=part.samples[j*2]*gain
+            out.samples[(n.at+j)*2+1]+=part.samples[j*2+1]*gain
+        }
+    }
+    move out
+}

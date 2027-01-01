@@ -7,14 +7,31 @@ priv fn rackdesk_left(d: RackDesk) -> f64 {
 priv fn rackdesk_box(l: Layout, d: RackDesk, id: u64) -> Rect {
     let left = rackdesk_left(d)
     let w = l.w-left-24.0
-    if d.bank_hidden && (id == 7 || id == 8 || (id >= 15 && id < 44) || id >= 100) {
+    if d.bank_hidden && (id == 7 || id == 8 || (id >= 15 && id < 44) || id==88 || id==89 || id >= 92) {
         return row(0.0,0.0,0.0,0.0)
     }
     if !d.loaded {
+        if d.fx_open {
+            if id>=200 && id<200+cinema.finish_count() {
+                let rows=(cinema.finish_count()+2)/3
+                let step=std.num.min(36.0,(l.h-298.0)/rows.to_f64())
+                let i=id-200
+                return row(12.0+(i/rows).to_f64()*95.0,l.h-160.0-step*((i%rows)+1).to_f64(),92.0,step-2.0)
+            }
+            if (id>=15 && id<44) || id==88 || id==89 || id>=92 {return row(0.0,0.0,0.0,0.0)}
+        }
         if id == 15 { return row(16.0,l.h-162.0,if d.browser.query.is_empty() { 278.0 } else { 244.0 },30.0) }
         if id == 16 && !d.browser.query.is_empty() { return row(264.0,l.h-162.0,30.0,30.0) }
+        if id == 77 && !d.bank_hidden && d.voice>=113 { return row(12.0,100.0,115.0,30.0) }
         if id == 17 { return row(141.0,100.0,153.0,30.0) }
-        if id >= 100 && id-100 < d.browser.groups.len() && !d.browser.groups[id-100].is_empty() {
+        if (id>=96 && id<100) || id==92 || id==93 || id==88 || id==89 {
+            let j=if id<90 {id-82} else if id<94 {id-88} else {id-96}
+            if rack_first(d.browser,j).is_some() {return row(14.0+(j%4).to_f64()*70.5,l.h-191.0-(j/4).to_f64()*26.0,67.5,23.0)}
+        }
+        if (id==94 || id==95) && d.browser.groups[d.browser.family].len()>10 {
+            return row(if id==94 { 141.0 } else { 256.0 },134.0,38.0,25.0)
+        }
+        if id >= 100 && id-100 < d.browser.groups.len() && rack_section(id-100)==rack_section(d.browser.family) && !d.browser.groups[id-100].is_empty() {
             return rackdesk_tab(l,id-100)
         }
     }
@@ -25,9 +42,9 @@ priv fn rackdesk_box(l: Layout, d: RackDesk, id: u64) -> Rect {
             let y = l.h - 134.0 - h * (i % 12 + 2).to_f64()
             return row(if i >= 12 { 161.0 } else { 12.0 }, y, 139.0, h - 2.5)
         }
-        if !d.loaded && i < d.browser.groups[d.browser.family].len() {
-            let h = std.num.min(44.0,(l.h-340.0) / 10.0)
-            return row(139.0,l.h-198.0-h*(i+1).to_f64(),155.0,h-2.0)
+        if !d.loaded && i < 10 && d.browser.offset+i < d.browser.groups[d.browser.family].len() {
+            let h = std.num.min(44.0,(l.h-411.0) / 10.0)
+            return row(139.0,l.h-247.0-h*(i+1).to_f64(),155.0,h-2.0)
         }
     }
     if id >= 44 && id <= 48 || id == 56 {
@@ -67,6 +84,12 @@ priv fn rackdesk_box(l: Layout, d: RackDesk, id: u64) -> Rect {
 }
 
 priv fn rackdesk_hit(l: Layout, d: RackDesk, pt: Pair) -> u64 {
+    if d.fx_open && !d.loaded && !d.bank_hidden {
+        for id in 200..200+cinema.finish_count() {
+            let b=rackdesk_box(l,d,id)
+            if inside(b,pt.x,pt.y) {return id}
+        }
+    }
     for id in 1..100+cinema.SCORE_FAMILIES.len {
         let b = rackdesk_box(l, d, id)
         if b.w > 0.0 && inside(b, pt.x, pt.y) { return id }
@@ -75,8 +98,10 @@ priv fn rackdesk_hit(l: Layout, d: RackDesk, pt: Pair) -> u64 {
 }
 
 priv fn rackdesk_tab(l: Layout, i: u64) -> Rect {
-    let h = std.num.min(45.0,(l.h-294.0)/cinema.SCORE_FAMILIES.len.to_f64())
-    row(12.0,l.h-198.0-h*(i+1).to_f64(),115.0,h-2.0)
+    let section = rack_section(i)
+    let first = RACK_BREAKS[section]
+    let h = std.num.min(45.0,(l.h-381.0)/(RACK_BREAKS[section+1]-first).to_f64())
+    row(12.0,l.h-247.0-h*(i-first+1).to_f64(),115.0,h-2.0)
 }
 
 priv fn rackdesk_note(pitch: u64) -> str {
@@ -92,13 +117,32 @@ priv fn rackdesk_families(c: Id, l: Layout, d: RackDesk) needs { Kit } {
         tile(c,clear,6.0,if d.hover == 16 { 0x414149 } else { 0x28282f })
         words("×",middle(clear).x,middle(clear).y,17.0,0.2,PAPER,false,1)
     }
-    let top = l.h - 182.0
+    let top = l.h - 232.0
     let b = d.browser
+    let tabs = ["Base","Models","Drums","Foley","Studio","SFX","Stage","Kits"]
+    for j in 0..8u64 {
+        let button=if j<4 {96+j} else if j<6 {88+j} else {82+j}
+        let active = rack_section(b.family)==j
+        let enabled = rack_first(b,j).is_some()
+        let t = row(14.0+(j%4).to_f64()*70.5,l.h-191.0-(j/4).to_f64()*26.0,67.5,23.0)
+        tile(c,t,5.0,if active && enabled { 0x233535 } else if d.hover==button { 0x39393e } else { 0x26262c })
+        words(tabs[j],middle(t).x,middle(t).y,11.5,0.28,if !enabled { DIM } else if active { MINT } else { PAPER },false,1)
+    }
+    let total = b.groups[b.family].len()
+    if total>10 {
+        for id in [94u64,95] {
+            let t = rackdesk_box(l,d,id)
+            tile(c,t,5.0,if d.hover==id { 0x39393e } else { 0x26262c })
+            words(if id==94 { "‹" } else { "›" },middle(t).x,middle(t).y,17.0,0.2,PAPER,false,1)
+        }
+        mono("${b.offset/10+1} / ${(total+9)/10}",217.5,146.5,11.0,MINT,1)
+    }
     mono("FAMILY",21.0,top,10.5,SUB,0)
     mono("SOUNDS",148.0,top,10.5,SUB,0)
     mono(if b.query.is_empty() { "${b.count}" } else { "${b.count}/${b.bank.len()}" },286.0,top,10.5,MINT,2)
-    box(c,row(132.0,100.0,0.7,l.h-273.0),EDGE)
+    box(c,row(132.0,100.0,0.7,l.h-324.0),EDGE)
     for i in 0..b.groups.len() {
+        if rack_section(i)!=rack_section(b.family) { continue }
         let tab = rackdesk_tab(l,i)
         let y = middle(tab).y
         let n = b.groups[i].len()
@@ -114,6 +158,11 @@ priv fn rackdesk_families(c: Id, l: Layout, d: RackDesk) needs { Kit } {
         words("No matches",147.0,top-37.0,13.0,0.23,PAPER,false,0)
         type_in("Try another name",147.0,top-59.0,12.0,SUB)
     }
+    if d.voice>=113 {
+        let fx=rackdesk_box(l,d,77)
+        tile(c,fx,6.0,if d.hover==77 { 0x414149 } else { 0x233535 })
+        words("${cinema.finish_label(d.finish)}  ›",middle(fx).x,middle(fx).y,11.5,0.22,MINT,false,1)
+    }
     let pitch = b.bank[d.voice].pitch
     let key = rackdesk_note(pitch)
     let action = rackdesk_box(l,d,17)
@@ -124,21 +173,36 @@ priv fn rackdesk_families(c: Id, l: Layout, d: RackDesk) needs { Kit } {
 }
 
 priv fn rackdesk_bank(c: Id, l: Layout, d: RackDesk) needs { Kit } {
+    if d.fx_open && !d.loaded {
+        mono("FINISH   /   H = HYBRID",18.0,l.h-142.0,10.5,MINT,0)
+        for i in 0..cinema.finish_count() {
+            let t=rackdesk_box(l,d,200+i)
+            let selected=d.finish==i
+            tile(c,t,4.0,if selected {0x23423c} else if d.hover==200+i {0x414149} else {0x26262c})
+            words(cinema.finish_label(i),middle(t).x,middle(t).y,10.5,0.18,if selected {MINT} else {PAPER},false,1)
+        }
+        let t=rackdesk_box(l,d,77)
+        tile(c,t,5.0,if d.hover==77 {0x414149} else {0x233535})
+        words("‹  Back",middle(t).x,middle(t).y,12.0,0.24,MINT,false,1)
+        return
+    }
     let group = d.browser.groups[d.browser.family]
-    let count = if d.loaded { d.score.tracks.len() } else { group.len() }
+    let count = if d.loaded { d.score.tracks.len() } else { std.num.min(10u64,group.len().saturating_sub(d.browser.offset)) }
     if d.loaded { mono("TRACKS    /    $count", 24.0, l.h-135.0-(l.h-230.0)/26.0, 10.5, WARM, 0) }
     else { rackdesk_families(c,l,d) }
     for i in 0..count {
         let b = rackdesk_box(l, d, 20 + i)
         let y = middle(b).y
-        let k = if d.loaded { rack_index(d.browser,d.score.tracks[i].instrument) } else { group[i] }
+        let k = if d.loaded { rack_index(d.browser,d.score.tracks[i].instrument) } else { group[d.browser.offset+i] }
         let selected = if d.loaded { d.track == i } else { d.voice == k }
         let ink = if selected { WARM } else if d.loaded && d.score.tracks[i].mute { DIM } else { PAPER }
         if selected || d.hover == 20 + i { tile(c,b,6.0,if selected { 0x40251f } else { 0x292930 }) }
         if selected { tile(c,row(b.x,y-b.h*0.29,2.6,b.h*0.58),1.3,WARM) }
         let number = if d.loaded { i+1 } else { k+1 }
-        mono(if number < 10 { "0$number" } else { "$number" },b.x+25.0,y,10.0,if selected { WARM } else { DIM },2)
-        words(d.browser.bank[k].name,b.x+31.0,y,if d.loaded { 11.5 } else { 12.5 },
+        mono(if number < 10 { "0$number" } else { "$number" },b.x+29.0,y,10.0,if selected { WARM } else { DIM },2)
+        let item = d.browser.bank[k]
+        let label = if !d.loaded && item.family>=14 { rack_short(item.name) } else { item.name.clone() }
+        words(label,b.x+34.0,y,if label.len()>19 { 9.5 } else if label.len()>16 || d.loaded { 11.0 } else { 12.5 },
             if selected { 0.35 } else { 0.1 },ink,false,0)
     }
 }
@@ -232,7 +296,7 @@ priv fn rackdesk_paint(panel: Id, l: Layout, d: RackDesk, back: str = "Home", pa
     if !d.bank_hidden { rackdesk_bank(c,l,d) }
     let k = if d.loaded { rack_index(d.browser,d.score.tracks[d.track].instrument) } else { d.voice }
     let name = d.browser.bank[k].name.clone()
-    editorial(name, left, l.h - 113.0, 32.0)
+    editorial(name, left, l.h - 113.0, std.num.min(32.0,(l.w-left-202.0)*1.72/std.num.max(1u64,name.len()).to_f64()))
     let count = if d.cues == 1 { "1 CUE" } else { "${d.cues} CUES" }
     let peak = if d.peak == 0.0 { "SILENT" } else { "${audio.lin_to_db(d.peak).to_f64().round().to_i64()} dBFS" }
     mono("$count    /    $peak", l.w - 24.0, l.h - 114.0, 11.5, if d.peak > 1.0 { HOT } else { MINT }, 2)

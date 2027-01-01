@@ -3,6 +3,8 @@ namespace studio
 // Scratch and imported scores have separate lifetimes. A session remembers both.
 priv struct RackDesk {
     browser: RackBrowser
+    finish: u64 = 0
+    fx_open: bool = false
     bank_hidden: bool = false
     voice: u64 = 4
     pitch: u64 = 42
@@ -62,7 +64,7 @@ priv fn rackdesk_sketch(d: RackDesk) -> cinema.ScoreFile {
     let bar = rackdesk_step(d,16)
     let frames = if notes.len() > 1 || d.steps[0] == 0 { std.num.max(end, bar) } else { end }
     cinema.ScoreFile { schema: 1, frames, tail, bpm: d.tempo.to_f64(), tracks: [cinema.ScoreTrack {
-        name, instrument, notes: move notes, pan: d.pan.to_f32(), send: d.room.to_f32(),
+        name, instrument, finish:if d.voice>=113 && d.finish!=0 { .Some(d.finish) } else { .None }, notes: move notes, pan: d.pan.to_f32(), send: d.room.to_f32(),
         articulation: d.articulation.clone(), round_robin: d.round_robin, dynamics: d.dynamics
     }] }
 }
@@ -192,7 +194,12 @@ priv fn rackdesk_change(mut d: RackDesk, k: u64, x: f64) {
 }
 
 priv fn rackdesk_action(mut d: RackDesk, id: u64) {
-    if id >= 44 && id <= 49 {
+    if id==77 && !d.loaded && d.voice>=113 { d.fx_open = !d.fx_open; return }
+    if id>=200 && id<200+cinema.finish_count() && !d.loaded && d.voice>=113 {
+        d.finish=id-200
+        d.fx_open=false
+    }
+    else if id >= 44 && id <= 49 {
         rackdesk_expression(mut d,id)
     } else if id == 7 || id == 8 {
         if id == 8 && d.score.tracks.is_empty() { d.message = "Open a score JSON first"; return }
@@ -202,7 +209,7 @@ priv fn rackdesk_action(mut d: RackDesk, id: u64) {
             if id - 20 < d.score.tracks.len() { d.track = id - 20; d.message = "" }
             return
         }
-        let voice = d.browser.groups[d.browser.family].get(id - 20) ?? return
+        let voice = d.browser.groups[d.browser.family].get(d.browser.offset + id - 20) ?? return
         rackdesk_choose(mut d, voice)
         return
     } else if !d.loaded && id == 17 {

@@ -4,10 +4,10 @@ test "Rack catalog preserves project ordinals, unique keys, labels and distinct 
     let original = "bowed brass choir bronze drum kick hat open_hat rim clap bass reese glass pluck wood metal bell membrane glass_hit pulse triangle noise metallic_noise"
     let keys = score_instruments()
     let bank = score_bank()
-    assert keys.len() == bank.len() && bank.len() == 113
+    assert keys.len() == bank.len() && bank.len() == 1708
     assert std.text.join(keys.slice(0,23)," ") == original
     let prints = Vec.new<Vec<f32>>()
-    for i in 0..bank.len() {
+    for i in 0..113u64 {
         let v = bank[i]
         assert v.key == keys[i] && !v.key.is_empty() && !v.name.is_empty()
         assert v.family < SCORE_FAMILIES.len && v.pitch >= 24 && v.pitch <= 96
@@ -44,4 +44,36 @@ test "Rack percussion renders seeded grid and explicit notes at identical times,
     let f = ScoreFile { schema: 1, frames: 72000,
         tracks: [ScoreTrack {name: "Keys", instrument: "grand_piano", grid: "x"}] }
     assert (try f.validate()) is .Err(.Grid)
+}
+
+test "Blood Sound full Rack renders every catalog key with a finite nonempty signal and a fixed span" {
+    let bank = score_bank()
+    assert bank.len() == 1708 && bank[112].key == "tape_haze"
+    let names = Set.new<str>()
+    let keys = Set.new<str>()
+    for v in bank {
+        assert keys.insert(v.key.clone()) && names.insert(v.name.clone())
+        if v.family < 14 { continue }
+        assert v.family < SCORE_FAMILIES.len
+        let percussion = (v.family >= 25 && v.family < 35) || v.family>=75
+        assert (score_drum(v.key) != 0) == percussion
+        let t = ScoreTrack { name: v.name.clone(), instrument: v.key.clone(),
+            notes: [ScoreNote { at: 1200, frames: 24000, midi:v.pitch.to_f32() }] }
+        let f = ScoreFile { schema:1, frames:36000, tracks:[move t] }
+        let b = f.render()?.master
+        assert b.frames() == 36000 && b.all_finite()
+        let peak = 0.0f32
+        for x in b.samples { peak=std.num.max(peak,x.abs()) }
+        assert peak>0.00001 && peak<1.0
+    }
+}
+
+test "Blood Sound drum grids and typed keys survive JSON recall" {
+    let f = ScoreFile { schema:1, frames:48000, tracks:[
+        ScoreTrack { name:"Drum", instrument:"bs_jazz_brush_snare", grid:"x.7." },
+        ScoreTrack { name:"Keys", instrument:"bs_jazz_grand", notes:[ScoreNote { at:0,frames:25000 }] }
+    ] }
+    let again = std.json.decode<ScoreFile>(std.json.encode(f))?
+    assert again.validate()?.cues == 3
+    assert again.render()?.master.samples == f.render()?.master.samples
 }

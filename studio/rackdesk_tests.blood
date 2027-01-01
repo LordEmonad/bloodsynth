@@ -132,13 +132,16 @@ test "Rack browser: all families, no sound on filtering, wrap, exact controls an
     let seen = 0u64
     for i in 0..d.browser.groups.len() {
         d.browser.family = i
+        d.browser.offset = 0
         let n = d.browser.groups[i].len()
-        assert n > 0 && n <= 10
+        assert n > 0 && n <= 81
         desk_check_hits(d)
         for j in 0..n {
             let slot = d.browser.groups[i][j]
             assert slot == seen && d.browser.bank[slot].family == i
-            assert rackdesk_box(layout(MIN_W,MIN_H,false),d,20+j).w > 0.0
+            d.browser.offset=j/10*10
+            if j%10==0 { desk_check_hits(d) }
+            assert rackdesk_box(layout(MIN_W,MIN_H,false),d,20+j%10).w > 0.0
             assert rack_next(d.browser,slot,false) == .Some((slot+1)%total)
             assert rack_next(d.browser,slot,true) == .Some((slot+total-1)%total)
             seen += 1
@@ -150,7 +153,7 @@ test "Rack browser: all families, no sound on filtering, wrap, exact controls an
     rackdesk_arrow(mut d,83)
     assert d.wav == first && !d.playing
     rack_filter(mut d.browser,"  PiAnO  felt ",d.voice)
-    assert d.browser.count == 1 && d.wav == first && std.json.encode(project_rack(d)) == std.json.encode(before)
+    assert d.browser.count == 4 && d.wav == first && std.json.encode(project_rack(d)) == std.json.encode(before)
     desk_check_hits(d)
     rackdesk_arrow(mut d,83)
     assert d.browser.bank[d.voice].key == "felt_piano" && d.pitch == before.pitch
@@ -200,4 +203,37 @@ test "Rack browser: undo, recovery and MIDI keep new voices separate from the lo
         rackdesk_action(mut r,7)
         assert !r.loaded && r.wav == pad && rack_midi(r).is_some()
     }
+}
+
+test "Rack browser navigates kit pages, matches model names and recalls the last ordinal" {
+    let d = rackdesk_model()
+    rack_navigate(mut d.browser,98,d.voice)
+    assert d.browser.family == 25
+    rack_navigate(mut d.browser,94,d.voice)
+    assert d.browser.offset == 40
+    rackdesk_action(mut d,20)
+    assert d.browser.bank[d.voice].key == "bs_studio_tight_rope_snare"
+    let w = d.wav.clone()
+    let .Some(restored) = project_unrack(project_rack(d)) else { assert false; return }
+    assert restored.wav == w && restored.browser.offset == 40
+    rack_filter(mut d.browser,"models jazz grand",d.voice)
+    assert d.browser.count == 1 && d.browser.offset == 0
+    rackdesk_action(mut d,20)
+    assert d.browser.bank[d.voice].key == "bs_jazz_grand" && d.wav != w
+    rack_filter(mut d.browser,"piano",d.voice)
+    assert d.browser.count == 24
+}
+
+test "Rack browser room finish is stored in a score and survives project recall" {
+    let d=rackdesk_model()
+    rackdesk_choose(mut d,113)
+    let old=d.wav.clone()
+    rackdesk_action(mut d,77)
+    assert d.fx_open && d.wav==old
+    rackdesk_action(mut d,201)
+    assert !d.fx_open && d.finish==1 && d.wav!=old
+    let f=rackdesk_sketch(d)
+    assert f.tracks[0].finish==.Some(1)
+    let .Some(restored)=project_unrack(project_rack(d)) else { assert false; return }
+    assert restored.wav==d.wav && restored.finish==1
 }

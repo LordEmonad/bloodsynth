@@ -36,7 +36,7 @@ Use **⌘0** in Crossing and ask “Make the footsteps clearer.” Director can 
 
 ## Explore the workspace
 
-Open [Rack](docs/Workspace-030.md) with **⌘2**. In Sketch, use **⌘F** to search [113 instruments across 14 families](docs/Score.md#browse-the-rack). Try `kalimba` and press **P** for the suggested pitch. Press **L** and **Space**, then use the arrow keys to change sounds. Press **⌘3** to compare the master. The transport shows which print is playing. **Esc** brings you back to the selected instrument. **B** gives the waveform more room and the app remembers your choice.
+Open [Rack](docs/Workspace-030.md) with **⌘2**. In Sketch, use **⌘F** to search [1,708 choices across 89 families](docs/Score.md#browse-the-rack). Try `kalimba` and press **P** for the suggested pitch. Press **L** and **Space**, then use the arrow keys to change sounds. Press **⌘3** to compare the master. The transport shows which print is playing. **Esc** brings you back to the selected instrument. **B** gives the waveform more room and the app remembers your choice.
 
 ![Forge editing the scan curve of Moonlit Glass Pulse](docs/screens/Forge.png)
 
