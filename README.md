@@ -1,6 +1,29 @@
-# Bloodsynth
+<p align="center"><img src="https://raw.githubusercontent.com/LordEmonad/bloodsynth/44df97739854e0ff2a39ff6016f528a4dafe613d/docs/bloodsynth.svg" width="64" alt=""></p>
 
-**Sound design, Foley and scoring for Apple silicon Macs** · 0.23.0 · Build 45 · Pre-alpha · macOS 15+
+<h1 align="center">Bloodsynth</h1>
+
+<p align="center"><strong>Design sounds, play instruments and score scenes.</strong><br>
+Written in <strong>Blood</strong> · 1,708 Rack sounds · 24 voices · Offline Director</p>
+
+<p align="center">
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64.msi"><img src="https://raw.githubusercontent.com/LordEmonad/bloodsynth/44df97739854e0ff2a39ff6016f528a4dafe613d/docs/download-windows.svg" width="268" alt="Download for Windows x64 (preview MSI)"></a>
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/vst3-0.4.0-mac/Bloodsynth.pkg"><img src="https://raw.githubusercontent.com/LordEmonad/bloodsynth/44df97739854e0ff2a39ff6016f528a4dafe613d/docs/download-mac.svg" width="268" alt="Download for Mac with Apple silicon, macOS 15 or later (PKG)"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/LordEmonad/bloodsynth/blob/44df97739854e0ff2a39ff6016f528a4dafe613d/docs/Windows.md">Windows guide</a> &nbsp;·&nbsp;
+  <a href="docs/Installer.md">Mac guide</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64.zip">Portable Windows ZIP</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/SHA256SUMS.txt">Windows checksums</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases">Release notes</a>
+</p>
+<p align="center">
+  Plug-ins only &nbsp;·&nbsp; <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64-VST3.zip">Windows VST3</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64-CLAP.zip">Windows CLAP</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/vst3-0.4.0-mac/Bloodsynth-VST3-only.zip">Mac VST3</a>
+</p>
+
+**Developer previews** · Both installers let you choose components. The unsigned [Windows preview](https://github.com/LordEmonad/bloodsynth/blob/44df97739854e0ff2a39ff6016f528a4dafe613d/docs/Windows.md#preview-limits) includes the playable Rack, CLAP, VST3 and a smaller Studio editor. The [Apple silicon build](docs/Installer.md) includes the full Mac Studio and Audio Unit.
 
 **Studio** · [1,708 Rack choices](docs/Score.md#browse-the-rack) · [67 generated gestures](docs/Synthesis27.md) · [8 playable examples](docs/Showcase.md)
 
