@@ -2,6 +2,12 @@
 
 Use the repository root in an x64 Visual Studio developer PowerShell with the Windows SDK and LLVM 20 (clang, lld-link and llvm-lib) on PATH. Keep the NTFS cache outside the repository. Start with an empty target directory so the installer only picks up files from this build.
 
+## Moving between Mac and PC
+
+Use separate native checkouts. Push a focused branch from the machine that owns the edit. Confirm the commit with `git rev-parse HEAD`, then fast-forward a clean checkout on the other machine. Keep `target`, the compiler and recording banks local. Back up sessions separately and use a copy for round-trip tests.
+
+[Windows Core](../.github/workflows/windows-core.yml) builds the standalone and both plug-in formats, runs the source audit and checks both ends of the Rack on pull requests. A manual run also exercises all 1,708 slots and finishes. [Mac Core](../.github/workflows/mac-core.yml) runs separately. Both builds need to pass on the same commit. Test actual host scanning, save and recall, external MIDI and output switching before promoting a preview.
+
 ## Toolchain
 
 Save the [Blood 0.0.23 Windows archive](https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip) as `.toolchain/blood.zip` and the [UCRT64 GCC atomic runtime](https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libatomic-16.2.0-9-any.pkg.tar.zst) as `.toolchain/atomic.tar.zst`. Check SHA-256 before extracting. The Windows host interfaces link statically against the eight-byte atomic operations.

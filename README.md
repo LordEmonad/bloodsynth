@@ -14,6 +14,7 @@ Written in <strong>Blood</strong> · 1,708 Rack sounds · 24 voices · Offline D
   <a href="docs/Windows.md">Windows guide</a> &nbsp;·&nbsp;
   <a href="docs/Installer.md">Mac guide</a> &nbsp;·&nbsp;
   <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64.zip">Portable Windows ZIP</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/SHA256SUMS.txt">Windows checksums</a> &nbsp;·&nbsp;
   <a href="https://github.com/LordEmonad/bloodsynth/releases">Release notes</a>
 </p>
 <p align="center">

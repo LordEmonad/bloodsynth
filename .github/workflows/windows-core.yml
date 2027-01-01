@@ -1,0 +1,76 @@
+name: Windows Core
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Windows x64, Studio and plug-ins
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CPU: x86-64
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Verify the compiler and static atomic runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory .toolchain, target | Out-Null
+          function Install-VerifiedArchive($url, $archive, $hash) {
+            curl.exe -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 $url -o $archive
+            if ($LASTEXITCODE -or (Get-FileHash $archive).Hash -ne $hash) { throw "Invalid archive $archive" }
+            tar.exe -xmf $archive -C .toolchain
+            if ($LASTEXITCODE) { throw "Extraction failed for $archive" }
+          }
+          Install-VerifiedArchive https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip .toolchain/blood.zip 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+          Install-VerifiedArchive https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libatomic-16.2.0-9-any.pkg.tar.zst .toolchain/atomic.tar.zst 3ad72a00b7f5e64d062f37176f4c18a433e3ebe405686f7ab13aa7a49085a757
+          Copy-Item .toolchain/ucrt64/lib/libatomic.a .toolchain/atomic.lib
+          "$pwd\.toolchain\bin" >> $env:GITHUB_PATH
+          "BLOOD_BIN=$pwd\.toolchain\bin\blood.exe" >> $env:GITHUB_ENV
+          "BLOOD_CC=$((Get-Command clang.exe).Source)" >> $env:GITHUB_ENV
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" >> $env:GITHUB_ENV
+      - name: Build offline and exercise the Windows binaries
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if not defined VCToolsInstallDir exit /b 1
+          set "LIB=%CD%\.toolchain;%LIB%"
+          blood --version || exit /b 1
+          blood run --release tools/pack12.blood -- prepare || exit /b 1
+          blood run tools/clap_coff.blood || exit /b 1
+          llvm-lib /out:.toolchain/clapdata.lib target/clap-entry.obj || exit /b 1
+          blood check || exit /b 1
+          blood build bloodsynth.main --release -o target/Bloodsynth.exe || exit /b 1
+          blood build vst --release --lto off --emit cdylib -o target/vst.dll || exit /b 1
+          blood build vst.main --release -o target/vstbundle.exe || exit /b 1
+          target\vstbundle.exe || exit /b 1
+          blood build clap --release --lto off --emit cdylib -o target/Bloodsynth.clap || exit /b 1
+          blood build audit.main --release -o target/audit.exe || exit /b 1
+          target\audit.exe || exit /b 1
+          target\Bloodsynth.exe --smoke || exit /b 1
+          target\Bloodsynth.exe --director-check || exit /b 1
+          target\Bloodsynth.exe proof || exit /b 1
+          target\vstbundle.exe --editor-check || exit /b 1
+          target\vstbundle.exe --rack-check 1 1 || exit /b 1
+          target\vstbundle.exe --rack-check 1708 1708 || exit /b 1
+          blood test bloodsynth --engine native --release -k Platform || exit /b 1
+          blood test vst --engine native --release --timeout 500 || exit /b 1
+          blood test clap --engine native --release --timeout 500 || exit /b 1
+      - name: Render every Rack sound and finish on manual runs
+        if: github.event_name == 'workflow_dispatch'
+        shell: cmd
+        run: |
+          target\vstbundle.exe --finish-check || exit /b 1
+          target\vstbundle.exe --rack-check 1 1708 || exit /b 1
