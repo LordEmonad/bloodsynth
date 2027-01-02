@@ -1,0 +1,108 @@
+name: Desktop installers
+on:
+  push:
+    branches: [codex/desktop-install]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Verify public Apple silicon installer and install for this account
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          curl -q -fLsS --proto '=https' --proto-redir '=https' --retry 3 -o "$RUNNER_TEMP/Bloodsynth.pkg" https://github.com/LordEmonad/bloodsynth/releases/download/vst3-0.4.0-mac/Bloodsynth.pkg
+          cd "$RUNNER_TEMP"
+          echo '38f7da58eaff6d391c789abb2516b3c3ebde0e9035694a7c0b67ad433403255f  Bloodsynth.pkg' | shasum -a 256 -c -
+          test ! -e "$HOME/Applications/Bloodsynth.app"
+          /usr/sbin/installer -pkg Bloodsynth.pkg -target CurrentUserHomeDirectory -verbose
+      - name: Check app and all three plug-ins, then launch Studio
+        run: |
+          set -euo pipefail
+          app="$HOME/Applications/Bloodsynth.app"
+          plug="$HOME/Library/Audio/Plug-Ins"
+          for path in "$app" "$plug/Components/Bloodsynth.component" "$plug/VST3/Bloodsynth.vst3" "$plug/CLAP/Bloodsynth.clap"; do
+            test -d "$path"
+            codesign --verify --deep --strict --verbose=2 "$path"
+          done
+          bin=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
+          echo "Executable $bin"
+          open -n "$app"
+          sleep 12
+          pgrep -f "^$app/Contents/MacOS/$bin" | head -1
+          pkill -TERM -f "^$app/Contents/MacOS/$bin"
+          sleep 3
+      - name: Reinstall with a saved project, preferences and an unrelated plug-in
+        run: |
+          set -euo pipefail
+          data="$HOME/Library/Application Support/Bloodsynth"
+          plug="$HOME/Library/Audio/Plug-Ins"
+          mkdir -p "$data/Projects" "$plug/VST3"
+          echo keep > "$data/Projects/Install test.blood"
+          echo keep > "$data/Install test.settings"
+          echo keep > "$plug/VST3/Unrelated.test"
+          /usr/sbin/installer -pkg "$RUNNER_TEMP/Bloodsynth.pkg" -target CurrentUserHomeDirectory
+          for f in "$data/Projects/Install test.blood" "$data/Install test.settings" "$plug/VST3/Unrelated.test"; do grep -qx keep "$f"; done
+          app="$HOME/Applications/Bloodsynth.app"
+          open -n "$app"
+          sleep 10
+          pgrep -f "^$app/Contents/MacOS/"
+          pkill -TERM -f "^$app/Contents/MacOS/"
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [clean, upgrade]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Download and verify both installer revisions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $uri='https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64.msi'
+          curl.exe -q -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o old.msi $uri
+          if ($LASTEXITCODE -or (Get-FileHash old.msi).Hash -ne '91927806539438f9b5e4161994715cf95f88b1d3e64833f202a638f246c2d07e') {throw 'Prior MSI'}
+          curl.exe -q -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o next.msi 'https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.2/Bloodsynth-Windows-x64.msi'
+          if ($LASTEXITCODE -or (Get-FileHash next.msi).Hash -ne '2042345b75b5093cac19e934481856b2c21c15a161a03066c5164893ed84e8f2') {throw 'Next MSI'}
+      - name: Exercise clean install, app launch and component migration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $msi=New-Object -ComObject WindowsInstaller.Installer
+          $msi.UILevel=2
+          $apps="$env:LOCALAPPDATA\Programs"
+          $app="$apps\Bloodsynth\Bloodsynth.exe"
+          $clap="$apps\Common\CLAP\Bloodsynth.clap"
+          $vst="$apps\Common\VST3\Bloodsynth.vst3\Contents\x86_64-win\Bloodsynth.vst3"
+          function Test-StudioLaunch {
+            if (!(Test-Path "$apps\Bloodsynth\vcruntime140.dll")) {throw 'Missing app runtime'}
+            if (!(Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Bloodsynth Studio.lnk")) {throw 'Start link'}
+            Invoke-Item -LiteralPath $app
+            Start-Sleep 12
+            $p=Get-Process -Name Bloodsynth | Where-Object Path -eq $app
+            if (!$p -or !$p.MainWindowHandle) {throw 'Missing Studio window'}
+            if ($p.HasExited -or !$p.Responding) {throw 'Studio launch'}
+            "Studio running, PID $($p.Id), handle $($p.MainWindowHandle)"
+            if (!$p.CloseMainWindow() -or !$p.WaitForExit(10000)) {throw 'Studio did not close normally'}
+          }
+          if ((Test-Path $app) -or (Test-Path $clap) -or (Test-Path $vst)) {throw 'Expected clean machine'}
+          if ('${{ matrix.mode }}' -eq 'clean') {
+            $msi.InstallProduct("$pwd\next.msi",'REBOOT=ReallySuppress')
+            if (!(Test-Path $clap) -or !(Test-Path $vst)) {throw 'Default components'}
+            Test-StudioLaunch
+            exit 0
+          }
+          $msi.InstallProduct("$pwd\old.msi",'ADDLOCAL=Studio,VST3 REBOOT=ReallySuppress')
+          if ((Test-Path $clap) -or !(Test-Path $vst)) {throw 'Old selection'}
+          $prior=(Get-FileHash $vst).Hash
+          $sentinels=@("$env:USERPROFILE\Documents\Session.bloodstudio","$apps\Bloodsynth\settings.test","$apps\Common\VST3\Other.test")
+          foreach ($f in $sentinels) {New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null; Set-Content $f keep}
+          $msi.InstallProduct("$pwd\next.msi",'REBOOT=ReallySuppress')
+          foreach ($f in $sentinels) {if ((Get-Content $f) -ne 'keep') {throw 'Upgrade data'}}
+          if ((Test-Path $clap) -or (Get-FileHash $vst).Hash -ne $prior) {throw 'Feature migration'}
+          Test-StudioLaunch

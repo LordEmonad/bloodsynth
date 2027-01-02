@@ -1,0 +1,101 @@
+/// Portable projection of the existing Studio document. Keep the other
+/// desks, embedded media, history and routing when editing a Mac project.
+namespace studio
+
+pub struct DesktopPattern {
+    pub steps:Vec<u64> = [2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    pub pitch:u64=42
+    pub tempo:u64=112
+    pub length_ms:u64=880
+    pub articulation:str="natural"
+    pub intensity:f64=0.8
+    pub pan:f64=0.0
+    pub room:f64=0.18
+    pub round_robin:bool=true
+    pub dynamics:f32=0.65
+}
+
+pub struct DesktopProject {
+    pub pattern:DesktopPattern=DesktopPattern {}
+    pub sheet:FoleySheet
+    pub root:str=""
+    pub voice:u64=0
+    pub finish:u64=0
+    pub forge:Option<ForgePatch> = .None
+}
+
+pub fn desktop_open(path:str,cache:str)->Option<DesktopProject> needs {std.sys.Fs} {
+    let doc=project_read(path,cache) ?? return .None
+    let d=doc.work.desks
+    let result=DesktopProject {sheet:FoleySheet {frames:144000,cues:[]}}
+    if d.session_cues is .Some(c) {result.sheet=c.sheet.clone();result.root=c.root.clone()}
+    if d.rack_state is .Some(r) {
+        result.voice=r.voice+1
+        result.finish=if r.voice<113 {0} else {r.finish}
+        result.pattern=DesktopPattern {steps:r.steps.clone(),pitch:r.pitch,tempo:r.tempo,length_ms:r.length_ms,
+            articulation:r.articulation.clone(),intensity:r.intensity,pan:r.pan,room:r.room,round_robin:r.round_robin,dynamics:r.dynamics}
+    }
+    if d.forge is .Some(f) {result.forge=.Some(f.book.patch.clone())}
+    .Some(move result)
+}
+
+pub fn desktop_save(file:str,base:str,cache:str,edits:DesktopProject) -> bool needs {std.sys.Fs} {
+    let doc=if base.is_empty() {LoadedStudio {s:initial(),work:Workspace {}}} else {project_read(base,cache) ?? return false}
+    if !edits.sheet.cues.is_empty() {
+        let c=std.mem.replace(mut doc.work.desks.session_cues,Option<CueDesk>.None) ?? cue_model()
+        c.sheet=edits.sheet.clone()
+        c.root=edits.root.clone()
+        c.selected=std.num.min(c.selected,c.sheet.cues.len()-1)
+        if c.head>=c.sheet.frames {c.head=0}
+        retain_layout(mut c)
+        c.layout=game_layout(c.sheet,c.layout) ?? return false
+        doc.work.desks.session_cues=.Some(move c)
+    }
+    if edits.voice>0 {
+        let rack=std.mem.replace(mut doc.work.desks.rack_state,Option<RackDesk>.None) ?? rackdesk_model()
+        apply_pattern(mut rack,edits)
+        doc.work.desks.rack_state=.Some(move rack)
+    }
+    if edits.forge is .Some(patch) {
+        let f=std.mem.replace(mut doc.work.desks.forge,Option<Forge>.None) ?? forge_model()
+        if std.json.encode(f.book.patch)!=std.json.encode(patch) {forge_load(mut f,patch.clone())}
+        doc.work.desks.forge=.Some(move f)
+    }
+    let bytes=project_bytes(doc.s,doc.work,doc.audio) ?? return false
+    if project_decode(bytes.view_of(),"",true).is_none() {return false}
+    shot_save_file(file,bytes.view_of())
+}
+
+priv fn apply_pattern(mut rack:RackDesk,edits:DesktopProject) {
+    let pattern=edits.pattern
+    rack.voice=edits.voice-1
+    rack.finish=edits.finish
+    rack.pitch=pattern.pitch
+    rack.tempo=pattern.tempo
+    rack.length_ms=pattern.length_ms
+    rack.articulation=pattern.articulation.clone()
+    rack.intensity=pattern.intensity
+    rack.pan=pattern.pan
+    rack.room=pattern.room
+    rack.round_robin=pattern.round_robin
+    rack.dynamics=pattern.dynamics
+    rack.steps=pattern.steps.clone()
+}
+
+priv fn pattern_rack(edits:DesktopProject)->Option<RackDesk> {
+    if edits.voice==0 || edits.voice>cinema.score_bank().len() || edits.pattern.steps.len()!=16 || edits.pattern.tempo==0 {return .None}
+    let r=rackdesk_model()
+    apply_pattern(mut r,edits)
+    .Some(move r)
+}
+
+pub fn desktop_pattern(edits:DesktopProject)->Option<Vec<f32>> {
+    let rack=pattern_rack(edits) ?? return .None
+    let b=rackdesk_print(rackdesk_sketch(rack)) ?? return .None
+    .Some(move b.samples)
+}
+
+pub fn desktop_midi(edits:DesktopProject)->Option<Vec<u8>> {
+    let rack=pattern_rack(edits) ?? return .None
+    rack_midi(rack)
+}

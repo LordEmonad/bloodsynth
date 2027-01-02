@@ -1,0 +1,117 @@
+/// Generate a data-only per-user Windows Installer package. No custom
+/// actions. WiX/Windows Installer own feature selection, repair and removal.
+namespace windows_installer
+
+priv fn escape(s:str)->str {
+    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
+}
+
+priv fn key(prefix:str,path:str)->str {
+    let digest=std.enc.hex_32(std.hash.blake3(std.bytes.of_str(path).view_of()))
+    "$prefix${digest[0..20]}"
+}
+
+priv fn component(dir:str,source:str,leaf:str)->str {
+    let id=key("C","$dir/$leaf")
+    let digest=std.enc.hex_32(std.hash.blake3(std.bytes.of_str(id).view_of()))
+    let guid="${digest[0..8]}-${digest[8..12]}-8${digest[13..16]}-a${digest[17..20]}-${digest[20..32]}"
+    "<Component Id=\"$id\" Directory=\"$dir\" Guid=\"$guid\"><RegistryValue Root=\"HKCU\" Key=\"Software\\Bloodsynth\\Components\" Name=\"$id\" Value=\"1\" Type=\"integer\" KeyPath=\"yes\"/><File Id=\"F$id\" Source=\"${escape(source)}\" Name=\"${escape(leaf)}\"/></Component>\n"
+}
+
+priv fn tree(path:str,dir:str,mut dirs:str,mut payload:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let names=Vec.new<str>()
+    for e in std.sys.Fs.list(path)? {names.push(e.name.clone())}
+    names.sort()
+    for name in names {
+        let p="$path/$name"
+        let info=std.sys.Fs.lstat(p)?
+        if info.kind==.Dir {
+            let sub=key("D","$dir/$name")
+            dirs.push("<Directory Id=\"$sub\" Name=\"${escape(name)}\">\n")
+            tree(p,sub,mut dirs,mut payload)?
+            dirs.push("</Directory>\n")
+        } else {
+            assert info.kind==.File && info.len>0
+            payload.push(component(dir,p,name))
+        }
+    }
+}
+
+priv fn build_xml()->str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let vst=""
+    let directories=""
+    tree("target/Bloodsynth.vst3","VSTBUNDLE",mut directories,mut vst)?
+    let docs=""
+    let folders=""
+    tree("target/Bloodsynth.vst3/Contents/Resources/Licenses","LICENSES",mut folders,mut docs)?
+    for name in ["COPYING3","COPYING.RUNTIME"] {
+        docs.push(component("ATOMIC",".toolchain/ucrt64/share/licenses/libatomic/$name",name))
+    }
+    docs.push(component("LICENSES","docs/Windows.md","Windows.md"))
+    let xml=r#"<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+<Package Name="Bloodsynth Core" Manufacturer="Bloodsynth" Version="0.23.47" Language="1033" Scope="perUser" UpgradeCode="2BC4A13A-4955-438A-B47B-B589DF7E4FD5">
+<MajorUpgrade DowngradeErrorMessage="A newer version of Bloodsynth is installed." MigrateFeatures="yes"/>
+<MediaTemplate EmbedCab="yes" CompressionLevel="high"/>
+<StandardDirectory Id="LocalAppDataFolder">
+<Directory Id="PROGS" Name="Programs">
+<Directory Id="INSTALLFOLDER" Name="Bloodsynth"><Directory Id="LICENSES" Name="Notices"><Directory Id="ATOMIC" Name="libatomic"/>"#
+    xml.push(folders)
+    xml.push(r#"</Directory></Directory>
+<Directory Id="USERCOMMON" Name="Common">
+<Directory Id="CLAPDIR" Name="CLAP"/>
+<Directory Id="VSTDIR" Name="VST3"><Directory Id="VSTBUNDLE" Name="Bloodsynth.vst3">"#)
+    xml.push(directories)
+    xml.push(r#"</Directory></Directory></Directory></Directory></StandardDirectory>
+<StandardDirectory Id="ProgramMenuFolder"/>
+<ComponentGroup Id="Notices">"#)
+    xml.push(docs)
+    xml.push(r#"</ComponentGroup>
+<ComponentGroup Id="VstFiles">"#)
+    xml.push(vst)
+    xml.push(r#"</ComponentGroup>
+<Feature Id="Studio" Title="Bloodsynth Studio" Description="Recommended standalone instrument, offline Director, Forge, projects and WAV export." Level="1">
+<Component Directory="INSTALLFOLDER" Id="StudioApp" Guid="41D12A03-1C40-40C5-AA1F-72D2C325E65C">
+<RegistryValue Root="HKCU" Key="Software\Bloodsynth\Components" Name="Studio" Value="1" Type="integer" KeyPath="yes"/>
+<File Id="StudioBinary" Source="target/Bloodsynth.exe"/>
+<Shortcut Id="LaunchStudio" Directory="ProgramMenuFolder" Name="Bloodsynth Studio" Target="[#StudioBinary]" WorkingDirectory="INSTALLFOLDER"/>
+</Component>
+<Component Directory="INSTALLFOLDER" Id="StudioRuntime" Guid="515A26A6-D812-4B1F-86CB-CBB1910A3127">
+<RegistryValue Root="HKCU" Key="Software\Bloodsynth\Components" Name="StudioRuntime" Value="1" Type="integer" KeyPath="yes"/>
+<File Id="StudioCRT" Source="target/vcruntime140.dll"/>
+</Component>
+<ComponentGroupRef Id="Notices"/>
+</Feature>
+<Feature Id="VST3" Title="VST3" Description="Rack and Shape for VST3 hosts. Installs to your Windows user VST3 folder." Level="1">
+<ComponentGroupRef Id="VstFiles"/><ComponentGroupRef Id="Notices"/>
+</Feature>
+<Feature Id="CLAP" Title="CLAP" Description="Rack and Shape for CLAP hosts. Installs to your Windows user CLAP folder." Level="1">"#)
+    xml.push(component("CLAPDIR","target/Bloodsynth.clap","Bloodsynth.clap"))
+    xml.push(r#"<ComponentGroupRef Id="Notices"/>
+</Feature>
+<ui:WixUI Id="WixUI_FeatureTree"/>
+<WixVariable Id="WixUILicenseRtf" Value="target/License.rtf"/>
+</Package></Wix>"#)
+    xml
+}
+
+pub fn main()->u8 fails {std.sys.IoError,std.Malformed} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=1 {std.sys.Stdio.eprintln("Pass the path to wix.exe");return 2}
+        let license=std.sys.Fs.read_text("LICENSE")?
+        let rtf=r#"{\rtf1\ansi\deff0 {\fonttbl{\f0 Segoe UI;}}\f0\fs20 "#
+        rtf.push(license.replace("\n",r#"\par "#))
+        rtf.push("}")
+        std.sys.write_text("target/License.rtf",rtf)?
+        std.sys.write_text("target/Bloodsynth.wxs",build_xml()?)?
+        let cmd=std.sys.command(args[0])
+        for arg in ["build","-arch","x64","-ext","WixToolset.UI.wixext","-o","target/Bloodsynth-Windows-x64.msi","target/Bloodsynth.wxs"] {
+            std.sys.arg(mut cmd,arg)
+        }
+        let result=std.sys.Process.run_status(cmd)?
+        std.sys.Stdio.write_out(result.stdout)?
+        if !result.stderr.is_empty() {std.sys.Stdio.eprintln(result.stderr)}
+        if result.status==(std.sys.Exit.Code {code:0u8}) {0} else {1}
+    }
+}

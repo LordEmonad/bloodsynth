@@ -1,0 +1,241 @@
+/// A host-owned parent and one subclass per editor. No process-global
+/// class registration or pointers into another plug-in instance.
+namespace vst
+
+priv const DRAG:u64=1984
+priv const FONT_WIN:u64=1992
+priv const LAST_LEVEL:u64=2000
+
+priv fn wide(s:str)->Vec<u16> {std.sys.utf8_to_utf16_nul(s)}
+
+priv fn win_child(parent:u64,id:u64,cls:str,style:u32,x:i32,y:i32,w:i32,h:i32)->u64 needs {Ui} {
+    Ui.create_win(0,wide(cls).view_of(),wide("").view_of(),style,x,y,w,h,parent,id,0,0)
+}
+
+priv fn handle(p:u64,i:u64)->u64 needs {std.Unsafe} {word(p+BROWSER+i*8)}
+priv fn item_win(hwnd:u64,s:str) needs {Ui} {let _=Ui.send_text(hwnd,323,0,wide(s).view_of())}
+priv fn select_win(hwnd:u64,n:u64) needs {Ui} {let _=Ui.message(hwnd,334,n,0)}
+priv fn index_win(hwnd:u64)->u64 needs {Ui} {Ui.message(hwnd,327,0,0)}
+
+priv fn win_list(p:u64) needs {Ui,std.Unsafe} {
+    let query=[0u16;256]
+    let n=Ui.read_text(handle(p,10),mut query,256)
+    let text=std.utf16.utf16_to_utf8_lossy(query[0..n.to_u64()])
+    let bank=cinema.score_bank()
+    let hits=filter_bank(bank,index_win(handle(p,11)),text)
+    let off=if word(p+PAGE)<hits.len() {word(p+PAGE)} else {0u64}
+    put(p+PAGE,off)
+    put(p+FOUND,hits.len())
+    for i in 0..ROW_COUNT {
+        put(p+ROW_DATA+i*8,if off+i<hits.len() {hits[off+i]+1} else {0})
+    }
+    let _=Ui.repaint(word(p+WINDOW),0,0)
+}
+
+priv fn win_refresh(p:u64) needs {Ui,Native,std.Unsafe} {
+    let c=word(p+PARENT)
+    let key=identity(c)
+    let opening=word(p+SHOWN)==0
+    if word(p+SHOWN)!=key {
+        put(p+SHOWN,key)
+        let shape=key==STATE_TAG
+        let slot=if shape {0u64} else {key&65535}
+        if opening && slot>0 {put(p+PAGE,(slot-1)/ROW_COUNT*ROW_COUNT)}
+        let _=Ui.message(handle(p,0),331,0,0)
+        let attack=["Instant","Soft","Bloom","Swell"]
+        for i in 0..4 {item_win(handle(p,0),if shape {param_text(0,i.to_f64()/3.0)} else {attack[i]})}
+        select_win(handle(p,14),if shape {0} else {(key>>16)&65535})
+        let _=Ui.enabled_win(handle(p,14),if slot>113 {1} else {0})
+        win_list(p)
+    }
+    select_win(handle(p,0),(value(c,0)*3.0+0.5).to_u64())
+    select_win(handle(p,8),(value(c,8)+0.5).to_u64())
+    let _=Ui.repaint(word(p+WINDOW),0,0)
+}
+
+priv fn win_create(p:u64,parent:u64)->bool needs {Ui,Native,std.Unsafe} {
+    if word(p+WINDOW)!=0 {return false}
+    let hwnd=win_child(parent,0,"STATIC",0x42000100,0,0,WIDTH,HEIGHT)
+    if hwnd==0 {return false}
+    put(p+WINDOW,hwnd)
+    put(p+OCTAVE,60)
+    put(p+SHOWN,0)
+    put(p+FONT_WIN,win_font(15,500))
+    let ids=[10u64,11,9,0,14,8]
+    let xs=[16i32,16,678,395,565,769]
+    let ys=[58i32,94,19,190,190,190]
+    let ws=[268i32,268,216,159,191,125]
+    for i in 0..6 {
+        let edit=i==0
+        let child=win_child(hwnd,ids[i],if edit {"EDIT"} else {"COMBOBOX"},
+            if edit {0x50810080} else {0x50210203},xs[i],ys[i],ws[i],if edit {26} else {390})
+        if child==0 {win_destroy(p);return false}
+        put(p+BROWSER+8*ids[i],child)
+        let _=Ui.message(child,48,word(p+FONT_WIN),0)
+    }
+    let _=Ui.send_text(handle(p,10),5377,0,wide("Search sounds or families").view_of())
+    let _=Ui.message(handle(p,10),197,255,0)
+    item_win(handle(p,11),"All families")
+    for i in 0..cinema.SCORE_FAMILIES.len {item_win(handle(p,11),cinema.SCORE_FAMILIES[i])}
+    select_win(handle(p,11),0)
+    for i in 0..cinema.finish_count() {item_win(handle(p,14),cinema.finish_label(i))}
+    item_win(handle(p,9),"Shape synth presets…")
+    for i in 0..12 {item_win(handle(p,9),resonance.voice_name(i/3,i%3))}
+    select_win(handle(p,9),0)
+    item_win(handle(p,8),"Active")
+    item_win(handle(p,8),"Bypassed")
+    if Ui.subclass(hwnd,Ui.win_proc().raw(),1,p)==0 {win_destroy(p);return false}
+    win_refresh(p)
+    let _=Ui.timer_win(hwnd,1,50,0)
+    let _=Ui.visible(hwnd,5)
+    true
+}
+
+priv fn win_destroy(p:u64) needs {Ui,Native,std.Unsafe} {
+    let hwnd=word(p+WINDOW)
+    if hwnd!=0 {
+        let _=Ui.stop_timer(hwnd,1)
+        let _=Ui.remove_sub(hwnd,Ui.win_proc().raw(),1)
+        put(p+WINDOW,0)
+        let _=Ui.destroy_win(hwnd)
+    }
+    Native.write(word(p+PARENT)+KEYS_DOWN,0,3)
+    if word(p+FONT_WIN)!=0 {let _=Ui.delete_gdi(word(p+FONT_WIN));put(p+FONT_WIN,0)}
+}
+
+priv fn transpose_win(p:u64,up:bool) needs {Ui,Native,std.Unsafe} {
+    let base=word(p+OCTAVE)
+    if up && base<108 {put(p+OCTAVE,base+12)}
+    if !up && base>=24 {put(p+OCTAVE,base-12)}
+    Native.write(word(p+PARENT)+KEYS_DOWN,0,3)
+    let _=Ui.repaint(word(p+WINDOW),0,0)
+}
+
+priv fn win_key(p:u64,key:u16,mods:i16,down:bool)->i32 needs {Ui,Native,std.Unsafe} {
+    if down && (mods!=0 || Ui.get_focus()==handle(p,10)) {return 1}
+    let k=if key>=97 && key<=122 {key-32} else {key}
+    if k==90 || k==88 {
+        if down {transpose_win(p,k==88)}
+        return 0
+    }
+    for i in 0..13 {
+        if KEY_NAMES.byte(i).to_u16()!=k {continue}
+        let c=word(p+PARENT)
+        let held=Native.read(c+KEYS_DOWN,2)&65535
+        let bit=1u64<<i
+        Native.write(c+KEYS_DOWN,(word(p+OCTAVE)<<32)|(if down {held|bit} else {held&(65535-bit)}),3)
+        let _=Ui.repaint(word(p+WINDOW),0,0)
+        return 0
+    }
+    1
+}
+
+priv fn win_cmd(p:u64,id:u64) needs {Ui,Native,Host,std.Unsafe} {
+    let c=word(p+PARENT)
+    if id==10 || id==11 {put(p+PAGE,0);win_list(p);return}
+    let n=index_win(handle(p,id))
+    if n==std.u64.MAX {return}
+    if id==14 {choose(c,rack_key(identity(c)&65535,n))}
+    if id==0 || id==8 {stage(c,id,n.to_f64()/scale(id))}
+    if id==9 && n>0 && n<=12 {
+        choose(c,STATE_TAG)
+        let v=resonance.voice_preset((n-1)/3,(n-1)%3)
+        let values=[v.mode.to_f64()/3.0,v.color,v.motion,v.drive,v.release,v.spread]
+        for i in 0..6 {stage(c,i,values[i])}
+        select_win(handle(p,9),0)
+    }
+    refresh_all(c)
+}
+
+priv fn key_at(x:u64,y:u64)->u64 {
+    for pass in 0..2 {
+        let white=0u64
+        for i in 0..13 {
+            let sharp=i==1 || i==3 || i==6 || i==8 || i==10
+            let left=326+white*71-(if sharp {19} else {0})
+            if sharp==(pass==0) && x>=left && x<left+(if sharp {38} else {69}) &&
+                y>=516 && y<(if sharp {560} else {593}) {return i}
+            if !sharp {white+=1}
+        }
+    }
+    13
+}
+
+priv fn win_press(p:u64,x:u64,y:u64) needs {Ui,Native,Host,std.Unsafe} {
+    let c=word(p+PARENT)
+    let _=Ui.set_focus(word(p+WINDOW))
+    if x<300 {
+        if y>=126 && y<546 {
+            let slot=word(p+ROW_DATA+8*((y-126)/35))
+            if slot!=0 {choose(c,rack_key(slot,0));refresh_all(c)}
+        } else if y>=565 {
+            let offset=word(p+PAGE)
+            if x<70 && offset>=12 {put(p+PAGE,offset-12)}
+            if x>=230 && offset+12<word(p+FOUND) {put(p+PAGE,offset+12)}
+            win_list(p)
+        }
+    } else if y>=229 && y<453 && x>=414 && x<=820 {
+        put(p+DRAG,1+(y-229)/32)
+        let _=Ui.capture(word(p+WINDOW))
+    } else if y>=470 && y<507 {
+        if x>=830 {
+            Native.write(c+KEYS_DOWN,0,3)
+            Native.write(c+PREVIEW_NOTE,0,3)
+            let _=Native.plus(c+PANIC_COUNT,1,4)
+        } else if x>=690 {transpose_win(p,x>=773)}
+    } else {
+        let key=key_at(x,y)
+        if key<13 {
+            let stamp=(Native.read(c+PREVIEW_NOTE,2)>>8)+1
+            Native.write(c+PREVIEW_NOTE,(stamp<<8)|(word(p+OCTAVE)+key),3)
+        }
+    }
+}
+
+@c_fn("bsv_win_proc")
+pub fn win_proc(hwnd:u64,msg:u32,w:u64,l:u64,_id:u64,p:u64)->u64 {
+    if !(std.os.target() is .Windows) {return 0}
+    provide {Ui,Native,std.Unsafe} {
+        if msg==15 {win_paint(p,hwnd);return 0}
+        if msg==20 {return 1}
+        let c=word(p+PARENT)
+        if msg==130 {
+            let _=Ui.remove_sub(hwnd,Ui.win_proc().raw(),1)
+            put(p+WINDOW,0)
+            win_destroy(p)
+        }
+        if msg==8 {Native.write(c+KEYS_DOWN,0,3)}
+        if msg==275 {
+            let level=Native.read(c+LEVEL,2)
+            let notes=Native.read(c+NOTES_LO,2)^Native.read(c+NOTES_HI,2)
+            if level!=word(p+LAST_LEVEL) || notes!=word(p+LAST_KEYS) {
+                put(p+LAST_LEVEL,level)
+                put(p+LAST_KEYS,notes)
+                let _=Ui.repaint(hwnd,0,0)
+            }
+            return 0
+        }
+        if msg==256 || msg==257 {
+            let mods=if Ui.key_state(17)<0 || Ui.key_state(18)<0 || Ui.key_state(16)<0 {1i16} else {0i16}
+            if win_key(p,(w&65535).to_u16(),mods,msg==256)==0 {return 0}
+        }
+        if msg==514 || msg==533 {
+            if word(p+DRAG)!=0 {put(p+DRAG,0);let _=Ui.release_capture()}
+        }
+        provide {Host} {
+            if msg==273 {
+                let id=w&65535
+                if (id==10 && w>>16==768) || (id<16 && w>>16==1) {win_cmd(p,id)}
+                return 0
+            }
+            let x=l&65535
+            if msg==513 {win_press(p,x,(l>>16)&65535)}
+            if (msg==513 || msg==512) && word(p+DRAG)!=0 {
+                let value=if x>=32768 {0.0} else {unit((x.to_f64()-428.0)/380.0)}
+                stage(c,word(p+DRAG),value)
+                refresh_all(c)
+            }
+        }
+        Ui.default_proc(hwnd,msg,w,l)
+    }
+}

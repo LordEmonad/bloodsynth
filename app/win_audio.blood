@@ -1,0 +1,200 @@
+/// Fixed-size WinMM queue. Only the worker owns the synth and WAVEHDRs.
+/// The MIDI callback publishes short messages into a bounded SPSC ring.
+/// No capture device or system-wide mixer controls are used.
+namespace bloodsynth
+
+priv extern service AudioWin {
+    priv fn alloc(n:u64,size:u64)->u64 = "calloc"
+    priv fn free(addr:u64) = "free"
+    priv fn load(addr:u64,order:i32)->u64 = "__atomic_load_8"
+    priv fn store(addr:u64,v:u64,order:i32) = "__atomic_store_8"
+    priv fn outputs()->u32 = "waveOutGetNumDevs"
+    priv fn output_name(index:u64,@ptr mut caps:[u16],size:u32)->u32 = "waveOutGetDevCapsW"
+    priv fn open(mut wave:u64,id:u32,@ptr format:[u32],callback:u64,data:u64,flags:u32)->u32 = "waveOutOpen"
+    priv fn prepare(wave:u64,header:u64,size:u32)->u32 = "waveOutPrepareHeader"
+    priv fn enqueue(wave:u64,header:u64,size:u32)->u32 = "waveOutWrite"
+    priv fn reset(wave:u64)->u32 = "waveOutReset"
+    priv fn unprepare(wave:u64,header:u64,size:u32)->u32 = "waveOutUnprepareHeader"
+    priv fn close(wave:u64)->u32 = "waveOutClose"
+    priv fn inputs()->u32 = "midiInGetNumDevs"
+    priv fn input_name(index:u64,@ptr mut caps:[u16],size:u32)->u32 = "midiInGetDevCapsW"
+    priv fn midi_open(mut midi:u64,id:u32,callback:u64,data:u64,flags:u32)->u32 = "midiInOpen"
+    priv fn midi_start(midi:u64)->u32 = "midiInStart"
+    priv fn midi_stop(midi:u64)->u32 = "midiInStop"
+    priv fn midi_close(midi:u64)->u32 = "midiInClose"
+    priv fn thread(attr:u64,stack:u64,proc:u64,arg:u64,flags:u32,id:u64)->u64 = "CreateThread"
+    priv fn sleep(ms:u32) = "Sleep"
+    priv fn wait(h:u64,ms:u32)->u32 = "WaitForSingleObject"
+    priv fn release(h:u64)->i32 = "CloseHandle"
+    @c_symbol("bs_audio") priv fn worker()->std.ffi.CFn<fn(u64)->u32>
+    @c_symbol("bs_midi") priv fn receive()->std.ffi.CFn<fn(u64,u32,u64,u64,u64)->()>
+}
+
+priv fn win_word(p:u64)->u64 needs {std.Unsafe} {std.ffi.Ptr.from_raw<u64>(p).read()}
+priv fn win_put(p:u64,v:u64) needs {std.Unsafe} {std.ffi.MutPtr.from_raw<u64>(p).write(v)}
+
+priv fn device_name(index:u64,midi:bool)->str needs {AudioWin} {
+    let caps=[0u16;64]
+    let error=if midi {AudioWin.input_name(index,mut caps,76)} else {AudioWin.output_name(index,mut caps,84)}
+    if error!=0 {return "Device $index"}
+    let n=4u64
+    while n<36 && caps[n]!=0 {n+=1}
+    std.utf16.utf16_to_utf8_lossy(caps[4..n])
+}
+
+@c_fn("bs_midi", signal_safe)
+pub fn receive_midi(_h:u64,msg:u32,b:u64,data:u64,_stamp:u64) {
+    midi_packet(msg,b,data)
+}
+
+@c_fn("bs_midi_checked")
+pub fn midi_packet(msg:u32,b:u64,data:u64) {
+    if !(std.os.target() is .Windows) {return}
+    provide {AudioWin,std.Unsafe} {queue_midi(msg,b,data)}
+}
+
+priv fn queue_midi(msg:u32,b:u64,data:u64) needs {AudioWin,std.Unsafe} {
+    if msg!=963 || b==0 {return}
+    let next=AudioWin.load(b+24,2)
+    if next>=AudioWin.load(b+32,2)+256 {AudioWin.store(b+40,1,3);return}
+    win_put(b+128+(next%256)*8,data)
+    AudioWin.store(b+24,next+1,3)
+}
+
+priv fn live_buffer(b:u64,dest:u64,mut synth:resonance.Synth) needs {AudioWin,vst.Native,std.Unsafe} {
+    let c=win_word(b)
+    let block=vst.begin_block(c,48000,mut synth)
+    let next=AudioWin.load(b+24,2)
+    let read=AudioWin.load(b+32,2)
+    if AudioWin.load(b+40,2)!=0 {
+        AudioWin.store(b+40,0,3)
+        read=next
+        synth.panic()
+        block.reset()
+    }
+    while read<next {
+        let data=win_word(b+128+(read%256)*8)
+        block.midi(mut synth,(data&255).to_u8(),((data>>8)&127).to_u8(),((data>>16)&127).to_u8())
+        read+=1
+    }
+    AudioWin.store(b+32,read,3)
+    let x=[0.0f64;9]
+    for i in 0..9 {x[i]=vst.parameter_get(c,i)}
+    synth.patch(resonance.VoicePatch {mode:(x[0]*3.0+0.5).to_u64(),color:x[1],motion:x[2],drive:x[3],release:x[4],spread:x[5]})
+    let out=std.ffi.MutPtr.from_raw<i16>(dest)
+    let gain=if x[8]>=0.5 {0.0} else {x[6]}
+    for t in 0..256 {
+        block.preview(mut synth)
+        let pair=if block.is_rack() {block.rack_frame()} else {synth.frame()}
+        let l=unit_audio(pair.left.to_f64()*gain)
+        let r=unit_audio(pair.right.to_f64()*gain)
+        block.measure(l,r)
+        out.write_at(t*2,(l*32767.0).to_i16())
+        out.write_at(t*2+1,(r*32767.0).to_i16())
+    }
+    vst.end_block(c,move block)
+}
+
+priv fn unit_audio(x:f64)->f64 {if x.is_finite() {std.num.clamp(x,-1.0,1.0)} else {0.0}}
+
+@c_fn("bs_audio")
+pub fn audio_worker(b:u64)->u32 {
+    if !(std.os.target() is .Windows) {return 0}
+    provide {AudioWin,vst.Native,std.Unsafe} {
+        let wave=win_word(b+8)
+        let synth=resonance.Synth.new(48000)
+        let serial=0u64
+        while AudioWin.load(b+16,2)==0 {
+            let header=b+2304+(serial%4)*1088
+            if serial>=4 && AudioWin.load(header+24,2)&1==0 {AudioWin.sleep(1);continue}
+            live_buffer(b,header+64,mut synth)
+            if AudioWin.enqueue(wave,header,48)!=0 {AudioWin.store(b+56,1,3);break}
+            serial+=1
+            AudioWin.store(b+80,serial,3)
+        }
+        0
+    }
+}
+
+priv fn stop_live(b:u64) needs {AudioWin,std.Unsafe} {
+    if b==0 {return}
+    let midi=win_word(b+48)
+    if midi!=0 {let _=AudioWin.midi_stop(midi);let _=AudioWin.midi_close(midi)}
+    AudioWin.store(b+16,1,3)
+    let thread=win_word(b+64)
+    if thread!=0 {let _=AudioWin.wait(thread,0xffffffff);let _=AudioWin.release(thread)}
+    let wave=win_word(b+8)
+    let _=AudioWin.reset(wave)
+    for i in 0..win_word(b+72) {let _=AudioWin.unprepare(wave,b+2304+i*1088,48)}
+    let _=AudioWin.close(wave)
+    AudioWin.free(b)
+}
+
+priv fn start_live(c:u64,output:u64,input:u64)->u64 needs {AudioWin,std.Unsafe} {
+    let b=AudioWin.alloc(1,7168)
+    if b==0 {return 0}
+    let wave=0u64
+    let id=if output==0 {0xffffffffu32} else {(output-1).to_u32()}
+    if AudioWin.open(mut wave,id,[0x20001u32,48000,192000,0x100004,0],0,0,0)!=0 {AudioWin.free(b);return 0}
+    win_put(b,c)
+    win_put(b+8,wave)
+    for i in 0..4 {
+        let h=b+2304+i*1088
+        win_put(h,h+64)
+        win_put(h+8,1024)
+        if AudioWin.prepare(wave,h,48)!=0 {stop_live(b);return 0}
+        win_put(b+72,i+1)
+    }
+    if input>0 {
+        let midi=0u64
+        if AudioWin.midi_open(mut midi,(input-1).to_u32(),AudioWin.receive().raw(),b,0x30000)==0 {
+            if AudioWin.midi_start(midi)==0 {win_put(b+48,midi)}
+            else {let _=AudioWin.midi_close(midi)}
+        }
+    }
+    let thread=AudioWin.thread(0,8388608,AudioWin.worker().raw(),b,0,0)
+    if thread==0 {stop_live(b);return 0}
+    win_put(b+64,thread)
+    b
+}
+
+// Inject bounded MIDI into the same buffers used by the worker. This test
+// never opens an audio device or sends the generated samples to a speaker.
+priv fn midi_check(c:u64)->bool needs {AudioWin,vst.Native,std.Unsafe} {
+    let b=AudioWin.alloc(1,7168)
+    if b==0 {return false}
+    defer AudioWin.free(b)
+    win_put(b,c)
+    let synth=resonance.Synth.new(48000)
+    let dest=b+2368
+    let data=std.ffi.Ptr.from_raw<i16>(dest)
+    queue_midi(963,b,0x603c90)
+    let active=false
+    for _ in 0..8 {
+        live_buffer(b,dest,mut synth)
+        for i in 0..512 {if data.read_at(i)!=0 {active=true}}
+    }
+    if !active {return false}
+    for _ in 0..257 {queue_midi(963,b,0x003c80)}
+    if AudioWin.load(b+40,2)!=1 {return false}
+    live_buffer(b,dest,mut synth)
+    for i in 0..512 {if data.read_at(i)!=0 {return false}}
+    AudioWin.load(b+24,2)==AudioWin.load(b+32,2)
+}
+
+// Explicit diagnostic. Submit silence to the default output until all four
+// headers have been reused. No MIDI device or global audio setting changes.
+priv fn output_check()->bool needs {AudioWin,vst.Native,vst.Ui,std.Unsafe} {
+    let c=vst.instrument(0)
+    if c==0 {return false}
+    defer vst.dispose(c)
+    let b=start_live(c,0,0)
+    if b==0 {return false}
+    defer stop_live(b)
+    for _ in 0..200 {
+        if AudioWin.load(b+56,2)!=0 {return false}
+        if AudioWin.load(b+80,2)>=8 {return true}
+        AudioWin.sleep(10)
+    }
+    false
+}

@@ -3,8 +3,8 @@
 /// controls and one disposable action target per editor.
 namespace clap
 
-priv const WIDTH: u32 = 580
-priv const HEIGHT: u32 = 374
+priv const WIDTH: u32 = if std.os.windows() {920} else {580}
+priv const HEIGHT: u32 = if std.os.windows() {614} else {374}
 priv const TARGET: u64 = 632
 priv const CLASS: u64 = 640
 priv const CONTROLS: u64 = 648
@@ -93,9 +93,10 @@ priv fn label(view: Obj, s: str, move rect: Rect) -> Obj needs { Ui } {
     o
 }
 
-priv fn refresh(p: u64) needs { Native, Ui, std.Unsafe } {
+priv fn refresh(p: u64) needs { Native, Ui, std.Unsafe, vst.Native, vst.Ui } {
     Native.write(p + NEEDS_SYNC, 0, 3)
     if word(p + WINDOW) == 0 { return }
+    if std.os.target() is .Windows {vst.refresh_panel(word(p+INSTRUMENT));return}
     for i in 0..9 {
         let control = obj(p + CONTROLS + 8 * i)
         let x = value(p, i)
@@ -108,7 +109,7 @@ priv fn refresh(p: u64) needs { Native, Ui, std.Unsafe } {
     Ui.select(obj(p + CONTROLS + 72), 0)
 }
 
-priv fn stage(p: u64, i: u64, x: f64) needs { Native } {
+priv fn stage(p: u64, i: u64, x: f64) needs { Native, vst.Native } {
     if valid(i, x) {
         set_value(p, i, x)
         Native.write(p + EDITS + 8 * i, x.to_bits() + 1, 3)
@@ -117,7 +118,8 @@ priv fn stage(p: u64, i: u64, x: f64) needs { Native } {
 
 @c_fn("bsclap_adjust")
 pub fn adjust(receiver: Obj, _cmd: Obj, sender: Obj) {
-    provide { Ui, Native, std.Unsafe } {
+    provide { Ui, Native, std.Unsafe, vst.Native, vst.Ui } {
+        if !(std.os.target() is .MacOs) {return}
         let p = word(Ui.extra(receiver))
         if p == 0 { return }
         let i = Ui.index(sender)
@@ -139,9 +141,10 @@ pub fn adjust(receiver: Obj, _cmd: Obj, sender: Obj) {
     }
 }
 
-priv fn destroy_editor(p: u64) needs { Native, Ui, std.Unsafe } {
+priv fn destroy_editor(p: u64) needs { Native, Ui, std.Unsafe, vst.Native, vst.Ui } {
     if word(p + WINDOW) == 0 { return }
     Native.write(p + LIVE, 0, 3)
+    if std.os.target() is .Windows {vst.close_panel(word(p+INSTRUMENT));put(p+WINDOW,0);return}
     for i in 0..10 { Ui.target(obj(p + CONTROLS + 8 * i), .None) }
     Ui.remove(obj(p + WINDOW))
     Ui.release(obj(p + WINDOW))
@@ -152,7 +155,7 @@ priv fn destroy_editor(p: u64) needs { Native, Ui, std.Unsafe } {
     Ui.dispose(obj(p + CLASS))
 }
 
-priv fn create_editor(p: u64) -> bool needs { Native, Ui, std.Unsafe } {
+priv fn create_editor(p: u64) -> bool needs { Native, Ui, std.Unsafe, vst.Native, vst.Ui } {
     if word(p + WINDOW) != 0 { return false }
     let selector = Ui.selector(c"adjustBloodsynth:")
     provide { std.mem.Arena } {

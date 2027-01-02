@@ -98,11 +98,11 @@ priv fn valid_bus(kind: i32, dir: i32, index: i32) -> bool {
 @c_fn("bsv_query")
 pub fn query(obj: u64, iid: u64, dest: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        if dest == 0 || iid == 0 { return 2 }
+        if dest == 0 || iid == 0 { return INVALID }
         let p = owner(obj)
         let iface = find_interface(p, iid)
         put(dest, iface)
-        if iface == 0 { return -1 }
+        if iface == 0 { return NO_INTERFACE }
         let _ = Native.plus(p + REFS, 1, 0)
         0
     }
@@ -125,7 +125,7 @@ pub fn release(obj: u64) -> u32 {
 @c_fn("bsv_vendor")
 pub fn vendor(_obj: u64, dest: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        if dest == 0 { return 2 }
+        if dest == 0 { return INVALID }
         let _ = Native.zero(dest, 0, 452)
         ascii(dest, "Bloodsynth", false)
         put32(dest + 448, 16)
@@ -148,15 +148,15 @@ pub fn describe(_obj: u64, index: i32, dest: u64) -> i32 {
 @c_fn("bsv_instance")
 pub fn instance(_obj: u64, cid: u64, iid: u64, dest: u64) -> i32 {
     provide { Native, std.Unsafe, Vtable } {
-        if dest == 0 || cid == 0 || iid == 0 { return 2 }
+        if dest == 0 || cid == 0 || iid == 0 { return INVALID }
         put(dest, 0)
-        if uid64(cid) != CLASS { return -1 }
+        if guid_head(cid) != CLASS { return NO_INTERFACE }
         let id = uid64(cid + 8)
-        if id != VOICE && id != CONTROLS { return -1 }
+        if id != VOICE && id != CONTROLS { return NO_INTERFACE }
         let p = create(if id == VOICE { 1 } else { 2 })
-        if p == 0 { return 6 }
+        if p == 0 { return OUT_OF_MEMORY }
         let iface = find_interface(p, iid)
-        if iface == 0 { Native.drop(p); return -1 }
+        if iface == 0 { Native.drop(p); return NO_INTERFACE }
         put(dest, iface)
         0
     }
@@ -194,9 +194,9 @@ pub fn terminate(obj: u64) -> i32 {
 @c_fn("bsv_controller")
 pub fn controller(_obj: u64, dest: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        if dest == 0 { return 2 }
+        if dest == 0 { return INVALID }
         uid(dest, 0, 0)
-        3
+        NOT_IMPLEMENTED
     }
 }
 
@@ -215,7 +215,7 @@ pub fn buses(_obj: u64, kind: i32, dir: i32) -> i32 {
 @c_fn("bsv_bus")
 pub fn bus(_obj: u64, kind: i32, dir: i32, index: i32, dest: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        if !valid_bus(kind, dir, index) || dest == 0 { return 2 }
+        if !valid_bus(kind, dir, index) || dest == 0 { return INVALID }
         let _ = Native.zero(dest, 0, 276)
         put32(dest, kind)
         put32(dest + 4, dir)
@@ -228,13 +228,13 @@ pub fn bus(_obj: u64, kind: i32, dir: i32, index: i32, dest: u64) -> i32 {
 
 @c_fn("bsv_routing")
 pub fn routing(_obj: u64, _from: u64, _to: u64) -> i32 {
-    3
+    NOT_IMPLEMENTED
 }
 
 @c_fn("bsv_activate")
 pub fn activate(obj: u64, kind: i32, dir: i32, index: i32, on: u8) -> i32 {
     provide { Native, std.Unsafe } {
-        if !valid_bus(kind, dir, index) { return 2 }
+        if !valid_bus(kind, dir, index) { return INVALID }
         put(obj + SILENT + 16 * kind.to_u64(), if on == 0 { 1 } else { 0 })
         0
     }
@@ -279,7 +279,7 @@ pub fn arrange(_obj: u64, _ins: u64, ni: i32, outs: u64, no: i32) -> i32 {
 @c_fn("bsv_layout")
 pub fn layout(_obj: u64, dir: i32, index: i32, arr: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        if dir != 1 || index != 0 || arr == 0 { return 2 }
+        if dir != 1 || index != 0 || arr == 0 { return INVALID }
         put(arr, 3)
         0
     }
@@ -298,7 +298,7 @@ pub fn latency(_obj: u64) -> u32 {
 @c_fn("bsv_setup")
 pub fn setup(obj: u64, cfg: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        if cfg == 0 { return 2 }
+        if cfg == 0 { return INVALID }
         let rate = std.f64.from_bits(word(cfg + 16))
         let frames = get32(cfg + 8)
         let bits = get32(cfg + 4)
@@ -353,7 +353,7 @@ pub fn parameter_count(_obj: u64) -> i32 {
 @c_fn("bsv_parameter")
 pub fn parameter(_obj: u64, index: i32, dest: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        if index < 0 || index.to_u64() >= PARAMS || dest == 0 { return 2 }
+        if index < 0 || index.to_u64() >= PARAMS || dest == 0 { return INVALID }
         describe_parameter(index.to_u64(), dest)
         0
     }
@@ -362,7 +362,7 @@ pub fn parameter(_obj: u64, index: i32, dest: u64) -> i32 {
 @c_fn("bsv_format")
 pub fn format(_obj: u64, id: u32, x: f64, dest: u64) -> i32 {
     provide { Native, std.Unsafe } {
-        if id.to_u64() >= PARAMS || !x.is_finite() || dest == 0 { return 2 }
+        if id.to_u64() >= PARAMS || !x.is_finite() || dest == 0 { return INVALID }
         ascii(dest, param_text(id.to_u64(), unit(x)), true)
         0
     }
@@ -395,7 +395,7 @@ pub fn get_value(obj: u64, id: u32) -> f64 {
 @c_fn("bsv_change")
 pub fn change(obj: u64, id: u32, x: f64) -> i32 {
     provide { Native, std.Unsafe } {
-        if id.to_u64() >= PARAMS || !x.is_finite() { return 2 }
+        if id.to_u64() >= PARAMS || !x.is_finite() { return INVALID }
         let p=owner(obj)
         set_value(p, id.to_u64(), unit(x))
         if id.to_u64() < PUBLIC {

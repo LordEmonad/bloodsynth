@@ -1,0 +1,142 @@
+/// Win32 drawing happens on the editor thread, into a double buffer.
+namespace vst
+
+priv const INK:u32=0xfaf7fa
+priv const PINK:u32=0x674cff
+priv const DIM:u32=0xbdb1ac
+priv const TRACK:u32=0x413b38
+priv const COAL:u32=0x171216
+priv const PANEL:u32=0x292024
+
+priv fn win_font(height:i32,weight:i32)->u64 needs {Ui} {
+    Ui.win_font(-height,0,0,0,weight,0,0,0,1,0,0,5,0,wide("Segoe UI").view_of())
+}
+
+priv fn solid(dc:u64,x:i32,y:i32,w:i32,h:i32,color:u32) needs {Ui} {
+    let brush=Ui.brush(color)
+    let _=Ui.fill_rect(dc,[x,y,x+w,y+h],brush)
+    let _=Ui.delete_gdi(brush)
+}
+
+priv fn ink(dc:u64,x:i32,y:i32,w:i32,s:str,color:u32) needs {Ui} {
+    let rect=[x,y,x+w,y+30]
+    let _=Ui.color_text(dc,color)
+    let _=Ui.draw_text(dc,wide(s).view_of(),-1,mut rect,34852)
+}
+
+priv fn win_scope(dc:u64,c:u64) needs {Ui,Native,std.Unsafe} {
+    let sound=Native.read(c+RACK_POINTER,5)
+    for i in 0..256 {
+        let v=0.0
+        if sound!=0 {
+            let wave=std.ffi.Ptr.from_raw<f32>(zone_pointer(sound,0)+64)
+            for j in 0..20 {
+                let at=(i*20+j)*RACK_FRAMES/5120
+                v=std.num.max(v,wave.read_at(at*2).abs().to_f64()*2.1)
+            }
+        } else {
+            let x=i.to_f64()*0.075
+            v=0.55*std.f64.sin(x+value(c,1)*std.f64.sin(x*3.0))+0.18*std.f64.sin(x*5.0)
+        }
+        let h=(v.abs()*32.0).to_i32()
+        solid(dc,622+i.to_i32(),117-h,1,1+2*h,PINK)
+    }
+}
+
+priv fn win_draw(p:u64,dc:u64) needs {Ui,Native,std.Unsafe} {
+    let c=word(p+PARENT)
+    let _=Ui.transparent(dc,1)
+    solid(dc,0,0,WIDTH,HEIGHT,COAL)
+    solid(dc,0,0,300,HEIGHT,PANEL)
+    solid(dc,326,67,568,100,0x251e20)
+    solid(dc,326,67,3,100,PINK)
+    let title_font=win_font(25,700)
+    let old=Ui.select_gdi(dc,title_font)
+    let key=identity(c)
+    let slot=if key==STATE_TAG {0u64} else {key&65535}
+    let bank=cinema.score_bank()
+    ink(dc,20,16,116,"Rack",INK)
+    ink(dc,371,16,166,"Bloodsynth",INK)
+    let name=if slot==0 {"Shape synth"} else {bank[slot-1].name.replace(" · BS","")}
+    ink(dc,346,84,267,name,INK)
+    let _=Ui.select_gdi(dc,word(p+FONT_WIN))
+    let _=Ui.delete_gdi(title_font)
+    ink(dc,182,17,110,"1,708 sounds",DIM)
+    for i in 0..7 {
+        let height=[7i32,19,12,31,23,13,7]
+        solid(dc,326+5*i.to_i32(),32-height[i]/2,3,height[i],PINK)
+    }
+    ink(dc,542,17,40,"OUT",DIM)
+    solid(dc,581,30,74,4,TRACK)
+    let level=unit(std.f64.from_bits(Native.read(c+LEVEL,2)))
+    solid(dc,581,30,(74.0*std.f64.sqrt(level)).to_i32(),4,PINK)
+    if slot!=0 {
+        let voice=bank[slot-1]
+        ink(dc,346,119,268,"${cinema.SCORE_FAMILIES[voice.family]}   ·   Rack $slot   ·   MIDI ${voice.pitch}",DIM)
+    } else {ink(dc,346,119,266,"Shape   ·   ${param_text(0,value(c,0))}",DIM)}
+    win_scope(dc,c)
+    for i in 0..ROW_COUNT {
+        let row=word(p+ROW_DATA+8*i)
+        if row==0 {break}
+        let y=126+35*i.to_i32()
+        if row==slot {solid(dc,14,y,271,31,0x352541);solid(dc,14,y,3,31,PINK)}
+        ink(dc,24,y,258,bank[row-1].name.replace(" · BS",""),INK)
+    }
+    let count=word(p+FOUND)
+    let from=word(p+PAGE)
+    let last=std.num.min(count,from+12)
+    ink(dc,30,565,38,"◀",DIM)
+    ink(dc,95,565,151,if count==0 {"No matches"} else {"${from+1}–$last  of  $count"},INK)
+    ink(dc,254,565,38,"▶",DIM)
+    ink(dc,326,187,65,if slot==0 {"Engine"} else {"Attack"},INK)
+    for i in 1..8 {
+        let y=213+i.to_i32()*32
+        let v=value(c,i)
+        ink(dc,326,y-15,95,name_of(i),INK)
+        solid(dc,428,y-2,380,4,TRACK)
+        let n=(v*380.0).to_i32()
+        solid(dc,428,y-2,n,4,PINK)
+        solid(dc,423+n,y-9,10,18,INK)
+        ink(dc,843,y-15,70,"${param_text(i,v)} %",INK)
+    }
+    solid(dc,326,462,568,1,TRACK)
+    ink(dc,326,475,93,"KEYBOARD",PINK)
+    ink(dc,422,475,244,"Click to play    ·    Z / X   octave",DIM)
+    let base=word(p+OCTAVE)
+    for x in [691i32,774,831] {solid(dc,x,477,if x==831 {63} else {40},25,TRACK)}
+    ink(dc,706,475,25,"−",INK)
+    ink(dc,744,475,30,"C${base/12-1}",INK)
+    ink(dc,789,475,25,"+",INK)
+    ink(dc,844,475,50,"Panic",INK)
+    let held=Native.read(c+KEYS_DOWN,2)
+    for pass in 0..2 {
+        let white=0i32
+        for i in 0..13 {
+            let sharp=i==1 || i==3 || i==6 || i==8 || i==10
+            if sharp==(pass==1) {
+                let x=326+white*71-(if sharp {19} else {0})
+                let midi=base+i
+                let notes=Native.read(c+(if midi<64 {NOTES_LO} else {NOTES_HI}),2)
+                let on=held&(1u64<<i)!=0 || notes&(1u64<<(midi%64))!=0
+                solid(dc,x,516,if sharp {38} else {69},if sharp {44} else {77},if on {PINK} else if sharp {COAL} else {INK})
+                ink(dc,x+(if sharp {13} else {29}),if sharp {530} else {562},22,KEY_NAMES[i..i+1],if sharp {INK} else {COAL})
+            }
+            if !sharp {white+=1}
+        }
+    }
+    let _=Ui.select_gdi(dc,old)
+}
+
+priv fn win_paint(p:u64,h:u64) needs {Ui,Native,std.Unsafe} {
+    let ps=[0u64;16]
+    let dc=Ui.begin(h,mut ps)
+    let buf=Ui.buffer(dc)
+    let bitmap=Ui.bitmap_win(dc,WIDTH,HEIGHT)
+    let old=Ui.select_gdi(buf,bitmap)
+    win_draw(p,buf)
+    let _=Ui.blit(dc,0,0,WIDTH,HEIGHT,buf,0,0,0x00cc0020)
+    let _=Ui.select_gdi(buf,old)
+    let _=Ui.delete_gdi(bitmap)
+    let _=Ui.drop_dc(buf)
+    let _=Ui.end(h,ps)
+}

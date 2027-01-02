@@ -183,7 +183,7 @@ The local developer bundle has no distribution signing or notarization. The igno
 
 ## Build the command line on Linux
 
-The offline command line and local Director also build on x86-64 Linux. This is experimental. The studio, live audio and MIDI, picture decoding, AU, VST3, CLAP and connected AI models need the Mac build. Those commands name the missing feature and exit with status 1.
+The offline command line and local Director also build on x86-64 Linux. This is experimental. Studio, live audio and MIDI, picture decoding, plug-ins and connected AI models are unavailable on Linux. Those commands name the missing feature and exit with status 1.
 
 Install Clang 16 or newer, lld and curl. On Debian 13 use `sudo apt install clang lld curl`. The processor must support x86-64-v3. The C library must provide `arc4random`, which glibc added in 2.36. Run from the root of a fresh checkout.
 
