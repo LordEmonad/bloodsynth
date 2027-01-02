@@ -74,6 +74,12 @@ Install WiX 5.0.2 with the .NET SDK. Run the UI extension command in the reposit
 ```powershell
 dotnet tool install wix --version 5.0.2 --tool-path "$out\wix"
 & "$out\wix\wix.exe" extension add WixToolset.UI.wixext/5.0.2
+# Use a licensed x64 Visual Studio redistribution directory.
+$crt = Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC145.CRT/vcruntime140.dll'
+if ((Get-AuthenticodeSignature $crt).Status -ne 'Valid') { throw 'Invalid Microsoft runtime' }
+Copy-Item $crt target/
+editbin.exe /NOLOGO /SUBSYSTEM:WINDOWS target/Bloodsynth.exe
+if ($LASTEXITCODE) { throw 'Studio subsystem update failed' }
 blood run tools/windows_installer.blood -- "$out\wix\wix.exe"
 blood run tools/windows_archives.blood
 Get-FileHash target/Bloodsynth-Windows-x64*.zip, target/Bloodsynth-Windows-x64.msi

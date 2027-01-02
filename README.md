@@ -6,7 +6,7 @@
 Written in <strong>Blood</strong> · 1,708 Rack sounds · 24 voices · Offline Director</p>
 
 <p align="center">
-  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64.msi"><img src="docs/download-windows.svg" width="268" alt="Download for Windows x64 (preview MSI)"></a>
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.2/Bloodsynth-Windows-x64.msi"><img src="docs/download-windows.svg" width="268" alt="Download for Windows x64 (preview MSI)"></a>
   <a href="https://github.com/LordEmonad/bloodsynth/releases/download/vst3-0.4.0-mac/Bloodsynth.pkg"><img src="docs/download-mac.svg" width="268" alt="Download for Mac with Apple silicon, macOS 15 or later (PKG)"></a>
 </p>
 
@@ -14,7 +14,7 @@ Written in <strong>Blood</strong> · 1,708 Rack sounds · 24 voices · Offline D
   <a href="docs/Windows.md">Windows guide</a> &nbsp;·&nbsp;
   <a href="docs/Installer.md">Mac guide</a> &nbsp;·&nbsp;
   <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/Bloodsynth-Windows-x64.zip">Portable Windows ZIP</a> &nbsp;·&nbsp;
-  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.1/SHA256SUMS.txt">Windows checksums</a> &nbsp;·&nbsp;
+  <a href="https://github.com/LordEmonad/bloodsynth/releases/download/windows-0.23.0-preview.2/SHA256SUMS.txt">Windows checksums</a> &nbsp;·&nbsp;
   <a href="https://github.com/LordEmonad/bloodsynth/releases">Release notes</a>
 </p>
 <p align="center">
