@@ -2,11 +2,15 @@
 
 Windows 10/11 x64 developer preview, Core 0.23.0. This unsigned build runs offline and contains no private recording banks.
 
-[Get the MSI and portable ZIPs](https://github.com/LordEmonad/bloodsynth/releases/tag/windows-0.23.0-preview.1) · [Build from source](https://github.com/LordEmonad/bloodsynth/blob/windows-0.23.0-preview.1/docs/Windows-build.md)
+[Get the Windows installer](https://github.com/LordEmonad/bloodsynth/releases/tag/windows-0.23.0-preview.2) · [Build from source](https://github.com/LordEmonad/bloodsynth/blob/windows-0.23.0-preview.2/docs/Windows-build.md)
 
 ## Install
 
-If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft x64 Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). Close your DAW and Bloodsynth before installing or upgrading. Open **Bloodsynth-Windows-x64.msi**. In the feature tree choose which items to install. For a VST3-only installation, set Studio and CLAP to unavailable. Reopen your DAW and rescan plug-ins.
+Quit Bloodsynth and your DAW. Open **Bloodsynth-Windows-x64.msi** and keep the default choices for Studio, VST3 and CLAP. Choose **Install** and open **Bloodsynth Studio** from Start. Studio includes its own Microsoft runtime. It starts muted. Turn on sound in Studio when ready.
+
+For a plug-in-only installation, turn off the features you don't want. Reopen your DAW and rescan plug-ins. If the host reports a missing VCRUNTIME140.dll, use the [Microsoft x64 Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+
+For updates, close Studio and your DAW and run the newer installer over the existing version. Keep a backup of your projects. The preview is unsigned. Check the download source before approving it and respect Windows or organization blocks.
 
 | Component | Location |
 | --- | --- |
