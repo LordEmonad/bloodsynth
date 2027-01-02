@@ -11,6 +11,7 @@ priv struct WinSession {
     undo:Vec<studio.FoleySheet>=[]
     preview:Vec<f32>=[]
     movie:bool=false
+    saved_key:u64
     dirty:bool=false
 }
 
@@ -88,8 +89,8 @@ priv fn load_file(mut s:WinSession,path:str)->str needs {Desktop,vst.Native,vst.
         s.base=""
     } else {
         let desk=studio.desktop_open(path,"${s.temp}/Media") ?? return "Could not read the project or its media"
-        if desk.voice>0 {
-            let key=0x4253520200000000u64|(desk.finish<<16)|desk.voice
+        let key=if desk.voice==0 {vst.SHAPE_KEY} else {0x4253520200000000u64|(desk.finish<<16)|desk.voice}
+        if key!=vst.patch_key(s.instrument) {
             if !vst.restore(s.instrument,key) {return "The selected Rack sound is unavailable"}
             vst.refresh_panel(s.instrument)
         }
@@ -100,6 +101,7 @@ priv fn load_file(mut s:WinSession,path:str)->str needs {Desktop,vst.Native,vst.
     s.redo.clear()
     s.undo.clear()
     s.preview.clear()
+    s.saved_key=vst.patch_key(s.instrument)
     s.dirty=false
     list_cues(s,0)
     "Opened $path"
@@ -203,6 +205,7 @@ priv fn win_action(mut s:WinSession,id:u64)->str needs {Desktop,AudioWin,vst.Nat
         if key!=vst.SHAPE_KEY {s.desk.voice=key&65535;s.desk.finish=(key>>16)&65535}
         if !studio.desktop_save(file,s.base,"${s.temp}/Media",s.desk) {return "Could not save. Choose a new filename and check media."}
         s.base=file.clone()
+        s.saved_key=key
         s.dirty=false
         if id==20 {
             if !studio.studio_bounce(file,"$file.stems") {return "Project saved. Could not render every stem."}

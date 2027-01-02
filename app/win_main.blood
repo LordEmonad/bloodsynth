@@ -1,7 +1,13 @@
 namespace bloodsynth
 
-priv fn discard_changes(s:WinSession)->bool needs {Desktop} {
-    !s.dirty || Desktop.confirm(s.h,utf("Discard unsaved changes?").view_of(),utf("Bloodsynth Studio").view_of(),292)==6
+// Rack controls live inside the plug-in panel. A selection can change
+// without sending a Studio menu command. Compare the saved key on demand.
+priv fn pending_edits(s:WinSession)->bool needs {vst.Native,std.Unsafe} {
+    s.dirty || vst.patch_key(s.instrument)!=s.saved_key
+}
+
+priv fn discard_changes(s:WinSession)->bool needs {Desktop,vst.Native,std.Unsafe} {
+    !pending_edits(s) || Desktop.confirm(s.h,utf("Discard unsaved changes?").view_of(),utf("Bloodsynth Studio").view_of(),292)==6
 }
 
 priv fn windows_session(arg:str)->u8 needs {Desktop,AudioWin,vst.Native,vst.Ui,studio.Kit,std.Unsafe,std.sys.Fs,std.sys.Env,std.sys.Process} {
@@ -24,9 +30,13 @@ priv fn windows_session(arg:str)->u8 needs {Desktop,AudioWin,vst.Native,vst.Ui,s
     if c==0 {return 5}
     defer vst.dispose(c)
     if !vst.open_panel(c,h) {return 6}
-    let s=WinSession {h,instrument:c,temp:temp.clone(),desk:studio.DesktopProject {sheet:studio.FoleySheet {frames:144000,cues:[]}}}
+    let s=WinSession {h,instrument:c,saved_key:vst.patch_key(c),temp:temp.clone(),desk:studio.DesktopProject {sheet:studio.FoleySheet {frames:144000,cues:[]}}}
     if smoke {
+        if pending_edits(s) {return 20}
         if !vst.restore(c,0x4253520200000073) {return 7}
+        if !pending_edits(s) {return 21}
+        s.saved_key=vst.patch_key(c)
+        if pending_edits(s) {return 22}
         vst.refresh_panel(c)
         if !vst.read_patch(c,vst.write_patch(c).view_of()) {return 8}
         if !midi_check(c) {return 13}
@@ -76,11 +86,12 @@ priv fn windows_session(arg:str)->u8 needs {Desktop,AudioWin,vst.Native,vst.Ui,s
             let name=[0u16;32768]
             let n=Desktop.file(msg[2],0,mut name,32768)
             Desktop.finish(msg[2])
-            if n>0 && n<32768 {
-                let path=std.utf16.utf16_to_utf8_lossy(name[0..n.to_u64()]).replace("\\","/")
-                let result=load_file(mut s,path)
+            if n==0 || n>=32767 {
+                show_status(s,"Cannot open an empty or truncated drop path")
+            } else if (try std.utf16.utf16_to_utf8_strict(name[0..n.to_u64()])) is .Ok(path) {
+                let result=load_file(mut s,path.replace("\\","/"))
                 show_status(s,result)
-            }
+            } else {show_status(s,"Cannot open a path with invalid Unicode")}
         } else if msg[0]==h && code==33041 {
             let id=msg[2]&65535
             let action=msg[2]>>16

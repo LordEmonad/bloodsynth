@@ -1,0 +1,81 @@
+name: Linux Core
+
+"on":
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Offline CLI on Linux x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      BLOOD_OFFLINE: '1'
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Install Clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Verify and install Blood 0.0.23
+        run: |
+          archive="$RUNNER_TEMP/blood-0.0.23-linux-x86_64.tar.gz"
+          bin="$RUNNER_TEMP/blood-0.0.23/bin"
+          cache="$RUNNER_TEMP/blood-cache"
+          mkdir -p "$bin" "$cache"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$bin"
+          test -x "$bin/blood"
+          test -s "$bin/std-store/sysroot.k2"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$cache" >> "$GITHUB_ENV"
+
+      - name: Prepare Core and build the offline CLI
+        run: |
+          mkdir -p target
+          blood run --release tools/pack12.blood -- prepare
+          blood build bloodsynth.main --release -o target/bloodsynth
+          target/bloodsynth --version
+
+      - name: Check and lint the workspace
+        run: |
+          blood check
+          blood lint
+
+      - name: Test the instrument bank, sound, studio and Linux platform
+        run: |
+          blood test cinema --engine native --release -k Rack -k rack \
+            --timeout "cinema.Rack expression: every instrument supports articulation, dynamics and repeatable round robin=500" \
+            --timeout "cinema.Blood Sound full Rack renders every catalog key with a finite nonempty signal and a fixed span=500"
+          blood test sound --engine native --release \
+            -k Contacts27 -k Machine27 -k Fan27 -k Coin27 -k Bolt27 -k Motion \
+            -k Edition12 -k 'Gesture keys expose' -k 'Gesture engine runs'
+          blood test studio --engine native --release \
+            -k Planner27 -k Upgrade27 -k Ears26 -k Audition25 -k Physics11 \
+            -k Edition12 -k Feedback12 -k 'Welcome ' -k 'Guide follows' -k Coverage12
+          blood test bloodsynth --engine native --release -k Platform
+
+      - name: Verify the glass-shatter WAV against the Debian and Apple silicon render
+        run: |
+          target/bloodsynth director new "A glass pane shatters in three seconds" target/MyGlass --seed 41 --passes 6
+          echo 'f21639e8c494aa2b6df3aaede385119bf585ef3445b0f50fc80eee91ad739e3e  target/MyGlass/Take.wav' | sha256sum -c -
