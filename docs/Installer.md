@@ -1,9 +1,11 @@
 # Play Bloodsynth in your DAW
 
 **Apple silicon · macOS 15 or later · Experimental**
-This repository provides a [local build recipe](#make-a-development-installer). A signed and notarized public installer is still pending. These plug-ins require a native Apple silicon host. The [Windows x64 preview](Windows.md) has its own installer. Intel Mac and Linux plug-ins are unavailable.
+[Download Bloodsynth.pkg](https://github.com/LordEmonad/bloodsynth/releases/download/vst3-0.4.0-mac/Bloodsynth.pkg) · [Mac first-open help](https://foundation.emonad.lol/bloodsynth/#mac) · [Windows setup](https://foundation.emonad.lol/bloodsynth/#windows)
 
-**Want just the VST3?** Open a trusted local build of `Bloodsynth.pkg` and leave only **VST3** checked. Studio is optional. Uncheck **Bloodsynth Studio** to preserve a current app, including a recording edition with the same build number.
+This preview is locally signed and has no Apple notarization. If macOS blocks the first open, check the source before continuing. Open System Settings → Privacy & Security and choose **Open Anyway** only if you trust the download. Stop if macOS reports damage or malware. Use a native Apple silicon host for the plug-ins.
+
+**Want just the VST3?** Open `Bloodsynth.pkg` and leave only **VST3** checked. Studio is optional. Uncheck **Bloodsynth Studio** to preserve a current app, including a recording edition with the same build number.
 
 | What you want to do | What to select |
 | --- | --- |
@@ -15,7 +17,7 @@ This repository provides a [local build recipe](#make-a-development-installer). 
 
 1. Save your session, then quit Bloodsynth and the DAW.
 2. Open **Bloodsynth.pkg**. Leave all four items checked or choose the ones you use. Deselect **Bloodsynth Studio** if you only need the instruments.
-3. Complete installation, then reopen your DAW. Create a MIDI or software instrument track. Load **Bloodsynth** from instruments. It stays silent until it receives notes.
+3. Install for your account. To play standalone, open **Bloodsynth** in the Applications folder inside your home folder. Studio starts muted. To use the plug-ins, reopen your DAW. Create a MIDI or software instrument track. Load **Bloodsynth** from instruments. It stays silent until it receives notes.
 4. In VST3, search for **Rhodes**, click **Rhodes Mk I** and try **Dry booth**. In any format, try **Night choir** in the preset menu. Play your MIDI keyboard or draw notes in the piano roll. Save and reopen a test session to check recall. If the instrument is missing, enable the format and rescan the folder listed below.
 
 | Choice | Typical use | Location under your home folder |
