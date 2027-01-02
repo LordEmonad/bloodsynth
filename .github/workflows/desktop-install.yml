@@ -1,0 +1,54 @@
+name: Desktop installers
+on:
+  push:
+    branches: [codex/desktop-install]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Verify public Apple silicon installer and install for this account
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          curl -q -fLsS --proto '=https' --proto-redir '=https' --retry 3 -o "$RUNNER_TEMP/Bloodsynth.pkg" https://github.com/LordEmonad/bloodsynth/releases/download/vst3-0.4.0-mac/Bloodsynth.pkg
+          cd "$RUNNER_TEMP"
+          echo '38f7da58eaff6d391c789abb2516b3c3ebde0e9035694a7c0b67ad433403255f  Bloodsynth.pkg' | shasum -a 256 -c -
+          test ! -e "$HOME/Applications/Bloodsynth.app"
+          /usr/sbin/installer -pkg Bloodsynth.pkg -target CurrentUserHomeDirectory -verbose
+      - name: Check app and all three plug-ins, then launch Studio
+        run: |
+          set -euo pipefail
+          app="$HOME/Applications/Bloodsynth.app"
+          plug="$HOME/Library/Audio/Plug-Ins"
+          for path in "$app" "$plug/Components/Bloodsynth.component" "$plug/VST3/Bloodsynth.vst3" "$plug/CLAP/Bloodsynth.clap"; do
+            test -d "$path"
+            codesign --verify --deep --strict --verbose=2 "$path"
+          done
+          bin=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
+          echo "Executable $bin"
+          open -n "$app"
+          sleep 12
+          pgrep -f "^$app/Contents/MacOS/$bin" | head -1
+          pkill -TERM -f "^$app/Contents/MacOS/$bin"
+          sleep 3
+      - name: Reinstall with a saved project, preferences and an unrelated plug-in
+        run: |
+          set -euo pipefail
+          data="$HOME/Library/Application Support/Bloodsynth"
+          plug="$HOME/Library/Audio/Plug-Ins"
+          mkdir -p "$data/Projects" "$plug/VST3"
+          echo keep > "$data/Projects/Install test.blood"
+          echo keep > "$data/Install test.settings"
+          echo keep > "$plug/VST3/Unrelated.test"
+          /usr/sbin/installer -pkg "$RUNNER_TEMP/Bloodsynth.pkg" -target CurrentUserHomeDirectory
+          for f in "$data/Projects/Install test.blood" "$data/Install test.settings" "$plug/VST3/Unrelated.test"; do grep -qx keep "$f"; done
+          app="$HOME/Applications/Bloodsynth.app"
+          open -n "$app"
+          sleep 10
+          pgrep -f "^$app/Contents/MacOS/"
+          pkill -TERM -f "^$app/Contents/MacOS/"
