@@ -32,11 +32,12 @@ priv fn manifest_ok(contents: str) -> bool {
 /// Only the literal Blood audio batch patterns are expected. Preserve the
 /// strict wildcard denial everywhere else, including FFI symbol names.
 priv fn approved_batches(dir: str, text: str) -> str {
-    // Only the reviewed Windows system imports, static atomic runtime and
-    // data-only CLAP entry archive are permitted. All C sources stay denied.
+    // Rack tests also link the VST3 and CLAP packages on Linux.
+    // Permit the exact system atomic library in those two packages only.
+    let atomic=r#"linux: Link { libs: ["atomic"] }"#
     if dir == "./app" {return text.replace(r#"windows: Link {libs:["winmm","atomic","user32","comctl32","comdlg32","shell32","gdi32"]}"#,"")}
-    if dir == "./vst" {return text.replace(r#"windows: Link { libs: ["atomic", "user32", "gdi32", "comctl32"] }"#,"")}
-    if dir == "./clap" {return text.replace(r#"windows: Link {libs:["clapdata","atomic"]}"#,"")}
+    if dir == "./vst" {return text.replace(atomic,"").replace(r#"windows: Link { libs: ["atomic", "user32", "gdi32", "comctl32"] }"#,"")}
+    if dir == "./clap" {return text.replace(atomic,"").replace(r#"windows: Link {libs:["clapdata","atomic"]}"#,"")}
     // These exact AppKit selector literals contain the reserved manifest
     // word "source". Keep source fields and every other spelling forbidden.
     if dir == "./studio" {
@@ -101,11 +102,12 @@ priv fn scan(dir: str, depth: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } f
                 std.sys.Stdio.eprintln("audit refused changed Director challenge $file")
                 pass = false
             }
-        } else if entry.kind == .File && (file == "./.github/workflows/mac-core.yml" || file == "./.github/workflows/windows-core.yml" || file == "./.github/workflows/desktop-install.yml" || file == "./docs/screens/Welcome.png") {
+        } else if entry.kind == .File && (file == "./.github/workflows/linux-core.yml" || file == "./.github/workflows/mac-core.yml" || file == "./.github/workflows/windows-core.yml" || file == "./.github/workflows/desktop-install.yml" || file == "./docs/screens/Welcome.png") {
             // Allow only the reviewed automation and the native Core welcome render.
             let raw = std.sys.Fs.read_regular_bounded_nofollow(file,1000000)?
             let expected = if file.ends_with("/windows-core.yml") {"03d85d3ba23eb278694cf9e9eac127ea9770194d7a5411434fa0286811f70090"}
                 else if file.ends_with("/desktop-install.yml") {"94b03481b1c3d3da48ed58e35a94d296df25ae664d7935c4e13a9b07457084c5"}
+                else if file.ends_with("/linux-core.yml") {"a26a31ef5481e39c4dceada36677ad9a583cc7c13a83688bf85caa6914d8716e"}
                 else if file.ends_with("/mac-core.yml") {"993904a647aca351f9864d93ae4a2dd253980ef0ab65cf025e7538b43b1a619a"}
                 else {"a8efb8ca7488b6a809de5b447d3a9bdae7fcb3c3a742a9c3dcd01ff80e444ea9"}
             if std.enc.hex_32(std.crypto.sha256(raw.view_of())) != expected {
